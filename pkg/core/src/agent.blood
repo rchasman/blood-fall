@@ -192,6 +192,8 @@ priv struct AgentSession {
     priv nonce: u64
     priv retry: bool
     priv force_vision: bool
+    priv plan_hint: str
+    priv reflect_count: u64
     priv last_receipt: str
     priv last_failed_action: Option<Action>
     priv last_failed_ax: str
@@ -253,6 +255,10 @@ priv fn agent_messages(prior_thread: Vec<ModelMessage>, mut session: AgentSessio
     }
     if !session.last_receipt.is_empty() { text.push("\n${session.last_receipt}") }
     if session.retry { text.push("\nPrevious turn: ${session.result.summary}") }
+    if !session.plan_hint.is_empty() {
+        text.push("\n[Reflection plan]: ${session.plan_hint}")
+        session.plan_hint = ""
+    }
     for entry in session.steering { text.push("\n$entry") }
     let now = Clock.now_ms()
     let captured = if frame is .Some(f) { f.captured_ms } else { snap.captured_ms }
@@ -606,6 +612,48 @@ priv fn agent_stream(mut session: AgentSession, mut turn: AgentTurn, prompt: str
     turn.event.model_ms = (Clock.now_ms() - started).to_f64()
 }
 
+priv fn agent_reflect_tag(session: AgentSession, snapshot: Snapshot, ax: str) -> ReflectTag {
+    let depth = session.goals.frames.len()
+    let goal_id = if depth == 0 { 0 } else { session.goals.frames[depth - 1].id }
+    let state_hash = fnv1a_bytes(snapshot.context_fingerprint().hash(), ax)
+    ReflectTag { goal_id, step_id: session.nonce, state_hash }
+}
+
+priv fn agent_reflect(mut session: AgentSession, config: AgentConfig) needs { AgentExecutor, Desktop, Model, Ui } {
+    if agent_cancelled(session.epoch, session.cancel_epoch) { return }
+    let snapshot = Desktop.capture_snapshot(config.ax_max_elements, 100) catch { DesktopError { .. } => return }
+    let ax = snapshot.compact_prompt(config.ax_max_elements)
+    if agent_cancelled(session.epoch, session.cancel_epoch) { return }
+    let tag = agent_reflect_tag(session, snapshot, ax)
+    let text = build_reflect_user_text(session.goals.current(), session.last_receipt, session.result.executed, ax)
+    let messages: Vec<ModelMessage> = [agent_text_message("system", system_prompt(session.mode)), agent_text_message("user", move text)]
+    session.reflect_count += 1
+    let id = Model.start_stream(config, messages, true) catch { ModelError { .. } => return }
+    while true {
+        if agent_cancelled(session.epoch, session.cancel_epoch) {
+            Model.cancel_stream(id)
+            return
+        }
+        match Model.poll_stream(id) {
+            .Delta(_) => {},
+            .Failed(_) => return,
+            .Done(res) => {
+                if !res.normal_stop { return }
+                let .Some(r) = parse_reflection_json(res.full_text) else { return }
+                let current = Desktop.capture_snapshot(config.ax_max_elements, 100) catch { DesktopError { .. } => return }
+                if agent_cancelled(session.epoch, session.cancel_epoch) { return }
+                if tag != agent_reflect_tag(session, current, current.compact_prompt(config.ax_max_elements)) { return }
+                if !r.next_plan.is_empty() { session.plan_hint = move r.next_plan }
+                if session.result.completed && !r.task_completed && r.should_continue {
+                    session.result.completed = false
+                    session.retry = true
+                }
+                return
+            },
+        }
+    }
+}
+
 priv fn agent_turn(move event: Telemetry, bundle_id: str) -> AgentTurn {
     AgentTurn { event, failed: false, interrupted: false, vision: false, repeated: false, watched: false, watch_ms: 350, steered: false, actions: [],
         burst_bundle: bundle_id.clone(), burst_started: false, expect_switch: false, recapture: false }
@@ -621,7 +669,7 @@ priv fn agent_run(prompt: str, mode: Mode, config: AgentConfig, prior_thread: Ve
     }
     let session = AgentSession { result: agent_new(), mode, epoch, cancel_epoch, nonce: start, retry: false, force_vision: false,
         live, goals: GoalStack.new(prompt), started_ms: start, last_turn_ms: start, steering: [], history: [], pending_crop_jpeg: [], pending_crop_label: "",
-        last_receipt: "", last_failed_action: .None, last_failed_ax: "", previous_ax: "", previous_tiles: [], previous_actions: [], applied: [] }
+        plan_hint: "", reflect_count: 0, last_receipt: "", last_failed_action: .None, last_failed_ax: "", previous_ax: "", previous_tiles: [], previous_actions: [], applied: [] }
     let visual = agent_visual(prompt)
     let first_snapshot = true
     let initial_bundle: Option<str> = .None
@@ -689,6 +737,7 @@ priv fn agent_run(prompt: str, mode: Mode, config: AgentConfig, prior_thread: Ve
         let messages = agent_messages(prior_thread, mut session, ax, snapshot, frame)
         agent_stream(mut session, mut turn, prompt, config, messages, snapshot, frame)
         if session.retry && !use_planner { continue }
+        let verify_done = session.result.completed && !session.live && session.result.executed.len() >= 3 && session.reflect_count == 0
         if !session.result.completed && !turn.recapture && !turn.failed && !turn.interrupted && !turn.steered && !turn.vision && !turn.watched && agent_say_only(turn.actions) {
             if session.goals.has_outer() {
                 let _ = session.goals.pop()
@@ -701,6 +750,11 @@ priv fn agent_run(prompt: str, mode: Mode, config: AgentConfig, prior_thread: Ve
             agent_watch(mut session, mut turn, snapshot, frame)
         }
         let empty = turn.event.action_count == 0 && !turn.watched && !turn.steered
+        session.retry = turn.failed || (!turn.recapture && !turn.steered && (empty || turn.repeated))
+        let verify_failure = turn.failed && session.reflect_count < 2
+        if !turn.interrupted && index + 1 < limit && (verify_failure || verify_done) {
+            agent_reflect(mut session, config)
+        }
         agent_record(mut session.result, move turn.event)
         if turn.interrupted || agent_cancelled(session.epoch, session.cancel_epoch) {
             session.result.completed = false
@@ -716,9 +770,11 @@ priv fn agent_run(prompt: str, mode: Mode, config: AgentConfig, prior_thread: Ve
             session.previous_actions = move turn.actions
         }
         if session.result.completed { break }
-        session.retry = turn.failed || (!turn.recapture && !turn.steered && (empty || turn.repeated))
         session.force_vision = session.retry || turn.vision
-        if !turn.failed {
+        if verify_done {
+            session.result.summary = "Completion not verified"
+            initial_bundle = .None
+        } else if !turn.failed {
             session.result.summary = if turn.repeated { "Repeated actions without progress" } else if empty { "No actions returned" } else { "Turn limit reached" }
         }
     }
