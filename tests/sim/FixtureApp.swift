@@ -13,7 +13,9 @@ final class Fixture: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     private var lastQuery = ""
     private var tapCount = 0
     private var deleteCount = 0
+    private var arrows: [String] = []
     private var signals: [DispatchSourceSignal] = []
+    private var keyMonitor: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         signals = [SIGTERM, SIGINT].map { number in
@@ -57,6 +59,23 @@ final class Fixture: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         place(delete, 24, 38, 142, 32)
         window.makeKeyAndOrderFront(nil)
         NSApp.activate()
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+            let name: String?
+            switch event.keyCode {
+            case 123: name = "left"
+            case 124: name = "right"
+            case 125: name = "down"
+            case 126: name = "up"
+            default: name = nil
+            }
+            if let name {
+                self.arrows.append(name)
+                if self.arrows.count > 32 { self.arrows.removeFirst() }
+                self.flush()
+            }
+            return event
+        }
         flush()
     }
 
@@ -86,7 +105,8 @@ final class Fixture: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         let state: [String: Any] = [
             "pid": getpid(), "ready": true, "queryCount": queryCount, "lastQuery": lastQuery,
             "result": result.stringValue, "tapCount": tapCount, "volume": volume.doubleValue,
-            "deleteCount": deleteCount, "updatedMs": Int64(Date().timeIntervalSince1970 * 1000),
+            "deleteCount": deleteCount, "arrowCount": arrows.count, "arrows": arrows,
+            "updatedMs": Int64(Date().timeIntervalSince1970 * 1000),
             "window": ["x": frame.minX, "y": frame.minY, "w": frame.width, "h": frame.height]
         ]
         do {

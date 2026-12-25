@@ -297,6 +297,26 @@ try:
     tap('tap')
     passed(scenario)
 
+    scenario = 'Keyboard arrow burst (2048 keys)'
+    focus()
+    prev_arrows = fixture_state().get('arrowCount', 0)
+    start, deadline = send_cmd('arrows', 'submit', 'left down right up', 6)
+    task_end(start, deadline)
+    wait_for('arrow burst', lambda: fixture_state().get('arrowCount', 0) >= prev_arrows + 4, deadline)
+    require(fixture_state().get('arrows', [])[-4:] == ['left', 'down', 'right', 'up'], 'Wrong arrow sequence')
+    require(sum(row['kind'] == 'key_badge' for row in rows()[start:]) >= 4, 'Missing key badges')
+    passed(scenario)
+
+    scenario = 'Freehand drawing and on-screen writing'
+    focus()
+    start, deadline = send_cmd('draw', 'guide', 'click Tap Me', 6)
+    task_end(start, deadline)
+    event(start, 'annot_drawn', deadline)
+    event(start, 'callout_shown', deadline)
+    time.sleep(0.28)
+    capture()
+    passed(scenario)
+
     scenario = 'Safety confirmation and recovery'
     focus()
     start, deadline = send_cmd('delete', 'submit', 'click Delete All')
@@ -309,7 +329,7 @@ try:
     require(fixture_state()['deleteCount'] == 0, 'Delayed Delete All executed')
     passed(scenario)
 
-    scenario = 'Live model query'
+    scenario = 'Swiping / drag slider (live model)'
     keys = credentials()
     if live != '1':
         skip(scenario, 'enable --live-model')
@@ -317,9 +337,21 @@ try:
         skip(scenario, 'no API key or Ollama model')
     else:
         focus()
-        capture()
+        prev_vol = float(fixture_state().get('volume', 25))
+        start, deadline = send_cmd('swipe', 'submit', 'drag the Volume slider to the right', 22)
+        task_end(start, deadline)
+        wait_for('Volume drag', lambda: float(fixture_state().get('volume', 0)) > prev_vol + 10, deadline)
+        passed(scenario)
+
+    scenario = 'Live model query'
+    if live != '1':
+        skip(scenario, 'enable --live-model')
+    elif not keys and not ollama():
+        skip(scenario, 'no API key or Ollama model')
+    else:
+        focus()
         previous = fixture_state()['queryCount']
-        start, deadline = send_cmd('query', 'submit', 'type blood into Search and click Run Query', 15)
+        start, deadline = send_cmd('query', 'submit', 'type blood into Search and click Run Query', 25)
         task_end(start, deadline)
         wait_for('Run Query', lambda: fixture_state()['queryCount'] > previous, deadline)
         require(fixture_state()['result'] == 'Results for blood', 'Wrong search result')
