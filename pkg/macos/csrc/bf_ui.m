@@ -21,6 +21,18 @@ NSString *bf_stt_transcribe_16k(const float *samples, size_t count, NSString *bi
 
 NSString *bf_stt_transcribe_partial_16k(const float *samples, size_t count, NSString *biasPrompt);
 
+NSString *gatewayKey(void);
+int32_t bf_ws_stt_enabled(void);
+
+@interface BFWsSttSession : NSObject
+- (void)startWithApiKey:(NSString *)key onPartial:(void (^)(NSString *))partial;
+- (void)sendFloat16k:(const float *)samples count:(size_t)count;
+- (void)endUtterance:(void (^)(NSString *))final onError:(dispatch_block_t)error;
+- (void)close;
+@end
+
+static BOOL usesVoiceCapture(void) { return bf_stt_available() || bf_ws_stt_enabled(); }
+
 static _Atomic bool initialized, quitting;
 static _Atomic int g_audio_level_milli;
 enum { BFVoiceThresholdMilli = 95 };
@@ -700,8 +712,12 @@ static NSString *voiceWords(NSString *spoken);
     size_t _nextPartial;
     NSString *_lastPartialText;
     NSUInteger _partialStableCount;
+    BFWsSttSession *_stream;
+    BOOL _closed;
 }
-@property (nonatomic, copy) void (^utterance)(NSData *, BFVoiceSlice);
+@property (nonatomic, copy) void (^utterance)(NSData *, BFVoiceSlice, NSString *);
+@property (nonatomic, copy) void (^streamPartial)(NSString *);
+- (void)close;
 - (instancetype)initWithFormat:(AVAudioFormat *)format;
 - (BOOL)receive:(AVAudioPCMBuffer *)buffer;
 @end
@@ -715,6 +731,12 @@ static NSString *voiceWords(NSString *spoken);
     _converter.downmix = YES;
     _noiseFloor = 0.008;
     return self;
+}
+
+- (void)close {
+    _closed = YES;
+    [_stream close];
+    _stream = nil;
 }
 
 - (void)resetUtterance {
@@ -737,6 +759,7 @@ static NSString *voiceWords(NSString *spoken);
 }
 
 - (void)processWindow {
+    if (_closed) return;
     double sum = 0;
     for (size_t i = 0; i < BFWindow; ++i) sum += (double)_window[i] * (double)_window[i];
     double rms = sqrt(sum / BFWindow);
@@ -759,6 +782,11 @@ static NSString *voiceWords(NSString *spoken);
         _speechStartMs = bf_now_ms();
         _nextPartial = BFPartialStart;
         _count = _filled;
+        if (_streamPartial) {
+            _stream = [BFWsSttSession new];
+            [_stream startWithApiKey:gatewayKey() onPartial:_streamPartial];
+            if (_filled) [_stream sendFloat16k:_samples count:_filled];
+        }
         _head = _filled = 0;
     } else if (rms < _noiseFloor) {
         _noiseFloor = fmax(0.002, _noiseFloor + (rms - _noiseFloor) * 0.10);
@@ -768,6 +796,7 @@ static NSString *voiceWords(NSString *spoken);
     atomic_store(&g_audio_level_milli, displayMilli);
 
     memcpy(_samples + _count, _window, sizeof(_window));
+    [_stream sendFloat16k:_window count:BFWindow];
     _count += BFWindow;
     _duration += BFWindow;
     _peak = MAX(_peak, MAX(displayMilli, (int)fmin(1000.0, rms * 8500.0)));
@@ -776,11 +805,19 @@ static NSString *voiceWords(NSString *spoken);
     size_t endSilence = speech < 700 * 16 ? 160 * 16 : 240 * 16;
     BOOL final = _quiet >= endSilence || _count == BFMaxSamples;
     if (!final) {
-        if (_duration < _nextPartial || g_speech_queue.operationCount) return;
+        if (_stream || _duration < _nextPartial || g_speech_queue.operationCount) return;
         _nextPartial = _duration + BFPartialStep;
     }
     BFVoiceSlice slice = {_utteranceEpoch, _speechStartMs, _speechStartMs + speech / 16, _peak, !final};
-    _utterance([NSData dataWithBytes:_samples length:_count * sizeof(float)], slice);
+    NSData *pcm = [NSData dataWithBytes:_samples length:_count * sizeof(float)];
+    if (_stream) {
+        void (^deliver)(NSData *, BFVoiceSlice, NSString *) = _utterance;
+        [_stream endUtterance:^(NSString *text) { deliver(nil, slice, text); }
+                      onError:^{ deliver(pcm, slice, nil); }];
+        _stream = nil;
+    } else {
+        _utterance(pcm, slice, nil);
+    }
     if (final) {
         atomic_store(&g_audio_level_milli, 0);
         [self resetUtterance];
@@ -1002,27 +1039,6 @@ static BOOL humanTyping(void) {
     return key && bf_now_ms() < key + 2500;
 }
 
-static NSString *gatewayKey(void) {
-    static NSString *key;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        key = environment("AI_GATEWAY_API_KEY");
-        if (key.length) return;
-        NSString *path = [@"~/.config/blood-fall/env" stringByExpandingTildeInPath];
-        NSString *file = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
-        NSString *prefix = @"AI_GATEWAY_API_KEY=";
-        for (NSString *rawLine in [file componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
-            NSString *line = [rawLine stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
-            if ([line hasPrefix:@"export "]) line = [[line substringFromIndex:7] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
-            if (![line hasPrefix:prefix]) continue;
-            key = [[line substringFromIndex:prefix.length] stringByTrimmingCharactersInSet:
-                   [NSCharacterSet characterSetWithCharactersInString:@" \t\"'"]];
-            break;
-        }
-    });
-    return key;
-}
-
 static BOOL acceptsIntent(NSData *data) {
     id json = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
     id answers = [json isKindOfClass:NSDictionary.class] ? json[@"answers"] : nil;
@@ -1228,7 +1244,7 @@ static BOOL isNoiseTranscript(NSString *spoken, int peakMilli, BOOL isLiveMic) {
     _cardScreenState.hidden = p.screen_recording == 0;
     _cardScreenState.textColor = okColor;
 
-    BOOL voiceOk = p.microphone && (bf_stt_available() || p.speech_recognition);
+    BOOL voiceOk = p.microphone && (usesVoiceCapture() || p.speech_recognition);
     _cardVoiceBtn.hidden = voiceOk;
     _cardVoiceState.hidden = !voiceOk;
     _cardVoiceState.textColor = okColor;
@@ -1267,7 +1283,7 @@ static BOOL isNoiseTranscript(NSString *spoken, int peakMilli, BOOL isLiveMic) {
 }
 - (void)openPermVoice {
     [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
-        if (bf_stt_available()) {
+        if (usesVoiceCapture()) {
             onMain(^{ [self refreshPermissions]; });
             return;
         }
@@ -1323,7 +1339,7 @@ static BOOL isNoiseTranscript(NSString *spoken, int peakMilli, BOOL isLiveMic) {
         return;
     }
     if (_taskState != BFTaskIdle || _micState != BFMicOff || _typingMode) return;
-    if (!simMode && !_voiceStopped && p.microphone && (p.speech_recognition || bf_stt_available())) {
+    if (!simMode && !_voiceStopped && p.microphone && (p.speech_recognition || usesVoiceCapture())) {
         _voiceSessionWanted = YES;
         [self startRecognitionWithFile:nil];
     } else {
@@ -1349,7 +1365,7 @@ static BOOL isNoiseTranscript(NSString *spoken, int peakMilli, BOOL isLiveMic) {
     }
     simEvent(@"listen_end", @{@"session": @(_listenSession), @"reason": reason, @"detail": detail});
     BFVoiceCapture *capture = self.capture;
-    @synchronized (capture) { self.capture = nil; }
+    @synchronized (capture) { [capture close]; self.capture = nil; }
     atomic_store(&g_audio_level_milli, 0);
     _pendingSpoken = nil;
     _checkingSpeech = NO;
@@ -1550,26 +1566,45 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
         uint64_t taskId = atomic_load(&g_active_task_id);
         uint64_t epoch = bf_ui_cancel_epoch();
         uint64_t session = _listenSession;
-        capture.utterance = ^(NSData *pcm, BFVoiceSlice slice) {
+        dispatch_block_t stopTask = ^{
+            BFVoiceCapture *source = weakCapture;
+            if (!source) return;
+            @synchronized (source) {
+                if (self.capture != source || taskId != atomic_load(&g_active_task_id) || epoch != bf_ui_cancel_epoch()) return;
+                bf_input_abort_all();
+            }
+            onMain(^{ if (self.listenSession == session) [self finishStop]; });
+        };
+        if (bf_ws_stt_enabled()) {
+            capture.streamPartial = ^(NSString *text) {
+                if (taskId && isVoiceStop(text)) stopTask();
+            };
+        }
+        capture.utterance = ^(NSData *pcm, BFVoiceSlice slice, NSString *streamed) {
             [g_speech_queue addOperationWithBlock:^{
                 BFVoiceCapture *source = weakCapture;
                 if (!source || self.capture != source || epoch != bf_ui_cancel_epoch()) return;
                 NSString *prompt = @"BloodFall macOS voice assistant: play 2048, open Google Chrome, move left, move right, move up, move down, delete the ads using inspect element, DevTools.";
                 uint64_t start = bf_now_ms();
                 size_t count = pcm.length / sizeof(float);
-                NSString *spoken = slice.partial ? bf_stt_transcribe_partial_16k(pcm.bytes, count, prompt)
-                                                 : bf_stt_transcribe_16k(pcm.bytes, count, prompt);
-                uint64_t elapsed = bf_now_ms() - start;
+                NSString *spoken = streamed;
+                if (!spoken) {
+                    spoken = slice.partial ? bf_stt_transcribe_partial_16k(pcm.bytes, count, prompt)
+                                           : bf_stt_transcribe_16k(pcm.bytes, count, prompt);
+                }
+                if (!spoken && !slice.partial && bf_ws_stt_enabled()) {
+                    onMain(^{
+                        if (self.capture == source && epoch == bf_ui_cancel_epoch()) [self showMissionError:@"Transcription unavailable. Please repeat."];
+                    });
+                    return;
+                }
+                uint64_t elapsed = bf_now_ms() - (streamed ? slice.speechEndMs : start);
                 BOOL stop = taskId && isVoiceStop(spoken);
                 if (self.capture != source || epoch != bf_ui_cancel_epoch()) return;
                 if (slice.partial && ![source commitPartial:spoken slice:slice stop:stop]) return;
                 if (stop) {
-                    @synchronized (source) {
-                        if (self.capture != source || taskId != atomic_load(&g_active_task_id) || epoch != bf_ui_cancel_epoch()) return;
-                        bf_input_abort_all();
-                    }
+                    stopTask();
                     traceDecode(slice, elapsed, slice.partial ? @"spec_commit" : @"final_decode");
-                    onMain(^{ if (self.listenSession == session) [self finishStop]; });
                     return;
                 }
                 if (isNoiseTranscript(spoken, slice.peak, YES)) return;
@@ -1623,8 +1658,8 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
     if (wavURL) _voiceSessionWanted = NO;
     uint64_t session = ++_listenSession;
     NSBundle *bundle = NSBundle.mainBundle;
-    BOOL local = !wavURL && bf_stt_available();
-    SFSpeechRecognizerAuthorizationStatus speech = local ? SFSpeechRecognizerAuthorizationStatusAuthorized : SFSpeechRecognizer.authorizationStatus;
+    BOOL captureMic = !wavURL && usesVoiceCapture();
+    SFSpeechRecognizerAuthorizationStatus speech = captureMic ? SFSpeechRecognizerAuthorizationStatusAuthorized : SFSpeechRecognizer.authorizationStatus;
     if (!wavURL && speech == SFSpeechRecognizerAuthorizationStatusNotDetermined &&
         [bundle objectForInfoDictionaryKey:@"NSSpeechRecognitionUsageDescription"]) {
         [SFSpeechRecognizer requestAuthorization:^(SFSpeechRecognizerAuthorizationStatus status) {
@@ -1665,7 +1700,7 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
     bf_ui_pump();
     if (_micState != BFMicListening || session != _listenSession) return;
     [_panel displayIfNeeded];
-    if (local) {
+    if (captureMic) {
         [self startMicrophone:nil];
         return;
     }
@@ -1914,7 +1949,7 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
         bf_stt_warmup();
         bf_stt_after_warmup(^{
             self.warming = NO;
-            if (bf_stt_available() && self.panel.isVisible && !self.voiceStopped && !self.typingMode && self.taskState == BFTaskIdle &&
+            if (usesVoiceCapture() && self.panel.isVisible && !self.voiceStopped && !self.typingMode && self.taskState == BFTaskIdle &&
                 [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] == AVAuthorizationStatusAuthorized) {
                 self.voiceSessionWanted = YES;
             }
