@@ -60,6 +60,9 @@ if make_icon; then
 else
     echo 'Could not generate the icon. Using the default app icon.' >&2
 fi
+if [[ -f assets/emblem-floating.png ]] && command -v sips >/dev/null; then
+    sips -Z 256 assets/emblem-floating.png --out "$contents/Resources/Emblem.png" >/dev/null
+fi
 plutil -lint "$plist"
 
 identity=${BLOODFALL_SIGN_IDENTITY:-}

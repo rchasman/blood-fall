@@ -5,6 +5,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <Speech/Speech.h>
 #include <stdatomic.h>
+#include <math.h>
 
 #if !__has_feature(objc_arc)
 #error "bf_ui.m requires ARC"
@@ -12,59 +13,6 @@
 
 static _Atomic bool initialized, quitting;
 static _Atomic int g_audio_level_milli;
-
-@interface BFPillIndicator : NSView
-@property NSInteger state; /* 0 = idle, 1 = listening, 2 = thinking/acting */
-@end
-
-@implementation BFPillIndicator
-- (void)drawRect:(NSRect)dirtyRect {
-    NSRectFillUsingOperation(dirtyRect, NSCompositingOperationClear);
-    NSGraphicsContext.currentContext.shouldAntialias = YES;
-    double t = bf_now_ms() / 1000.0;
-    NSColor *crimson = [NSColor colorWithSRGBRed:0.863 green:0.122 blue:0.227 alpha:1];
-    NSColor *bright = [NSColor colorWithSRGBRed:0.98 green:0.28 blue:0.39 alpha:1];
-    CGFloat cy = NSMidY(self.bounds);
-    const int count = 15;
-    CGFloat barW = 3.0, gap = 4.0;
-    CGFloat totalW = count * barW + (count - 1) * gap;
-    CGFloat startX = NSMidX(self.bounds) - totalW * 0.5;
-    if (_state == 0) {
-        /* Calm subtle idle waveform bars ready for voice */
-        for (int i = 0; i < count; i++) {
-            double env = sin(M_PI * (double)(i + 1) / (double)(count + 1));
-            double breath = 0.72 + 0.28 * sin(t * 2.4 + i * 0.45);
-            CGFloat h = MAX(3.0, 9.0 * env * breath);
-            [[crimson colorWithAlphaComponent:0.45 + 0.25 * env] setFill];
-            NSRect r = NSMakeRect(startX + i * (barW + gap), cy - h * 0.5, barW, h);
-            [[NSBezierPath bezierPathWithRoundedRect:r xRadius:1.5 yRadius:1.5] fill];
-        }
-    } else if (_state == 1) {
-        /* Live 15-bar crimson voice waveform reacting to real microphone RMS */
-        double lvl = (double)atomic_load(&g_audio_level_milli) / 1000.0;
-        if (lvl < 0.14) lvl = 0.14;
-        if (lvl > 1.0) lvl = 1.0;
-        for (int i = 0; i < count; i++) {
-            double env = sin(M_PI * (double)(i + 1) / (double)(count + 1));
-            double wave = 0.55 + 0.45 * sin(t * 13.0 + i * 0.72);
-            CGFloat h = MAX(4.0, 24.0 * env * lvl * wave);
-            [[bright colorWithAlphaComponent:0.55 + 0.45 * env] setFill];
-            NSRect r = NSMakeRect(startX + i * (barW + gap), cy - h * 0.5, barW, h);
-            [[NSBezierPath bezierPathWithRoundedRect:r xRadius:1.5 yRadius:1.5] fill];
-        }
-    } else {
-        /* Thinking / acting crimson traveling wave */
-        for (int i = 0; i < count; i++) {
-            double env = sin(M_PI * (double)(i + 1) / (double)(count + 1));
-            double wave = 0.5 + 0.5 * sin(t * 9.0 - i * 0.55);
-            CGFloat h = MAX(3.5, 18.0 * env * (0.28 + 0.72 * wave));
-            [[bright colorWithAlphaComponent:0.35 + 0.65 * wave] setFill];
-            NSRect r = NSMakeRect(startX + i * (barW + gap), cy - h * 0.5, barW, h);
-            [[NSBezierPath bezierPathWithRoundedRect:r xRadius:1.5 yRadius:1.5] fill];
-        }
-    }
-}
-@end
 
 static NSString *decode(const uint8_t *text, size_t length) {
     if (!text && length) return nil;
@@ -85,6 +33,122 @@ static void onMain(dispatch_block_t block) {
 - (BOOL)canBecomeKeyWindow { return YES; }
 - (void)cancelOperation:(id)sender {
     if (_onEscape) _onEscape();
+}
+@end
+
+/* Frameless floating crimson Blood-Cloud emblem that breathes & pulses at 30fps */
+@interface BFEmblemView : NSView
+@property NSImage *emblem;
+@property NSInteger state; /* 0 = idle, 1 = listening, 2 = thinking/working */
+@property (nonatomic, copy) dispatch_block_t onClick;
+@end
+
+@implementation BFEmblemView
+- (void)mouseUp:(NSEvent *)event {
+    if (event.clickCount >= 1 && _onClick) _onClick();
+}
+- (void)drawRect:(NSRect)dirtyRect {
+    NSRectFillUsingOperation(dirtyRect, NSCompositingOperationClear);
+    if (!_emblem) return;
+    NSGraphicsContext.currentContext.shouldAntialias = YES;
+    NSGraphicsContext.currentContext.imageInterpolation = NSImageInterpolationHigh;
+    double t = bf_now_ms() / 1000.0;
+    double scale = 1.0;
+    double glowAlpha = 0.28;
+    double glowBlur = 10.0;
+    CGFloat dy = 0;
+
+    if (_state == 0) {
+        scale = 0.98 + 0.03 * sin(t * 2.1);
+        glowAlpha = 0.24 + 0.10 * (0.5 + 0.5 * sin(t * 2.1));
+        glowBlur = 9.0;
+    } else if (_state == 1) {
+        double lvl = (double)atomic_load(&g_audio_level_milli) / 1000.0;
+        if (lvl < 0.08) lvl = 0.08;
+        if (lvl > 1.0) lvl = 1.0;
+        scale = 0.99 + 0.05 * sin(t * 6.5) + 0.10 * lvl;
+        glowAlpha = 0.45 + 0.40 * lvl;
+        glowBlur = 14.0 + 10.0 * lvl;
+        dy = 1.2 * sin(t * 5.0);
+    } else {
+        double pulse = 0.5 + 0.5 * sin(t * 7.5);
+        scale = 0.97 + 0.09 * pulse;
+        glowAlpha = 0.42 + 0.42 * pulse;
+        glowBlur = 12.0 + 10.0 * pulse;
+        dy = 1.8 * sin(t * 4.5);
+    }
+
+    CGFloat base = 58.0;
+    CGFloat sz = MIN(NSWidth(self.bounds) - 10.0, base * scale);
+    NSRect target = NSMakeRect(NSMidX(self.bounds) - sz * 0.5,
+                               NSMidY(self.bounds) - sz * 0.5 + dy,
+                               sz, sz);
+
+    [NSGraphicsContext saveGraphicsState];
+    NSShadow *glow = [NSShadow new];
+    glow.shadowColor = [NSColor colorWithSRGBRed:0.94 green:0.15 blue:0.27 alpha:glowAlpha];
+    glow.shadowBlurRadius = glowBlur;
+    glow.shadowOffset = NSZeroSize;
+    [glow set];
+    [_emblem drawInRect:target fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
+    [NSGraphicsContext restoreGraphicsState];
+}
+@end
+
+/* Compact 7-bar crimson waveform inside the Listening / Thinking capsule */
+@interface BFMiniWaveView : NSView
+@property NSInteger state; /* 0 = idle, 1 = listening, 2 = thinking/working */
+@end
+
+@implementation BFMiniWaveView
+- (void)drawRect:(NSRect)dirtyRect {
+    NSRectFillUsingOperation(dirtyRect, NSCompositingOperationClear);
+    NSGraphicsContext.currentContext.shouldAntialias = YES;
+    double t = bf_now_ms() / 1000.0;
+    NSColor *crimson = [NSColor colorWithSRGBRed:0.863 green:0.122 blue:0.227 alpha:1];
+    NSColor *bright = [NSColor colorWithSRGBRed:0.98 green:0.30 blue:0.40 alpha:1];
+    CGFloat cy = NSMidY(self.bounds);
+    const int count = 7;
+    CGFloat barW = 2.4, gap = 2.4;
+    CGFloat totalW = count * barW + (count - 1) * gap;
+    CGFloat startX = NSMidX(self.bounds) - totalW * 0.5;
+    for (int i = 0; i < count; i++) {
+        double env = sin(M_PI * (double)(i + 1) / (double)(count + 1));
+        CGFloat h = 4.0;
+        if (_state == 0) {
+            h = MAX(3.0, 8.0 * env * (0.7 + 0.3 * sin(t * 2.4 + i * 0.6)));
+            [[crimson colorWithAlphaComponent:0.55 + 0.3 * env] setFill];
+        } else if (_state == 1) {
+            double lvl = (double)atomic_load(&g_audio_level_milli) / 1000.0;
+            if (lvl < 0.16) lvl = 0.16;
+            if (lvl > 1.0) lvl = 1.0;
+            double w = 0.55 + 0.45 * sin(t * 13.5 + i * 0.95);
+            h = MAX(4.0, 19.0 * env * lvl * w);
+            [[bright colorWithAlphaComponent:0.65 + 0.35 * env] setFill];
+        } else {
+            double w = 0.5 + 0.5 * sin(t * 9.5 - i * 0.85);
+            h = MAX(3.5, 16.0 * env * (0.3 + 0.7 * w));
+            [[bright colorWithAlphaComponent:0.4 + 0.6 * w] setFill];
+        }
+        NSRect r = NSMakeRect(startX + i * (barW + gap), cy - h * 0.5, barW, h);
+        [[NSBezierPath bezierPathWithRoundedRect:r xRadius:1.2 yRadius:1.2] fill];
+    }
+}
+@end
+
+/* Crisp Skydive-style white circle with dark stop square inside */
+@interface BFStopCircleButton : NSButton
+@end
+@implementation BFStopCircleButton
+- (void)drawRect:(NSRect)dirtyRect {
+    NSGraphicsContext.currentContext.shouldAntialias = YES;
+    NSRect circle = NSInsetRect(self.bounds, 1.5, 1.5);
+    [[NSColor colorWithSRGBRed:0.96 green:0.95 blue:0.95 alpha:0.96] setFill];
+    [[NSBezierPath bezierPathWithOvalInRect:circle] fill];
+    CGFloat sq = 7.0;
+    NSRect inner = NSMakeRect(NSMidX(self.bounds) - sq * 0.5, NSMidY(self.bounds) - sq * 0.5, sq, sq);
+    [[NSColor colorWithSRGBRed:0.12 green:0.11 blue:0.12 alpha:1] setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:inner xRadius:1.8 yRadius:1.8] fill];
 }
 @end
 
@@ -202,17 +266,18 @@ static const NSInteger kHotkeyPresetCount = (NSInteger)(sizeof(kHotkeyPresets) /
 @property EventHotKeyRef hotKeyRef;
 @property NSInteger hotkeyIndex;
 
-/* Minimal Skydive-style pill */
+/* Floating Skydive-style Blood-Cloud + Waveform Listening Pill + Mission/Type Pill */
 @property BFPanel *panel;
-@property NSVisualEffectView *pillGlass;
-@property NSImageView *logoView;
-@property BFPillIndicator *indicator;
-@property NSTextField *field;
-@property NSButton *modeBtn; /* toggle voice waveform vs keyboard input */
-@property NSButton *actionBtn; /* mic when idle, stop when working */
-@property NSButton *closeBtn;
-@property BFPanel *missionPanel;
+@property BFEmblemView *emblemView;
+@property NSVisualEffectView *statusPill;
+@property BFMiniWaveView *waveView;
+@property NSTextField *pillStateLabel;
+@property BFStopCircleButton *stopCircleBtn;
+@property NSButton *kbBtn, *hideBtn;
+
+@property NSVisualEffectView *missionPill;
 @property NSTextField *missionLabel;
+@property NSTextField *field;
 @property BOOL typingMode;
 @property BOOL working;
 @property uint64_t missionHideAtMs;
@@ -249,7 +314,7 @@ static OSStatus hotKey(EventHandlerCallRef handler, EventRef event, void *contex
     return noErr;
 }
 
-static NSButton *pillButton(NSRect frame, NSString *symbol, NSString *fallback, NSColor *tint, id target, SEL action, NSString *tip) {
+static NSButton *iconBtn(NSRect frame, NSString *symbol, NSString *fallback, NSColor *tint, id target, SEL action, NSString *tip) {
     NSButton *b = [NSButton buttonWithTitle:@"" target:target action:action];
     b.frame = frame;
     b.bordered = NO;
@@ -268,7 +333,6 @@ static NSButton *allowButton(NSRect frame, id target, SEL action) {
     b.wantsLayer = YES;
     b.layer.cornerRadius = 12;
     b.layer.backgroundColor = [NSColor colorWithSRGBRed:0.863 green:0.122 blue:0.227 alpha:1].CGColor;
-    b.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
     b.attributedTitle = [[NSAttributedString alloc] initWithString:@"Allow" attributes:@{
         NSForegroundColorAttributeName: NSColor.whiteColor,
         NSFontAttributeName: [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold],
@@ -276,71 +340,69 @@ static NSButton *allowButton(NSRect frame, id target, SEL action) {
     return b;
 }
 
-@implementation BFUI
-
-- (void)syncInputMode {
-    BOOL showWaveform = (!_typingMode && (_engine != nil || _working)) || (!_typingMode && _field.stringValue.length == 0);
-    _indicator.hidden = !showWaveform;
-    _field.hidden = showWaveform;
-    NSString *sym = _typingMode ? @"waveform" : @"keyboard";
-    NSImage *img = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:@"Switch input"];
-    if (img) { _modeBtn.image = img; _modeBtn.title = @""; } else { _modeBtn.title = _typingMode ? @"Mic" : @"Kb"; }
-    _modeBtn.toolTip = _typingMode ? @"Switch to voice" : @"Type a command";
+static NSVisualEffectView *makeCapsule(NSRect frame) {
+    NSVisualEffectView *v = [[NSVisualEffectView alloc] initWithFrame:frame];
+    v.material = NSVisualEffectMaterialPopover;
+    v.state = NSVisualEffectStateActive;
+    v.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+    v.wantsLayer = YES;
+    v.layer.cornerRadius = frame.size.height * 0.5;
+    v.layer.backgroundColor = [NSColor colorWithSRGBRed:0.09 green:0.085 blue:0.09 alpha:0.86].CGColor;
+    v.layer.borderWidth = 1;
+    v.layer.borderColor = [NSColor colorWithSRGBRed:1 green:1 blue:1 alpha:0.14].CGColor;
+    v.layer.masksToBounds = YES;
+    return v;
 }
 
-- (void)toggleTypingMode {
-    _typingMode = !_typingMode;
+@implementation BFUI
+
+- (void)syncCapsuleControls {
+    BOOL live = (_engine != nil) || _working;
+    _stopCircleBtn.hidden = !live;
+    _kbBtn.hidden = live;
+    _hideBtn.hidden = live;
+
+    _field.hidden = !_typingMode;
+    _missionLabel.hidden = _typingMode;
     if (_typingMode) {
-        [self stopAudio];
-        [self syncInputMode];
-        [_panel makeKeyAndOrderFront:nil];
-        [_panel makeFirstResponder:_field];
-    } else {
-        [_panel makeFirstResponder:nil];
-        [self syncInputMode];
-        [self listen];
+        _missionPill.hidden = NO;
+        _missionHideAtMs = 0;
     }
 }
 
 - (void)showMissionText:(NSString *)text error:(BOOL)isError autoHideMs:(uint64_t)hideMs {
-    if (!text.length || !_panel.isVisible) {
-        [_missionPanel orderOut:nil];
+    if (_typingMode) return;
+    if (!text.length) {
+        _missionPill.hidden = YES;
+        _missionHideAtMs = 0;
         return;
     }
     _missionLabel.stringValue = text;
     _missionLabel.textColor = isError
-        ? [NSColor colorWithSRGBRed:1.0 green:0.38 blue:0.46 alpha:1]
+        ? [NSColor colorWithSRGBRed:1.0 green:0.42 blue:0.50 alpha:1]
         : [NSColor colorWithSRGBRed:0.93 green:0.92 blue:0.90 alpha:1];
-    NSRect pf = _panel.frame;
-    [_missionPanel setFrameOrigin:NSMakePoint(NSMidX(pf) - NSWidth(_missionPanel.frame) * 0.5,
-                                              NSMinY(pf) - NSHeight(_missionPanel.frame) - 8)];
-    [_missionPanel orderFrontRegardless];
+    _missionPill.layer.borderColor = (isError
+        ? [NSColor colorWithSRGBRed:0.95 green:0.25 blue:0.35 alpha:0.55]
+        : [NSColor colorWithSRGBRed:1 green:1 blue:1 alpha:0.14]).CGColor;
+    _missionPill.hidden = NO;
     _missionHideAtMs = hideMs ? (bf_now_ms() + hideMs) : 0;
 }
 
-- (void)syncActionButton {
-    if (_working) {
-        NSImage *stopIcon = [NSImage imageWithSystemSymbolName:@"stop.fill" accessibilityDescription:@"Stop"];
-        if (stopIcon) { _actionBtn.image = stopIcon; _actionBtn.title = @""; } else { _actionBtn.title = @"■"; }
-        _actionBtn.contentTintColor = [NSColor colorWithSRGBRed:0.957 green:0.278 blue:0.373 alpha:1];
-        _actionBtn.toolTip = @"Stop (Esc twice)";
-    } else if (_engine) {
-        NSImage *waveIcon = [NSImage imageWithSystemSymbolName:@"mic.slash.fill" accessibilityDescription:@"Mute"];
-        if (waveIcon) { _actionBtn.image = waveIcon; _actionBtn.title = @""; } else { _actionBtn.title = @"●"; }
-        _actionBtn.contentTintColor = [NSColor colorWithSRGBRed:0.957 green:0.278 blue:0.373 alpha:1];
-        _actionBtn.toolTip = @"Stop listening";
-    } else {
-        NSImage *micIcon = [NSImage imageWithSystemSymbolName:@"mic.fill" accessibilityDescription:@"Voice"];
-        if (micIcon) { _actionBtn.image = micIcon; _actionBtn.title = @""; } else { _actionBtn.title = @"Mic"; }
-        _actionBtn.contentTintColor = [NSColor colorWithSRGBRed:0.65 green:0.64 blue:0.63 alpha:1];
-        _actionBtn.toolTip = @"Talk";
-    }
-    [self syncInputMode];
+- (void)openTypingMode {
+    _typingMode = YES;
+    [self stopAudio];
+    [self syncCapsuleControls];
+    [_panel orderFrontRegardless];
+    [_panel makeKeyAndOrderFront:nil];
+    [_panel makeFirstResponder:_field];
 }
 
-- (void)onActionButton {
-    if (_working) [self stop];
-    else {
+- (void)onEmblemClick {
+    if (_working) {
+        [self stop];
+    } else if (_engine) {
+        [self stopAudio];
+    } else {
         _typingMode = NO;
         [self listen];
     }
@@ -351,6 +413,7 @@ static NSButton *allowButton(NSRect frame, id target, SEL action) {
     NSString *label = state.length ? state : @"Ready";
     _statusMenuItem.title = [NSString stringWithFormat:@"BloodFall: Running (%@)", label];
     _item.button.toolTip = [NSString stringWithFormat:@"BloodFall (%@) - %s", label, kHotkeyPresets[_hotkeyIndex].label];
+
     NSImage *menuIcon = [NSImage imageWithSystemSymbolName:@"drop.fill" accessibilityDescription:@"BloodFall"];
     if (menuIcon) {
         menuIcon.template = NO;
@@ -363,26 +426,36 @@ static NSButton *allowButton(NSRect frame, id target, SEL action) {
     } else {
         _item.button.title = active ? @"BF ●" : @"BF";
     }
-    _indicator.state = _engine ? 1 : (active ? 2 : 0);
-    _indicator.needsDisplay = YES;
-    _pillGlass.layer.borderColor = (active
-        ? [NSColor colorWithSRGBRed:0.863 green:0.122 blue:0.227 alpha:0.65]
-        : [NSColor colorWithSRGBRed:1 green:1 blue:1 alpha:0.13]).CGColor;
-    if (active && !_engine) {
+
+    NSInteger visualState = _engine ? 1 : (active ? 2 : 0);
+    _emblemView.state = visualState;
+    _waveView.state = visualState;
+    _emblemView.needsDisplay = YES;
+    _waveView.needsDisplay = YES;
+
+    _statusPill.layer.borderColor = (visualState > 0
+        ? [NSColor colorWithSRGBRed:0.863 green:0.122 blue:0.227 alpha:0.58]
+        : [NSColor colorWithSRGBRed:1 green:1 blue:1 alpha:0.14]).CGColor;
+
+    if (visualState == 1) {
+        _pillStateLabel.stringValue = @"Listening";
+        if (_field.stringValue.length) [self showMissionText:_field.stringValue error:NO autoHideMs:0];
+        else [self showMissionText:nil error:NO autoHideMs:0];
+    } else if (visualState == 2) {
+        _pillStateLabel.stringValue = @"Working";
         [self showMissionText:label error:NO autoHideMs:0];
-    } else if (_engine) {
-        NSString *live = _field.stringValue.length ? _field.stringValue : @"Listening...";
-        [self showMissionText:live error:NO autoHideMs:0];
-    } else if (![label isEqualToString:@"Ready"] && ![label isEqualToString:@"Stopped"]) {
-        BOOL isErr = [label containsString:@"fail"] || [label containsString:@"Fail"] ||
-                     [label containsString:@"error"] || [label containsString:@"Error"] ||
-                     [label containsString:@"Blocked"] || [label containsString:@"Grant"];
-        [self showMissionText:label error:isErr autoHideMs:3500];
     } else {
-        _missionHideAtMs = 0;
-        [_missionPanel orderOut:nil];
+        _pillStateLabel.stringValue = @"Ready";
+        if (![label isEqualToString:@"Ready"] && ![label isEqualToString:@"Stopped"]) {
+            BOOL isErr = [label containsString:@"fail"] || [label containsString:@"Fail"] ||
+                         [label containsString:@"error"] || [label containsString:@"Error"] ||
+                         [label containsString:@"Blocked"] || [label containsString:@"Grant"];
+            [self showMissionText:label error:isErr autoHideMs:3500];
+        } else if (!_typingMode) {
+            [self showMissionText:nil error:NO autoHideMs:0];
+        }
     }
-    [self syncActionButton];
+    [self syncCapsuleControls];
 }
 
 - (void)refreshPermissions {
@@ -418,7 +491,7 @@ static NSButton *allowButton(NSRect frame, id target, SEL action) {
     [self refreshPermissions];
     NSRect screen = NSScreen.mainScreen.visibleFrame;
     [_permPanel setFrameOrigin:NSMakePoint(NSMidX(screen) - NSWidth(_permPanel.frame) * 0.5,
-                                           NSMaxY(screen) - NSHeight(_permPanel.frame) - 76)];
+                                           NSMaxY(screen) - NSHeight(_permPanel.frame) - 148)];
     [_permPanel orderFrontRegardless];
     [_permPanel makeKeyAndOrderFront:nil];
 }
@@ -429,20 +502,16 @@ static NSButton *allowButton(NSRect frame, id target, SEL action) {
     [self show];
 }
 
-- (void)menuWillOpen:(NSMenu *)menu {
-    [self refreshPermissions];
-}
+- (void)menuWillOpen:(NSMenu *)menu { [self refreshPermissions]; }
 
 - (void)openPermAccessibility {
     AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)@{@"AXTrustedCheckOptionPrompt": @YES});
     [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"]];
 }
-
 - (void)openPermScreen {
     CGRequestScreenCaptureAccess();
     [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"]];
 }
-
 - (void)openPermVoice {
     [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
         [SFSpeechRecognizer requestAuthorization:^(SFSpeechRecognizerAuthorizationStatus status) {
@@ -450,14 +519,12 @@ static NSButton *allowButton(NSRect frame, id target, SEL action) {
         }];
     }];
 }
-
 - (void)openPermMic {
     [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
         onMain(^{ [self refreshPermissions]; });
     }];
     [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"]];
 }
-
 - (void)openPermSpeech {
     [SFSpeechRecognizer requestAuthorization:^(SFSpeechRecognizerAuthorizationStatus status) {
         onMain(^{ [self refreshPermissions]; });
@@ -465,16 +532,11 @@ static NSButton *allowButton(NSRect frame, id target, SEL action) {
     [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_SpeechRecognition"]];
 }
 
-- (void)selectHotkey:(NSMenuItem *)sender {
-    [self applyHotkeyIndex:sender.tag];
-}
+- (void)selectHotkey:(NSMenuItem *)sender { [self applyHotkeyIndex:sender.tag]; }
 
 - (void)applyHotkeyIndex:(NSInteger)index {
     if (index < 0 || index >= kHotkeyPresetCount) index = 0;
-    if (_hotKeyRef) {
-        UnregisterEventHotKey(_hotKeyRef);
-        _hotKeyRef = NULL;
-    }
+    if (_hotKeyRef) { UnregisterEventHotKey(_hotKeyRef); _hotKeyRef = NULL; }
     _hotkeyIndex = index;
     [NSUserDefaults.standardUserDefaults setInteger:index forKey:@"BFHotkeyPresetIndex"];
     const BFHotkeyPreset *preset = &kHotkeyPresets[index];
@@ -483,7 +545,7 @@ static NSButton *allowButton(NSRect frame, id target, SEL action) {
     for (NSMenuItem *mi in _hotkeyMenu.itemArray) {
         mi.state = (mi.tag == index) ? NSControlStateValueOn : NSControlStateValueOff;
     }
-    _toggleMenuItem.title = [NSString stringWithFormat:@"Show / Hide Pill (%s)", preset->shortLabel];
+    _toggleMenuItem.title = [NSString stringWithFormat:@"Show / Hide HUD (%s)", preset->shortLabel];
     [self updateRunningState:@"Ready" active:NO];
 }
 
@@ -495,10 +557,8 @@ static NSButton *allowButton(NSRect frame, id target, SEL action) {
 - (void)show {
     NSRect screen = NSScreen.mainScreen.visibleFrame;
     [_panel setFrameOrigin:NSMakePoint(NSMidX(screen) - NSWidth(_panel.frame) * 0.5,
-                                       NSMaxY(screen) - NSHeight(_panel.frame) - 16)];
+                                       NSMaxY(screen) - NSHeight(_panel.frame) - 4)];
     [_panel orderFrontRegardless];
-    [_panel makeKeyAndOrderFront:nil];
-    [_panel makeFirstResponder:_field];
     bf_perms p = {0};
     bf_get_permissions(&p);
     if ((!p.accessibility || !p.screen_recording) && !_userDismissedSetup) {
@@ -506,13 +566,16 @@ static NSButton *allowButton(NSRect frame, id target, SEL action) {
         return;
     }
     if (!_engine && !_task && p.microphone && p.speech_recognition) {
+        _typingMode = NO;
         [self listen];
+    } else if (!p.microphone || !p.speech_recognition) {
+        [self openTypingMode];
     }
 }
 
 - (void)hidePanel {
+    _typingMode = NO;
     [self stopAudio];
-    [_missionPanel orderOut:nil];
     [_panel orderOut:nil];
 }
 
@@ -543,7 +606,6 @@ static NSButton *allowButton(NSRect frame, id target, SEL action) {
     [self stop];
     if (_hotKeyRef) { UnregisterEventHotKey(_hotKeyRef); _hotKeyRef = NULL; }
     quitting = true;
-    [_missionPanel orderOut:nil];
     [_permPanel orderOut:nil];
     [_panel orderOut:nil];
     [_window orderOut:nil];
@@ -558,10 +620,11 @@ static NSButton *allowButton(NSRect frame, id target, SEL action) {
         [self showPermissionsCard];
         return;
     }
+    _typingMode = NO;
     [self stopAudio];
     [_prompts addObject:@{@"data": [text dataUsingEncoding:NSUTF8StringEncoding], @"mode": @(0)}];
     _field.stringValue = @"";
-    [self updateRunningState:[NSString stringWithFormat:@"Thinking: %@", text] active:YES];
+    [self updateRunningState:text active:YES];
     [_panel makeFirstResponder:nil];
     bf_ui_pump();
 }
@@ -608,7 +671,7 @@ static NSButton *allowButton(NSRect frame, id target, SEL action) {
                 sum += s * s;
             }
             double rms = sqrt(sum / MAX(1.0, (double)(n / 4)));
-            int milli = (int)MIN(1000.0, rms * 7500.0);
+            int milli = (int)MIN(1000.0, rms * 8000.0);
             atomic_store(&g_audio_level_milli, milli);
         }
         [request appendAudioPCMBuffer:buffer];
@@ -650,7 +713,7 @@ static NSButton *allowButton(NSRect frame, id target, SEL action) {
         [self stop];
         return;
     }
-    [self updateRunningState:@"Listening..." active:YES];
+    [self updateRunningState:@"Listening" active:YES];
 }
 
 - (void)confirmation:(NSNotification *)note {
@@ -659,7 +722,7 @@ static NSButton *allowButton(NSRect frame, id target, SEL action) {
         self.overlay.confirmation = prompt;
         self.overlay.needsDisplay = YES;
         if (prompt) {
-            [self updateRunningState:@"Confirm action..." active:YES];
+            [self updateRunningState:@"Confirm (Ctrl+Opt+Return)" active:YES];
             [self.panel orderFrontRegardless];
         } else {
             [self updateRunningState:@"Ready" active:NO];
@@ -696,7 +759,7 @@ static NSButton *allowButton(NSRect frame, id target, SEL action) {
     title.font = [NSFont systemFontOfSize:15 weight:NSFontWeightSemibold];
     title.textColor = NSColor.whiteColor;
 
-    NSButton *closeCard = pillButton(NSMakeRect(322, 188, 22, 22), @"xmark", @"×",
+    NSButton *closeCard = iconBtn(NSMakeRect(322, 188, 22, 22), @"xmark", @"×",
         [NSColor colorWithSRGBRed:0.55 green:0.55 blue:0.55 alpha:1], self, @selector(dismissPermissionsCard), @"Close");
 
     NSTextField *sub = [NSTextField labelWithString:@"Allow access once in System Settings."];
@@ -707,7 +770,7 @@ static NSButton *allowButton(NSRect frame, id target, SEL action) {
     struct { NSString *name; NSString *desc; CGFloat y; SEL sel; } rows[3] = {
         { @"Accessibility", @"Click, type, and Esc stop", 118, @selector(openPermAccessibility) },
         { @"Screen Recording", @"Read screen pixels when needed", 70, @selector(openPermScreen) },
-        { @"Microphone & Speech", @"Optional on-device voice", 22, @selector(openPermVoice) },
+        { @"Microphone & Speech", @"On-device voice control", 22, @selector(openPermVoice) },
     };
 
     for (int i = 0; i < 3; i++) {
@@ -751,8 +814,9 @@ static NSButton *allowButton(NSRect frame, id target, SEL action) {
     _statusMenuItem.enabled = NO;
     [menu addItem:_statusMenuItem];
     [menu addItem:NSMenuItem.separatorItem];
-    _toggleMenuItem = [menu addItemWithTitle:@"Show / Hide Pill (⌥⇧Space)" action:@selector(toggle) keyEquivalent:@""];
+    _toggleMenuItem = [menu addItemWithTitle:@"Show / Hide HUD (⌥⇧Space)" action:@selector(toggle) keyEquivalent:@""];
     _toggleMenuItem.target = self;
+    [menu addItemWithTitle:@"Type a Command..." action:@selector(openTypingMode) keyEquivalent:@""].target = self;
     [menu addItemWithTitle:@"Stop Task (Esc twice)" action:@selector(stop) keyEquivalent:@""].target = self;
     [menu addItem:NSMenuItem.separatorItem];
 
@@ -787,93 +851,98 @@ static NSButton *allowButton(NSRect frame, id target, SEL action) {
     [menu addItemWithTitle:@"Quit BloodFall" action:@selector(quit) keyEquivalent:@"q"].target = self;
     _item.menu = menu;
 
-    /* Compact Skydive-style 300 x 46 pill: BloodFall logo + live waveform (or typing) + controls */
-    NSRect pillRect = NSMakeRect(0, 0, 320, 46);
-    _panel = [[BFPanel alloc] initWithContentRect:pillRect
+    /* Transparent container hosting the 3 stacked Skydive elements:
+     * Top (y=68..148):  78 x 78 frameless pulsing Blood-Cloud Emblem
+     * Mid (y=40..74):  186 x 34 frosted capsule (live 7-bar crimson waveform + Listening + white-circle Stop)
+     * Bot (y=0..34):   286 x 34 frosted mission / typing capsule (hidden when idle)
+     */
+    NSRect hostRect = NSMakeRect(0, 0, 296, 150);
+    _panel = [[BFPanel alloc] initWithContentRect:hostRect
         styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
         backing:NSBackingStoreBuffered defer:NO];
     __weak BFUI *weakSelf = self;
-    _panel.onEscape = ^{ [weakSelf hidePanel]; };
+    _panel.onEscape = ^{
+        if (weakSelf.typingMode) {
+            weakSelf.typingMode = NO;
+            [weakSelf syncCapsuleControls];
+            [weakSelf showMissionText:nil error:NO autoHideMs:0];
+        } else {
+            [weakSelf hidePanel];
+        }
+    };
     _panel.level = NSFloatingWindowLevel;
     _panel.floatingPanel = YES;
     _panel.hidesOnDeactivate = NO;
     _panel.movableByWindowBackground = YES;
     _panel.opaque = NO;
     _panel.backgroundColor = NSColor.clearColor;
-    _panel.hasShadow = YES;
+    _panel.hasShadow = NO;
     _panel.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     _panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
 
-    NSVisualEffectView *glass = [[NSVisualEffectView alloc] initWithFrame:pillRect];
-    glass.material = NSVisualEffectMaterialPopover;
-    glass.state = NSVisualEffectStateActive;
-    glass.blendingMode = NSVisualEffectBlendingModeBehindWindow;
-    glass.wantsLayer = YES;
-    glass.layer.cornerRadius = 23;
-    glass.layer.backgroundColor = [NSColor colorWithSRGBRed:0.067 green:0.063 blue:0.071 alpha:0.90].CGColor;
-    glass.layer.borderWidth = 1;
-    glass.layer.borderColor = [NSColor colorWithSRGBRed:1 green:1 blue:1 alpha:0.13].CGColor;
-    glass.layer.masksToBounds = YES;
-    _pillGlass = glass;
-    _panel.contentView = glass;
+    NSView *root = [[NSView alloc] initWithFrame:hostRect];
+    _panel.contentView = root;
 
-    _logoView = [[NSImageView alloc] initWithFrame:NSMakeRect(10, 9, 28, 28)];
-    _logoView.image = NSApp.applicationIconImage;
-    _logoView.imageScaling = NSImageScaleProportionallyUpOrDown;
-    _logoView.wantsLayer = YES;
-    _logoView.layer.cornerRadius = 7;
-    _logoView.layer.masksToBounds = YES;
+    /* Middle frosted capsule: live waveform + Listening + white-circle Stop */
+    _statusPill = makeCapsule(NSMakeRect(50, 42, 196, 34));
+    _waveView = [[BFMiniWaveView alloc] initWithFrame:NSMakeRect(12, 6, 36, 22)];
+    _waveView.state = 0;
 
-    _indicator = [[BFPillIndicator alloc] initWithFrame:NSMakeRect(48, 9, 178, 28)];
-    _indicator.state = 0;
+    _pillStateLabel = [NSTextField labelWithString:@"Ready"];
+    _pillStateLabel.frame = NSMakeRect(52, 8, 92, 18);
+    _pillStateLabel.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
+    _pillStateLabel.textColor = [NSColor colorWithSRGBRed:0.95 green:0.95 blue:0.95 alpha:1];
+
+    _stopCircleBtn = [[BFStopCircleButton alloc] initWithFrame:NSMakeRect(160, 5, 24, 24)];
+    _stopCircleBtn.bordered = NO;
+    _stopCircleBtn.target = self;
+    _stopCircleBtn.action = @selector(stop);
+    _stopCircleBtn.toolTip = @"Stop (Esc twice)";
+    _stopCircleBtn.hidden = YES;
+
+    _kbBtn = iconBtn(NSMakeRect(142, 6, 22, 22), @"keyboard", @"Kb",
+        [NSColor colorWithSRGBRed:0.72 green:0.71 blue:0.70 alpha:1], self, @selector(openTypingMode), @"Type a command");
+    _hideBtn = iconBtn(NSMakeRect(167, 6, 20, 22), @"xmark", @"×",
+        [NSColor colorWithSRGBRed:0.50 green:0.49 blue:0.48 alpha:1], self, @selector(hidePanel), @"Hide (Esc)");
+
+    for (NSView *v in @[_waveView, _pillStateLabel, _stopCircleBtn, _kbBtn, _hideBtn]) [_statusPill addSubview:v];
+    [root addSubview:_statusPill];
+
+    /* Top floating Blood-Cloud emblem (added AFTER statusPill so it sits cleanly on top, overlapping slightly like Skydive) */
+    NSString *emblemPath = [NSBundle.mainBundle pathForResource:@"Emblem" ofType:@"png"];
+    NSImage *emblemImg = emblemPath ? [[NSImage alloc] initWithContentsOfFile:emblemPath] : NSApp.applicationIconImage;
+    _emblemView = [[BFEmblemView alloc] initWithFrame:NSMakeRect(109, 68, 78, 78)];
+    _emblemView.emblem = emblemImg;
+    _emblemView.state = 0;
+    _emblemView.onClick = ^{ [weakSelf onEmblemClick]; };
+    [root addSubview:_emblemView];
+
+    /* Bottom mission / typing capsule */
+    _missionPill = makeCapsule(NSMakeRect(5, 2, 286, 32));
+    _missionPill.hidden = YES;
+
+    _missionLabel = [NSTextField labelWithString:@""];
+    _missionLabel.frame = NSMakeRect(14, 7, 258, 18);
+    _missionLabel.alignment = NSTextAlignmentCenter;
+    _missionLabel.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+    _missionLabel.textColor = [NSColor colorWithSRGBRed:0.93 green:0.92 blue:0.90 alpha:1];
+    _missionLabel.lineBreakMode = NSLineBreakByTruncatingTail;
 
     _field = [NSTextField textFieldWithString:@""];
-    _field.placeholderString = @"Type a command...";
+    _field.placeholderString = @"Type a command and press Return...";
     _field.bordered = NO;
     _field.drawsBackground = NO;
     _field.focusRingType = NSFocusRingTypeNone;
-    _field.textColor = [NSColor colorWithSRGBRed:0.95 green:0.95 blue:0.95 alpha:1];
-    _field.font = [NSFont systemFontOfSize:13.5 weight:NSFontWeightRegular];
-    _field.frame = NSMakeRect(46, 12, 182, 21);
+    _field.textColor = NSColor.whiteColor;
+    _field.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightRegular];
+    _field.frame = NSMakeRect(14, 6, 258, 20);
     _field.target = self;
     _field.action = @selector(submit);
     _field.hidden = YES;
 
-    _modeBtn = pillButton(NSMakeRect(234, 11, 24, 24), @"keyboard", @"Kb",
-        [NSColor colorWithSRGBRed:0.60 green:0.59 blue:0.58 alpha:1], self, @selector(toggleTypingMode), @"Type a command");
-    _actionBtn = pillButton(NSMakeRect(262, 11, 24, 24), @"mic.fill", @"Mic",
-        [NSColor colorWithSRGBRed:0.65 green:0.64 blue:0.63 alpha:1], self, @selector(onActionButton), @"Talk");
-    _closeBtn = pillButton(NSMakeRect(290, 11, 22, 24), @"xmark", @"×",
-        [NSColor colorWithSRGBRed:0.42 green:0.41 blue:0.40 alpha:1], self, @selector(hidePanel), @"Hide (Esc)");
-
-    for (NSView *view in @[_logoView, _indicator, _field, _modeBtn, _actionBtn, _closeBtn]) [glass addSubview:view];
-
-    /* Compact floating mission sub-pill shown only while listening or working */
-    NSRect mRect = NSMakeRect(0, 0, 316, 28);
-    _missionPanel = [[BFPanel alloc] initWithContentRect:mRect
-        styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
-        backing:NSBackingStoreBuffered defer:NO];
-    _missionPanel.level = NSFloatingWindowLevel;
-    _missionPanel.floatingPanel = YES;
-    _missionPanel.opaque = NO;
-    _missionPanel.backgroundColor = NSColor.clearColor;
-    _missionPanel.ignoresMouseEvents = YES;
-    _missionPanel.hasShadow = YES;
-    _missionPanel.collectionBehavior = _panel.collectionBehavior;
-    NSView *mBg = [[NSView alloc] initWithFrame:mRect];
-    mBg.wantsLayer = YES;
-    mBg.layer.cornerRadius = 14;
-    mBg.layer.backgroundColor = [NSColor colorWithSRGBRed:0.06 green:0.06 blue:0.065 alpha:0.92].CGColor;
-    mBg.layer.borderWidth = 1;
-    mBg.layer.borderColor = [NSColor colorWithSRGBRed:0.863 green:0.122 blue:0.227 alpha:0.45].CGColor;
-    _missionLabel = [NSTextField labelWithString:@""];
-    _missionLabel.frame = NSMakeRect(12, 5, 292, 17);
-    _missionLabel.alignment = NSTextAlignmentCenter;
-    _missionLabel.font = [NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightMedium];
-    _missionLabel.textColor = [NSColor colorWithSRGBRed:0.92 green:0.91 blue:0.89 alpha:1];
-    _missionLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-    [mBg addSubview:_missionLabel];
-    _missionPanel.contentView = mBg;
+    [_missionPill addSubview:_missionLabel];
+    [_missionPill addSubview:_field];
+    [root addSubview:_missionPill];
 
     [self buildPermissionsPanel];
 
@@ -895,10 +964,13 @@ static NSButton *allowButton(NSRect frame, id target, SEL action) {
 
     [NSTimer scheduledTimerWithTimeInterval:1.0/30 repeats:YES block:^(NSTimer *timer) {
         if (quitting) { [timer invalidate]; return; }
-        if (ui.panel.isVisible) ui.indicator.needsDisplay = YES;
+        if (ui.panel.isVisible) {
+            ui.emblemView.needsDisplay = YES;
+            ui.waveView.needsDisplay = YES;
+        }
         if (ui.missionHideAtMs && bf_now_ms() >= ui.missionHideAtMs) {
             ui.missionHideAtMs = 0;
-            [ui.missionPanel orderOut:nil];
+            if (!ui.typingMode) ui.missionPill.hidden = YES;
         }
         BFOverlay *view = ui.overlay;
         if (view.hasCursor || view.ripples.count || view.confirmation) view.needsDisplay = YES;
@@ -939,7 +1011,10 @@ void bf_ui_pump(void) {
             if (!event) break;
             [NSApp sendEvent:event];
         }
-        if (ui.panel.isVisible) ui.indicator.needsDisplay = YES;
+        if (ui.panel.isVisible) {
+            ui.emblemView.needsDisplay = YES;
+            ui.waveView.needsDisplay = YES;
+        }
         if (ui.overlay.hasCursor || ui.overlay.ripples.count || ui.overlay.confirmation) ui.overlay.needsDisplay = YES;
         [NSApp updateWindows];
     } @catch (NSException *ex) { return; } }
@@ -972,6 +1047,7 @@ void bf_ui_say(const uint8_t *text, size_t len, int32_t speak) {
                 if (!ui.speaker) ui.speaker = [AVSpeechSynthesizer new];
                 [ui.speaker speakUtterance:[AVSpeechUtterance speechUtteranceWithString:message]];
             }
+            bf_ui_pump();
         });
     } @catch (NSException *ex) { return; } }
 }
@@ -1020,7 +1096,7 @@ void bf_ui_annotate(uint32_t kind, double x1, double y1, double x2, double y2, d
 
 void bf_ui_clear_annotations(void) {
     @autoreleasepool { @try {
-        if (initialized) onMain(^{ [ui.overlay.marks removeAllObjects]; ui.overlay.needsDisplay = YES; });
+        if (initialized) onMain(^{ [ui.overlay.marks removeAllObjects]; ui.overlay.needsDisplay = YES; bf_ui_pump(); });
     } @catch (NSException *ex) { return; } }
 }
 
