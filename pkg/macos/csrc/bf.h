@@ -81,6 +81,7 @@ int64_t bf_capture_frame(uint32_t max_width, double jpeg_quality, bf_frame_meta 
                          uint8_t *jpeg_out, size_t jpeg_cap, uint8_t *tiles_out, size_t tiles_cap);
 int64_t bf_capture_crop(double x, double y, double w, double h, uint32_t max_width, double jpeg_quality,
                         bf_frame_meta *meta, uint8_t *jpeg_out, size_t jpeg_cap);
+void bf_capture_set_marker(double x, double y, int32_t active);
 
 /* Tagged CGEvent input & dedicated-thread .defaultTap takeover/confirm (bf_input.m) */
 uint64_t bf_input_epoch(void);

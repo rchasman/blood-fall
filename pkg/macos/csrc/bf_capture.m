@@ -15,6 +15,7 @@
 @property NSData *jpeg;
 @property NSData *tiles;
 @property bf_frame_meta meta;
+@property uint64_t markerGeneration;
 @end
 @implementation BFFrame
 @end
@@ -35,6 +36,30 @@ static BFCapture *active, *cached;
 static BFFrame *latest;
 static os_unfair_lock frameLock = OS_UNFAIR_LOCK_INIT;
 static _Atomic uint64_t frameCounter;
+
+typedef struct {
+    double markerX, markerY;
+    BOOL markerActive;
+    CGDirectDisplayID markerDisplayId;
+    uint64_t generation;
+} BFMarker;
+
+static BFMarker marker;
+
+void bf_capture_set_marker(double x, double y, int32_t active) {
+    CGDirectDisplayID display = 0;
+    uint32_t count = 0;
+    if (active && isfinite(x) && isfinite(y)) {
+        CGGetDisplaysWithPoint(CGPointMake(x, y), 1, &display, &count);
+    }
+    os_unfair_lock_lock(&frameLock);
+    marker.markerX = x;
+    marker.markerY = y;
+    marker.markerActive = active != 0;
+    marker.markerDisplayId = count ? display : 0;
+    marker.generation++;
+    os_unfair_lock_unlock(&frameLock);
+}
 
 static CGDirectDisplayID targetDisplay(void) {
     CGEventRef event = CGEventCreate(NULL);
@@ -127,26 +152,65 @@ static NSData *tileMeans(CGImageRef image) {
     return [NSData dataWithBytes:tiles length:sizeof(tiles)];
 }
 
+static CGImageRef imageWithCrosshair(CGImageRef rawImage, double globalX, double globalY,
+                                     double boundsX, double boundsY, double boundsW, double boundsH) CF_RETURNS_RETAINED {
+    if (!rawImage || !(boundsW > 0 && boundsH > 0 && globalX >= boundsX && globalX <= boundsX + boundsW &&
+                       globalY >= boundsY && globalY <= boundsY + boundsH)) return NULL;
+    size_t width = CGImageGetWidth(rawImage), height = CGImageGetHeight(rawImage);
+    double x = (globalX - boundsX) / boundsW * width;
+    double y = height - (globalY - boundsY) / boundsH * height;
+    CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+    CGContextRef context = CGBitmapContextCreate(NULL, width, height, 8, 0, rgb,
+        kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(rgb);
+    if (!context) return NULL;
+    CGContextDrawImage(context, CGRectMake(0, 0, width, height), rawImage);
+    CGPoint ticks[] = {
+        {x - 5, y}, {x - 13, y}, {x + 5, y}, {x + 13, y},
+        {x, y - 5}, {x, y - 13}, {x, y + 5}, {x, y + 13}
+    };
+    CGContextSetRGBStrokeColor(context, 0.95, 0.14, 0.24, 0.92);
+    CGContextSetLineWidth(context, 1.8);
+    CGContextStrokeLineSegments(context, ticks, sizeof(ticks) / sizeof(ticks[0]));
+    CGContextSetRGBStrokeColor(context, 0.95, 0.14, 0.24, 0.78);
+    CGContextSetLineWidth(context, 1.2);
+    CGContextStrokeEllipseInRect(context, CGRectMake(x - 7, y - 7, 14, 14));
+    CGImageRef marked = CGBitmapContextCreateImage(context);
+    CGContextRelease(context);
+    return marked;
+}
+
 static BFFrame *encode(BFCapture *capture, CGImageRef image, uint32_t dirty, uint64_t start, CGRect crop) {
     if (!image) return nil;
+    BFFrame *frame = [BFFrame new];
+    CGRect bounds = crop;
+    BFMarker snapshot = {0};
+    if (CGRectIsNull(crop)) {
+        frame.tiles = tileMeans(image);
+        if (!frame.tiles) return nil;
+        bounds = CGDisplayBounds(capture.display);
+        os_unfair_lock_lock(&frameLock);
+        snapshot = marker;
+        os_unfair_lock_unlock(&frameLock);
+        frame.markerGeneration = snapshot.generation;
+    }
+    if (CGRectIsEmpty(bounds)) return nil;
     NSMutableData *jpeg = [NSMutableData data];
     CGImageDestinationRef destination = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)jpeg,
         (__bridge CFStringRef)UTTypeJPEG.identifier, 1, NULL);
     if (!destination) return nil;
     NSDictionary *options = @{(__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @(capture.quality)};
-    CGImageDestinationAddImage(destination, image, (__bridge CFDictionaryRef)options);
+    CGImageRef marked = NULL;
+    if (snapshot.markerActive && (!snapshot.markerDisplayId || snapshot.markerDisplayId == capture.display)) {
+        marked = imageWithCrosshair(image, snapshot.markerX, snapshot.markerY, bounds.origin.x, bounds.origin.y,
+                                    bounds.size.width, bounds.size.height);
+    }
+    CGImageDestinationAddImage(destination, marked ?: image, (__bridge CFDictionaryRef)options);
     BOOL ok = CGImageDestinationFinalize(destination);
+    if (marked) CGImageRelease(marked);
     CFRelease(destination);
     if (!ok) return nil;
-    BFFrame *frame = [BFFrame new];
     frame.jpeg = jpeg;
-    CGRect bounds = crop;
-    if (CGRectIsNull(crop)) {
-        frame.tiles = tileMeans(image);
-        if (!frame.tiles) return nil;
-        bounds = CGDisplayBounds(capture.display);
-    }
-    if (!bounds.size.width) return nil;
     frame.meta = (bf_frame_meta){
         .display_id = capture.display, .image_width = (uint32_t)CGImageGetWidth(image),
         .image_height = (uint32_t)CGImageGetHeight(image), .dirty_count = dirty,
@@ -367,7 +431,8 @@ int64_t bf_capture_frame(uint32_t max_width, double jpeg_quality, bf_frame_meta 
         CGDirectDisplayID display = targetDisplay();
         os_unfair_lock_lock(&frameLock);
         BFCapture *capture = active;
-        BFFrame *frame = latest;
+        // A stream callback can finish encoding a previous marker after the setter returns.
+        BFFrame *frame = latest.markerGeneration == marker.generation ? latest : nil;
         os_unfair_lock_unlock(&frameLock);
         if (!frame || frame.meta.display_id != display || bf_now_ms() - frame.meta.captured_ms >= 250 ||
             capture.maxWidth != max_width || capture.quality != jpeg_quality || !exclusionsCurrent(capture)) {
