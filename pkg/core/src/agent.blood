@@ -40,6 +40,40 @@ priv fn agent_cancelled(epoch: u64, cancel_epoch: u64) -> bool needs { AgentExec
     Ui.cancel_epoch() != cancel_epoch || AgentExecutor.epoch() != epoch
 }
 
+priv fn agent_matches(snap: Snapshot, needle: str) -> bool {
+    if std.text.lower(snap.window_title).contains(needle) { return true }
+    for el in snap.elements {
+        if el.enabled && std.text.lower(el.searchable_label()).contains(needle) { return true }
+    }
+    false
+}
+
+priv fn agent_guard(mut out: ExecOutcome, action: Action, limit: u64, epoch: u64, cancel_epoch: u64) needs { Desktop, Clock, AgentExecutor, Ui } {
+    let .Expect(expected) = action else { return }
+    if !out.ok || out.denied { return }
+    let needle = std.text.lower(expected)
+    let start = Clock.now_ms()
+    while !agent_cancelled(epoch, cancel_epoch) {
+        let elapsed = Clock.now_ms() - start
+        if elapsed >= 600 { break }
+        let snap: Option<Snapshot> = try Desktop.capture_snapshot(limit, std.num.min(80, 600 - elapsed))
+        if agent_cancelled(epoch, cancel_epoch) { break }
+        let spent = Clock.now_ms() - start
+        if spent > 600 { break }
+        if snap is .Some(s) {
+            if agent_matches(s, needle) {
+                out.duration_ms += spent.to_f64()
+                return
+            }
+        }
+        let next_poll = std.num.min(elapsed + 50, 600)
+        if spent < next_poll { Clock.sleep_ms(next_poll - spent) }
+    }
+    out.ok = false
+    out.duration_ms += (Clock.now_ms() - start).to_f64()
+    out.message = if agent_cancelled(epoch, cancel_epoch) { "Stopped (interrupted)" } else { "Expected '$expected' did not appear" }
+}
+
 priv fn agent_dsl(lines: str, mode: Mode, origin: Origin) -> Vec<ExecOutcome> needs { Desktop, Clock, Ui, AgentExecutor } {
     let cancel_epoch = Ui.cancel_epoch()
     let epoch = AgentExecutor.epoch()
@@ -55,6 +89,7 @@ priv fn agent_dsl(lines: str, mode: Mode, origin: Origin) -> Vec<ExecOutcome> ne
             break
         }
         let out = AgentExecutor.execute(action, snapshot, .None, mode, origin, nonce + outcomes.len())
+        agent_guard(mut out, action, 200, epoch, cancel_epoch)
         let stop = agent_stop(out)
         outcomes.push(move out)
         if stop { break }
@@ -298,7 +333,7 @@ priv fn agent_batch(mut session: AgentSession, mut turn: AgentTurn, batch: Vec<A
         if agent_poll_barge_in(mut session, mut turn, stream, snap, frame) { return true }
         if !session.live {
             if session.previous_actions.contains(action) { turn.repeated = true }
-            if session.applied.contains(action) { continue }
+            if (action.causes_ui_change() || action is .Move(_)) && session.applied.contains(action) { continue }
         }
         if action.causes_ui_change() && turn.burst_started {
             if Desktop.focused_context() is .Some(ctx) {
@@ -311,6 +346,7 @@ priv fn agent_batch(mut session: AgentSession, mut turn: AgentTurn, batch: Vec<A
         }
         session.nonce += 1
         let out = AgentExecutor.execute(action, snap, frame, session.mode, .Agent, session.nonce)
+        agent_guard(mut out, action, config.ax_max_elements, session.epoch, session.cancel_epoch)
         turn.event.exec_ms += out.duration_ms
         turn.event.action_count += 1
         if !out.ok || out.denied {
@@ -507,7 +543,12 @@ priv fn agent_stream(mut session: AgentSession, mut turn: AgentTurn, prompt: str
     turn.event.model_ms = (Clock.now_ms() - started).to_f64()
 }
 
-priv fn agent_run(prompt: str, mode: Mode, config: AgentConfig, prior_thread: Vec<ModelMessage>, epoch: u64, start: u64) -> RunResult needs { AgentExecutor, Desktop, Model, Clock, Ui } {
+priv fn agent_turn(move event: Telemetry, bundle_id: str) -> AgentTurn {
+    AgentTurn { event, failed: false, interrupted: false, vision: false, repeated: false, watched: false, watch_ms: 350, steered: false, actions: [],
+        burst_bundle: bundle_id.clone(), burst_started: false, expect_switch: false, recapture: false }
+}
+
+priv fn agent_run(prompt: str, mode: Mode, config: AgentConfig, prior_thread: Vec<ModelMessage>, epoch: u64, start: u64, mut skills: Vec<VerifiedSkill>) -> RunResult needs { AgentExecutor, Desktop, Model, Clock, Ui } {
     let cancel_epoch = Ui.cancel_epoch()
     let live = agent_live_prompt(prompt)
     let planner = agent_needs_planner(prompt)
@@ -518,6 +559,8 @@ priv fn agent_run(prompt: str, mode: Mode, config: AgentConfig, prior_thread: Ve
         live, started_ms: start, last_turn_ms: start, steering: [], history: [], pending_crop_jpeg: [], pending_crop_label: "",
         previous_ax: "", previous_tiles: [], previous_actions: [], applied: [] }
     let visual = agent_visual(prompt)
+    let first_snapshot = true
+    let initial_bundle: Option<str> = .None
     let live_max_ticks: u64 = 60
     while true {
         let index = session.result.turns.len()
@@ -536,8 +579,32 @@ priv fn agent_run(prompt: str, mode: Mode, config: AgentConfig, prior_thread: Ve
                 break
             },
         }
-        if !session.live && !use_planner && index == 0 {
-            if match_reflex(prompt, .Some(snapshot.clone()), mode) is .Some(plan) { return agent_reflex(plan, snapshot, mode, epoch, cancel_epoch, start) }
+        if !session.live && first_snapshot {
+            first_snapshot = false
+            initial_bundle = .Some(snapshot.bundle_id.clone())
+            if !use_planner {
+                if match_reflex(prompt, .Some(snapshot.clone()), mode) is .Some(plan) { return agent_reflex(plan, snapshot, mode, epoch, cancel_epoch, start) }
+            }
+            if lookup_skill(skills, prompt, snapshot.bundle_id) is .Some(skill) {
+                let replay = agent_turn(agent_event(0, "skill", snapshot.capture_ms, false), snapshot.bundle_id)
+                let stopped = agent_batch(mut session, mut replay, skill.actions, snapshot, .None, config, .None)
+                if replay.interrupted || agent_cancelled(epoch, cancel_epoch) {
+                    session.result.summary = "Stopped (interrupted)"
+                    break
+                }
+                if !stopped {
+                    session.result.completed = true
+                    session.result.summary = "Done"
+                    let _ = record_skill(mut skills, prompt, snapshot.bundle_id, skill.actions)
+                    agent_record(mut session.result, move replay.event)
+                    return agent_finish(move session.result, start)
+                }
+                // Preserve the executed prefix for replanning. Never learn a partial replay.
+                session.applied = move replay.actions
+                session.retry = replay.failed
+                initial_bundle = .None
+                continue
+            }
         }
         let want_vision = session.live || session.force_vision || snapshot.elements.len() < 5 || visual
         let frame: Option<Frame> = if want_vision {
@@ -554,8 +621,7 @@ priv fn agent_run(prompt: str, mode: Mode, config: AgentConfig, prior_thread: Ve
             if has_frame_change(session.previous_tiles, f.tiles, f.dirty_count, 1, 1) { session.previous_actions.clear() }
             session.previous_tiles = f.tiles.clone()
         }
-        let turn = AgentTurn { event, failed: false, interrupted: false, vision: false, repeated: false, watched: false, watch_ms: 350, steered: false, actions: [],
-            burst_bundle: snapshot.bundle_id.clone(), burst_started: false, expect_switch: false, recapture: false }
+        let turn = agent_turn(move event, snapshot.bundle_id)
         let messages = agent_messages(prompt, prior_thread, mut session, ax, snapshot, frame)
         agent_stream(mut session, mut turn, prompt, config, messages, snapshot, frame)
         if session.retry && !use_planner { continue }
@@ -572,18 +638,20 @@ priv fn agent_run(prompt: str, mode: Mode, config: AgentConfig, prior_thread: Ve
         if !turn.failed && !turn.steered && !turn.actions.is_empty() {
             agent_remember(mut session.history, index + 1, snapshot, turn.actions)
         }
+        if turn.failed || turn.steered || turn.recapture { initial_bundle = .None }
+        if !session.live {
+            for action in turn.actions { session.applied.push(action.clone()) }
+            session.previous_actions = move turn.actions
+        }
         if session.result.completed { break }
         session.retry = turn.failed || (!turn.recapture && !turn.steered && (empty || turn.repeated))
         session.force_vision = session.retry || turn.vision
-        if !session.live {
-            for action in turn.actions {
-                if action.causes_ui_change() || action is .Move(_) { session.applied.push(action.clone()) }
-            }
-            session.previous_actions = move turn.actions
-        }
         if !turn.failed {
             session.result.summary = if turn.repeated { "Repeated actions without progress" } else if empty { "No actions returned" } else { "Turn limit reached" }
         }
+    }
+    if session.result.completed && !session.live && (mode == .Drive || mode == .Background) {
+        if initial_bundle is .Some(bundle) { let _ = record_skill(mut skills, prompt, bundle, session.applied) }
     }
     agent_finish(move session.result, start)
 }
@@ -593,7 +661,8 @@ pub fn run_readonly(prompt: str, mode: Mode, config: AgentConfig) -> RunResult n
 }
 
 pub fn run_readonly_with_history(prompt: str, mode: Mode, config: AgentConfig, prior_thread: Vec<ModelMessage>) -> RunResult needs { Desktop, Model, Clock, Ui } {
-    provide { AgentExecutor.Readonly } { agent_run(prompt, mode, config, prior_thread, 0, Clock.now_ms()) }
+    let skills: Vec<VerifiedSkill> = []
+    provide { AgentExecutor.Readonly } { agent_run(prompt, mode, config, prior_thread, 0, Clock.now_ms(), mut skills) }
 }
 
 pub fn run_live(prompt: str, mode: Mode, config: AgentConfig) -> RunResult needs { Desktop, Input, Model, Confirm, Clock, Ui } {
@@ -601,6 +670,11 @@ pub fn run_live(prompt: str, mode: Mode, config: AgentConfig) -> RunResult needs
 }
 
 pub fn run_live_with_history(prompt: str, mode: Mode, config: AgentConfig, prior_thread: Vec<ModelMessage>) -> RunResult needs { Desktop, Input, Confirm, Model, Clock, Ui } {
+    let skills: Vec<VerifiedSkill> = []
+    run_live_with_skills(prompt, mode, config, prior_thread, mut skills)
+}
+
+pub fn run_live_with_skills(prompt: str, mode: Mode, config: AgentConfig, prior_thread: Vec<ModelMessage>, mut skills: Vec<VerifiedSkill>) -> RunResult needs { Desktop, Input, Confirm, Model, Clock, Ui } {
     if mode == .Guide || mode == .DryRun { return run_readonly_with_history(prompt, mode, config, prior_thread) }
     let epoch = Input.current_epoch()
     let start = Clock.now_ms()
@@ -610,5 +684,5 @@ pub fn run_live_with_history(prompt: str, mode: Mode, config: AgentConfig, prior
         Ui.error(result.summary)
         return agent_finish(move result, start)
     }
-    provide { AgentExecutor.Live } { agent_run(prompt, mode, config, prior_thread, epoch, start) }
+    provide { AgentExecutor.Live } { agent_run(prompt, mode, config, prior_thread, epoch, start, mut skills) }
 }
