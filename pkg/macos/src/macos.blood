@@ -395,6 +395,7 @@ priv struct ModelRequest {
     priv headers: str
     priv body: str
     priv model: str
+    priv protocol: str
 }
 
 priv fn write_text_part(mut w: std.json.Writer, protocol: str, text: str) {
@@ -491,9 +492,15 @@ priv fn write_messages(mut w: std.json.Writer, protocol: str, messages: Vec<fall
     w.end_array()
 }
 
+priv fn local_fast(config: fall.core.AgentConfig, use_planner: bool) -> bool {
+    !use_planner && !config.local_base_url.is_empty() && !config.local_model.is_empty()
+}
+
 priv fn build_request(config: fall.core.AgentConfig, messages: Vec<fall.core.ModelMessage>, use_planner: bool) -> ModelRequest fails { fall.core.ModelError } {
-    let model = if use_planner { config.planner_model.clone() } else { config.fast_model.clone() }
-    let url = config.base_url.clone()
+    let local = local_fast(config, use_planner)
+    let protocol = if local { "openai" } else { config.protocol.clone() }
+    let model = if local { config.local_model.clone() } else if use_planner { config.planner_model.clone() } else { config.fast_model.clone() }
+    let url = if local { config.local_base_url.clone() } else { config.base_url.clone() }
     if !url.ends_with("/") { url.push("/") }
     let headers = std.json.Writer.new()
     headers.begin_object()
@@ -501,7 +508,7 @@ priv fn build_request(config: fall.core.AgentConfig, messages: Vec<fall.core.Mod
     headers.field_str("Accept", "text/event-stream")
     let body = std.json.Writer.new()
     body.begin_object()
-    if config.protocol == "gemini" {
+    if protocol == "gemini" {
         url.push("models/")
         std.enc.push_percent(mut url, model, .Component)
         url.push(":streamGenerateContent?alt=sse&key=")
@@ -516,11 +523,11 @@ priv fn build_request(config: fall.core.AgentConfig, messages: Vec<fall.core.Mod
     } else {
         body.field_str("model", model)
         body.field_bool("stream", true)
-        if config.protocol == "openai" {
+        if protocol == "openai" {
             url.push("chat/completions")
-            if !config.api_key.is_empty() { headers.field_str("Authorization", "Bearer ${config.api_key}") }
-            if config.disable_reasoning_on_fast && !use_planner { body.field_str("reasoning_effort", "none") }
-        } else if config.protocol == "anthropic" {
+            if !local && !config.api_key.is_empty() { headers.field_str("Authorization", "Bearer ${config.api_key}") }
+            if local || (config.disable_reasoning_on_fast && !use_planner) { body.field_str("reasoning_effort", "none") }
+        } else if protocol == "anthropic" {
             url.push("messages")
             headers.field_str("x-api-key", config.api_key)
             headers.field_str("anthropic-version", "2023-06-01")
@@ -529,10 +536,112 @@ priv fn build_request(config: fall.core.AgentConfig, messages: Vec<fall.core.Mod
             fail fall.core.ModelError { code: -1, message: "Unsupported model protocol" }
         }
     }
-    write_messages(mut body, config.protocol, messages)
+    write_messages(mut body, protocol, messages)
     body.end_object()
     headers.end_object()
-    ModelRequest { url, model, headers: std.json.Writer.finish(move headers), body: std.json.Writer.finish(move body) }
+    ModelRequest { url, model, protocol, headers: std.json.Writer.finish(move headers), body: std.json.Writer.finish(move body) }
+}
+
+priv fn begin_choice(mut w: std.json.Writer, name: str) {
+    w.key(name)
+    w.begin_object()
+    w.field_str("type", "choice")
+    w.key("criteria")
+    w.begin_object()
+}
+
+priv fn build_jev_request(config: fall.core.AgentConfig, prompt: str, app_name: str, candidates: Vec<fall.core.Element>) -> ModelRequest {
+    let url = config.jev_base_url.clone()
+    if !url.ends_with("/") { url.push("/") }
+    url.push("v1/systemone")
+    let headers = std.json.Writer.new()
+    headers.begin_object()
+    headers.field_str("Authorization", "Bearer ${config.jev_api_key}")
+    headers.field_str("Content-Type", "application/json")
+    headers.end_object()
+    let model = "typesafe-ai/jev"
+    let state = "User command: $prompt\nAPP: $app_name\nCandidates:"
+    let body = std.json.Writer.new()
+    body.begin_object()
+    body.field_str("model", model)
+    body.key("questions")
+    body.begin_object()
+    let ask_target = candidates.len() >= 2
+    if ask_target { begin_choice(mut body, "target") }
+    for el in candidates {
+        let label = if el.title.is_empty() { el.placeholder.clone() } else { el.title.clone() }
+        state.push("\n#${el.id} [${el.short_role()}] $label")
+        if ask_target { body.field_str("#${el.id}", "User wants to click #${el.id} $label") }
+    }
+    if ask_target {
+        body.field_str("none_of_these", "None of the candidates clearly matches, or command needs more than a single click")
+        body.end_object()
+        body.end_object()
+    }
+    begin_choice(mut body, "complexity")
+    body.field_str("simple", "Single direct click/key/type/open UI step")
+    body.field_str("complex", "Multi-step debugging, DevTools/inspect element, DOM editing, or deep reasoning")
+    body.end_object()
+    body.end_object()
+    body.end_object()
+    body.field_str("state", state)
+    body.end_object()
+    ModelRequest { url, model, protocol: "systemone", headers: std.json.Writer.finish(move headers), body: std.json.Writer.finish(move body) }
+}
+
+priv fn parse_jev_response(body: str, elapsed_ms: f64) -> Option<fall.core.JevRaceResult> {
+    let answers = std.json.Cursor.new(body).field("answers") ?? return .None
+    let complexity = answers.field("complexity") ?? return .None
+    let choice = (complexity.field("choice") ?? return .None).as_str() ?? return .None
+    if choice != "simple" && choice != "complex" { return .None }
+    let complexity_confidence = (complexity.field("confidence") ?? return .None).as_f64() ?? return .None
+    if complexity_confidence < 0.0 || complexity_confidence > 1.0 { return .None }
+    let picked_element_id: u64 = 0
+    let target_confidence: f64 = 0.0
+    let target = answers.opt_field("target") ?? return .None
+    if target is .Some(answer) {
+        let pick = (answer.field("choice") ?? return .None).as_str() ?? return .None
+        target_confidence = (answer.field("confidence") ?? return .None).as_f64() ?? return .None
+        if target_confidence < 0.0 || target_confidence > 1.0 { return .None }
+        if pick != "none_of_these" {
+            if !pick.starts_with("#") { return .None }
+            picked_element_id = std.num.parse_u64(pick[1..pick.len()]) ?? return .None
+            if picked_element_id == 0 || pick != "#$picked_element_id" { return .None }
+        }
+    }
+    .Some(fall.core.JevRaceResult { picked_element_id, target_confidence, complex: choice == "complex", complexity_confidence, elapsed_ms })
+}
+
+priv struct JevRace {
+    priv started_ms: u64
+    priv body: std.bytes.Bytes
+}
+
+priv fn poll_jev(mut race: JevRace, id: u64) -> fall.core.JevPoll needs { MacosC, fall.core.Clock } {
+    let data = std.bytes.Bytes.zeroed(4096)
+    loop {
+        let status: i32 = 0
+        let code: i32 = 0
+        let cap = data.len()
+        let n = MacosC.bf_http_stream_poll(id, 0, mut status, mut code, mut data.slice_mut(0, cap))
+        if n < -262144 { return .Failed("Jev response too large") }
+        if n < -cap.to_i64() {
+            data.resize((-n).to_u64(), 0)
+            continue
+        }
+        if n < 0 || status == 3 { return .Failed("Jev request failed (HTTP $code)") }
+        if status == 0 { return .Pending }
+        if status == 1 {
+            if race.body.len() + n.to_u64() > 262144 { return .Failed("Jev response too large") }
+            race.body.push_bytes(data.view_range(0, n.to_u64()))
+            continue
+        }
+        if status != 2 || code != 200 { return .Failed("Jev request failed (HTTP $code)") }
+        let body = race.body.to_str() ?? return .Failed("Invalid Jev response encoding")
+        let elapsed = (fall.core.Clock.now_ms() - race.started_ms).to_f64()
+        let .Some(result) = parse_jev_response(body, elapsed) else { return .Failed("Invalid Jev response") }
+        return .Done(move result)
+    }
 }
 
 priv struct StreamState {
@@ -583,10 +692,12 @@ priv fn complete_stream(move s: StreamState, now: u64) -> fall.core.StreamPoll {
 
 priv struct Streams {
     priv active: Map<u64, StreamState>
+    priv races: Map<u64, JevRace>
 }
 
 priv fn release_streams(move state: std.sync.Shared<std.sync.Mutex<Streams>>) needs { MacosC } {
     std.sync.Shared.with_mutex(state) { mut streams =>
+        for id in streams.races.keys_view() { MacosC.bf_http_stream_cancel(id) }
         for id in streams.active.keys_view() { MacosC.bf_http_stream_cancel(id) }
     }
     std.sync.Shared.release_mutex(move state)
@@ -606,26 +717,52 @@ priv fn process_chunk(mut streams: Streams, id: u64, chunk: [u8], eof: bool, now
     let .Some(s) = streams.active.remove(id) else { return .Some(.Failed("Stream cancelled")) }
     let text = feed_stream(mut s, chunk, eof, now)
     if s.finished && text.is_empty() { return .Some(complete_stream(move s, now)) }
-    s.polling = text.is_empty()
+    let keep_polling = text.is_empty() && streams.races.len() == 0
+    s.polling = keep_polling
     streams.active.insert(id, move s)
-    if text.is_empty() { return .None }
+    if keep_polling { return .None }
     .Some(.Delta(move text))
 }
 
 priv fn open_streams() -> std.sync.Shared<std.sync.Mutex<Streams>> {
-    std.sync.Shared.new_mutex(Streams { active: Map.new() })
+    std.sync.Shared.new_mutex(Streams { active: Map.new(), races: Map.new() })
 }
 
 pub layer Model.Live: fall.core.Model needs { MacosC, fall.core.Clock } {
     let state: std.sync.Shared<std.sync.Mutex<Streams>> = open_streams()
     defer release_streams(move state)
+    fn start_jev_race(config: fall.core.AgentConfig, prompt: str, app_name: str, candidates: Vec<fall.core.Element>) -> u64 {
+        if config.jev_base_url.is_empty() || config.jev_api_key.is_empty() { return 0 }
+        let request = build_jev_request(config, prompt, app_name, candidates)
+        let started_ms = fall.core.Clock.now_ms()
+        let id = MacosC.bf_http_stream_start(request.url, request.headers, request.body)
+        if id == 0 { return 0 }
+        std.sync.Shared.with_mutex(state) { mut streams =>
+            streams.races.insert(id, JevRace { started_ms, body: std.bytes.Bytes.new() })
+        }
+        id
+    }
+    fn poll_jev_race(race_id: u64) -> fall.core.JevPoll {
+        std.sync.Shared.with_mutex<Streams, fall.core.JevPoll>(state) { mut streams =>
+            let .Some(race) = streams.races.remove(race_id) else { return .Failed("Inactive Jev race") }
+            let result = poll_jev(mut race, race_id)
+            if result is .Pending { streams.races.insert(race_id, move race) }
+            else { MacosC.bf_http_stream_cancel(race_id) }
+            result
+        }
+    }
+    fn cancel_jev_race(race_id: u64) {
+        std.sync.Shared.with_mutex(state) { mut streams =>
+            if streams.races.remove(race_id).is_some() { MacosC.bf_http_stream_cancel(race_id) }
+        }
+    }
     fn start_stream(config: fall.core.AgentConfig, messages: Vec<fall.core.ModelMessage>, use_planner: bool) -> u64 fails { fall.core.ModelError } {
         let request = build_request(config, messages, use_planner)?
         let started = fall.core.Clock.now_ms()
         let id = MacosC.bf_http_stream_start(request.url, request.headers, request.body)
         if id == 0 { fail fall.core.ModelError { code: -1, message: "Cannot start model request" } }
         std.sync.Shared.with_mutex(state) { mut streams =>
-            streams.active.insert(id, new_stream(config.protocol, request.model, started))
+            streams.active.insert(id, new_stream(request.protocol, request.model, started))
         }
         id
     }
@@ -636,12 +773,15 @@ pub layer Model.Live: fall.core.Model needs { MacosC, fall.core.Clock } {
             if result is .Done(_) { MacosC.bf_http_stream_cancel(stream_id) }
             return result
         }
+        // Yield to the race between model reads, including before the first SSE event.
+        let racing = std.sync.Shared.with_mutex(state) { mut streams => streams.races.len() > 0 }
+        let timeout_ms: u64 = if racing { 8 } else { 5000 }
         let data = std.bytes.Bytes.zeroed(16384)
         loop {
             let status: i32 = 0
             let code: i32 = 0
             let cap = data.len()
-            let n = MacosC.bf_http_stream_poll(stream_id, 5000, mut status, mut code, mut data.slice_mut(0, cap))
+            let n = MacosC.bf_http_stream_poll(stream_id, timeout_ms, mut status, mut code, mut data.slice_mut(0, cap))
             if n < -cap.to_i64() {
                 data.resize((-n).to_u64(), 0)
                 continue
@@ -651,7 +791,7 @@ pub layer Model.Live: fall.core.Model needs { MacosC, fall.core.Clock } {
                 MacosC.bf_http_stream_cancel(stream_id)
                 return .Failed("Model stream failed (HTTP $code)")
             }
-            if status == 0 { continue }
+            if status == 0 && !racing { continue }
             let received = fall.core.Clock.now_ms()
             let next = std.sync.Shared.with_mutex(state) { mut streams =>
                 process_chunk(mut streams, stream_id, data.view_range(0, n.to_u64()), status == 2, received)
