@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
+#include <math.h>
 #include <stdatomic.h>
 #include <stddef.h>
 
@@ -107,9 +108,11 @@ void bf_stt_warmup(void) {
             @autoreleasepool {
                 NSDictionary *env = NSProcessInfo.processInfo.environment;
                 if ([env[@"BLOODFALL_STT"] isEqualToString:@"apple"]) return;
-                NSString *model = env[@"BLOODFALL_WHISPER_MODEL"] ?: @"~/.config/blood-fall/models/ggml-base.en.bin";
-                model = model.stringByExpandingTildeInPath;
-                if (![NSFileManager.defaultManager isReadableFileAtPath:model]) return;
+                NSString *configuredModel = env[@"BLOODFALL_WHISPER_MODEL"];
+                NSArray<NSString *> *models = configuredModel ? @[configuredModel] : @[
+                    @"~/.config/blood-fall/models/ggml-large-v3-turbo-q5_0.bin",
+                    @"~/.config/blood-fall/models/ggml-small.en-q5_1.bin",
+                    @"~/.config/blood-fall/models/ggml-base.en.bin"];
                 NSString *override = env[@"BLOODFALL_WHISPER_LIB"];
                 NSArray *paths = override ? @[override] : @[
                     @"/opt/homebrew/opt/whisper-cpp/lib/libwhisper.dylib", @"/usr/local/opt/whisper-cpp/lib/libwhisper.dylib",
@@ -118,9 +121,13 @@ void bf_stt_warmup(void) {
                 for (NSString *path in paths) {
                     void *lib = dlopen(path.stringByExpandingTildeInPath.fileSystemRepresentation, RTLD_LAZY | RTLD_LOCAL);
                     if (!lib) continue;
-                    if (loadModel(lib, model)) {
-                        atomic_store(&ready, true);
-                        return;
+                    for (NSString *candidate in models) {
+                        NSString *model = candidate.stringByExpandingTildeInPath;
+                        if (![NSFileManager.defaultManager isReadableFileAtPath:model]) continue;
+                        if (loadModel(lib, model)) {
+                            atomic_store(&ready, true);
+                            return;
+                        }
                     }
                     dlclose(lib);
                 }
@@ -142,14 +149,26 @@ static NSString *cleanTranscript(NSString *text) {
     return [text stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@" .,!?:;…-\"♪♫"]];
 }
 
-NSString *bf_stt_transcribe_16k(const float *samples, size_t count, NSString *biasPrompt) {
+static NSString *transcribe(const float *samples, size_t count, NSString *biasPrompt, BOOL partial) {
     if (!samples || !count || count > INT_MAX || !bf_stt_available()) return nil;
     __block NSString *result;
     dispatch_sync(queue, ^{
         if (!context) return;
         BFFullParams request = params;
+        if (partial) request.max_tokens = 24;
         request.initial_prompt = biasPrompt.UTF8String;
-        if (full(context, request, samples, (int)count)) return;
+        float peak = 0;
+        for (size_t i = 0; i < count; ++i) peak = fmaxf(peak, fabsf(samples[i]));
+        float *normalized = NULL;
+        if (peak > 0.01f && peak < 0.25f) {
+            normalized = malloc(count * sizeof(float));
+            if (!normalized) return;
+            float gain = 0.55f / peak;
+            for (size_t i = 0; i < count; ++i) normalized[i] = samples[i] * gain;
+        }
+        int status = full(context, request, normalized ?: samples, (int)count);
+        free(normalized);
+        if (status) return;
         NSMutableString *text = [NSMutableString string];
         int n = segmentCount(context);
         for (int i = 0; i < n; ++i) {
@@ -159,4 +178,12 @@ NSString *bf_stt_transcribe_16k(const float *samples, size_t count, NSString *bi
         result = cleanTranscript(text);
     });
     return result;
+}
+
+NSString *bf_stt_transcribe_16k(const float *samples, size_t count, NSString *biasPrompt) {
+    return transcribe(samples, count, biasPrompt, NO);
+}
+
+NSString *bf_stt_transcribe_partial_16k(const float *samples, size_t count, NSString *biasPrompt) {
+    return transcribe(samples, count, biasPrompt, YES);
 }

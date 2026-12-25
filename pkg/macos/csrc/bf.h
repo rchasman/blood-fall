@@ -72,6 +72,7 @@ int64_t bf_ax_cursor_element(uint8_t *out, size_t cap);
 int32_t bf_ax_press(uint64_t handle, uint64_t expected_epoch);
 int32_t bf_ax_set_value(uint64_t handle, const uint8_t *text, size_t text_len, uint64_t expected_epoch);
 int32_t bf_ax_invoke_menu(const uint8_t *name, size_t name_len, uint64_t expected_epoch);
+void bf_ax_invalidate_cache(void);
 
 /* ScreenCaptureKit capture (bf_capture.m) */
 int32_t bf_capture_start_stream(uint32_t max_width, double jpeg_quality);
@@ -83,6 +84,7 @@ int64_t bf_capture_crop(double x, double y, double w, double h, uint32_t max_wid
 
 /* Tagged CGEvent input & dedicated-thread .defaultTap takeover/confirm (bf_input.m) */
 uint64_t bf_input_epoch(void);
+uint64_t bf_input_last_human_key_ms(void);
 int32_t bf_input_start_tap(void);
 void bf_input_stop_tap(void);
 int32_t bf_input_tap_operational(void);

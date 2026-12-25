@@ -2,6 +2,7 @@
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
 #import <os/lock.h>
+#include <stdatomic.h>
 
 #if !__has_feature(objc_arc)
 #error "bf_input.m requires ARC"
@@ -9,6 +10,7 @@
 
 static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
 static uint64_t g_epoch = 1;
+static _Atomic uint64_t g_last_human_key_ms = 0;
 static int32_t g_drive_active;
 static BOOL held[256], buttons[2], swallow[256];
 static CGPoint lastPoint;
@@ -22,6 +24,10 @@ static BOOL approved;
 static NSString *utf8(const uint8_t *bytes, size_t len) {
     if (!bytes && len) return nil;
     return [[NSString alloc] initWithBytes:bytes length:len encoding:NSUTF8StringEncoding];
+}
+
+uint64_t bf_input_last_human_key_ms(void) {
+    return atomic_load(&g_last_human_key_ms);
 }
 
 uint64_t bf_input_epoch(void) {
@@ -70,6 +76,7 @@ static int32_t post(CGEventRef event, uint64_t epoch) {
     os_unfair_lock_lock(&lock);
     int32_t status = postLocked(event, epoch);
     os_unfair_lock_unlock(&lock);
+    if (status == BF_OK) bf_ax_invalidate_cache();
     return status;
 }
 
@@ -103,6 +110,7 @@ static CGEventRef handleEvent(CGEventTapProxy proxy, CGEventType type, CGEventRe
             CGEventGetIntegerValueField(event, kCGEventSourceUnixProcessID) != 0) return event;
         BOOL abort = NO, consume = NO;
         uint64_t now = bf_now_ms();
+        if (type == kCGEventKeyDown) atomic_store(&g_last_human_key_ms, now);
         os_unfair_lock_lock(&lock);
         if (type == kCGEventMouseMoved || type == kCGEventLeftMouseDragged || type == kCGEventRightMouseDragged) {
             double dx = CGEventGetIntegerValueField(event, kCGMouseEventDeltaX);
@@ -478,6 +486,7 @@ int32_t bf_input_open_app(const uint8_t *name, size_t len, uint64_t expected_epo
         [workspace openApplicationAtURL:url configuration:NSWorkspaceOpenConfiguration.configuration
             completionHandler:^(NSRunningApplication *application, NSError *error) {
                 opened = application && !error;
+                if (opened) bf_ax_invalidate_cache();
                 dispatch_semaphore_signal(done);
             }];
         uint64_t start = bf_now_ms();
@@ -500,7 +509,9 @@ int32_t bf_input_open_url(const uint8_t *url, size_t len, uint64_t expected_epoc
         NSString *scheme = target.scheme.lowercaseString;
         if (![scheme isEqualToString:@"https"] && ![scheme isEqualToString:@"http"]) return BF_ERR;
         if (bf_input_epoch() != expected_epoch) return BF_EPOCH_STALE;
-        return [NSWorkspace.sharedWorkspace openURL:target] ? BF_OK : BF_ERR;
+        if (![NSWorkspace.sharedWorkspace openURL:target]) return BF_ERR;
+        bf_ax_invalidate_cache();
+        return BF_OK;
     } @catch (NSException *ex) { return BF_ERR; } }
 }
 
