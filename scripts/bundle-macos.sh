@@ -66,18 +66,31 @@ fi
 plutil -lint "$plist"
 
 identity=${BLOODFALL_SIGN_IDENTITY:-}
+sign_keychain=''
 if [[ -z $identity ]]; then
-    keychain=$(security login-keychain -d user 2>/dev/null | tr -d ' "' || true)
-    if [[ -n $keychain ]] && security find-identity -p codesigning "$keychain" 2>/dev/null | /usr/bin/grep -qF '"BloodFall Local Dev"'; then
-        identity='BloodFall Local Dev'
-    else
-        identity=-
-        echo 'Using an ad-hoc signature. Run scripts/make-signing-cert.sh for a stable identity.' >&2
+    local_kc="$HOME/.config/blood-fall/signing.keychain-db"
+    local_pass="$HOME/.config/blood-fall/signing.pass"
+    if [[ -f $local_kc && -f $local_pass ]]; then
+        security unlock-keychain -p "$(cat "$local_pass")" "$local_kc" >/dev/null 2>&1 || true
+        if security find-identity -p codesigning "$local_kc" 2>/dev/null | /usr/bin/grep -qF '"BloodFall Local Dev"'; then
+            identity='BloodFall Local Dev'
+            sign_keychain="$local_kc"
+        fi
     fi
 fi
-codesign --force --sign "$identity" dist/blood-fall
-cp dist/blood-fall "$contents/MacOS/BloodFall"
-codesign --force --deep --sign "$identity" "$app"
+if [[ -z $identity ]]; then
+    identity=-
+    echo 'Using an ad-hoc signature. Run scripts/make-signing-cert.sh for a stable identity.' >&2
+fi
+if [[ -n $sign_keychain ]]; then
+    codesign --force --keychain "$sign_keychain" --sign "$identity" dist/blood-fall
+    cp dist/blood-fall "$contents/MacOS/BloodFall"
+    codesign --force --deep --keychain "$sign_keychain" --sign "$identity" "$app"
+else
+    codesign --force --sign "$identity" dist/blood-fall
+    cp dist/blood-fall "$contents/MacOS/BloodFall"
+    codesign --force --deep --sign "$identity" "$app"
+fi
 codesign --verify --deep --strict "$app"
 
 if [[ -e dist/BloodFall.app ]]; then
