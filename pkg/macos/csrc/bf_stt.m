@@ -42,6 +42,7 @@ static BFFullParams params;
 static int (*full)(struct whisper_context *, BFFullParams, const float *, int);
 static int (*segmentCount)(struct whisper_context *);
 static const char *(*segmentText)(struct whisper_context *, int);
+static float (*segmentNoSpeechProb)(struct whisper_context *, int);
 static dispatch_queue_t queue;
 static _Atomic bool ready;
 
@@ -57,6 +58,7 @@ static BOOL loadModel(void *lib, NSString *model) {
     full = dlsym(lib, "whisper_full");
     segmentCount = dlsym(lib, "whisper_full_n_segments");
     segmentText = dlsym(lib, "whisper_full_get_segment_text");
+    segmentNoSpeechProb = dlsym(lib, "whisper_full_get_segment_no_speech_prob");
     if (!contextDefaults || !fullDefaults || !freeContextParams || !freeParams || !init || !release ||
         !full || !segmentCount || !segmentText) return NO;
 
@@ -156,9 +158,12 @@ static NSString *transcribe(const float *samples, size_t count, NSString *biasPr
         if (!context) return;
         BFFullParams request = params;
         if (partial) request.max_tokens = 24;
-        request.initial_prompt = biasPrompt.UTF8String;
+        /* Never inject initial_prompt: Whisper echoes prompt tails (e.g. "DevToo") on room noise. */
+        (void)biasPrompt;
+        request.initial_prompt = NULL;
         float peak = 0;
         for (size_t i = 0; i < count; ++i) peak = fmaxf(peak, fabsf(samples[i]));
+        if (peak < 0.008f) return;
         float *normalized = NULL;
         if (peak > 0.01f && peak < 0.25f) {
             normalized = malloc(count * sizeof(float));
@@ -172,6 +177,7 @@ static NSString *transcribe(const float *samples, size_t count, NSString *biasPr
         NSMutableString *text = [NSMutableString string];
         int n = segmentCount(context);
         for (int i = 0; i < n; ++i) {
+            if (segmentNoSpeechProb && segmentNoSpeechProb(context, i) >= 0.55f) continue;
             const char *segment = segmentText(context, i);
             if (segment) [text appendString:[NSString stringWithUTF8String:segment] ?: @""];
         }

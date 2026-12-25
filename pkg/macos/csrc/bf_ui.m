@@ -132,10 +132,11 @@ static void onMain(dispatch_block_t block) {
 }
 
 @interface BFPanel : NSPanel
+@property BOOL allowsKey;
 @property (nonatomic, copy) dispatch_block_t onEscape;
 @end
 @implementation BFPanel
-- (BOOL)canBecomeKeyWindow { return YES; }
+- (BOOL)canBecomeKeyWindow { return _allowsKey; }
 - (void)cancelOperation:(id)sender {
     if (_onEscape) _onEscape();
 }
@@ -149,9 +150,11 @@ static void onMain(dispatch_block_t block) {
 @property BFTaskState taskState;
 @property BFMicState micState;
 @property (nonatomic, copy) dispatch_block_t onClick;
+- (BOOL)isAnimating;
 @end
 
 @implementation BFEmblemView
+- (BOOL)isAnimating { return _smoothLvl > 0.015 || _taskState != BFTaskIdle; }
 - (void)mouseUp:(NSEvent *)event {
     if (event.clickCount >= 1 && _onClick) _onClick();
 }
@@ -303,9 +306,11 @@ static CGFloat unit(CGFloat value) { return fmin(1, fmax(0, value)); }
     CGFloat _smooth;
 }
 @property BOOL thinking;
+- (BOOL)isAnimating;
 @end
 
 @implementation BFWaveBarsView
+- (BOOL)isAnimating { return _smooth > 0.015 || _thinking; }
 - (void)drawRect:(NSRect)dirtyRect {
     int milli = atomic_load(&g_audio_level_milli);
     CGFloat target = milli >= BFVoiceThresholdMilli
@@ -1137,8 +1142,16 @@ static BOOL isNoiseTranscript(NSString *spoken, int peakMilli, BOOL isLiveMic) {
 
 - (void)refreshCapsule {
     if (!_panel.isVisible) return;
-    _emblemView.needsDisplay = YES;
-    if (!_waveView.hidden) _waveView.needsDisplay = YES;
+    int milli = atomic_load(&g_audio_level_milli);
+    BOOL voice = milli >= BFVoiceThresholdMilli;
+    if (voice || _emblemView.isAnimating) _emblemView.needsDisplay = YES;
+    if (!_waveView.hidden && (voice || _waveView.isAnimating)) _waveView.needsDisplay = YES;
+}
+
+- (void)pauseForSleep {
+    onMain(^{
+        if (self.taskState != BFTaskIdle || self.micState != BFMicOff) [self stop];
+    });
 }
 
 - (void)syncCapsuleControls {
@@ -1176,6 +1189,7 @@ static BOOL isNoiseTranscript(NSString *spoken, int peakMilli, BOOL isLiveMic) {
     if (_taskState != BFTaskIdle) return;
     _voiceSessionWanted = NO;
     _typingMode = YES;
+    _panel.allowsKey = YES;
     [self endListening:@"stopped" detail:@""];
     [self syncCapsuleControls];
     [_panel orderFrontRegardless];
@@ -1449,12 +1463,14 @@ static BOOL isNoiseTranscript(NSString *spoken, int peakMilli, BOOL isLiveMic) {
         return NO;
     }
     _typingMode = NO;
+    _panel.allowsKey = NO;
     _currentMission = formatMissionPillLabel(text);
     _taskState = BFTaskPending;
     [self endListening:@"submitted" detail:@""];
     [_prompts addObject:@{@"data": [text dataUsingEncoding:NSUTF8StringEncoding], @"mode": @(mode)}];
     _field.stringValue = @"";
     [_panel makeFirstResponder:nil];
+    [_panel resignKeyWindow];
     [self updateRunningState:text];
     bf_ui_pump();
     return YES;
@@ -1820,6 +1836,7 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
     _permPanel = [[BFPanel alloc] initWithContentRect:frame
         styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
         backing:NSBackingStoreBuffered defer:NO];
+    _permPanel.allowsKey = YES;
     __weak BFUI *weakSelf = self;
     _permPanel.onEscape = ^{ [weakSelf dismissPermissionsCard]; };
     _permPanel.level = NSFloatingWindowLevel;
@@ -2032,6 +2049,8 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
     _panel.onEscape = ^{
         if (weakSelf.typingMode) {
             weakSelf.typingMode = NO;
+            weakSelf.panel.allowsKey = NO;
+            [weakSelf.panel resignKeyWindow];
             [weakSelf syncCapsuleControls];
         } else {
             [weakSelf hidePanel];
@@ -2155,9 +2174,20 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
     [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *timer) {
         if (quitting) { [timer invalidate]; return; }
         if (ui.permPanel.isVisible) [ui refreshPermissions];
+        if (!simMode && ui.micState == BFMicListening && ui.taskState == BFTaskIdle) {
+            CFTimeInterval idle = CGEventSourceSecondsSinceLastEventType(
+                kCGEventSourceStateCombinedSessionState, kCGAnyInputEventType);
+            if (idle >= 600.0) [ui pauseForSleep];
+        }
     }];
 
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(confirmation:) name:@"BFConfirmation" object:nil];
+    [NSDistributedNotificationCenter.defaultCenter addObserver:self selector:@selector(pauseForSleep)
+        name:@"com.apple.screenIsLocked" object:nil];
+    [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(pauseForSleep)
+        name:NSWorkspaceScreensDidSleepNotification object:nil];
+    [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(pauseForSleep)
+        name:NSWorkspaceWillSleepNotification object:nil];
     EventTypeSpec type = {kEventClassKeyboard, kEventHotKeyPressed};
     InstallApplicationEventHandler(hotKey, 1, &type, NULL, NULL);
     NSInteger saved = [NSUserDefaults.standardUserDefaults integerForKey:@"BFHotkeyPresetIndex"];
