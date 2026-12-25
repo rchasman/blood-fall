@@ -16,6 +16,53 @@
 
 static _Atomic bool initialized, quitting;
 static _Atomic int g_audio_level_milli;
+static _Atomic uint64_t g_cancel_epoch = 1;
+static _Atomic uint64_t g_active_task_id = 0;
+static os_unfair_lock g_barge_lock = OS_UNFAIR_LOCK_INIT;
+static NSMutableArray<NSDictionary *> *g_barge_queue;
+static NSOperationQueue *g_speech_queue;
+static NSString *const confirmationCaption = @"Tab to approve  /  Esc to cancel";
+
+typedef NS_ENUM(NSInteger, BFTaskState) { BFTaskIdle = 0, BFTaskPending = 1, BFTaskRunning = 2 };
+typedef NS_ENUM(NSInteger, BFMicState) { BFMicOff = 0, BFMicListening = 1, BFMicResuming = 2 };
+
+uint64_t bf_ui_cancel_epoch(void) { return atomic_load(&g_cancel_epoch); }
+
+void bf_ui_note_input_abort(void) {
+    atomic_fetch_add(&g_cancel_epoch, 1);
+    os_unfair_lock_lock(&g_barge_lock);
+    g_barge_queue = nil;
+    os_unfair_lock_unlock(&g_barge_lock);
+}
+
+static void setActiveTask(uint64_t taskId) {
+    os_unfair_lock_lock(&g_barge_lock);
+    atomic_store(&g_active_task_id, taskId);
+    g_barge_queue = taskId ? [NSMutableArray array] : nil;
+    os_unfair_lock_unlock(&g_barge_lock);
+}
+
+int64_t bf_ui_poll_barge_in(uint8_t *out, size_t cap) {
+    @autoreleasepool {
+        os_unfair_lock_lock(&g_barge_lock);
+        @try {
+            uint64_t taskId = atomic_load(&g_active_task_id);
+            while (g_barge_queue.count) {
+                NSDictionary *entry = g_barge_queue.firstObject;
+                if (taskId && [entry[@"taskId"] unsignedLongLongValue] == taskId) {
+                    NSData *data = [entry[@"text"] dataUsingEncoding:NSUTF8StringEncoding];
+                    if (data.length > cap) return -(int64_t)data.length;
+                    if (!out || !data) return BF_ERR;
+                    memcpy(out, data.bytes, data.length);
+                    [g_barge_queue removeObjectAtIndex:0];
+                    return data.length;
+                }
+                [g_barge_queue removeObjectAtIndex:0];
+            }
+            return 0;
+        } @finally { os_unfair_lock_unlock(&g_barge_lock); }
+    }
+}
 
 static NSString *simToken, *simCommandPath, *simEventPath;
 static BOOL simMode;
@@ -77,7 +124,8 @@ static void onMain(dispatch_block_t block) {
 /* Frameless floating crimson Blood-Cloud emblem with integrated voice-reactive waveform pulse */
 @interface BFEmblemView : NSView
 @property NSImage *emblem;
-@property NSInteger state; /* 0 = idle, 1 = listening, 2 = thinking/working */
+@property BFTaskState taskState;
+@property BFMicState micState;
 @property (nonatomic, copy) dispatch_block_t onClick;
 @end
 
@@ -97,11 +145,11 @@ static void onMain(dispatch_block_t block) {
     CGFloat dy = 0;
     CGPoint center = CGPointMake(NSMidX(self.bounds), NSMidY(self.bounds));
 
-    if (_state == 0) {
+    if (_taskState == BFTaskIdle && _micState == BFMicOff) {
         scale = 0.98 + 0.025 * sin(t * 2.0);
         glowAlpha = 0.22 + 0.08 * (0.5 + 0.5 * sin(t * 2.0));
         glowBlur = 8.0;
-    } else if (_state == 1) {
+    } else if (_taskState == BFTaskIdle) {
         /* Voice-reactive concentric crimson audio rings pulsing directly around the emblem */
         double lvl = (double)atomic_load(&g_audio_level_milli) / 1000.0;
         if (lvl < 0.12) lvl = 0.12;
@@ -129,6 +177,15 @@ static void onMain(dispatch_block_t block) {
             NSMakeRect(center.x - rad, center.y - rad, 2 * rad, 2 * rad)];
         ring.lineWidth = 2.0;
         [ring stroke];
+        if (_micState == BFMicListening) {
+            CGFloat level = atomic_load(&g_audio_level_milli) / 1000.0;
+            CGFloat radius = 36 + 4 * level;
+            [[NSColor colorWithSRGBRed:0.98 green:0.24 blue:0.36 alpha:0.23 + 0.5 * level] setStroke];
+            NSBezierPath *voice = [NSBezierPath bezierPathWithOvalInRect:
+                NSMakeRect(center.x - radius, center.y - radius, 2 * radius, 2 * radius)];
+            voice.lineWidth = 1 + level;
+            [voice stroke];
+        }
         scale = 0.97 + 0.08 * pulse;
         glowAlpha = 0.44 + 0.40 * pulse;
         glowBlur = 12.0 + 10.0 * pulse;
@@ -344,28 +401,39 @@ static NSColor *obsidian(void) {
     return [NSColor colorWithSRGBRed:14 / 255.0 green:12 / 255.0 blue:13 / 255.0 alpha:0.92];
 }
 
-static void drawCallout(NSString *text, CGFloat age, NSRect screen, NSColor *crimson) {
+static void drawCallout(NSString *text, CGFloat age, NSRect screen, NSPoint anchor, NSColor *crimson) {
     NSDictionary *style = @{NSFontAttributeName: [NSFont systemFontOfSize:14 weight:NSFontWeightMedium],
                             NSForegroundColorAttributeName: NSColor.whiteColor};
     NSStringDrawingOptions options = NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading;
-    NSSize limit = NSMakeSize(346, MAX(20, NSHeight(screen) - 210));
+    NSSize limit = NSMakeSize(MIN(346, NSWidth(screen) - 82), NSHeight(screen) - 198);
+    if (limit.width <= 0 || limit.height <= 0) return;
     NSRect bounds = [text boundingRectWithSize:limit options:options attributes:style];
     CGFloat width = MIN(limit.width, ceil(NSWidth(bounds))), height = MIN(limit.height, ceil(NSHeight(bounds)));
-    NSRect card = NSMakeRect(round(NSMidX(screen) - width / 2 - 17), NSMaxY(screen) - 165 - height - 24,
-                             width + 34, height + 24);
+    NSRect card = NSMakeRect(anchor.x, anchor.y - height - 24, width + 34, height + 24);
+    card.origin.x = MAX(NSMinX(screen) + 24, MIN(card.origin.x, NSMaxX(screen) - 24 - NSWidth(card)));
+    card.origin.y = MAX(NSMinY(screen) + 24, MIN(card.origin.y, NSMaxY(screen) - 150 - NSHeight(card)));
     [NSGraphicsContext saveGraphicsState];
     CGFloat reveal = unit(age / 200);
     CGContextSetAlpha(NSGraphicsContext.currentContext.CGContext, easeOutCubic(reveal) * unit((6100 - age) / 600));
+    NSShadow *drop = [NSShadow new];
+    drop.shadowColor = [NSColor colorWithSRGBRed:0 green:0 blue:0 alpha:0.45];
+    drop.shadowBlurRadius = 16;
+    drop.shadowOffset = NSMakeSize(0, -4);
+    [drop set];
+    NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:card xRadius:12 yRadius:12];
     [obsidian() setFill];
-    [[NSBezierPath bezierPathWithRoundedRect:card xRadius:12 yRadius:12] fill];
+    [bg fill];
+    [[NSColor colorWithSRGBRed:1 green:1 blue:1 alpha:0.13] setStroke];
+    bg.lineWidth = 1.0;
+    [bg stroke];
+    [NSGraphicsContext restoreGraphicsState];
+    [NSGraphicsContext saveGraphicsState];
+    CGContextSetAlpha(NSGraphicsContext.currentContext.CGContext, easeOutCubic(reveal) * unit((6100 - age) / 600));
     NSUInteger count = ceil(text.length * reveal);
     NSString *visible = [text substringWithRange:[text rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, count)]];
     [visible drawWithRect:NSInsetRect(card, 17, 12) options:options attributes:style];
-    inkGlow(crimson);
-    [crimson setFill];
-    NSRect bar = NSMakeRect(NSMinX(card) + 3, NSMinY(card) + 8, 3.5, NSHeight(card) - 16);
-    [[NSBezierPath bezierPathWithRoundedRect:bar xRadius:1.75 yRadius:1.75] fill];
     [NSGraphicsContext restoreGraphicsState];
+    (void)crimson;
 }
 
 @implementation BFOverlay
@@ -477,14 +545,34 @@ static void drawCallout(NSString *text, CGFloat age, NSRect screen, NSColor *cri
         }
         [brightRed setStroke];
         [ring(p, 34 + pulse * 4) stroke];
-        caption(@"Ctrl + Option + Return to approve  /  Esc to cancel", NSMakePoint(p.x + 15, p.y + 42));
+        caption(confirmationCaption, NSMakePoint(p.x + 15, p.y + 42));
     }
     [NSGraphicsContext restoreGraphicsState];
 
     if (_calloutText.length) {
         CGFloat age = now - _calloutTimeMs;
         if (age >= 6100) _calloutText = nil;
-        else drawCallout(_calloutText, age, self.mainScreenRect, brightRed);
+        else {
+            NSPoint point, anchor;
+            if (_marks.count) {
+                point = [_marks.lastObject[@"from"] pointValue];
+                anchor = NSMakePoint(point.x + 28, point.y - 12);
+            } else if (_hasCursor) {
+                point = _cursor;
+                anchor = NSMakePoint(point.x + 28, point.y - 18);
+            } else {
+                point = [self.window convertPointFromScreen:NSEvent.mouseLocation];
+                anchor = NSMakePoint(point.x + 24, point.y - 28);
+            }
+            NSRect screen = self.mainScreenRect;
+            for (NSScreen *display in NSScreen.screens) {
+                if (NSPointInRect(point, [self.window convertRectFromScreen:display.frame])) {
+                    screen = [self.window convertRectFromScreen:display.visibleFrame];
+                    break;
+                }
+            }
+            drawCallout(_calloutText, age, NSIntersectionRect(self.bounds, screen), anchor, brightRed);
+        }
     }
     [self drawBadgesAt:now color:brightRed];
 
@@ -543,10 +631,9 @@ static const NSInteger kHotkeyPresetCount = (NSInteger)(sizeof(kHotkeyPresets) /
 @property NSTextField *missionLabel;
 @property NSTextField *field;
 @property BOOL typingMode;
-@property BOOL working;
-@property BOOL listening;
+@property BFTaskState taskState;
+@property BFMicState micState;
 @property BOOL audioEnded;
-@property uint64_t activeTaskId;
 @property uint64_t listenSession;
 @property BOOL voiceStopped;
 @property int utterancePeakMilli;
@@ -577,7 +664,7 @@ static const NSInteger kHotkeyPresetCount = (NSInteger)(sizeof(kHotkeyPresets) /
 - (void)show;
 - (void)toggle;
 - (void)showPermissionsCard;
-- (void)updateRunningState:(NSString *)state active:(BOOL)active;
+- (void)updateRunningState:(NSString *)state;
 @end
 
 static BFUI *ui;
@@ -654,6 +741,13 @@ static NSString *voiceWords(NSString *spoken) {
     return [[text substringToIndex:length] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
 }
 
+static BOOL isVoiceStop(NSString *spoken) {
+    NSString *lower = voiceWords(spoken);
+    return [lower isEqualToString:@"stop"] || [lower isEqualToString:@"cancel"] ||
+           [lower isEqualToString:@"halt"] || [lower isEqualToString:@"stop it"] ||
+           [lower isEqualToString:@"bloodfall stop"];
+}
+
 static BOOL isNoiseTranscript(NSString *spoken, int peakMilli, BOOL isLiveMic) {
     static NSSet<NSString *> *commands, *fillers;
     static NSArray<NSString *> *prefixes;
@@ -685,8 +779,8 @@ static BOOL isNoiseTranscript(NSString *spoken, int peakMilli, BOOL isLiveMic) {
 }
 
 - (void)syncCapsuleControls {
-    BOOL live = _listening || _resumeAfterMs || _working;
-    _micBtn.hidden = _working;
+    BOOL live = _micState != BFMicOff || _taskState != BFTaskIdle;
+    _micBtn.hidden = _taskState != BFTaskIdle;
     _micBtn.contentTintColor = live ? [NSColor colorWithSRGBRed:1 green:0.25 blue:0.35 alpha:1] : NSColor.whiteColor;
     _micBtn.toolTip = live ? @"Stop listening" : @"Start listening";
     _micBtn.accessibilityLabel = _micBtn.toolTip;
@@ -725,7 +819,7 @@ static BOOL isNoiseTranscript(NSString *spoken, int peakMilli, BOOL isLiveMic) {
 }
 
 - (void)openTypingMode {
-    if (_working) return;
+    if (_taskState != BFTaskIdle) return;
     _voiceSessionWanted = NO;
     _typingMode = YES;
     [self endListening:@"stopped" detail:@""];
@@ -737,12 +831,8 @@ static BOOL isNoiseTranscript(NSString *spoken, int peakMilli, BOOL isLiveMic) {
 }
 
 - (void)onEmblemClick {
-    if (_working) {
+    if (_taskState != BFTaskIdle || _micState != BFMicOff || _voiceSessionWanted) {
         [self stop];
-    } else if (_listening || _voiceSessionWanted) {
-        _voiceStopped = YES;
-        _voiceSessionWanted = NO;
-        [self endListening:@"stopped" detail:@""];
     } else {
         _typingMode = NO;
         _voiceSessionWanted = !simMode;
@@ -751,10 +841,8 @@ static BOOL isNoiseTranscript(NSString *spoken, int peakMilli, BOOL isLiveMic) {
     }
 }
 
-- (void)updateRunningState:(NSString *)state active:(BOOL)active {
-    BOOL voiceActive = _listening || _resumeAfterMs;
-    active = active || _activeTaskId || voiceActive;
-    _working = active && !voiceActive;
+- (void)updateRunningState:(NSString *)state {
+    BOOL active = _taskState != BFTaskIdle || _micState != BFMicOff;
     NSString *previous = _pillStateLabel.stringValue;
     NSString *label = state.length ? state : @"Ready";
     _statusMenuItem.title = [NSString stringWithFormat:@"BloodFall: Running (%@)", label];
@@ -773,19 +861,19 @@ static BOOL isNoiseTranscript(NSString *spoken, int peakMilli, BOOL isLiveMic) {
         _item.button.title = active ? @"BF ●" : @"BF";
     }
 
-    NSInteger visualState = _working ? 2 : voiceActive;
-    _emblemView.state = visualState;
+    _emblemView.taskState = _taskState;
+    _emblemView.micState = _micState;
     _emblemView.needsDisplay = YES;
 
-    _statusPill.layer.borderColor = (visualState > 0
+    _statusPill.layer.borderColor = (active
         ? [NSColor colorWithSRGBRed:0.863 green:0.122 blue:0.227 alpha:0.58]
         : [NSColor colorWithSRGBRed:1 green:1 blue:1 alpha:0.14]).CGColor;
 
-    if (visualState == 1) {
+    if (_taskState == BFTaskIdle && _micState != BFMicOff) {
         _pillStateLabel.stringValue = @"Listening";
         if (_pendingSpoken.length) [self showMissionText:_pendingSpoken error:NO autoHideMs:0];
         else [self showMissionText:nil error:NO autoHideMs:0];
-    } else if (visualState == 2) {
+    } else if (_taskState != BFTaskIdle) {
         _pillStateLabel.stringValue = @"Working";
         [self showMissionText:label error:NO autoHideMs:0];
     } else {
@@ -894,7 +982,7 @@ static BOOL isNoiseTranscript(NSString *spoken, int peakMilli, BOOL isLiveMic) {
         mi.state = (mi.tag == index) ? NSControlStateValueOn : NSControlStateValueOff;
     }
     _toggleMenuItem.title = [NSString stringWithFormat:@"Show / Hide HUD (%s)", preset->shortLabel];
-    if (!_working && !_listening && !_resumeAfterMs) [self updateRunningState:@"Ready" active:NO];
+    if (_taskState == BFTaskIdle && _micState == BFMicOff) [self updateRunningState:@"Ready"];
 }
 
 - (void)toggle {
@@ -913,12 +1001,12 @@ static BOOL isNoiseTranscript(NSString *spoken, int peakMilli, BOOL isLiveMic) {
         [self showPermissionsCard];
         return;
     }
-    if (_working || _listening || _resumeAfterMs || _typingMode) return;
+    if (_taskState != BFTaskIdle || _micState != BFMicOff || _typingMode) return;
     if (!simMode && !_voiceStopped && p.microphone && p.speech_recognition) {
         _voiceSessionWanted = YES;
         [self startRecognitionWithFile:nil];
     } else {
-        [self updateRunningState:@"Ready" active:NO];
+        [self updateRunningState:@"Ready"];
     }
 }
 
@@ -930,12 +1018,14 @@ static BOOL isNoiseTranscript(NSString *spoken, int peakMilli, BOOL isLiveMic) {
 }
 
 - (void)endListening:(NSString *)reason detail:(NSString *)detail {
-    if (_resumeAfterMs) {
-        _resumeAfterMs = 0;
-        if (!_working) [self updateRunningState:@"Ready" active:NO];
+    BFMicState previous = _micState;
+    _resumeAfterMs = 0;
+    _micState = BFMicOff;
+    _emblemView.micState = BFMicOff;
+    if (previous != BFMicListening) {
+        if (previous == BFMicResuming && _taskState == BFTaskIdle) [self updateRunningState:@"Ready"];
+        return;
     }
-    if (!_listening) return;
-    _listening = NO;
     simEvent(@"listen_end", @{@"session": @(_listenSession), @"reason": reason, @"detail": detail});
     atomic_store(&g_audio_level_milli, 0);
     _pendingSpoken = nil;
@@ -946,27 +1036,37 @@ static BOOL isNoiseTranscript(NSString *spoken, int peakMilli, BOOL isLiveMic) {
         _engine = nil;
     }
     SFSpeechAudioBufferRecognitionRequest *request = self.request;
-    self.request = nil;
-    @synchronized (request) { if (!_audioEnded) [request endAudio]; }
+    @synchronized (request) {
+        self.request = nil;
+        if (!_audioEnded) [request endAudio];
+    }
     self.utterancePeakMilli = 0;
     _audioEnded = NO;
     [_task cancel];
     _task = nil;
-    if (!_working && !_voiceSessionWanted && ![reason isEqualToString:@"submitted"]) [self updateRunningState:@"Ready" active:NO];
+    if (_taskState == BFTaskIdle && !_voiceSessionWanted && ![reason isEqualToString:@"submitted"]) [self updateRunningState:@"Ready"];
 }
 
 - (void)stop {
+    bf_input_abort_all();
+    [self finishStop];
+}
+
+- (void)finishStop {
     _voiceStopped = YES;
     _voiceSessionWanted = NO;
-    bf_input_abort_all();
-    _resumeAfterMs = 0;
+    if (_taskState == BFTaskPending) _taskState = BFTaskIdle;
     [self endListening:@"stopped" detail:@""];
     [_prompts removeAllObjects];
-    if (!_activeTaskId) [self updateRunningState:@"Ready" active:NO];
+    if (_taskState == BFTaskIdle) [self updateRunningState:@"Ready"];
 }
 
 - (void)quit {
     [self stop];
+    [self finishQuit];
+}
+
+- (void)finishQuit {
     if (_hotKeyRef) { UnregisterEventHotKey(_hotKeyRef); _hotKeyRef = NULL; }
     quitting = true;
     if (_commandTimer) dispatch_source_cancel(_commandTimer);
@@ -975,9 +1075,9 @@ static BOOL isNoiseTranscript(NSString *spoken, int peakMilli, BOOL isLiveMic) {
     [_window orderOut:nil];
 }
 
-- (BOOL)submitText:(NSString *)raw {
+- (BOOL)submitText:(NSString *)raw mode:(int32_t)mode {
     NSString *text = [raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if (!text.length || _working) return NO;
+    if (!text.length || _taskState != BFTaskIdle) return NO;
     bf_perms p = {0};
     bf_get_permissions(&p);
     if (!p.accessibility) {
@@ -987,32 +1087,46 @@ static BOOL isNoiseTranscript(NSString *spoken, int peakMilli, BOOL isLiveMic) {
         return NO;
     }
     _typingMode = NO;
-    _resumeAfterMs = 0;
+    _taskState = BFTaskPending;
     [self endListening:@"submitted" detail:@""];
-    [_prompts addObject:@{@"data": [text dataUsingEncoding:NSUTF8StringEncoding], @"mode": @(0)}];
+    [_prompts addObject:@{@"data": [text dataUsingEncoding:NSUTF8StringEncoding], @"mode": @(mode)}];
     _field.stringValue = @"";
     [_panel makeFirstResponder:nil];
-    [self updateRunningState:text active:YES];
+    [self updateRunningState:text];
     bf_ui_pump();
     return YES;
+}
+
+- (BOOL)submitText:(NSString *)raw {
+    return [self submitText:raw mode:0];
 }
 
 - (BOOL)submit {
     return [self submitText:_field.stringValue];
 }
 
-- (void)resumeVoice {
-    _resumeAfterMs = bf_now_ms() + 100;
-    [self updateRunningState:@"Listening" active:YES];
+- (void)resumeVoiceAfter:(uint64_t)delay {
+    _micState = BFMicResuming;
+    _emblemView.micState = _micState;
+    _resumeAfterMs = bf_now_ms() + delay;
+    if (_taskState == BFTaskIdle) [self updateRunningState:@"Listening"];
 }
 
 - (void)submitSpoken {
-    if (!isNoiseTranscript(_pendingSpoken, self.utterancePeakMilli, _engine != nil)) {
-        [self submitText:_pendingSpoken];
+    NSString *spoken = _pendingSpoken;
+    BOOL noise = isNoiseTranscript(spoken, self.utterancePeakMilli, _engine != nil);
+    if (!noise && _taskState == BFTaskIdle) {
+        [self submitText:spoken];
         return;
     }
-    [self endListening:@"silence_timeout" detail:@""];
-    if (_voiceSessionWanted && !simMode) [self resumeVoice];
+    if (!noise && _taskState == BFTaskRunning) {
+        os_unfair_lock_lock(&g_barge_lock);
+        uint64_t taskId = atomic_load(&g_active_task_id);
+        if (taskId) [g_barge_queue addObject:@{@"taskId": @(taskId), @"text": spoken}];
+        os_unfair_lock_unlock(&g_barge_lock);
+    }
+    [self endListening:noise ? @"silence_timeout" : @"submitted" detail:@""];
+    if (_voiceSessionWanted && !simMode) [self resumeVoiceAfter:100];
 }
 
 static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMBuffer *buffer) {
@@ -1093,7 +1207,10 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
 }
 
 - (void)startRecognitionWithFile:(NSURL *)wavURL {
-    if (_listening || _working || quitting || (!wavURL && (simMode || !_voiceSessionWanted || !_panel.isVisible))) return;
+    if (_micState == BFMicListening || _taskState == BFTaskPending || quitting ||
+        (!wavURL && (simMode || !_voiceSessionWanted || !_panel.isVisible))) return;
+    _micState = BFMicOff;
+    _resumeAfterMs = 0;
     if (wavURL) _voiceSessionWanted = NO;
     uint64_t session = ++_listenSession;
     NSBundle *bundle = NSBundle.mainBundle;
@@ -1108,7 +1225,7 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
     if (speech != SFSpeechRecognizerAuthorizationStatusAuthorized) {
         _voiceSessionWanted = NO;
         simEvent(@"listen_end", @{@"session": @(session), @"reason": @"speech_denied", @"detail": @""});
-        [self updateRunningState:@"Ready" active:NO];
+        [self updateRunningState:@"Ready"];
         if (!wavURL) [self showPermissionsCard];
         return;
     }
@@ -1122,23 +1239,24 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
         }
         if (mic != AVAuthorizationStatusAuthorized) {
             _voiceSessionWanted = NO;
-            [self updateRunningState:@"Ready" active:NO];
+            [self updateRunningState:@"Ready"];
             simEvent(@"listen_end", @{@"session": @(session), @"reason": @"error", @"detail": @"mic_denied"});
             [self showPermissionsCard];
             return;
         }
     }
     _typingMode = NO;
-    _resumeAfterMs = 0;
-    _listening = YES;
+    _micState = BFMicListening;
+    _emblemView.micState = _micState;
     self.utterancePeakMilli = 0;
     _listenStartedMs = bf_now_ms();
     simEvent(@"listen_start", @{@"session": @(session), @"source": wavURL ? @"file" : @"mic"});
-    [self updateRunningState:@"Listening" active:YES];
+    if (_taskState == BFTaskIdle) [self updateRunningState:@"Listening"];
     bf_ui_pump();
-    if (!_listening || session != _listenSession) return;
+    if (_micState != BFMicListening || session != _listenSession) return;
     [_panel displayIfNeeded];
     _recognizer = [SFSpeechRecognizer new];
+    _recognizer.queue = g_speech_queue;
     if (!_recognizer.available) {
         _voiceSessionWanted = NO;
         [self endListening:@"error" detail:@"recognizer_unavailable"];
@@ -1148,16 +1266,28 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
     request.requiresOnDeviceRecognition = _recognizer.supportsOnDeviceRecognition && !_triedNonOnDeviceSpeech;
     request.shouldReportPartialResults = YES;
     self.request = request;
+    uint64_t taskId = atomic_load(&g_active_task_id);
+    uint64_t epoch = bf_ui_cancel_epoch();
     _task = [_recognizer recognitionTaskWithRequest:request resultHandler:^(SFSpeechRecognitionResult *result, NSError *error) {
+        NSString *spoken = [result.bestTranscription.formattedString
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (taskId && isVoiceStop(spoken)) {
+            @synchronized (request) {
+                if (self.request != request || taskId != atomic_load(&g_active_task_id) || epoch != bf_ui_cancel_epoch()) return;
+                bf_input_abort_all();
+            }
+            onMain(^{
+                if (session == self.listenSession && self.taskState != BFTaskPending) [self finishStop];
+            });
+            return;
+        }
         onMain(^{
-            if (self.request != request) return;
-            NSString *spoken = [result.bestTranscription.formattedString
-                stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            if (self.request != request || (taskId && epoch != bf_ui_cancel_epoch())) return;
             if (spoken.length && ![spoken isEqualToString:self.pendingSpoken]) {
                 self.pendingSpoken = spoken;
                 self.lastSpeechMs = bf_now_ms();
                 BOOL noise = isNoiseTranscript(spoken, self.utterancePeakMilli, !wavURL);
-                [self showMissionText:noise ? nil : spoken error:NO autoHideMs:0];
+                if (self.taskState == BFTaskIdle) [self showMissionText:noise ? nil : spoken error:NO autoHideMs:0];
             }
             if (!result.isFinal && !error) return;
             if (self.pendingSpoken.length) {
@@ -1169,10 +1299,9 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
             if (retry && !timeout && request.requiresOnDeviceRecognition) self.triedNonOnDeviceSpeech = YES;
             [self endListening:timeout ? @"silence_timeout" : @"error" detail:error ? @(error.code).stringValue : @""];
             if (retry && timeout) {
-                [self resumeVoice];
+                [self resumeVoiceAfter:100];
             } else if (retry) {
-                self.resumeAfterMs = bf_now_ms() + 1000;
-                [self updateRunningState:@"Listening" active:YES];
+                [self resumeVoiceAfter:1000];
                 [self showMissionText:error.localizedDescription ?: @"Retrying speech recognition" error:YES autoHideMs:1000];
             }
         });
@@ -1207,12 +1336,12 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
         self.overlay.needsDisplay = YES;
         if (prompt) {
             simEvent(@"confirm_shown", @{@"title": safeEventText(prompt[@"title"]), @"reason": safeEventText(prompt[@"reason"])});
-            [self updateRunningState:@"Confirm (Ctrl+Opt+Return)" active:YES];
+            [self updateRunningState:confirmationCaption];
             [self.panel orderFrontRegardless];
         } else {
             simEvent(@"confirm_cleared", @{});
-            if (self.activeTaskId) [self updateRunningState:@"Working" active:YES];
-            else [self updateRunningState:@"Ready" active:NO];
+            if (self.taskState != BFTaskIdle) [self updateRunningState:@"Working"];
+            else [self updateRunningState:@"Ready"];
         }
     });
 }
@@ -1307,18 +1436,20 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
         @try {
             if (quitting) return;
             if (stop || quit) {
-                if (quit) [self quit];
-                else [self stop];
+                [self finishStop];
+                if (quit) [self finishQuit];
                 ok = YES;
             } else if ([cmd isEqualToString:@"submit"]) {
-                ok = [self submitText:arg];
-            } else if ([cmd isEqualToString:@"type"] && !self.working) {
+                ok = [self submitText:arg mode:0];
+            } else if ([cmd isEqualToString:@"guide"]) {
+                ok = [self submitText:arg mode:2];
+            } else if ([cmd isEqualToString:@"type"] && self.taskState == BFTaskIdle) {
                 [self openTypingMode];
                 self.field.stringValue = arg;
                 ok = [self submit];
-            } else if ([cmd isEqualToString:@"audio"] && arg.length && !self.listening && !self.working) {
+            } else if ([cmd isEqualToString:@"audio"] && arg.length && self.micState == BFMicOff && self.taskState != BFTaskPending) {
                 [self startRecognitionWithFile:[NSURL fileURLWithPath:arg]];
-                ok = self.listening;
+                ok = self.micState == BFMicListening;
             }
         } @finally {
             simEvent(@"cmd_applied", @{@"id": eventID, @"cmd": eventCmd, @"ok": @(ok)});
@@ -1363,6 +1494,10 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
     simToken = environment("BLOODFALL_SIM_TOKEN");
     simCommandPath = environment("BLOODFALL_SIM_CMD");
     simMode = [environment("BLOODFALL_SIM") isEqualToString:@"1"] && simToken.length && simCommandPath.length;
+    g_speech_queue = [NSOperationQueue new];
+    g_speech_queue.name = @"com.bloodfall.speech";
+    g_speech_queue.maxConcurrentOperationCount = 1;
+    g_speech_queue.qualityOfService = NSQualityOfServiceUserInitiated;
     _prompts = [NSMutableArray array];
     _item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
 
@@ -1463,7 +1598,6 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
     NSImage *emblemImg = emblemPath ? [[NSImage alloc] initWithContentsOfFile:emblemPath] : NSApp.applicationIconImage;
     _emblemView = [[BFEmblemView alloc] initWithFrame:NSMakeRect(139, 60, 82, 82)];
     _emblemView.emblem = emblemImg;
-    _emblemView.state = 0;
     _emblemView.onClick = ^{ [weakSelf onEmblemClick]; };
     [root addSubview:_emblemView];
 
@@ -1521,15 +1655,12 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
             ui.emblemView.needsDisplay = YES;
         }
         NSString *spoken = ui.pendingSpoken;
-        if (ui.listening && spoken.length && ui.lastSpeechMs) {
+        if (ui.micState == BFMicListening && spoken.length && ui.lastSpeechMs) {
             uint64_t silenceMs = isInstantVoiceCommand(voiceWords(spoken)) ? 220 : 750;
             if (now - ui.lastSpeechMs >= silenceMs) [ui submitSpoken];
         }
-        if (ui.resumeAfterMs && now >= ui.resumeAfterMs) {
-            ui.resumeAfterMs = 0;
-            if (ui.voiceSessionWanted && !simMode && !ui.working && !ui.listening && ui.panel.isVisible) {
-                [ui startRecognitionWithFile:nil];
-            }
+        if (ui.micState == BFMicResuming && now >= ui.resumeAfterMs) {
+            [ui startRecognitionWithFile:nil];
         }
         if (ui.missionHideAtMs && now >= ui.missionHideAtMs) {
             ui.missionHideAtMs = 0;
@@ -1554,7 +1685,7 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
     bf_get_permissions(&p);
     simEvent(@"preflight", @{@"ax": @((BOOL)(p.accessibility != 0)), @"screen": @((BOOL)(p.screen_recording != 0)),
         @"mic": @((BOOL)(p.microphone != 0)), @"speech": @((BOOL)(p.speech_recognition != 0)), @"sim": @(simMode)});
-    if (!_listening) simEvent(@"state", @{@"state": _pillStateLabel.stringValue});
+    if (_micState != BFMicListening) simEvent(@"state", @{@"state": _pillStateLabel.stringValue});
     if (simMode) [self watchCommands];
 }
 @end
@@ -1590,13 +1721,13 @@ void bf_ui_task_begin(uint64_t task_id, const uint8_t *label, size_t label_len) 
         if (!initialized) return;
         NSString *message = decode(label, label_len) ?: @"Working";
         onMain(^{
-            ui.activeTaskId = task_id;
-            ui.working = YES;
-            ui.typingMode = NO;
-            ui.resumeAfterMs = 0;
             [ui endListening:@"stopped" detail:@""];
+            setActiveTask(task_id);
+            ui.taskState = BFTaskRunning;
+            ui.typingMode = NO;
             simEvent(@"task_begin", @{@"task_id": @(task_id)});
-            [ui updateRunningState:message active:YES];
+            [ui updateRunningState:message];
+            if (ui.voiceSessionWanted && !simMode && ui.micState == BFMicOff) [ui startRecognitionWithFile:nil];
             bf_ui_pump();
         });
     } @catch (NSException *ex) { return; } }
@@ -1607,17 +1738,18 @@ void bf_ui_task_end(uint64_t task_id, int32_t ok, const uint8_t *summary, size_t
         if (!initialized) return;
         NSString *message = decode(summary, summary_len);
         onMain(^{
-            if (ui.activeTaskId != task_id) return;
-            ui.activeTaskId = 0;
-            ui.working = NO;
+            if (atomic_load(&g_active_task_id) != task_id) return;
+            [ui endListening:@"stopped" detail:@""];
+            setActiveTask(0);
+            ui.taskState = BFTaskIdle;
             simEvent(@"task_end", @{@"task_id": @(task_id), @"ok": @((BOOL)(ok != 0))});
             if (ui.voiceSessionWanted && !simMode && ui.panel.isVisible) {
-                [ui resumeVoice];
+                [ui resumeVoiceAfter:100];
                 if (!ok) [ui showMissionText:message error:YES autoHideMs:4000];
             } else {
                 ui.voiceSessionWanted = NO;
                 ui.resumeAfterMs = 0;
-                [ui updateRunningState:@"Ready" active:NO];
+                [ui updateRunningState:@"Ready"];
                 [ui showMissionText:message error:!ok autoHideMs:4000];
             }
             bf_ui_pump();
@@ -1630,17 +1762,12 @@ void bf_ui_status(const uint8_t *text, size_t len) {
         if (!initialized) return;
         NSString *message = decode(text, len);
         if (message) onMain(^{
-            if (ui.activeTaskId) {
+            if (ui.taskState != BFTaskIdle) {
                 [ui showMissionText:message error:NO autoHideMs:0];
                 bf_ui_pump();
                 return;
             }
-            BOOL finished = [message isEqualToString:@"Ready"] || [message isEqualToString:@"Stopped"] ||
-                            [message containsString:@"ms)"] || [message hasPrefix:@"Done"] ||
-                            [message containsString:@"failed"] || [message containsString:@"Failed"] ||
-                            [message containsString:@"error"] || [message containsString:@"Error"] ||
-                            [message containsString:@"Blocked"] || [message containsString:@"Stopped ("];
-            [ui updateRunningState:message active:!finished];
+            [ui updateRunningState:message];
             bf_ui_pump();
         });
     } @catch (NSException *ex) { return; } }
@@ -1656,6 +1783,7 @@ void bf_ui_say(const uint8_t *text, size_t len, int32_t speak) {
         onMain(^{
             ui.overlay.calloutText = message;
             ui.overlay.calloutTimeMs = bf_now_ms();
+            simEvent(@"callout_shown", @{@"text": safeEventText(message)});
             ui.overlay.needsDisplay = YES;
             bf_ui_pump();
         });
@@ -1697,6 +1825,7 @@ void bf_ui_key_badge(const uint8_t *label, size_t len, double dx, double dy) {
             BFOverlay *view = ui.overlay;
             [view.keyBadges addObject:@{@"label": text, @"dx": @(dx), @"dy": @(dy),
                                         @"time": @(bf_now_ms()), @"seed": @(arc4random())}];
+            simEvent(@"key_badge", @{@"label": safeEventText(text), @"dx": @(dx), @"dy": @(dy)});
             if (view.keyBadges.count > 4) [view.keyBadges removeObjectAtIndex:0];
             if (dx || dy) {
                 NSRect screen = view.mainScreenRect;
@@ -1729,6 +1858,7 @@ void bf_ui_annotate(uint32_t kind, double x1, double y1, double x2, double y2, d
                 @"from": [NSValue valueWithPoint:[ui.overlay pointX:x1 y:y1]],
                 @"to": [NSValue valueWithPoint:[ui.overlay pointX:x2 y:y2]],
             }];
+            simEvent(@"annot_drawn", @{@"kind": @(kind), @"label": safeEventText(text)});
             ui.overlay.needsDisplay = YES;
             bf_ui_pump();
         });
@@ -1757,7 +1887,11 @@ void bf_ui_show_hud(void) {
 
 void bf_ui_show_permissions(void) {
     @autoreleasepool { @try {
-        if (initialized) onMain(^{ [ui showPermissionsCard]; });
+        if (initialized) onMain(^{
+            // A failed event tap discards the polled prompt before task_begin.
+            if (ui.taskState == BFTaskPending && !ui.prompts.count) [ui stop];
+            [ui showPermissionsCard];
+        });
     } @catch (NSException *ex) { return; } }
 }
 

@@ -59,6 +59,7 @@ void bf_sleep_ms(uint64_t ms);
 int32_t bf_is_password_manager_bundle(const char *bundle_id);
 void bf_get_permissions(bf_perms *out);
 int32_t bf_is_app_bundle(void);
+int64_t bf_read_app_notes(const uint8_t *bundle_id, size_t len, uint8_t *out, size_t cap);
 
 /* Accessibility indexer & AX execution (bf_ax.m)
  * Returns JSON UTF-8 bytes into caller-owned buffer, or negative required size / BF_ERR.
@@ -77,6 +78,8 @@ int32_t bf_capture_start_stream(uint32_t max_width, double jpeg_quality);
 void bf_capture_stop_stream(void);
 int64_t bf_capture_frame(uint32_t max_width, double jpeg_quality, bf_frame_meta *meta,
                          uint8_t *jpeg_out, size_t jpeg_cap, uint8_t *tiles_out, size_t tiles_cap);
+int64_t bf_capture_crop(double x, double y, double w, double h, uint32_t max_width, double jpeg_quality,
+                        bf_frame_meta *meta, uint8_t *jpeg_out, size_t jpeg_cap);
 
 /* Tagged CGEvent input & dedicated-thread .defaultTap takeover/confirm (bf_input.m) */
 uint64_t bf_input_epoch(void);
@@ -128,6 +131,8 @@ void bf_ui_show_permissions(void);
 void bf_ui_task_begin(uint64_t task_id, const uint8_t *label, size_t label_len);
 void bf_ui_task_end(uint64_t task_id, int32_t ok, const uint8_t *summary, size_t summary_len);
 void bf_ui_pump(void);
+uint64_t bf_ui_cancel_epoch(void);
+int64_t bf_ui_poll_barge_in(uint8_t *out, size_t cap);
 int64_t bf_ui_poll_prompt(uint64_t timeout_ms, int32_t *mode_out, uint8_t *out, size_t cap);
 int32_t bf_ui_should_quit(void);
 

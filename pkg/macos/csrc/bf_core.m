@@ -2,6 +2,8 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <AVFoundation/AVFoundation.h>
 #import <Speech/Speech.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <time.h>
 
@@ -37,6 +39,46 @@ int32_t bf_is_password_manager_bundle(const char *bundle_id) {
         }
         return 0;
     } @catch (NSException *ex) { return BF_ERR; } }
+}
+
+int64_t bf_read_app_notes(const uint8_t *bundle_id, size_t len, uint8_t *out, size_t cap) {
+    @autoreleasepool { @try {
+        if (!bundle_id || !len || len > 128 || bundle_id[0] == '.') return 0;
+        for (size_t i = 0; i < len; ++i) {
+            uint8_t c = bundle_id[i];
+            if (c == '.' && i && bundle_id[i - 1] == '.') return 0;
+            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                  c == '.' || c == '_' || c == '-')) return 0;
+        }
+        NSString *bundle = [[NSString alloc] initWithBytes:bundle_id length:len encoding:NSASCIIStringEncoding];
+        NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:
+            [NSString stringWithFormat:@".config/blood-fall/notes/%@.md", bundle]];
+        int fd = open(path.fileSystemRepresentation, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (fd < 0) return 0;
+        struct stat st;
+        uint8_t bytes[4096];
+        ssize_t count = 0;
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) count = read(fd, bytes, sizeof(bytes));
+        close(fd);
+        if (count <= 0) return 0;
+        NSString *text = [[NSString alloc] initWithBytes:bytes length:count encoding:NSUTF8StringEncoding];
+        // A 4096-byte read can split the last UTF-8 scalar.
+        if (!text && count == sizeof(bytes)) {
+            for (size_t cut = 1; cut <= 3 && !text; ++cut) {
+                text = [[NSString alloc] initWithBytes:bytes length:count - cut encoding:NSUTF8StringEncoding];
+            }
+        }
+        text = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (!text.length || [text containsString:@"sk-"] || [text containsString:@"AIza"] ||
+            [text containsString:@"gho_"] || [text containsString:@"BEGIN PRIVATE KEY"]) return 0;
+        NSData *utf8 = [text dataUsingEncoding:NSUTF8StringEncoding];
+        const uint8_t *data = utf8.bytes;
+        size_t size = MIN(utf8.length, 600UL);
+        while (size && size < utf8.length && (data[size] & 0xc0) == 0x80) --size;
+        if (!out || cap < size) return -(int64_t)size;
+        memcpy(out, data, size);
+        return (int64_t)size;
+    } @catch (NSException *ex) { return 0; } }
 }
 
 void bf_get_permissions(bf_perms *out) {

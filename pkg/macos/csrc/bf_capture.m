@@ -120,7 +120,7 @@ static NSData *tileMeans(CGImageRef image) {
     return [NSData dataWithBytes:tiles length:sizeof(tiles)];
 }
 
-static BFFrame *encode(BFCapture *capture, CGImageRef image, uint32_t dirty, uint64_t start) {
+static BFFrame *encode(BFCapture *capture, CGImageRef image, uint32_t dirty, uint64_t start, CGRect crop) {
     if (!image) return nil;
     NSMutableData *jpeg = [NSMutableData data];
     CGImageDestinationRef destination = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)jpeg,
@@ -133,9 +133,12 @@ static BFFrame *encode(BFCapture *capture, CGImageRef image, uint32_t dirty, uin
     if (!ok) return nil;
     BFFrame *frame = [BFFrame new];
     frame.jpeg = jpeg;
-    frame.tiles = tileMeans(image);
-    if (!frame.tiles) return nil;
-    CGRect bounds = CGDisplayBounds(capture.display);
+    CGRect bounds = crop;
+    if (CGRectIsNull(crop)) {
+        frame.tiles = tileMeans(image);
+        if (!frame.tiles) return nil;
+        bounds = CGDisplayBounds(capture.display);
+    }
     if (!bounds.size.width) return nil;
     frame.meta = (bf_frame_meta){
         .display_id = capture.display, .image_width = (uint32_t)CGImageGetWidth(image),
@@ -176,7 +179,7 @@ static BFFrame *encode(BFCapture *capture, CGImageRef image, uint32_t dirty, uin
             CGImageRef image = CGBitmapContextCreateImage(context);
             CGContextRelease(context);
             if (!image) return;
-            @try { frame = encode(self, image, (uint32_t)[info[SCStreamFrameInfoDirtyRects] count], start); }
+            @try { frame = encode(self, image, (uint32_t)[info[SCStreamFrameInfoDirtyRects] count], start, CGRectNull); }
             @finally { CGImageRelease(image); }
         } @finally { CVPixelBufferUnlockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly); }
         if (!frame) return;
@@ -227,6 +230,79 @@ void bf_capture_stop_stream(void) {
     } @catch (NSException *ex) { return; } }
 }
 
+static CGImageRef createCrop(CGImageRef image, CGRect bounds, CGRect rect, uint32_t maxWidth) {
+    if (CGRectIsEmpty(bounds)) return NULL;
+    size_t width = CGImageGetWidth(image), height = CGImageGetHeight(image);
+    double sx = width / bounds.size.width, sy = height / bounds.size.height;
+    CGRect pixels = CGRectMake((rect.origin.x - bounds.origin.x) * sx, (rect.origin.y - bounds.origin.y) * sy,
+                               rect.size.width * sx, rect.size.height * sy);
+    pixels = CGRectIntersection(CGRectIntegral(pixels), CGRectMake(0, 0, width, height));
+    if (CGRectIsEmpty(pixels)) return NULL;
+    CGImageRef crop = CGImageCreateWithImageInRect(image, pixels);
+    if (!crop || !maxWidth || CGImageGetWidth(crop) <= maxWidth) return crop;
+    size_t scaledHeight = MAX(1L, lround((double)maxWidth * CGImageGetHeight(crop) / CGImageGetWidth(crop)));
+    CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+    CGContextRef context = CGBitmapContextCreate(NULL, maxWidth, scaledHeight, 8, 0, rgb, (CGBitmapInfo)kCGImageAlphaNoneSkipLast);
+    CGColorSpaceRelease(rgb);
+    if (!context) { CGImageRelease(crop); return NULL; }
+    CGContextSetInterpolationQuality(context, kCGInterpolationHigh);
+    CGContextDrawImage(context, CGRectMake(0, 0, maxWidth, scaledHeight), crop);
+    CGImageRelease(crop);
+    CGImageRef scaled = CGBitmapContextCreateImage(context);
+    CGContextRelease(context);
+    return scaled;
+}
+
+static BFFrame *screenshot(CGDirectDisplayID display, CGRect crop, uint32_t maxWidth, double quality, uint64_t start) {
+    dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC);
+    BFCapture *capture = prepare(display, CGRectIsNull(crop) ? maxWidth : 0, quality, deadline);
+    if (!capture) return nil;
+    dispatch_semaphore_t ready = dispatch_semaphore_create(0);
+    __block BFFrame *shot;
+    [SCScreenshotManager captureImageWithFilter:capture.filter configuration:capture.config
+        completionHandler:^(CGImageRef image, NSError *error) {
+            @autoreleasepool {
+                CGImageRef region = NULL;
+                @try {
+                    if (error || !image) return;
+                    if (!CGRectIsNull(crop)) {
+                        region = createCrop(image, CGDisplayBounds(display), crop, maxWidth);
+                        if (!region) return;
+                    }
+                    shot = encode(capture, region ? region : image, 0, start, crop);
+                } @catch (NSException *ex) { shot = nil; }
+                @finally {
+                    if (region) CGImageRelease(region);
+                    dispatch_semaphore_signal(ready);
+                }
+            }
+        }];
+    if (dispatch_semaphore_wait(ready, deadline)) return nil;
+    return shot;
+}
+
+static int64_t copyFrame(BFFrame *frame, bf_frame_meta *meta, uint8_t *out, size_t cap) {
+    if (!frame) return BF_ERR;
+    *meta = frame.meta;
+    if (!out || frame.jpeg.length > cap) return -(int64_t)frame.jpeg.length;
+    memcpy(out, frame.jpeg.bytes, frame.jpeg.length);
+    return (int64_t)frame.jpeg.length;
+}
+
+int64_t bf_capture_crop(double x, double y, double w, double h, uint32_t max_width, double jpeg_quality,
+                        bf_frame_meta *meta, uint8_t *jpeg_out, size_t jpeg_cap) {
+    @autoreleasepool { @try {
+        if (!meta || !(w > 4 && h > 4) || !isfinite(x + w) || !isfinite(y + h)) return BF_ERR;
+        uint64_t start = bf_now_ms();
+        CGDirectDisplayID display = 0;
+        uint32_t count = 0;
+        CGPoint center = CGPointMake(x + w * 0.5, y + h * 0.5);
+        if (CGGetDisplaysWithPoint(center, 1, &display, &count) != kCGErrorSuccess || !count) return BF_ERR;
+        BFFrame *frame = screenshot(display, CGRectMake(x, y, w, h), max_width, jpeg_quality, start);
+        return copyFrame(frame, meta, jpeg_out, jpeg_cap);
+    } @catch (NSException *ex) { return BF_ERR; } }
+}
+
 int64_t bf_capture_frame(uint32_t max_width, double jpeg_quality, bf_frame_meta *meta,
                          uint8_t *jpeg_out, size_t jpeg_cap, uint8_t *tiles_out, size_t tiles_cap) {
     @autoreleasepool { @try {
@@ -241,24 +317,10 @@ int64_t bf_capture_frame(uint32_t max_width, double jpeg_quality, bf_frame_meta 
         os_unfair_lock_unlock(&frameLock);
         if (!frame || frame.meta.display_id != display || bf_now_ms() - frame.meta.captured_ms >= 250 ||
             capture.maxWidth != max_width || capture.quality != jpeg_quality || !exclusionsCurrent(capture)) {
-            dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC);
-            capture = prepare(display, max_width, jpeg_quality, deadline);
-            if (!capture) return BF_ERR;
-            dispatch_semaphore_t ready = dispatch_semaphore_create(0);
-            __block BFFrame *shot;
-            [SCScreenshotManager captureImageWithFilter:capture.filter configuration:capture.config
-                completionHandler:^(CGImageRef image, NSError *error) {
-                    @autoreleasepool { @try { if (!error) shot = encode(capture, image, 0, start); }
-                        @finally { dispatch_semaphore_signal(ready); } }
-                }];
-            if (dispatch_semaphore_wait(ready, deadline) || !shot) return BF_ERR;
-            frame = shot;
+            frame = screenshot(display, CGRectNull, max_width, jpeg_quality, start);
         }
-        if (frame.jpeg.length > jpeg_cap) return -(int64_t)frame.jpeg.length;
-        if (!jpeg_out) return BF_ERR;
-        *meta = frame.meta;
-        memcpy(jpeg_out, frame.jpeg.bytes, frame.jpeg.length);
-        memcpy(tiles_out, frame.tiles.bytes, frame.tiles.length);
-        return frame.jpeg.length;
+        int64_t length = copyFrame(frame, meta, jpeg_out, jpeg_cap);
+        if (length > 0) memcpy(tiles_out, frame.tiles.bytes, frame.tiles.length);
+        return length;
     } @catch (NSException *ex) { return BF_ERR; } }
 }

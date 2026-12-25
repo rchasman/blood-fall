@@ -73,8 +73,11 @@ static int32_t post(CGEventRef event, uint64_t epoch) {
     return status;
 }
 
+extern void bf_ui_note_input_abort(void);
+
 void bf_input_abort_all(void) {
     @autoreleasepool { @try {
+        bf_ui_note_input_abort();
         os_unfair_lock_lock(&lock);
         ++g_epoch;
         g_drive_active = 0;
@@ -117,10 +120,8 @@ static CGEventRef handleEvent(CGEventTapProxy proxy, CGEventType type, CGEventRe
                     abort = lastEscape && now - lastEscape <= 600;
                     lastEscape = abort ? 0 : now;
                 }
-                CGEventFlags required = kCGEventFlagMaskControl | kCGEventFlagMaskAlternate;
-                CGEventFlags mask = required | kCGEventFlagMaskShift | kCGEventFlagMaskCommand |
-                    kCGEventFlagMaskAlphaShift | kCGEventFlagMaskSecondaryFn | kCGEventFlagMaskHelp;
-                BOOL accept = (key == 36 || key == 76) && (CGEventGetFlags(event) & mask) == required;
+                CGEventFlags disallowed = kCGEventFlagMaskCommand | kCGEventFlagMaskControl | kCGEventFlagMaskAlternate;
+                BOOL accept = (key == 48) && (CGEventGetFlags(event) & disallowed) == 0;
                 if (waiting && !decided && (key == 53 || accept)) {
                     consume = swallow[key] = YES;
                     if ((key == 53 || now - armed >= 500) && now - armed < duration) {
