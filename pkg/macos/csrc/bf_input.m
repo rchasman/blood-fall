@@ -303,28 +303,56 @@ int32_t bf_input_type(const uint8_t *text, size_t len, uint64_t expected_epoch) 
     } @catch (NSException *ex) { return BF_ERR; } }
 }
 
+static NSString *normalizeKeyToken(NSString *raw) {
+    NSString *s = [raw.lowercaseString stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    s = [s stringByReplacingOccurrencesOfString:@"_" withString:@""];
+    s = [s stringByReplacingOccurrencesOfString:@"-" withString:@""];
+    s = [s stringByReplacingOccurrencesOfString:@" " withString:@""];
+    return s;
+}
+
 static int32_t combo(NSString *spec, uint64_t epoch) {
-    NSArray<NSString *> *parts = [spec.lowercaseString componentsSeparatedByString:@"+"];
+    if (!spec.length) return BF_ERR;
+    NSString *trimmed = [spec stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!trimmed.length) return BF_ERR;
+    NSArray<NSString *> *parts = [trimmed componentsSeparatedByString:@"+"];
     if (!parts.count) return BF_ERR;
-    NSDictionary *modifiers = @{@"cmd": @(kCGEventFlagMaskCommand), @"command": @(kCGEventFlagMaskCommand),
-        @"meta": @(kCGEventFlagMaskCommand), @"ctrl": @(kCGEventFlagMaskControl), @"control": @(kCGEventFlagMaskControl),
-        @"alt": @(kCGEventFlagMaskAlternate), @"opt": @(kCGEventFlagMaskAlternate), @"option": @(kCGEventFlagMaskAlternate),
-        @"shift": @(kCGEventFlagMaskShift)};
+    NSDictionary *modifiers = @{
+        @"cmd": @(kCGEventFlagMaskCommand), @"command": @(kCGEventFlagMaskCommand),
+        @"meta": @(kCGEventFlagMaskCommand), @"super": @(kCGEventFlagMaskCommand),
+        @"ctrl": @(kCGEventFlagMaskControl), @"control": @(kCGEventFlagMaskControl),
+        @"alt": @(kCGEventFlagMaskAlternate), @"opt": @(kCGEventFlagMaskAlternate),
+        @"option": @(kCGEventFlagMaskAlternate),
+        @"shift": @(kCGEventFlagMaskShift), @"fn": @(kCGEventFlagMaskSecondaryFn)
+    };
     CGEventFlags flags = 0;
     for (NSUInteger i = 0; i + 1 < parts.count; i++) {
-        NSNumber *modifier = modifiers[parts[i]];
+        NSNumber *modifier = modifiers[normalizeKeyToken(parts[i])];
         if (!modifier) return BF_ERR;
         flags |= modifier.unsignedLongLongValue;
     }
-    NSDictionary *codes = @{@"a":@0,@"s":@1,@"d":@2,@"f":@3,@"h":@4,@"g":@5,@"z":@6,@"x":@7,@"c":@8,@"v":@9,
+    NSDictionary *codes = @{
+        @"a":@0,@"s":@1,@"d":@2,@"f":@3,@"h":@4,@"g":@5,@"z":@6,@"x":@7,@"c":@8,@"v":@9,
         @"b":@11,@"q":@12,@"w":@13,@"e":@14,@"r":@15,@"y":@16,@"t":@17,@"1":@18,@"2":@19,@"3":@20,@"4":@21,
-        @"6":@22,@"5":@23,@"=":@24,@"9":@25,@"7":@26,@"-":@27,@"8":@28,@"0":@29,@"]":@30,@"o":@31,@"u":@32,
-        @"[":@33,@"i":@34,@"p":@35,@"return":@36,@"enter":@36,@"l":@37,@"j":@38,@"'":@39,@"k":@40,@";":@41,
-        @"\\":@42,@",":@43,@"/":@44,@"n":@45,@"m":@46,@".":@47,@"tab":@48,@"space":@49,@"`":@50,@"delete":@51,
-        @"backspace":@51,@"esc":@53,@"escape":@53,@"home":@115,@"pageup":@116,@"forwarddelete":@117,@"end":@119,
-        @"pagedown":@121,@"left":@123,@"right":@124,@"down":@125,@"up":@126,@"f1":@122,@"f2":@120,@"f3":@99,
-        @"f4":@118,@"f5":@96,@"f6":@97,@"f7":@98,@"f8":@100,@"f9":@101,@"f10":@109,@"f11":@103,@"f12":@111};
-    NSNumber *key = codes[parts.lastObject];
+        @"6":@22,@"5":@23,@"=":@24,@"equal":@24,@"equals":@24,@"plus":@24,
+        @"9":@25,@"7":@26,@"-":@27,@"minus":@27,@"8":@28,@"0":@29,@"]":@30,@"o":@31,@"u":@32,
+        @"[":@33,@"i":@34,@"p":@35,@"return":@36,@"enter":@36,@"ret":@36,@"cr":@36,
+        @"l":@37,@"j":@38,@"'":@39,@"k":@40,@";":@41,@"\\":@42,@",":@43,@"comma":@43,
+        @"/":@44,@"slash":@44,@"n":@45,@"m":@46,@".":@47,@"period":@47,@"dot":@47,
+        @"tab":@48,@"space":@49,@"spacebar":@49,@"`":@50,@"grave":@50,
+        @"delete":@51,@"backspace":@51,@"bksp":@51,@"bs":@51,
+        @"esc":@53,@"escape":@53,@"capslock":@57,
+        @"home":@115,@"pageup":@116,@"pgup":@116,@"forwarddelete":@117,@"del":@117,@"end":@119,
+        @"pagedown":@121,@"pgdn":@121,@"pgdown":@121,
+        @"left":@123,@"arrowleft":@123,@"leftarrow":@123,@"kp4":@123,
+        @"right":@124,@"arrowright":@124,@"rightarrow":@124,@"kp6":@124,
+        @"down":@125,@"arrowdown":@125,@"downarrow":@125,@"kp2":@125,
+        @"up":@126,@"arrowup":@126,@"uparrow":@126,@"kp8":@126,
+        @"f1":@122,@"f2":@120,@"f3":@99,@"f4":@118,@"f5":@96,@"f6":@97,
+        @"f7":@98,@"f8":@100,@"f9":@101,@"f10":@109,@"f11":@103,@"f12":@111
+    };
+    NSString *keyToken = normalizeKeyToken(parts.lastObject);
+    NSNumber *key = codes[keyToken];
     return key ? keystroke(key.unsignedShortValue, flags, NULL, 0, epoch) : BF_ERR;
 }
 
@@ -349,16 +377,55 @@ int32_t bf_input_hotkey(const uint8_t *name, size_t len, uint64_t expected_epoch
 int32_t bf_input_open_app(const uint8_t *name, size_t len, uint64_t expected_epoch) {
     @autoreleasepool { @try {
         if (bf_input_epoch() != expected_epoch) return BF_EPOCH_STALE;
-        NSString *app = utf8(name, len);
+        NSString *app = [utf8(name, len) stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
         if (!app.length) return BF_ERR;
+        NSString *lower = app.lowercaseString;
+        if ([lower hasPrefix:@"https://"] || [lower hasPrefix:@"http://"]) {
+            return bf_input_open_url(name, len, expected_epoch);
+        }
+        NSDictionary *aliases = @{
+            @"chrome": @"Google Chrome",
+            @"google chrome": @"Google Chrome",
+            @"vscode": @"Visual Studio Code",
+            @"code": @"Visual Studio Code",
+            @"iterm": @"iTerm",
+            @"iterm2": @"iTerm",
+            @"finder": @"Finder",
+            @"safari": @"Safari",
+            @"firefox": @"Firefox",
+            @"arc": @"Arc",
+            @"brave": @"Brave Browser",
+            @"slack": @"Slack",
+            @"terminal": @"Terminal",
+            @"ghostty": @"Ghostty",
+            @"notes": @"Notes",
+            @"messages": @"Messages",
+            @"music": @"Music",
+            @"spotify": @"Spotify"
+        };
+        NSString *resolved = aliases[lower] ?: app;
         NSWorkspace *workspace = NSWorkspace.sharedWorkspace;
-        NSURL *url = [workspace URLForApplicationWithBundleIdentifier:app];
+        NSURL *url = [workspace URLForApplicationWithBundleIdentifier:resolved];
         if (!url) {
-            NSString *file = [app.pathExtension.lowercaseString isEqual:@"app"] ? app : [app stringByAppendingPathExtension:@"app"];
-            for (NSString *base in @[@"/Applications", @"/System/Applications", @"/System/Applications/Utilities",
-                                     @"/System/Library/CoreServices", [@"~/Applications" stringByExpandingTildeInPath]]) {
+            NSString *file = [resolved.pathExtension.lowercaseString isEqual:@"app"] ? resolved : [resolved stringByAppendingPathExtension:@"app"];
+            NSArray<NSString *> *bases = @[@"/Applications", @"/System/Applications", @"/System/Applications/Utilities",
+                                           @"/System/Library/CoreServices", [@"~/Applications" stringByExpandingTildeInPath]];
+            for (NSString *base in bases) {
                 NSString *path = file.isAbsolutePath ? file : [base stringByAppendingPathComponent:file];
                 if ([NSFileManager.defaultManager fileExistsAtPath:path]) { url = [NSURL fileURLWithPath:path]; break; }
+            }
+            if (!url && !file.isAbsolutePath) {
+                NSString *targetLower = file.lowercaseString;
+                for (NSString *base in bases) {
+                    NSArray<NSString *> *entries = [NSFileManager.defaultManager contentsOfDirectoryAtPath:base error:nil];
+                    for (NSString *entry in entries) {
+                        if ([entry.lowercaseString isEqualToString:targetLower]) {
+                            url = [NSURL fileURLWithPath:[base stringByAppendingPathComponent:entry]];
+                            break;
+                        }
+                    }
+                    if (url) break;
+                }
             }
         }
         if (!url) return BF_ERR;
@@ -370,15 +437,25 @@ int32_t bf_input_open_app(const uint8_t *name, size_t len, uint64_t expected_epo
                 opened = application && !error;
                 dispatch_semaphore_signal(done);
             }];
-        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC))) return BF_ERR;
-        return opened ? BF_OK : BF_ERR;
+        uint64_t start = bf_now_ms();
+        while (bf_now_ms() - start < 3000) {
+            if (!dispatch_semaphore_wait(done, DISPATCH_TIME_NOW)) return opened ? BF_OK : BF_ERR;
+            if (NSThread.isMainThread && NSApp) bf_ui_pump();
+            usleep(12000);
+        }
+        return BF_ERR;
     } @catch (NSException *ex) { return BF_ERR; } }
 }
 
 int32_t bf_input_open_url(const uint8_t *url, size_t len, uint64_t expected_epoch) {
     @autoreleasepool { @try {
-        NSURL *target = [NSURL URLWithString:utf8(url, len)];
+        NSString *raw = [utf8(url, len) stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (!raw.length) return BF_ERR;
+        if (![raw containsString:@"://"]) raw = [@"https://" stringByAppendingString:raw];
+        NSURL *target = [NSURL URLWithString:raw];
         if (!target.scheme.length) return BF_ERR;
+        NSString *scheme = target.scheme.lowercaseString;
+        if (![scheme isEqualToString:@"https"] && ![scheme isEqualToString:@"http"]) return BF_ERR;
         if (bf_input_epoch() != expected_epoch) return BF_EPOCH_STALE;
         return [NSWorkspace.sharedWorkspace openURL:target] ? BF_OK : BF_ERR;
     } @catch (NSException *ex) { return BF_ERR; } }
