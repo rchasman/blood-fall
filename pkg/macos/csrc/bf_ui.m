@@ -1,5 +1,6 @@
 #import "bf.h"
 #import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
 #import <AVFoundation/AVFoundation.h>
 #import <Speech/Speech.h>
@@ -128,11 +129,13 @@ static const BFHotkeyPreset kHotkeyPresets[] = {
 };
 static const NSInteger kHotkeyPresetCount = (NSInteger)(sizeof(kHotkeyPresets) / sizeof(kHotkeyPresets[0]));
 
-@interface BFUI : NSObject
+@interface BFUI : NSObject <NSMenuDelegate>
 @property NSStatusItem *item;
 @property NSMenuItem *statusMenuItem;
 @property NSMenuItem *toggleMenuItem;
 @property NSMenu *hotkeyMenu;
+@property NSMenu *permsMenu;
+@property NSMenuItem *permAxItem, *permScreenItem, *permMicItem, *permSpeechItem;
 @property EventHotKeyRef hotKeyRef;
 @property NSInteger hotkeyIndex;
 @property BFPanel *panel;
@@ -181,6 +184,44 @@ static OSStatus hotKey(EventHandlerCallRef handler, EventRef event, void *contex
     } else {
         _item.button.title = active ? @"BF ●" : @"BF";
     }
+}
+- (void)refreshPermissions {
+    bf_perms p = {0};
+    bf_get_permissions(&p);
+    _permAxItem.title = [NSString stringWithFormat:@"%@ Accessibility (click & type)", p.accessibility ? @"✓" : @"✗"];
+    _permScreenItem.title = [NSString stringWithFormat:@"%@ Screen Recording (see screen)", p.screen_recording ? @"✓" : @"✗"];
+    _permMicItem.title = [NSString stringWithFormat:@"%@ Microphone (voice)", p.microphone ? @"✓" : @"✗"];
+    _permSpeechItem.title = [NSString stringWithFormat:@"%@ Speech Recognition (on-device)", p.speech_recognition ? @"✓" : @"✗"];
+    if (!p.accessibility && !p.screen_recording) {
+        _status.stringValue = @"Grant Accessibility & Screen Recording (menu bar drop -> Permissions)";
+    } else if (!p.accessibility) {
+        _status.stringValue = @"Grant Accessibility in System Settings (menu bar drop -> Permissions)";
+    } else if (!p.screen_recording) {
+        _status.stringValue = @"Grant Screen Recording in System Settings (menu bar drop -> Permissions)";
+    }
+}
+- (void)menuWillOpen:(NSMenu *)menu {
+    [self refreshPermissions];
+}
+- (void)openPermAccessibility {
+    AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)@{@"AXTrustedCheckOptionPrompt": @YES});
+    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"]];
+}
+- (void)openPermScreen {
+    CGRequestScreenCaptureAccess();
+    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"]];
+}
+- (void)openPermMic {
+    [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
+        onMain(^{ [self refreshPermissions]; });
+    }];
+    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"]];
+}
+- (void)openPermSpeech {
+    [SFSpeechRecognizer requestAuthorization:^(SFSpeechRecognizerAuthorizationStatus status) {
+        onMain(^{ [self refreshPermissions]; });
+    }];
+    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_SpeechRecognition"]];
 }
 - (void)selectHotkey:(NSMenuItem *)sender {
     [self applyHotkeyIndex:sender.tag];
@@ -395,6 +436,19 @@ static OSStatus hotKey(EventHandlerCallRef handler, EventRef event, void *contex
     }
     shortcutParent.submenu = _hotkeyMenu;
     [menu addItem:shortcutParent];
+    NSMenuItem *permsParent = [[NSMenuItem alloc] initWithTitle:@"Permissions" action:NULL keyEquivalent:@""];
+    _permsMenu = [[NSMenu alloc] initWithTitle:@"Permissions"];
+    _permAxItem = [_permsMenu addItemWithTitle:@"Accessibility" action:@selector(openPermAccessibility) keyEquivalent:@""];
+    _permAxItem.target = self;
+    _permScreenItem = [_permsMenu addItemWithTitle:@"Screen Recording" action:@selector(openPermScreen) keyEquivalent:@""];
+    _permScreenItem.target = self;
+    _permMicItem = [_permsMenu addItemWithTitle:@"Microphone" action:@selector(openPermMic) keyEquivalent:@""];
+    _permMicItem.target = self;
+    _permSpeechItem = [_permsMenu addItemWithTitle:@"Speech Recognition" action:@selector(openPermSpeech) keyEquivalent:@""];
+    _permSpeechItem.target = self;
+    permsParent.submenu = _permsMenu;
+    [menu addItem:permsParent];
+    menu.delegate = self;
     [menu addItem:NSMenuItem.separatorItem];
     [menu addItemWithTitle:@"Quit BloodFall" action:@selector(quit) keyEquivalent:@"q"].target = self;
     _item.menu = menu;
@@ -496,6 +550,15 @@ static OSStatus hotKey(EventHandlerCallRef handler, EventRef event, void *contex
     InstallApplicationEventHandler(hotKey, 1, &type, NULL, NULL);
     NSInteger saved = [NSUserDefaults.standardUserDefaults integerForKey:@"BFHotkeyPresetIndex"];
     [self applyHotkeyIndex:saved];
+    bf_perms initialPerms = {0};
+    bf_get_permissions(&initialPerms);
+    if (!initialPerms.accessibility) {
+        AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)@{@"AXTrustedCheckOptionPrompt": @YES});
+    }
+    if (!initialPerms.screen_recording) {
+        CGRequestScreenCaptureAccess();
+    }
+    [self refreshPermissions];
     [self show];
 }
 @end
