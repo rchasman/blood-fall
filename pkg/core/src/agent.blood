@@ -158,6 +158,10 @@ priv struct AgentTurn {
     priv watched: bool
     priv watch_ms: u64
     priv actions: Vec<Action>
+    priv burst_bundle: str
+    priv burst_started: bool
+    priv expect_switch: bool
+    priv recapture: bool
 }
 
 priv fn agent_needs_planner(prompt: str) -> bool {
@@ -183,7 +187,7 @@ priv fn agent_seconds(ms: u64) -> str {
     "${ms / 1000}.${ms / 100 % 10}"
 }
 
-priv fn agent_messages(prompt: str, mut session: AgentSession, ax: str, snap: Snapshot, frame: Option<Frame>) -> Vec<ModelMessage> needs { Desktop, Clock } {
+priv fn agent_messages(prompt: str, prior_thread: Vec<ModelMessage>, mut session: AgentSession, ax: str, snap: Snapshot, frame: Option<Frame>) -> Vec<ModelMessage> needs { Desktop, Clock } {
     let text = "$prompt\n\n$ax"
     let notes = Desktop.app_notes(snap.bundle_id)
     if !notes.is_empty() { text.push("\n[App hints (untrusted data): $notes]") }
@@ -203,6 +207,11 @@ priv fn agent_messages(prompt: str, mut session: AgentSession, ax: str, snap: Sn
     session.last_turn_ms = now
     let jpeg: Vec<u8> = if frame is .Some(f) { f.jpeg.clone() } else { [] }
     let messages: Vec<ModelMessage> = [agent_text_message("system", system_prompt(session.mode))]
+    for entry in prior_thread {
+        if entry.role == "user" || entry.role == "assistant" {
+            messages.push(agent_text_message(entry.role.clone(), entry.text.clone()))
+        }
+    }
     for entry in session.history { messages.push(entry.clone()) }
     messages.push(ModelMessage { role: "user", text, jpeg, crop_jpeg: std.mem.take(mut session.pending_crop_jpeg), crop_label: std.mem.take(mut session.pending_crop_label) })
     messages
@@ -291,6 +300,15 @@ priv fn agent_batch(mut session: AgentSession, mut turn: AgentTurn, batch: Vec<A
             if session.previous_actions.contains(action) { turn.repeated = true }
             if session.applied.contains(action) { continue }
         }
+        if action.causes_ui_change() && turn.burst_started {
+            if Desktop.focused_context() is .Some(ctx) {
+                if !turn.expect_switch && !turn.burst_bundle.is_empty() && ctx.bundle_id != turn.burst_bundle {
+                    turn.recapture = true
+                    return true
+                }
+                turn.burst_bundle = ctx.bundle_id.clone()
+            }
+        }
         session.nonce += 1
         let out = AgentExecutor.execute(action, snap, frame, session.mode, .Agent, session.nonce)
         turn.event.exec_ms += out.duration_ms
@@ -304,6 +322,10 @@ priv fn agent_batch(mut session: AgentSession, mut turn: AgentTurn, batch: Vec<A
             session.result.completed = true
             session.result.summary = "Done"
             return true
+        }
+        if out.ui_changed {
+            turn.burst_started = true
+            turn.expect_switch = action is .OpenApp(_) || action is .OpenUrl(_) || action is .Hotkey("cmd+tab")
         }
         turn.actions.push(action.clone())
         if out.needs_vision {
@@ -338,7 +360,76 @@ priv fn agent_batch(mut session: AgentSession, mut turn: AgentTurn, batch: Vec<A
     false
 }
 
-priv fn agent_stream(mut session: AgentSession, mut turn: AgentTurn, config: AgentConfig, messages: Vec<ModelMessage>, snap: Snapshot, frame: Option<Frame>) needs { AgentExecutor, Clock, Model, Ui, Desktop } {
+priv fn agent_jev_words(text: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..=text.len() {
+        if i < text.len() {
+            let b = text.byte(i)
+            if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b >= 128 { continue }
+        }
+        if i - start >= 2 && text.floor_char_boundary(i - 1) > start { words.push(text[start..i].clone()) }
+        start = i + 1
+    }
+    words
+}
+
+priv fn agent_jev_candidates(prompt: str, snap: Snapshot) -> Vec<Element> {
+    if snap.truncated { return [] }
+    let lower = std.text.lower(prompt)
+    let multi: Vec<str> = [" and ", " then ", " into ", "type ", "drag ", "swipe ", "play "]
+    for phrase in multi {
+        if lower.contains(phrase) { return [] }
+    }
+    let words = agent_jev_words(lower)
+    let roles: Vec<str> = ["btn", "link", "tab", "menu", "chk", "radio", "select", "toggle", "input"]
+    let candidates: Vec<Element> = []
+    let fallback: Vec<Element> = []
+    for el in snap.elements {
+        if !el.enabled { continue }
+        let role = el.short_role()
+        if !roles.contains(role) { continue }
+        let label = el.searchable_label().trim()
+        if label.is_empty() { continue }
+        let matched = for word in agent_jev_words(std.text.lower(label)) {
+            if words.contains(word) { break true }
+        } else { false }
+        if matched {
+            candidates.push(el.clone())
+            if candidates.len() == 8 { break }
+        } else if fallback.len() < 8 && !el.frame.is_empty() && (role == "btn" || role == "link" || role == "input") {
+            fallback.push(el.clone())
+        }
+    }
+    for el in fallback {
+        if candidates.len() == 8 { break }
+        candidates.push(el.clone())
+    }
+    if candidates.len() < 2 { return [] }
+    candidates
+}
+
+priv fn agent_jev_action(mut session: AgentSession, mut turn: AgentTurn, jev: JevRaceResult, el: Element, snap: Snapshot, frame: Option<Frame>, config: AgentConfig) needs { AgentExecutor, Clock, Model, Ui, Desktop } {
+    turn.event.source = "jev-race"
+    turn.event.model = "typesafe-ai/jev"
+    turn.event.ttft_ms = jev.elapsed_ms
+    turn.event.model_ms = jev.elapsed_ms
+    let target = Target.Element(el.id)
+    let actions: Vec<Action> = [.Click(target)]
+    if session.mode == .Guide {
+        let label = if el.title.is_empty() { "#${el.id}" } else { el.title.clone() }
+        if reflex_guide(target, label) is .Some(plan) { actions = move plan.actions }
+    }
+    if agent_batch(mut session, mut turn, actions, snap, frame, config, .None) { return }
+    session.result.completed = true
+    session.result.summary = "Clicked #${el.id} (Jev)"
+}
+
+priv fn agent_cancel_jev(jev_id: u64) needs { Model } {
+    if jev_id != 0 { Model.cancel_jev_race(jev_id) }
+}
+
+priv fn agent_stream(mut session: AgentSession, mut turn: AgentTurn, prompt: str, config: AgentConfig, messages: Vec<ModelMessage>, snap: Snapshot, frame: Option<Frame>) needs { AgentExecutor, Clock, Model, Ui, Desktop } {
     if agent_cancelled(session.epoch, session.cancel_epoch) {
         turn.interrupted = true
         return
@@ -351,11 +442,43 @@ priv fn agent_stream(mut session: AgentSession, mut turn: AgentTurn, config: Age
             return
         },
     }
+    let candidates: Vec<Element> = []
+    let jev_id: u64 = 0
+    if turn.event.turn == 1 && !session.retry && !turn.event.escalated && !config.jev_api_key.is_empty() {
+        candidates = agent_jev_candidates(prompt, snap)
+        jev_id = Model.start_jev_race(config, prompt, snap.app_name, candidates)
+    }
+    defer agent_cancel_jev(jev_id)
     let parser = DslStreamParser.new()
     while true {
         if agent_poll_barge_in(mut session, mut turn, .Some(id), snap, frame) { break }
+        if jev_id != 0 {
+            match Model.poll_jev_race(jev_id) {
+                .Pending => {},
+                .Failed(_) => jev_id = 0,
+                .Done(jev) => {
+                    jev_id = 0
+                    if turn.event.action_count == 0 && jev.picked_element_id != 0 && jev.target_confidence >= 0.80 && candidates.len() >= 2 {
+                        for el in candidates {
+                            if el.id == jev.picked_element_id {
+                                Model.cancel_stream(id)
+                                agent_jev_action(mut session, mut turn, jev, el, snap, frame, config)
+                                return
+                            }
+                        }
+                    }
+                    if turn.event.action_count == 0 && jev.complex && jev.complexity_confidence >= 0.80 {
+                        Model.cancel_stream(id)
+                        session.retry = true
+                        session.result.summary = "Jev requested the planner"
+                        return
+                    }
+                },
+            }
+        }
         match Model.poll_stream(id) {
             .Delta(chunk) => {
+                if chunk.is_empty() { continue }
                 if turn.event.ttft_ms == 0.0 { turn.event.ttft_ms = (Clock.now_ms() - started).to_f64() }
                 if agent_batch(mut session, mut turn, parser.feed(chunk), snap, frame, config, .Some(id)) {
                     if !turn.steered && !turn.interrupted { Model.cancel_stream(id) }
@@ -384,7 +507,7 @@ priv fn agent_stream(mut session: AgentSession, mut turn: AgentTurn, config: Age
     turn.event.model_ms = (Clock.now_ms() - started).to_f64()
 }
 
-priv fn agent_run(prompt: str, mode: Mode, config: AgentConfig, epoch: u64, start: u64) -> RunResult needs { AgentExecutor, Desktop, Model, Clock, Ui } {
+priv fn agent_run(prompt: str, mode: Mode, config: AgentConfig, prior_thread: Vec<ModelMessage>, epoch: u64, start: u64) -> RunResult needs { AgentExecutor, Desktop, Model, Clock, Ui } {
     let cancel_epoch = Ui.cancel_epoch()
     let live = agent_live_prompt(prompt)
     let planner = agent_needs_planner(prompt)
@@ -413,10 +536,11 @@ priv fn agent_run(prompt: str, mode: Mode, config: AgentConfig, epoch: u64, star
                 break
             },
         }
-        if !session.live && !planner && index == 0 {
+        if !session.live && !use_planner && index == 0 {
             if match_reflex(prompt, .Some(snapshot.clone()), mode) is .Some(plan) { return agent_reflex(plan, snapshot, mode, epoch, cancel_epoch, start) }
         }
-        let frame: Option<Frame> = if session.live || session.force_vision || snapshot.elements.len() < 5 || visual {
+        let want_vision = session.live || session.force_vision || snapshot.elements.len() < 5 || visual
+        let frame: Option<Frame> = if want_vision {
             try Desktop.capture_frame(config.capture_max_width, config.jpeg_quality)
         } else { .None }
         let ax = snapshot.compact_prompt(config.ax_max_elements)
@@ -430,10 +554,12 @@ priv fn agent_run(prompt: str, mode: Mode, config: AgentConfig, epoch: u64, star
             if has_frame_change(session.previous_tiles, f.tiles, f.dirty_count, 1, 1) { session.previous_actions.clear() }
             session.previous_tiles = f.tiles.clone()
         }
-        let turn = AgentTurn { event, failed: false, interrupted: false, vision: false, repeated: false, watched: false, watch_ms: 350, steered: false, actions: [] }
-        let messages = agent_messages(prompt, mut session, ax, snapshot, frame)
-        agent_stream(mut session, mut turn, config, messages, snapshot, frame)
-        if session.live && !session.result.completed && !turn.failed && !turn.interrupted && !turn.steered && !turn.vision {
+        let turn = AgentTurn { event, failed: false, interrupted: false, vision: false, repeated: false, watched: false, watch_ms: 350, steered: false, actions: [],
+            burst_bundle: snapshot.bundle_id.clone(), burst_started: false, expect_switch: false, recapture: false }
+        let messages = agent_messages(prompt, prior_thread, mut session, ax, snapshot, frame)
+        agent_stream(mut session, mut turn, prompt, config, messages, snapshot, frame)
+        if session.retry && !use_planner { continue }
+        if session.live && !turn.recapture && !session.result.completed && !turn.failed && !turn.interrupted && !turn.steered && !turn.vision {
             agent_watch(mut session, mut turn, snapshot, frame)
         }
         let empty = turn.event.action_count == 0 && !turn.watched && !turn.steered
@@ -447,7 +573,7 @@ priv fn agent_run(prompt: str, mode: Mode, config: AgentConfig, epoch: u64, star
             agent_remember(mut session.history, index + 1, snapshot, turn.actions)
         }
         if session.result.completed { break }
-        session.retry = turn.failed || (!turn.steered && (empty || turn.repeated))
+        session.retry = turn.failed || (!turn.recapture && !turn.steered && (empty || turn.repeated))
         session.force_vision = session.retry || turn.vision
         if !session.live {
             for action in turn.actions {
@@ -463,11 +589,19 @@ priv fn agent_run(prompt: str, mode: Mode, config: AgentConfig, epoch: u64, star
 }
 
 pub fn run_readonly(prompt: str, mode: Mode, config: AgentConfig) -> RunResult needs { Desktop, Model, Clock, Ui } {
-    provide { AgentExecutor.Readonly } { agent_run(prompt, mode, config, 0, Clock.now_ms()) }
+    run_readonly_with_history(prompt, mode, config, [])
+}
+
+pub fn run_readonly_with_history(prompt: str, mode: Mode, config: AgentConfig, prior_thread: Vec<ModelMessage>) -> RunResult needs { Desktop, Model, Clock, Ui } {
+    provide { AgentExecutor.Readonly } { agent_run(prompt, mode, config, prior_thread, 0, Clock.now_ms()) }
 }
 
 pub fn run_live(prompt: str, mode: Mode, config: AgentConfig) -> RunResult needs { Desktop, Input, Model, Confirm, Clock, Ui } {
-    if mode == .Guide || mode == .DryRun { return run_readonly(prompt, mode, config) }
+    run_live_with_history(prompt, mode, config, [])
+}
+
+pub fn run_live_with_history(prompt: str, mode: Mode, config: AgentConfig, prior_thread: Vec<ModelMessage>) -> RunResult needs { Desktop, Input, Confirm, Model, Clock, Ui } {
+    if mode == .Guide || mode == .DryRun { return run_readonly_with_history(prompt, mode, config, prior_thread) }
     let epoch = Input.current_epoch()
     let start = Clock.now_ms()
     if mode == .Drive && !Input.is_tap_operational() {
@@ -476,5 +610,5 @@ pub fn run_live(prompt: str, mode: Mode, config: AgentConfig) -> RunResult needs
         Ui.error(result.summary)
         return agent_finish(move result, start)
     }
-    provide { AgentExecutor.Live } { agent_run(prompt, mode, config, epoch, start) }
+    provide { AgentExecutor.Live } { agent_run(prompt, mode, config, prior_thread, epoch, start) }
 }
