@@ -61,7 +61,7 @@ Measured on Apple M5 Max (128 GB, macOS 27.3).
 - **Streaming Micro-DSL + multi-action batching:** Executes each complete `\n`-terminated command while the model streams the next line, drops truncated tails on abnormal stops, and escalates to a frontier planner with the executed-action log on failure.
 - **Four modes:** `Drive`, `Background` (AX-only, never hijacks cursor), `Guide` (click-through circles/boxes/arrows/labels, compile-time Input-free), `Dry-Run` (compile-time Input-free).
 - **Hardened safety:** Password-manager windows excluded from both ScreenCaptureKit frames and Accessibility reads; live `focused_context()` check before keyboard input; terminal `return`/`enter`/`ctrl+j`/`ctrl+m` always require confirmation; `.defaultTap` swallows `Ctrl+Option+Return` (after 500 ms guard) and `Esc` without leaking keys; `Esc` x2 emergency stop; physical mouse takeover; `IsSecureEventInputEnabled()` guard.
-- **Native macOS HUD + Voice + MCP:** Non-activating floating frosted-glass `NSPanel`, click-through multi-display overlay, `Option+Space` global hotkey, on-device `SFSpeechRecognizer`, and stdio JSON-RPC 2.0 MCP server (`blood-fall mcp`).
+- **Native macOS HUD + Voice + MCP:** Non-activating floating frosted-glass `NSPanel`, click-through multi-display overlay, `Option+Shift+Space` global hotkey, on-device `SFSpeechRecognizer`, and stdio JSON-RPC 2.0 MCP server (`blood-fall mcp`).
 
 ## Quick Start
 

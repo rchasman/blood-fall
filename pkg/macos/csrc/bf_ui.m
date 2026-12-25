@@ -112,8 +112,29 @@ static void caption(NSString *text, NSPoint p) {
 }
 @end
 
+typedef struct {
+    const char *label;
+    const char *shortLabel;
+    UInt32 keyCode;
+    UInt32 modifiers;
+} BFHotkeyPreset;
+
+static const BFHotkeyPreset kHotkeyPresets[] = {
+    { "Option + Shift + Space", "⌥⇧Space", kVK_Space, optionKey | shiftKey },
+    { "Control + Shift + Space", "⌃⇧Space", kVK_Space, controlKey | shiftKey },
+    { "Command + Shift + Space", "⌘⇧Space", kVK_Space, cmdKey | shiftKey },
+    { "Control + Option + Space", "⌃⌥Space", kVK_Space, controlKey | optionKey },
+    { "Option + F", "⌥F", kVK_ANSI_F, optionKey },
+};
+static const NSInteger kHotkeyPresetCount = (NSInteger)(sizeof(kHotkeyPresets) / sizeof(kHotkeyPresets[0]));
+
 @interface BFUI : NSObject
 @property NSStatusItem *item;
+@property NSMenuItem *statusMenuItem;
+@property NSMenuItem *toggleMenuItem;
+@property NSMenu *hotkeyMenu;
+@property EventHotKeyRef hotKeyRef;
+@property NSInteger hotkeyIndex;
 @property BFPanel *panel;
 @property NSWindow *window;
 @property BFOverlay *overlay;
@@ -129,6 +150,8 @@ static void caption(NSString *text, NSPoint p) {
 @property NSString *previousStatus;
 - (void)setup;
 - (void)show;
+- (void)updateRunningState:(NSString *)state active:(BOOL)active;
+- (void)applyHotkeyIndex:(NSInteger)index;
 @end
 static BFUI *ui;
 
@@ -141,6 +164,52 @@ static OSStatus hotKey(EventHandlerCallRef handler, EventRef event, void *contex
 }
 
 @implementation BFUI
+- (void)updateRunningState:(NSString *)state active:(BOOL)active {
+    NSString *label = state.length ? state : @"Ready";
+    _statusMenuItem.title = [NSString stringWithFormat:@"BloodFall: Running (%@)", label];
+    _item.button.toolTip = [NSString stringWithFormat:@"BloodFall (%@) - %s", label, kHotkeyPresets[_hotkeyIndex].label];
+    NSImage *menuIcon = [NSImage imageWithSystemSymbolName:@"drop.fill" accessibilityDescription:@"BloodFall"];
+    if (menuIcon) {
+        if (active) {
+            menuIcon.template = NO;
+            NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithHierarchicalColor:
+                [NSColor colorWithSRGBRed:0.957 green:0.278 blue:0.373 alpha:1]];
+            _item.button.image = [menuIcon imageWithSymbolConfiguration:cfg] ?: menuIcon;
+        } else {
+            menuIcon.template = YES;
+            _item.button.image = menuIcon;
+        }
+        _item.button.title = active ? @" ●" : @"";
+    } else {
+        _item.button.title = active ? @"BF ●" : @"BF";
+    }
+}
+- (void)selectHotkey:(NSMenuItem *)sender {
+    [self applyHotkeyIndex:sender.tag];
+}
+- (void)applyHotkeyIndex:(NSInteger)index {
+    if (index < 0 || index >= kHotkeyPresetCount) index = 0;
+    if (_hotKeyRef) {
+        UnregisterEventHotKey(_hotKeyRef);
+        _hotKeyRef = NULL;
+    }
+    _hotkeyIndex = index;
+    [NSUserDefaults.standardUserDefaults setInteger:index forKey:@"BFHotkeyPresetIndex"];
+    const BFHotkeyPreset *preset = &kHotkeyPresets[index];
+    EventHotKeyID key = {'BFal', 1};
+    OSStatus err = RegisterEventHotKey(preset->keyCode, preset->modifiers, key, GetApplicationEventTarget(), 0, &_hotKeyRef);
+    for (NSMenuItem *mi in _hotkeyMenu.itemArray) {
+        mi.state = (mi.tag == index) ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    _toggleMenuItem.title = [NSString stringWithFormat:@"Show / Hide Pill (%s)", preset->shortLabel];
+    if (err == noErr) {
+        _status.stringValue = [NSString stringWithFormat:@"%s to talk  /  Esc to hide", preset->label];
+        [self updateRunningState:@"Ready" active:NO];
+    } else {
+        _status.stringValue = [NSString stringWithFormat:@"%s unavailable. Pick another shortcut in the menu bar.", preset->label];
+        [self updateRunningState:@"Shortcut conflict" active:NO];
+    }
+}
 - (void)show {
     if (_panel.isVisible && _panel.isKeyWindow) {
         [self hidePanel];
@@ -169,6 +238,7 @@ static OSStatus hotKey(EventHandlerCallRef handler, EventRef event, void *contex
     if (micIcon) { _mic.image = micIcon; _mic.title = @""; } else { _mic.title = @"Mic"; }
     _mic.contentTintColor = [NSColor colorWithSRGBRed:0.75 green:0.74 blue:0.72 alpha:1];
     _orb.layer.backgroundColor = [NSColor colorWithSRGBRed:0.863 green:0.122 blue:0.227 alpha:0.9].CGColor;
+    [self updateRunningState:@"Ready" active:NO];
 }
 - (void)stop {
     bf_input_abort_all();
@@ -179,9 +249,11 @@ static OSStatus hotKey(EventHandlerCallRef handler, EventRef event, void *contex
     [_speaker stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
     [_prompts removeAllObjects];
     _status.stringValue = @"Stopped";
+    [self updateRunningState:@"Stopped" active:NO];
 }
 - (void)quit {
     [self stop];
+    if (_hotKeyRef) { UnregisterEventHotKey(_hotKeyRef); _hotKeyRef = NULL; }
     quitting = true;
     [_panel orderOut:nil];
     [_window orderOut:nil];
@@ -193,6 +265,7 @@ static OSStatus hotKey(EventHandlerCallRef handler, EventRef event, void *contex
     [_prompts addObject:@{@"data":[text dataUsingEncoding:NSUTF8StringEncoding], @"mode":@(0)}];
     _field.stringValue = @"";
     _status.stringValue = @"Working...";
+    [self updateRunningState:@"Working..." active:YES];
     [_panel makeFirstResponder:nil];
 }
 - (void)listen {
@@ -279,6 +352,7 @@ static OSStatus hotKey(EventHandlerCallRef handler, EventRef event, void *contex
     if (waveIcon) { _mic.image = waveIcon; _mic.title = @""; } else { _mic.title = @"Done"; }
     _mic.contentTintColor = [NSColor colorWithSRGBRed:0.957 green:0.278 blue:0.373 alpha:1];
     _orb.layer.backgroundColor = [NSColor colorWithSRGBRed:0.957 green:0.278 blue:0.373 alpha:1].CGColor;
+    [self updateRunningState:@"Listening..." active:YES];
 }
 - (void)confirmation:(NSNotification *)note {
     NSDictionary *prompt = note.object;
@@ -298,11 +372,25 @@ static OSStatus hotKey(EventHandlerCallRef handler, EventRef event, void *contex
 - (void)setup {
     _prompts = [NSMutableArray array];
     _item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
-    NSImage *menuIcon = [NSImage imageWithSystemSymbolName:@"drop.fill" accessibilityDescription:@"BloodFall"];
-    if (menuIcon) { menuIcon.template = YES; _item.button.image = menuIcon; } else { _item.button.title = @"BF"; }
     NSMenu *menu = [NSMenu new];
-    [menu addItemWithTitle:@"Toggle BloodFall (Option + Space)" action:@selector(show) keyEquivalent:@""].target = self;
+    _statusMenuItem = [[NSMenuItem alloc] initWithTitle:@"BloodFall: Running (Ready)" action:NULL keyEquivalent:@""];
+    _statusMenuItem.enabled = NO;
+    [menu addItem:_statusMenuItem];
+    [menu addItem:NSMenuItem.separatorItem];
+    _toggleMenuItem = [menu addItemWithTitle:@"Show / Hide Pill (⌥⇧Space)" action:@selector(show) keyEquivalent:@""];
+    _toggleMenuItem.target = self;
     [menu addItemWithTitle:@"Stop Task (Esc twice)" action:@selector(stop) keyEquivalent:@""].target = self;
+    [menu addItem:NSMenuItem.separatorItem];
+    NSMenuItem *shortcutParent = [[NSMenuItem alloc] initWithTitle:@"Shortcut" action:NULL keyEquivalent:@""];
+    _hotkeyMenu = [[NSMenu alloc] initWithTitle:@"Shortcut"];
+    for (NSInteger i = 0; i < kHotkeyPresetCount; i++) {
+        NSString *title = [NSString stringWithFormat:@"%s (%s)", kHotkeyPresets[i].label, kHotkeyPresets[i].shortLabel];
+        NSMenuItem *mi = [_hotkeyMenu addItemWithTitle:title action:@selector(selectHotkey:) keyEquivalent:@""];
+        mi.target = self;
+        mi.tag = i;
+    }
+    shortcutParent.submenu = _hotkeyMenu;
+    [menu addItem:shortcutParent];
     [menu addItem:NSMenuItem.separatorItem];
     [menu addItemWithTitle:@"Quit BloodFall" action:@selector(quit) keyEquivalent:@"q"].target = self;
     _item.menu = menu;
@@ -369,7 +457,7 @@ static OSStatus hotKey(EventHandlerCallRef handler, EventRef event, void *contex
     closeBtn.contentTintColor = [NSColor colorWithSRGBRed:0.55 green:0.55 blue:0.55 alpha:1];
     closeBtn.toolTip = @"Quit BloodFall";
     closeBtn.frame = NSMakeRect(498, 26, 28, 28);
-    _status = [NSTextField labelWithString:@"Option + Space to talk  /  Esc to hide"];
+    _status = [NSTextField labelWithString:@"Option + Shift + Space to talk  /  Esc to hide"];
     _status.frame = NSMakeRect(38, 7, 300, 16);
     _status.font = [NSFont systemFontOfSize:11];
     _status.textColor = [NSColor colorWithSRGBRed:0.60 green:0.59 blue:0.57 alpha:1];
@@ -401,11 +489,9 @@ static OSStatus hotKey(EventHandlerCallRef handler, EventRef event, void *contex
     }];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(confirmation:) name:@"BFConfirmation" object:nil];
     EventTypeSpec type = {kEventClassKeyboard, kEventHotKeyPressed};
-    EventHotKeyRef reference;
-    EventHotKeyID key = {'BFal', 1};
-    if (InstallApplicationEventHandler(hotKey, 1, &type, NULL, NULL) != noErr ||
-        RegisterEventHotKey(kVK_Space, optionKey, key, GetApplicationEventTarget(), 0, &reference) != noErr)
-        _status.stringValue = @"Option + Space unavailable. Open the HUD from the menu bar.";
+    InstallApplicationEventHandler(hotKey, 1, &type, NULL, NULL);
+    NSInteger saved = [NSUserDefaults.standardUserDefaults integerForKey:@"BFHotkeyPresetIndex"];
+    [self applyHotkeyIndex:saved];
     [self show];
 }
 @end
@@ -427,7 +513,12 @@ void bf_ui_status(const uint8_t *text, size_t len) {
     @autoreleasepool { @try {
         if (!initialized) return;
         NSString *message = decode(text, len);
-        if (message) onMain(^{ ui.status.stringValue = message; });
+        if (message) onMain(^{
+            ui.status.stringValue = message;
+            BOOL idle = [message isEqualToString:@"Ready"] || [message isEqualToString:@"Stopped"] ||
+                        [message containsString:@"ms)"] || [message hasPrefix:@"Done"];
+            [ui updateRunningState:idle ? @"Ready" : message active:!idle];
+        });
     } @catch (NSException *ex) { return; } }
 }
 

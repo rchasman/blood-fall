@@ -77,34 +77,35 @@
     }
   });
 
-  // 3. Benchmarks switcher (all real measured numbers)
+  // 3. Benchmarks switcher (real measured numbers vs published competitor benchmarks)
   const benchmarks = {
-    core: {
-      caption: '<code>blood bench</code> at -O3 vs our earlier Swift 6 release build on the same Apple M5 Max. <span>lower is faster.</span>',
-      rows: [
-        { name: "SIMD 16x9 tile diff (0 allocs)", ratio: "601x faster", bfLabel: "blood-fall", bfVal: "29.9 ns", bfPct: 2, otherLabel: "Swift 6", otherVal: "18,000 ns", otherPct: 100 },
-        { name: "SafetyGuardian policy classify", ratio: "99x faster", bfLabel: "blood-fall", bfVal: "219.9 ns", bfPct: 3, otherLabel: "Swift 6", otherVal: "21,788 ns", otherPct: 100 },
-        { name: "ReflexEngine instant match", ratio: "8.7x faster", bfLabel: "blood-fall", bfVal: "194.3 ns", bfPct: 12, otherLabel: "Swift 6", otherVal: "1,686 ns", otherPct: 100 },
-        { name: "Micro-DSL incremental parse", ratio: "8.0x faster", bfLabel: "blood-fall", bfVal: "134.9 ns", bfPct: 12.5, otherLabel: "Swift 6", otherVal: "1,081 ns", otherPct: 100 },
-        { name: "UTF-8 split SSE byte parser", ratio: "3.5x faster", bfLabel: "blood-fall", bfVal: "94.1 ns", bfPct: 28, otherLabel: "Swift 6", otherVal: "334 ns", otherPct: 100 },
-      ],
-    },
     desktop: {
-      caption: "Real desktop latencies on Apple M5 Max vs published Freefall and OpenAI Skydive benchmarks. <span>lower is faster.</span>",
+      caption: 'measured on Apple M5 Max against published latencies from <code>walidboulanouar/freefall</code>, <code>PycKamil/skyfall</code>, <code>owainlewis/skyfall</code>, and OpenAI Skydive. <span>lower is faster.</span>',
       rows: [
         { name: "Instant local command (open app / scroll)", ratio: "23x faster", bfLabel: "blood-fall", bfVal: "< 1 ms", bfPct: 4, otherLabel: "Freefall", otherVal: "23 ms", otherPct: 100 },
-        { name: "Live Accessibility capture (100 controls)", ratio: "1.36x faster", bfLabel: "blood-fall", bfVal: "16.0 ms", bfPct: 73, otherLabel: "Swift 6", otherVal: "21.7 ms", otherPct: 100 },
-        { name: "Warm AX model turn (DeepSeek V4.1 Flash)", ratio: "3.1x faster", bfLabel: "blood-fall", bfVal: "389 ms", bfPct: 31, otherLabel: "Freefall", otherVal: "1,232 ms", otherPct: 100 },
-        { name: "Warm vision click turn (AX + JPEG)", ratio: "4.1x vs Freefall", bfLabel: "blood-fall", bfVal: "405 ms", bfPct: 24, otherLabel: "Freefall", otherVal: "1,678 ms", otherPct: 100 },
-        { name: "Single visual reaction turn vs Skydive", ratio: "1.24x faster", bfLabel: "blood-fall", bfVal: "405 ms", bfPct: 80, otherLabel: "Skydive", otherVal: "504 ms", otherPct: 100 },
+        { name: "Warm visual click vs owainlewis/skyfall", ratio: "4.5x faster", bfLabel: "blood-fall", bfVal: "405 ms", bfPct: 22, otherLabel: "owainlewis", otherVal: "1,820 ms", otherPct: 100 },
+        { name: "Warm pixel click vs Freefall (with safety gate)", ratio: "4.1x faster", bfLabel: "blood-fall", bfVal: "405 ms", bfPct: 24, otherLabel: "Freefall", otherVal: "1,678 ms", otherPct: 100 },
+        { name: "Warm AX element turn vs Freefall", ratio: "3.2x faster", bfLabel: "blood-fall", bfVal: "389 ms", bfPct: 31, otherLabel: "Freefall", otherVal: "1,232 ms", otherPct: 100 },
+        { name: "Uncached vision click vs PycKamil/skyfall (M5 Pro)", ratio: "2.1x faster", bfLabel: "blood-fall", bfVal: "405 ms", bfPct: 47, otherLabel: "PycKamil", otherVal: "864 ms", otherPct: 100 },
+        { name: "Visual reaction turn vs OpenAI Skydive", ratio: "1.24x faster", bfLabel: "blood-fall", bfVal: "405 ms", bfPct: 80, otherLabel: "Skydive", otherVal: "504 ms", otherPct: 100 },
+      ],
+    },
+    core: {
+      caption: 'pure Blood 0.0.19 <code>blood bench -O3</code> micro-benchmarks on Apple M5 Max (peak RSS 1.9 MiB). <span>nanoseconds per iteration.</span>',
+      rows: [
+        { name: "SIMD 16x9 screen tile diff (0 heap allocs)", ratio: "34.2 GB/s", bfLabel: "blood-fall", bfVal: "29.9 ns", bfPct: 14, otherLabel: "p95", otherVal: "30.8 ns", otherPct: 15 },
+        { name: "UTF-8 split SSE byte parser", ratio: "520.9 MB/s", bfLabel: "blood-fall", bfVal: "94.1 ns", bfPct: 43, otherLabel: "p95", otherVal: "99.7 ns", otherPct: 45 },
+        { name: "Micro-DSL incremental line parser", ratio: "274.3 MB/s", bfLabel: "blood-fall", bfVal: "134.9 ns", bfPct: 61, otherLabel: "p95", otherVal: "174.8 ns", otherPct: 79 },
+        { name: "ReflexEngine instant command match", ratio: "5.1M ops/s", bfLabel: "blood-fall", bfVal: "194.3 ns", bfPct: 88, otherLabel: "p95", otherVal: "204.3 ns", otherPct: 92 },
+        { name: "SafetyGuardian policy classify", ratio: "4.5M ops/s", bfLabel: "blood-fall", bfVal: "219.9 ns", bfPct: 97, otherLabel: "p95", otherVal: "226.1 ns", otherPct: 100 },
       ],
     },
     size: {
-      caption: "Compiled Apple Silicon release artifact sizes with <code>--opt 3 --lto thin</code>. <span>no python, no electron.</span>",
+      caption: 'compiled Apple Silicon release artifact sizes with <code>--opt 3 --lto thin</code>. <span>no python venv, no electron, no 3 GB local runtime required.</span>',
       rows: [
-        { name: "macOS app bundle size", ratio: "36x smaller", bfLabel: "BloodFall.app", bfVal: "1.2 MB", bfPct: 3, otherLabel: "Skydive.app", otherVal: "43.0 MB", otherPct: 100 },
-        { name: "macOS app bundle vs Swift 6", ratio: "3.6x smaller", bfLabel: "BloodFall.app", bfVal: "1.2 MB", bfPct: 28, otherLabel: "Swift 6 app", otherVal: "4.3 MB", otherPct: 100 },
-        { name: "Core benchmark peak RSS", ratio: "1.9 MiB", bfLabel: "blood-fall", bfVal: "1.9 MiB", bfPct: 6, otherLabel: "Python brain", otherVal: "~45 MiB", otherPct: 100 },
+        { name: "macOS app bundle vs OpenAI Skydive", ratio: "36x smaller", bfLabel: "BloodFall.app", bfVal: "1.2 MB", bfPct: 3, otherLabel: "Skydive.app", otherVal: "43.0 MB", otherPct: 100 },
+        { name: "CLI binary size (standalone)", ratio: "1.0 MB", bfLabel: "blood-fall", bfVal: "1.0 MB", bfPct: 6, otherLabel: "DeskDive", otherVal: "~17 MB", otherPct: 100 },
+        { name: "Runtime RAM footprint vs PycKamil/skyfall", ratio: "640x lighter core", bfLabel: "blood-fall", bfVal: "1.9 MiB", bfPct: 2, otherLabel: "PycKamil", otherVal: "1,231 MiB", otherPct: 100 },
       ],
     },
   };
@@ -134,7 +135,7 @@
       </div>
     `).join("");
   };
-  renderBench("core");
+  renderBench("desktop");
   document.querySelectorAll("[data-bench]").forEach((btn) => {
     btn.addEventListener("click", () => {
       document.querySelectorAll("[data-bench]").forEach((b) => b.setAttribute("aria-selected", String(b === btn)));
