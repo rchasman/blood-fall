@@ -740,13 +740,13 @@ static NSString *voiceWords(NSString *spoken);
     double sum = 0;
     for (size_t i = 0; i < BFWindow; ++i) sum += (double)_window[i] * (double)_window[i];
     double rms = sqrt(sum / BFWindow);
-    /* Adaptive ambient noise floor: calibrates to room/fan/mic gain in ~300 ms */
-    double startThresh = fmax(0.018, _noiseFloor * 2.5);
-    double endThresh = fmax(0.012, _noiseFloor * 1.65);
+    /* Conservative adaptive noise floor: tracks room hum without rising onto speech */
+    double startThresh = fmax(0.011, _noiseFloor * 1.55);
+    double endThresh = fmax(0.008, _noiseFloor * 1.22);
     if (!_count) {
         if (rms <= startThresh) {
-            double alpha = rms < _noiseFloor ? 0.12 : 0.04;
-            _noiseFloor = fmin(0.05, fmax(0.002, _noiseFloor + (rms - _noiseFloor) * alpha));
+            double alpha = rms < _noiseFloor ? 0.15 : 0.015;
+            _noiseFloor = fmin(0.018, fmax(0.002, _noiseFloor + (rms - _noiseFloor) * alpha));
             atomic_store(&g_audio_level_milli, 0);
             memcpy(_preRoll + _head, _window, sizeof(_window));
             _head = (_head + BFWindow) % BFPreRoll;
@@ -761,10 +761,10 @@ static NSString *voiceWords(NSString *spoken);
         _count = _filled;
         _head = _filled = 0;
     } else if (rms < _noiseFloor) {
-        _noiseFloor = fmax(0.002, _noiseFloor + (rms - _noiseFloor) * 0.08);
+        _noiseFloor = fmax(0.002, _noiseFloor + (rms - _noiseFloor) * 0.10);
     }
-    double above = fmax(0.0, rms - _noiseFloor * 1.4);
-    int displayMilli = (int)fmin(1000.0, above * 9500.0);
+    double above = fmax(0.0, rms - _noiseFloor * 1.3);
+    int displayMilli = (int)fmin(1000.0, above * 11000.0);
     atomic_store(&g_audio_level_milli, displayMilli);
 
     memcpy(_samples + _count, _window, sizeof(_window));
@@ -959,7 +959,9 @@ static BOOL isInstantVoiceCommand(NSString *spoken) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         commands = [NSSet setWithArray:@[@"move left", @"move right", @"move up", @"move down",
-            @"go left", @"go right", @"go up", @"go down", @"enter", @"space", @"tab"]];
+            @"go left", @"go right", @"go up", @"go down",
+            @"swipe left", @"swipe right", @"swipe up", @"swipe down",
+            @"enter", @"space", @"tab", @"press enter", @"press space"]];
     });
     NSString *text = spoken.lowercaseString;
     return [commands containsObject:text] || isClosedReflexCommand(text) || isDirectionBurst(text);
@@ -1009,7 +1011,9 @@ static NSString *gatewayKey(void) {
         NSString *path = [@"~/.config/blood-fall/env" stringByExpandingTildeInPath];
         NSString *file = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
         NSString *prefix = @"AI_GATEWAY_API_KEY=";
-        for (NSString *line in [file componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+        for (NSString *rawLine in [file componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+            NSString *line = [rawLine stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+            if ([line hasPrefix:@"export "]) line = [[line substringFromIndex:7] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
             if (![line hasPrefix:prefix]) continue;
             key = [[line substringFromIndex:prefix.length] stringByTrimmingCharactersInSet:
                    [NSCharacterSet characterSetWithCharactersInString:@" \t\"'"]];
@@ -1022,18 +1026,26 @@ static NSString *gatewayKey(void) {
 static BOOL acceptsIntent(NSData *data) {
     id json = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
     id answers = [json isKindOfClass:NSDictionary.class] ? json[@"answers"] : nil;
-    id intent = [answers isKindOfClass:NSDictionary.class] ? answers[@"intent"] : nil;
-    if (![intent isKindOfClass:NSDictionary.class] || ![intent[@"choice"] isEqual:@"command_for_agent"]) return NO;
-    NSNumber *confidence = intent[@"confidence"];
-    return [confidence isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)confidence) != CFBooleanGetTypeID()
-        && confidence.doubleValue >= 0.72 && confidence.doubleValue <= 1;
+    id addressed = [answers isKindOfClass:NSDictionary.class] ? answers[@"addressed"] : nil;
+    if (![addressed isKindOfClass:NSDictionary.class] || ![addressed[@"choice"] isEqual:@"yes_command"]) return NO;
+    id probabilities = addressed[@"probabilities"];
+    NSNumber *probability = [probabilities isKindOfClass:NSDictionary.class] ? probabilities[@"yes_command"] : nil;
+    return [probability isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)probability) != CFBooleanGetTypeID()
+        && probability.doubleValue >= 0.55 && probability.doubleValue <= 1;
+}
+
+static BOOL hasExplicitVoiceAction(NSString *words) {
+    for (NSString *prefix in @[@"click ", @"open ", @"play ", @"delete ", @"type ", @"scroll ", @"show ", @"draw ", @"go to "]) {
+        if ([words hasPrefix:prefix]) return YES;
+    }
+    return NO;
 }
 
 static void isAddressedToAgent(NSString *spoken, void (^complete)(BOOL)) {
     NSString *words = voiceWords(spoken);
     if (simMode || isStopWord(words)) { complete(YES); return; }
     if (humanTyping()) { complete(NO); return; }
-    if ((isClosedReflexCommand(words) && ![words isEqualToString:@"redo"]) || isDirectionBurst(words) ||
+    if ((isInstantVoiceCommand(words) && ![words isEqualToString:@"redo"]) ||
         [environment("BLOODFALL_DISABLE_JEV") isEqualToString:@"1"] || !gatewayKey().length) {
         complete(YES);
         return;
@@ -1041,21 +1053,21 @@ static void isAddressedToAgent(NSString *spoken, void (^complete)(BOOL)) {
     NSString *app = NSWorkspace.sharedWorkspace.frontmostApplication.localizedName ?: @"Unknown";
     NSDictionary *payload = @{
         @"model": @"typesafe-ai/jev",
-        @"state": [NSString stringWithFormat:@"Active app: %@\nHeard via ambient mic: %@", app, spoken],
-        @"questions": @{@"intent": @{@"type": @"choice", @"criteria": @{
-            @"command_for_agent": @"The user is directly commanding or asking their macOS desktop assistant (BloodFall) to do something on screen, click, open, draw, play, or answer a question about their screen.",
-            @"background_or_chatter": @"Background noise, TV/video/call audio, keyboard sound, thinking aloud, talking to another person, sentence fragment, or dictation not directed at the desktop assistant."
+        @"state": [NSString stringWithFormat:@"Frontmost macOS app: %@\nSpoken utterance: \"%@\"", app, spoken],
+        @"questions": @{@"addressed": @{@"type": @"choice", @"criteria": @{
+            @"yes_command": @"An imperative command, navigation instruction, UI request, or question about the computer/screen intended for a desktop AI assistant.",
+            @"no_chatter": @"Casual conversation with another person, personal remark, off-topic comment, or meaningless background noise not about operating the computer."
         }}}
     };
     NSURL *url = [NSURL URLWithString:@"https://ai-gateway.vercel.sh/typesafe/v1/systemone"];
-    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:1.5];
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:2.5];
     request.HTTPMethod = @"POST";
     request.HTTPBody = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
     [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
     [request setValue:[@"Bearer " stringByAppendingString:gatewayKey()] forHTTPHeaderField:@"Authorization"];
     [[NSURLSession.sharedSession dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
         NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
-        BOOL allowed = !error && http.statusCode == 200 && acceptsIntent(data);
+        BOOL allowed = error || http.statusCode != 200 ? hasExplicitVoiceAction(words) : acceptsIntent(data);
         [g_speech_queue addOperationWithBlock:^{ complete(allowed); }];
     }] resume];
 }
