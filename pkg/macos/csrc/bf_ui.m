@@ -150,6 +150,7 @@ static const NSInteger kHotkeyPresetCount = (NSInteger)(sizeof(kHotkeyPresets) /
 @property NSString *previousStatus;
 - (void)setup;
 - (void)show;
+- (void)toggle;
 - (void)updateRunningState:(NSString *)state active:(BOOL)active;
 - (void)applyHotkeyIndex:(NSInteger)index;
 @end
@@ -159,7 +160,7 @@ static OSStatus hotKey(EventHandlerCallRef handler, EventRef event, void *contex
     EventHotKeyID key = {0};
     if (GetEventParameter(event, kEventParamDirectObject, typeEventHotKeyID, NULL, sizeof(key), NULL, &key) != noErr ||
         key.signature != 'BFal' || key.id != 1) return eventNotHandledErr;
-    bf_ui_show_hud();
+    if (initialized) onMain(^{ [ui toggle]; });
     return noErr;
 }
 
@@ -170,15 +171,12 @@ static OSStatus hotKey(EventHandlerCallRef handler, EventRef event, void *contex
     _item.button.toolTip = [NSString stringWithFormat:@"BloodFall (%@) - %s", label, kHotkeyPresets[_hotkeyIndex].label];
     NSImage *menuIcon = [NSImage imageWithSystemSymbolName:@"drop.fill" accessibilityDescription:@"BloodFall"];
     if (menuIcon) {
-        if (active) {
-            menuIcon.template = NO;
-            NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithHierarchicalColor:
-                [NSColor colorWithSRGBRed:0.957 green:0.278 blue:0.373 alpha:1]];
-            _item.button.image = [menuIcon imageWithSymbolConfiguration:cfg] ?: menuIcon;
-        } else {
-            menuIcon.template = YES;
-            _item.button.image = menuIcon;
-        }
+        menuIcon.template = NO;
+        NSColor *tint = active
+            ? [NSColor colorWithSRGBRed:1.0 green:0.25 blue:0.35 alpha:1]
+            : [NSColor colorWithSRGBRed:0.863 green:0.122 blue:0.227 alpha:1];
+        NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithHierarchicalColor:tint];
+        _item.button.image = [menuIcon imageWithSymbolConfiguration:cfg] ?: menuIcon;
         _item.button.title = active ? @" ●" : @"";
     } else {
         _item.button.title = active ? @"BF ●" : @"BF";
@@ -210,11 +208,17 @@ static OSStatus hotKey(EventHandlerCallRef handler, EventRef event, void *contex
         [self updateRunningState:@"Shortcut conflict" active:NO];
     }
 }
-- (void)show {
-    if (_panel.isVisible && _panel.isKeyWindow) {
+- (void)toggle {
+    if (_panel.isVisible) {
         [self hidePanel];
-        return;
+    } else {
+        [self show];
     }
+}
+- (void)show {
+    NSRect screen = NSScreen.mainScreen.visibleFrame;
+    [_panel setFrameOrigin:NSMakePoint(NSMidX(screen) - NSWidth(_panel.frame) * 0.5, NSMaxY(screen) - NSHeight(_panel.frame) - 18)];
+    [_panel orderFrontRegardless];
     [_panel makeKeyAndOrderFront:nil];
     [_panel makeFirstResponder:_field];
     if (!_engine && !_task &&
@@ -377,7 +381,7 @@ static OSStatus hotKey(EventHandlerCallRef handler, EventRef event, void *contex
     _statusMenuItem.enabled = NO;
     [menu addItem:_statusMenuItem];
     [menu addItem:NSMenuItem.separatorItem];
-    _toggleMenuItem = [menu addItemWithTitle:@"Show / Hide Pill (⌥⇧Space)" action:@selector(show) keyEquivalent:@""];
+    _toggleMenuItem = [menu addItemWithTitle:@"Show / Hide Pill (⌥⇧Space)" action:@selector(toggle) keyEquivalent:@""];
     _toggleMenuItem.target = self;
     [menu addItemWithTitle:@"Stop Task (Esc twice)" action:@selector(stop) keyEquivalent:@""].target = self;
     [menu addItem:NSMenuItem.separatorItem];
