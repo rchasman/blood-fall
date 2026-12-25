@@ -329,8 +329,10 @@ static const NSInteger kHotkeyPresetCount = (NSInteger)(sizeof(kHotkeyPresets) /
 @property BOOL typingMode;
 @property BOOL working;
 @property BOOL voiceSessionWanted;
+@property BOOL triedNonOnDeviceSpeech;
 @property uint64_t missionHideAtMs;
 @property uint64_t lastSpeechMs;
+@property uint64_t listenStartedMs;
 @property NSString *pendingSpoken;
 
 /* Permissions setup card */
@@ -740,7 +742,9 @@ static NSVisualEffectView *makeCapsule(NSRect frame) {
     AVAudioFormat *format = [input outputFormatForBus:0];
     if (!format.channelCount || !format.sampleRate) return;
     SFSpeechAudioBufferRecognitionRequest *request = [SFSpeechAudioBufferRecognitionRequest new];
-    if (_recognizer.supportsOnDeviceRecognition) request.requiresOnDeviceRecognition = YES;
+    if (_recognizer.supportsOnDeviceRecognition && !_triedNonOnDeviceSpeech) {
+        request.requiresOnDeviceRecognition = YES;
+    }
     request.shouldReportPartialResults = YES;
     AVAudioNodeTapBlock receive = ^(AVAudioPCMBuffer *buffer, AVAudioTime *time) {
         if (buffer.floatChannelData && buffer.frameLength > 0) {
@@ -775,6 +779,7 @@ static NSVisualEffectView *makeCapsule(NSRect frame) {
     _engine = engine;
     _pendingSpoken = nil;
     _lastSpeechMs = 0;
+    _listenStartedMs = bf_now_ms();
     _task = [_recognizer recognitionTaskWithRequest:request resultHandler:^(SFSpeechRecognitionResult *result, NSError *error) {
         onMain(^{
             if (self.request != request) return;
@@ -793,15 +798,41 @@ static NSVisualEffectView *makeCapsule(NSRect frame) {
                 if (finalText.length) [self submitText:finalText];
                 else if (self.voiceSessionWanted && self.panel.isVisible) [self listen];
             } else if (error) {
-                /* Apple SFSpeechRecognizer fires timeout on silence: restart seamlessly so listening stays open */
+                uint64_t ranMs = bf_now_ms() - self.listenStartedMs;
                 NSString *spoken = self.pendingSpoken;
-                [self stopAudio];
+                BOOL usedOnDevice = request.requiresOnDeviceRecognition;
                 if (spoken.length) {
+                    [self stopAudio];
                     [self submitText:spoken];
-                } else if (self.voiceSessionWanted && self.panel.isVisible) {
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                    return;
+                }
+                if (ranMs < 2500) {
+                    /* Fast startup error: try non-on-device once, otherwise stop cleanly (never spaz/loop!) */
+                    [self stopAudio];
+                    if (usedOnDevice && !self.triedNonOnDeviceSpeech && self.voiceSessionWanted && self.panel.isVisible) {
+                        self.triedNonOnDeviceSpeech = YES;
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                            if (self.voiceSessionWanted && !self.working && !self.engine && self.panel.isVisible) [self listen];
+                        });
+                    } else {
+                        self.voiceSessionWanted = NO;
+                        [self showMissionText:(error.localizedDescription ?: @"Voice unavailable") error:YES autoHideMs:4000];
+                    }
+                    return;
+                }
+                /* Normal silence timeout after 2.5s+: restart quietly without flashing Ready */
+                atomic_store(&g_audio_level_milli, 0);
+                if (self.engine) { [self.engine stop]; [self.engine.inputNode removeTapOnBus:0]; self.engine = nil; }
+                [self.request endAudio];
+                self.request = nil;
+                [self.task cancel];
+                self.task = nil;
+                if (self.voiceSessionWanted && !self.working && self.panel.isVisible) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
                         if (self.voiceSessionWanted && !self.working && !self.engine && self.panel.isVisible) [self listen];
                     });
+                } else {
+                    [self updateRunningState:@"Ready" active:NO];
                 }
             }
         });

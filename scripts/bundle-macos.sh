@@ -68,7 +68,7 @@ plutil -lint "$plist"
 identity=${BLOODFALL_SIGN_IDENTITY:-}
 if [[ -z $identity ]]; then
     keychain=$(security login-keychain -d user 2>/dev/null | tr -d ' "' || true)
-    if [[ -n $keychain ]] && security find-identity -v -p codesigning "$keychain" 2>/dev/null | /usr/bin/grep -qF '"BloodFall Local Dev"'; then
+    if [[ -n $keychain ]] && security find-identity -p codesigning "$keychain" 2>/dev/null | /usr/bin/grep -qF '"BloodFall Local Dev"'; then
         identity='BloodFall Local Dev'
     else
         identity=-
