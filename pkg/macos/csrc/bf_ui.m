@@ -1554,7 +1554,7 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
             [g_speech_queue addOperationWithBlock:^{
                 BFVoiceCapture *source = weakCapture;
                 if (!source || self.capture != source || epoch != bf_ui_cancel_epoch()) return;
-                NSString *prompt = @"2048, ads, inspect element, DevTools, BloodFall, GitHub, Chrome, Safari.";
+                NSString *prompt = @"BloodFall macOS voice assistant: play 2048, open Google Chrome, move left, move right, move up, move down, delete the ads using inspect element, DevTools.";
                 uint64_t start = bf_now_ms();
                 size_t count = pcm.length / sizeof(float);
                 NSString *spoken = slice.partial ? bf_stt_transcribe_partial_16k(pcm.bytes, count, prompt)
