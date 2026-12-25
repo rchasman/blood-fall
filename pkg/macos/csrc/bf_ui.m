@@ -188,6 +188,11 @@ static void onMain(dispatch_block_t block) {
         scale = 1.0 + 0.09 * lvl;
         glowAlpha = 0.34 + 0.45 * lvl;
         glowBlur = 11.0 + 11.0 * lvl;
+    } else if (_taskState != BFTaskIdle) {
+        double breath = 0.5 + 0.5 * sin(t * 3.2);
+        scale = 1.0 + 0.025 * breath;
+        glowAlpha = 0.32 + 0.36 * breath;
+        glowBlur = 11.0 + 9.0 * breath;
     }
 
     CGFloat base = 54.0;
@@ -297,6 +302,7 @@ static CGFloat unit(CGFloat value) { return fmin(1, fmax(0, value)); }
 @interface BFWaveBarsView : NSView {
     CGFloat _smooth;
 }
+@property BOOL thinking;
 @end
 
 @implementation BFWaveBarsView
@@ -308,12 +314,23 @@ static CGFloat unit(CGFloat value) { return fmin(1, fmax(0, value)); }
     _smooth += (target - _smooth) * (target > _smooth ? 0.28 : 0.16);
     if (_smooth < 0.015) _smooth = 0;
     BOOL speaking = _smooth > 0.015;
-    CGFloat phase = speaking ? bf_now_ms() * 0.0055 : 0;
+    double now = bf_now_ms() / 1000.0;
+    CGFloat phase = speaking ? now * 5.5 : 0;
+    CGFloat sweep = (!speaking && _thinking) ? fmod(now * 3.4, 5.0) : -10.0;
     for (int i = 0; i < 5; i++) {
-        CGFloat wave = speaking ? (0.5 + 0.5 * sin(phase - i * 1.15)) * _smooth : 0;
-        CGFloat height = 3.0 + 3.5 * wave + _smooth * (9.5 - 1.5 * abs(i - 2));
-        CGFloat light = 0.20 * wave + 0.80 * _smooth;
-        CGFloat alpha = 0.45 + 0.55 * unit(_smooth * 2.5);
+        CGFloat height = 3.0, light = 0.0, alpha = 0.42;
+        if (speaking) {
+            CGFloat wave = (0.5 + 0.5 * sin(phase - i * 1.15)) * _smooth;
+            height = 3.0 + 3.5 * wave + _smooth * (9.5 - 1.5 * abs(i - 2));
+            light = 0.20 * wave + 0.80 * _smooth;
+            alpha = 0.45 + 0.55 * unit(_smooth * 2.5);
+        } else if (_thinking) {
+            CGFloat dist = fabs((CGFloat)i - sweep);
+            CGFloat glow = fmax(0.0, 1.0 - dist / 1.45);
+            height = 3.0 + 2.4 * glow;
+            light = 0.85 * glow;
+            alpha = 0.38 + 0.62 * glow;
+        }
         [[NSColor colorWithSRGBRed:1 green:0.18 + 0.82 * light blue:0.32 + 0.68 * light alpha:alpha] setFill];
         NSRect bar = NSMakeRect(NSMidX(self.bounds) + (i - 2) * 5 - 1.5,
                                 NSMidY(self.bounds) - height / 2, 3, height);
@@ -1201,6 +1218,8 @@ static BOOL isNoiseTranscript(NSString *spoken, int peakMilli, BOOL isLiveMic) {
     _emblemView.taskState = _taskState;
     _emblemView.micState = _micState;
     _emblemView.needsDisplay = YES;
+    _waveView.thinking = _taskState != BFTaskIdle;
+    _waveView.needsDisplay = YES;
 
     _statusPill.layer.borderColor = (active
         ? [NSColor colorWithSRGBRed:0.863 green:0.122 blue:0.227 alpha:0.58]
