@@ -124,6 +124,8 @@ void bf_ui_clear_annotations(void);
 void bf_ui_telemetry(const uint8_t *badge, size_t len);
 void bf_ui_show_hud(void);
 void bf_ui_show_permissions(void);
+void bf_ui_task_begin(uint64_t task_id, const uint8_t *label, size_t label_len);
+void bf_ui_task_end(uint64_t task_id, int32_t ok, const uint8_t *summary, size_t summary_len);
 void bf_ui_pump(void);
 int64_t bf_ui_poll_prompt(uint64_t timeout_ms, int32_t *mode_out, uint8_t *out, size_t cap);
 int32_t bf_ui_should_quit(void);
