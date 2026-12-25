@@ -23,9 +23,13 @@ static void onMain(dispatch_block_t block) {
 }
 
 @interface BFPanel : NSPanel
+@property (nonatomic, copy) dispatch_block_t onEscape;
 @end
 @implementation BFPanel
 - (BOOL)canBecomeKeyWindow { return YES; }
+- (void)cancelOperation:(id)sender {
+    if (_onEscape) _onEscape();
+}
 @end
 
 @interface BFOverlay : NSView
@@ -61,18 +65,19 @@ static void caption(NSString *text, NSPoint p) {
 - (void)drawRect:(NSRect)dirtyRect {
     NSRectFillUsingOperation(dirtyRect, NSCompositingOperationClear);
     CGFloat pulse = sin(bf_now_ms() / 180.0);
-    NSColor *cyan = [NSColor colorWithSRGBRed:0.08 green:0.91 blue:1 alpha:1];
+    NSColor *crimson = [NSColor colorWithSRGBRed:0.863 green:0.122 blue:0.227 alpha:1];
+    NSColor *brightRed = [NSColor colorWithSRGBRed:0.957 green:0.278 blue:0.373 alpha:1];
     NSShadow *glow = [NSShadow new];
-    glow.shadowColor = cyan;
-    glow.shadowBlurRadius = 8;
+    glow.shadowColor = crimson;
+    glow.shadowBlurRadius = 10;
     glow.shadowOffset = NSZeroSize;
     [glow set];
     NSGraphicsContext.currentContext.shouldAntialias = YES;
-    [cyan setStroke];
+    [brightRed setStroke];
     if (_hasCursor) {
         [ring(_cursor, 10 + 2 * pulse) stroke];
-        [cyan setFill];
-        [ring(_cursor, 3) fill];
+        [crimson setFill];
+        [ring(_cursor, 4) fill];
     }
     for (NSDictionary *mark in _marks) {
         NSPoint p = [mark[@"from"] pointValue], q = [mark[@"to"] pointValue];
@@ -91,18 +96,18 @@ static void caption(NSString *text, NSPoint p) {
         caption(mark[@"label"], NSMakePoint(p.x + 12, p.y + 14));
     }
     for (NSDictionary *ripple in _ripples.copy) {
-        double progress = (bf_now_ms() - [ripple[@"time"] unsignedLongLongValue]) / 500.0;
+        double progress = (bf_now_ms() - [ripple[@"time"] unsignedLongLongValue]) / 450.0;
         if (progress >= 1) { [_ripples removeObjectIdenticalTo:ripple]; continue; }
-        NSColor *color = [ripple[@"secondary"] boolValue] ? NSColor.systemOrangeColor : cyan;
+        NSColor *color = [ripple[@"secondary"] boolValue] ? NSColor.whiteColor : brightRed;
         [[color colorWithAlphaComponent:1 - progress] setStroke];
-        [ring([ripple[@"point"] pointValue], 6 + progress * 40) stroke];
+        [ring([ripple[@"point"] pointValue], 6 + progress * 38) stroke];
     }
     if (_confirmation) {
         NSPoint p = NSMakePoint(NSMidX(self.bounds), NSMidY(self.bounds));
         if ([_confirmation[@"point"] boolValue]) p = [self pointX:[_confirmation[@"x"] doubleValue] y:[_confirmation[@"y"] doubleValue]];
-        [NSColor.systemOrangeColor setStroke];
+        [brightRed setStroke];
         [ring(p, 34 + pulse * 4) stroke];
-        caption(@"Ctrl + Option + Return to approve  /  Esc to reject", NSMakePoint(p.x + 15, p.y + 42));
+        caption(@"Ctrl + Option + Return to approve  /  Esc to cancel", NSMakePoint(p.x + 15, p.y + 42));
     }
 }
 @end
@@ -112,8 +117,8 @@ static void caption(NSString *text, NSPoint p) {
 @property BFPanel *panel;
 @property NSWindow *window;
 @property BFOverlay *overlay;
+@property NSView *orb;
 @property NSTextField *field, *status, *telemetry;
-@property NSSegmentedControl *mode;
 @property NSButton *mic;
 @property NSMutableArray<NSDictionary *> *prompts;
 @property AVAudioEngine *engine;
@@ -137,8 +142,21 @@ static OSStatus hotKey(EventHandlerCallRef handler, EventRef event, void *contex
 
 @implementation BFUI
 - (void)show {
+    if (_panel.isVisible && _panel.isKeyWindow) {
+        [self hidePanel];
+        return;
+    }
     [_panel makeKeyAndOrderFront:nil];
     [_panel makeFirstResponder:_field];
+    if (!_engine && !_task &&
+        SFSpeechRecognizer.authorizationStatus == SFSpeechRecognizerAuthorizationStatusAuthorized &&
+        [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] == AVAuthorizationStatusAuthorized) {
+        [self listen];
+    }
+}
+- (void)hidePanel {
+    [self stopAudio];
+    [_panel orderOut:nil];
 }
 - (void)stopAudio {
     if (_engine) {
@@ -147,7 +165,10 @@ static OSStatus hotKey(EventHandlerCallRef handler, EventRef event, void *contex
         _engine = nil;
     }
     [_request endAudio];
-    _mic.title = @"Mic";
+    NSImage *micIcon = [NSImage imageWithSystemSymbolName:@"mic.fill" accessibilityDescription:@"Voice"];
+    if (micIcon) { _mic.image = micIcon; _mic.title = @""; } else { _mic.title = @"Mic"; }
+    _mic.contentTintColor = [NSColor colorWithSRGBRed:0.75 green:0.74 blue:0.72 alpha:1];
+    _orb.layer.backgroundColor = [NSColor colorWithSRGBRed:0.863 green:0.122 blue:0.227 alpha:0.9].CGColor;
 }
 - (void)stop {
     bf_input_abort_all();
@@ -168,10 +189,11 @@ static OSStatus hotKey(EventHandlerCallRef handler, EventRef event, void *contex
 - (void)submit {
     NSString *text = [_field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (!text.length) return;
-    [_prompts addObject:@{@"data":[text dataUsingEncoding:NSUTF8StringEncoding], @"mode":@(_mode.selectedSegment)}];
+    [self stopAudio];
+    [_prompts addObject:@{@"data":[text dataUsingEncoding:NSUTF8StringEncoding], @"mode":@(0)}];
     _field.stringValue = @"";
-    _status.stringValue = @"Submitted";
-    [_panel resignKeyWindow];
+    _status.stringValue = @"Working...";
+    [_panel makeFirstResponder:nil];
 }
 - (void)listen {
     if (_engine) { [self stopAudio]; return; }
@@ -252,8 +274,11 @@ static OSStatus hotKey(EventHandlerCallRef handler, EventRef event, void *contex
         _status.stringValue = error.localizedDescription ?: @"Microphone error";
         return;
     }
-    _status.stringValue = @"Listening";
-    _mic.title = @"Done";
+    _status.stringValue = @"Listening...";
+    NSImage *waveIcon = [NSImage imageWithSystemSymbolName:@"waveform" accessibilityDescription:@"Listening"];
+    if (waveIcon) { _mic.image = waveIcon; _mic.title = @""; } else { _mic.title = @"Done"; }
+    _mic.contentTintColor = [NSColor colorWithSRGBRed:0.957 green:0.278 blue:0.373 alpha:1];
+    _orb.layer.backgroundColor = [NSColor colorWithSRGBRed:0.957 green:0.278 blue:0.373 alpha:1].CGColor;
 }
 - (void)confirmation:(NSNotification *)note {
     NSDictionary *prompt = note.object;
@@ -273,17 +298,20 @@ static OSStatus hotKey(EventHandlerCallRef handler, EventRef event, void *contex
 - (void)setup {
     _prompts = [NSMutableArray array];
     _item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
-    _item.button.title = @"⚡";
+    NSImage *menuIcon = [NSImage imageWithSystemSymbolName:@"drop.fill" accessibilityDescription:@"BloodFall"];
+    if (menuIcon) { menuIcon.template = YES; _item.button.image = menuIcon; } else { _item.button.title = @"BF"; }
     NSMenu *menu = [NSMenu new];
-    [menu addItemWithTitle:@"Show BloodFall" action:@selector(show) keyEquivalent:@""].target = self;
-    [menu addItemWithTitle:@"Stop" action:@selector(stop) keyEquivalent:@""].target = self;
+    [menu addItemWithTitle:@"Toggle BloodFall (Option + Space)" action:@selector(show) keyEquivalent:@""].target = self;
+    [menu addItemWithTitle:@"Stop Task (Esc twice)" action:@selector(stop) keyEquivalent:@""].target = self;
     [menu addItem:NSMenuItem.separatorItem];
     [menu addItemWithTitle:@"Quit BloodFall" action:@selector(quit) keyEquivalent:@"q"].target = self;
     _item.menu = menu;
     NSRect screen = NSScreen.mainScreen.visibleFrame;
-    NSRect frame = NSMakeRect(NSMidX(screen) - 350, NSMaxY(screen) - 112, 700, 96);
+    NSRect frame = NSMakeRect(NSMidX(screen) - 270, NSMaxY(screen) - 86, 540, 68);
     _panel = [[BFPanel alloc] initWithContentRect:frame styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
         backing:NSBackingStoreBuffered defer:NO];
+    __weak BFUI *weakSelf = self;
+    _panel.onEscape = ^{ [weakSelf hidePanel]; };
     _panel.level = NSFloatingWindowLevel;
     _panel.floatingPanel = YES;
     _panel.hidesOnDeactivate = NO;
@@ -298,33 +326,60 @@ static OSStatus hotKey(EventHandlerCallRef handler, EventRef event, void *contex
     glass.state = NSVisualEffectStateActive;
     glass.blendingMode = NSVisualEffectBlendingModeBehindWindow;
     glass.wantsLayer = YES;
-    glass.layer.cornerRadius = 16;
+    glass.layer.cornerRadius = 22;
+    glass.layer.borderWidth = 1;
+    glass.layer.borderColor = [NSColor colorWithSRGBRed:0.20 green:0.18 blue:0.18 alpha:0.9].CGColor;
     glass.layer.masksToBounds = YES;
     _panel.contentView = glass;
+    _orb = [[NSView alloc] initWithFrame:NSMakeRect(18, 34, 12, 12)];
+    _orb.wantsLayer = YES;
+    _orb.layer.cornerRadius = 6;
+    _orb.layer.backgroundColor = [NSColor colorWithSRGBRed:0.863 green:0.122 blue:0.227 alpha:0.9].CGColor;
     _field = [NSTextField textFieldWithString:@""];
-    _field.placeholderString = @"Enter a command";
-    _field.frame = NSMakeRect(16, 52, 318, 28);
-    _field.font = [NSFont systemFontOfSize:16];
+    _field.placeholderString = @"Talk or type anything...";
+    _field.bordered = NO;
+    _field.drawsBackground = NO;
+    _field.focusRingType = NSFocusRingTypeNone;
+    _field.textColor = [NSColor colorWithSRGBRed:0.95 green:0.95 blue:0.95 alpha:1];
+    _field.frame = NSMakeRect(38, 28, 386, 26);
+    _field.font = [NSFont systemFontOfSize:15 weight:NSFontWeightMedium];
     _field.target = self;
     _field.action = @selector(submit);
-    _mode = [NSSegmentedControl segmentedControlWithLabels:@[@"Drive", @"BG", @"Guide", @"Dry"]
-        trackingMode:NSSegmentSwitchTrackingSelectOne target:nil action:NULL];
-    _mode.selectedSegment = 0;
-    _mode.frame = NSMakeRect(340, 49, 204, 32);
-    _mic = [NSButton buttonWithTitle:@"Mic" target:self action:@selector(listen)];
-    _mic.frame = NSMakeRect(548, 48, 66, 34);
-    NSButton *stop = [NSButton buttonWithTitle:@"Stop" target:self action:@selector(stop)];
-    stop.contentTintColor = NSColor.systemRedColor;
-    stop.frame = NSMakeRect(616, 48, 68, 34);
-    _status = [NSTextField labelWithString:@"Ready"];
-    _status.frame = NSMakeRect(16, 14, 454, 22);
+    _mic = [NSButton buttonWithTitle:@"" target:self action:@selector(listen)];
+    _mic.bordered = NO;
+    _mic.bezelStyle = NSBezelStyleInline;
+    NSImage *micIcon = [NSImage imageWithSystemSymbolName:@"mic.fill" accessibilityDescription:@"Voice"];
+    if (micIcon) _mic.image = micIcon; else _mic.title = @"Mic";
+    _mic.contentTintColor = [NSColor colorWithSRGBRed:0.75 green:0.74 blue:0.72 alpha:1];
+    _mic.toolTip = @"Toggle voice listening";
+    _mic.frame = NSMakeRect(430, 26, 30, 28);
+    NSButton *stop = [NSButton buttonWithTitle:@"" target:self action:@selector(stop)];
+    stop.bordered = NO;
+    stop.bezelStyle = NSBezelStyleInline;
+    NSImage *stopIcon = [NSImage imageWithSystemSymbolName:@"stop.circle.fill" accessibilityDescription:@"Stop"];
+    if (stopIcon) stop.image = stopIcon; else stop.title = @"■";
+    stop.contentTintColor = [NSColor colorWithSRGBRed:0.863 green:0.122 blue:0.227 alpha:1];
+    stop.toolTip = @"Stop task (Esc twice)";
+    stop.frame = NSMakeRect(464, 26, 30, 28);
+    NSButton *closeBtn = [NSButton buttonWithTitle:@"" target:self action:@selector(quit)];
+    closeBtn.bordered = NO;
+    closeBtn.bezelStyle = NSBezelStyleInline;
+    NSImage *closeIcon = [NSImage imageWithSystemSymbolName:@"xmark" accessibilityDescription:@"Close"];
+    if (closeIcon) closeBtn.image = closeIcon; else closeBtn.title = @"×";
+    closeBtn.contentTintColor = [NSColor colorWithSRGBRed:0.55 green:0.55 blue:0.55 alpha:1];
+    closeBtn.toolTip = @"Quit BloodFall";
+    closeBtn.frame = NSMakeRect(498, 26, 28, 28);
+    _status = [NSTextField labelWithString:@"Option + Space to talk  /  Esc to hide"];
+    _status.frame = NSMakeRect(38, 7, 300, 16);
+    _status.font = [NSFont systemFontOfSize:11];
+    _status.textColor = [NSColor colorWithSRGBRed:0.60 green:0.59 blue:0.57 alpha:1];
     _status.lineBreakMode = NSLineBreakByTruncatingTail;
     _telemetry = [NSTextField labelWithString:@""];
-    _telemetry.frame = NSMakeRect(474, 14, 208, 22);
+    _telemetry.frame = NSMakeRect(340, 7, 182, 16);
     _telemetry.alignment = NSTextAlignmentRight;
-    _telemetry.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightMedium];
-    _telemetry.textColor = NSColor.systemTealColor;
-    for (NSView *view in @[_field, _mode, _mic, stop, _status, _telemetry]) [glass addSubview:view];
+    _telemetry.font = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightMedium];
+    _telemetry.textColor = [NSColor colorWithSRGBRed:0.82 green:0.74 blue:0.55 alpha:1];
+    for (NSView *view in @[_orb, _field, _mic, stop, closeBtn, _status, _telemetry]) [glass addSubview:view];
     NSRect desktop = NSScreen.screens.firstObject.frame;
     for (NSScreen *display in NSScreen.screens) desktop = NSUnionRect(desktop, display.frame);
     _window = [[NSWindow alloc] initWithContentRect:desktop styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];

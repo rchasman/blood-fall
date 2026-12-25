@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo-banner.png" alt="blood-fall: a stupidly fast macOS desktop agent written in Blood" width="760">
+</p>
+
 # blood-fall
 
 Open-source native macOS voice and screen agent written in **Blood** (`blood 0.0.19`) with a thin Objective-C ARC macOS shim. Built to be smaller, faster, and statically safer than OpenAI Skydive, Freefall, and Swift-only desktop agents.

@@ -42,39 +42,18 @@ PLIST
 
 make_icon() {
     local icons="$stage/AppIcon.iconset"
-    command -v swift >/dev/null && command -v iconutil >/dev/null || return 1
+    command -v iconutil >/dev/null || return 1
     mkdir "$icons" || return 1
-    swift - "$icons" <<'SWIFT' || return 1
-import AppKit
-let directory = URL(fileURLWithPath: CommandLine.arguments[1])
-for size in [16, 32, 128, 256, 512] {
-    for scale in [1, 2] {
-        let pixels = size * scale
-        let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels,
-            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
-        let context = NSGraphicsContext(bitmapImageRep: bitmap)!.cgContext
-        context.scaleBy(x: CGFloat(pixels) / 100, y: CGFloat(pixels) / 100)
-        context.setFillColor(CGColor(red: 0.07, green: 0.05, blue: 0.08, alpha: 1))
-        context.addPath(CGPath(roundedRect: CGRect(x: 5, y: 5, width: 90, height: 90),
-                               cornerWidth: 21, cornerHeight: 21, transform: nil))
-        context.fillPath()
-        context.setFillColor(CGColor(red: 0.8, green: 0.02, blue: 0.16, alpha: 1))
-        context.move(to: CGPoint(x: 50, y: 85))
-        context.addCurve(to: CGPoint(x: 50, y: 15), control1: CGPoint(x: 41, y: 69), control2: CGPoint(x: -6, y: 19))
-        context.addCurve(to: CGPoint(x: 50, y: 85), control1: CGPoint(x: 106, y: 19), control2: CGPoint(x: 59, y: 69))
-        context.fillPath()
-        context.setFillColor(CGColor(red: 1, green: 0.93, blue: 0.89, alpha: 1))
-        context.addLines(between: [CGPoint(x: 56, y: 70), CGPoint(x: 35, y: 42), CGPoint(x: 48, y: 42),
-                                   CGPoint(x: 43, y: 23), CGPoint(x: 66, y: 52), CGPoint(x: 52, y: 52)])
-        context.fillPath()
-        let suffix = scale == 1 ? "" : "@2x"
-        let url = directory.appendingPathComponent("icon_\(size)x\(size)\(suffix).png")
-        try bitmap.representation(using: .png, properties: [:])!.write(to: url)
-    }
-}
-SWIFT
-    iconutil -c icns "$icons" -o "$stage/AppIcon.icns"
+    if [[ -f assets/logo-mark.png ]] && command -v sips >/dev/null; then
+        for size in 16 32 128 256 512; do
+            sips -z "$size" "$size" assets/logo-mark.png --out "$icons/icon_${size}x${size}.png" >/dev/null || return 1
+            local twice=$((size * 2))
+            sips -z "$twice" "$twice" assets/logo-mark.png --out "$icons/icon_${size}x${size}@2x.png" >/dev/null || return 1
+        done
+        iconutil -c icns "$icons" -o "$stage/AppIcon.icns"
+        return $?
+    fi
+    return 1
 }
 
 if make_icon; then
