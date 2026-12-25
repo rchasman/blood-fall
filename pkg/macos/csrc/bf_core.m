@@ -48,3 +48,10 @@ void bf_get_permissions(bf_perms *out) {
         out->speech_recognition = SFSpeechRecognizer.authorizationStatus == SFSpeechRecognizerAuthorizationStatusAuthorized;
     } @catch (NSException *ex) { return; } }
 }
+
+int32_t bf_is_app_bundle(void) {
+    @autoreleasepool { @try {
+        NSString *path = NSBundle.mainBundle.bundlePath;
+        return (path && [path hasSuffix:@".app"]) ? 1 : 0;
+    } @catch (NSException *ex) { return 0; } }
+}

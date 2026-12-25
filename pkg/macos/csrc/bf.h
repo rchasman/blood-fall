@@ -58,6 +58,7 @@ uint64_t bf_now_ms(void);
 void bf_sleep_ms(uint64_t ms);
 int32_t bf_is_password_manager_bundle(const char *bundle_id);
 void bf_get_permissions(bf_perms *out);
+int32_t bf_is_app_bundle(void);
 
 /* Accessibility indexer & AX execution (bf_ax.m)
  * Returns JSON UTF-8 bytes into caller-owned buffer, or negative required size / BF_ERR.
@@ -122,6 +123,7 @@ void bf_ui_annotate(uint32_t kind, double x1, double y1, double x2, double y2, d
 void bf_ui_clear_annotations(void);
 void bf_ui_telemetry(const uint8_t *badge, size_t len);
 void bf_ui_show_hud(void);
+void bf_ui_show_permissions(void);
 int64_t bf_ui_poll_prompt(uint64_t timeout_ms, int32_t *mode_out, uint8_t *out, size_t cap);
 int32_t bf_ui_should_quit(void);
 

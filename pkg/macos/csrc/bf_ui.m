@@ -11,6 +11,7 @@
 #endif
 
 static _Atomic bool initialized, quitting;
+
 static NSString *decode(const uint8_t *text, size_t length) {
     if (!text && length) return nil;
     return [[NSString alloc] initWithBytes:text length:length encoding:NSUTF8StringEncoding];
@@ -49,12 +50,18 @@ static NSBezierPath *ring(NSPoint p, CGFloat radius) {
 
 static void caption(NSString *text, NSPoint p) {
     if (!text.length) return;
-    NSDictionary *style = @{NSForegroundColorAttributeName:NSColor.whiteColor,
-        NSFontAttributeName:[NSFont systemFontOfSize:14 weight:NSFontWeightSemibold]};
+    NSDictionary *style = @{
+        NSForegroundColorAttributeName: NSColor.whiteColor,
+        NSFontAttributeName: [NSFont systemFontOfSize:13 weight:NSFontWeightMedium],
+    };
     NSSize size = [text sizeWithAttributes:style];
-    [[NSColor.blackColor colorWithAlphaComponent:0.86] setFill];
-    [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(p.x - 8, p.y - 4, size.width + 16, size.height + 8)
-                                     xRadius:7 yRadius:7] fill];
+    [[NSColor colorWithSRGBRed:0.06 green:0.06 blue:0.06 alpha:0.92] setFill];
+    NSRect box = NSMakeRect(p.x - 9, p.y - 5, size.width + 18, size.height + 10);
+    NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:box xRadius:8 yRadius:8];
+    [bg fill];
+    [[NSColor colorWithSRGBRed:0.863 green:0.122 blue:0.227 alpha:0.75] setStroke];
+    bg.lineWidth = 1.0;
+    [bg stroke];
     [text drawAtPoint:p withAttributes:style];
 }
 
@@ -76,9 +83,9 @@ static void caption(NSString *text, NSPoint p) {
     NSGraphicsContext.currentContext.shouldAntialias = YES;
     [brightRed setStroke];
     if (_hasCursor) {
-        [ring(_cursor, 10 + 2 * pulse) stroke];
+        [ring(_cursor, 9 + 2 * pulse) stroke];
         [crimson setFill];
-        [ring(_cursor, 4) fill];
+        [ring(_cursor, 3.5) fill];
     }
     for (NSDictionary *mark in _marks) {
         NSPoint p = [mark[@"from"] pointValue], q = [mark[@"to"] pointValue];
@@ -93,19 +100,23 @@ static void caption(NSString *text, NSPoint p) {
                 CGFloat a = angle + side * 0.48;
                 [NSBezierPath strokeLineFromPoint:q toPoint:NSMakePoint(q.x - 15 * cos(a), q.y - 15 * sin(a))];
             }
-        } else [ring(p, MAX(1.0, [mark[@"radius"] doubleValue])) stroke];
+        } else {
+            [ring(p, MAX(1.0, [mark[@"radius"] doubleValue])) stroke];
+        }
         caption(mark[@"label"], NSMakePoint(p.x + 12, p.y + 14));
     }
     for (NSDictionary *ripple in _ripples.copy) {
-        double progress = (bf_now_ms() - [ripple[@"time"] unsignedLongLongValue]) / 450.0;
+        double progress = (bf_now_ms() - [ripple[@"time"] unsignedLongLongValue]) / 420.0;
         if (progress >= 1) { [_ripples removeObjectIdenticalTo:ripple]; continue; }
         NSColor *color = [ripple[@"secondary"] boolValue] ? NSColor.whiteColor : brightRed;
         [[color colorWithAlphaComponent:1 - progress] setStroke];
-        [ring([ripple[@"point"] pointValue], 6 + progress * 38) stroke];
+        [ring([ripple[@"point"] pointValue], 6 + progress * 34) stroke];
     }
     if (_confirmation) {
         NSPoint p = NSMakePoint(NSMidX(self.bounds), NSMidY(self.bounds));
-        if ([_confirmation[@"point"] boolValue]) p = [self pointX:[_confirmation[@"x"] doubleValue] y:[_confirmation[@"y"] doubleValue]];
+        if ([_confirmation[@"point"] boolValue]) {
+            p = [self pointX:[_confirmation[@"x"] doubleValue] y:[_confirmation[@"y"] doubleValue]];
+        }
         [brightRed setStroke];
         [ring(p, 34 + pulse * 4) stroke];
         caption(@"Ctrl + Option + Return to approve  /  Esc to cancel", NSMakePoint(p.x + 15, p.y + 42));
@@ -131,32 +142,42 @@ static const NSInteger kHotkeyPresetCount = (NSInteger)(sizeof(kHotkeyPresets) /
 
 @interface BFUI : NSObject <NSMenuDelegate>
 @property NSStatusItem *item;
-@property NSMenuItem *statusMenuItem;
-@property NSMenuItem *toggleMenuItem;
-@property NSMenu *hotkeyMenu;
-@property NSMenu *permsMenu;
+@property NSMenuItem *statusMenuItem, *toggleMenuItem;
+@property NSMenu *hotkeyMenu, *permsMenu;
 @property NSMenuItem *permAxItem, *permScreenItem, *permMicItem, *permSpeechItem;
 @property EventHotKeyRef hotKeyRef;
 @property NSInteger hotkeyIndex;
+
+/* Minimal Skydive-style pill */
 @property BFPanel *panel;
+@property NSView *orb;
+@property NSTextField *field;
+@property NSButton *actionBtn; /* mic when idle, stop when working */
+@property NSButton *closeBtn;
+@property BOOL working;
+
+/* Permissions setup card */
+@property BFPanel *permPanel;
+@property NSButton *cardAxBtn, *cardScreenBtn, *cardVoiceBtn;
+@property NSTextField *cardAxState, *cardScreenState, *cardVoiceState;
+@property BOOL userDismissedSetup;
+
+/* Overlay & voice */
 @property NSWindow *window;
 @property BFOverlay *overlay;
-@property NSView *orb;
-@property NSTextField *field, *status, *telemetry;
-@property NSButton *mic;
 @property NSMutableArray<NSDictionary *> *prompts;
 @property AVAudioEngine *engine;
 @property SFSpeechRecognizer *recognizer;
 @property SFSpeechAudioBufferRecognitionRequest *request;
 @property SFSpeechRecognitionTask *task;
 @property AVSpeechSynthesizer *speaker;
-@property NSString *previousStatus;
 - (void)setup;
 - (void)show;
 - (void)toggle;
+- (void)showPermissionsCard;
 - (void)updateRunningState:(NSString *)state active:(BOOL)active;
-- (void)applyHotkeyIndex:(NSInteger)index;
 @end
+
 static BFUI *ui;
 
 static OSStatus hotKey(EventHandlerCallRef handler, EventRef event, void *context) {
@@ -167,8 +188,61 @@ static OSStatus hotKey(EventHandlerCallRef handler, EventRef event, void *contex
     return noErr;
 }
 
+static NSButton *pillButton(NSRect frame, NSString *symbol, NSString *fallback, NSColor *tint, id target, SEL action, NSString *tip) {
+    NSButton *b = [NSButton buttonWithTitle:@"" target:target action:action];
+    b.frame = frame;
+    b.bordered = NO;
+    b.bezelStyle = NSBezelStyleInline;
+    NSImage *img = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:tip];
+    if (img) b.image = img; else b.title = fallback;
+    b.contentTintColor = tint;
+    b.toolTip = tip;
+    return b;
+}
+
+static NSButton *allowButton(NSRect frame, id target, SEL action) {
+    NSButton *b = [NSButton buttonWithTitle:@"Allow" target:target action:action];
+    b.frame = frame;
+    b.bordered = NO;
+    b.wantsLayer = YES;
+    b.layer.cornerRadius = 12;
+    b.layer.backgroundColor = [NSColor colorWithSRGBRed:0.863 green:0.122 blue:0.227 alpha:1].CGColor;
+    b.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
+    b.attributedTitle = [[NSAttributedString alloc] initWithString:@"Allow" attributes:@{
+        NSForegroundColorAttributeName: NSColor.whiteColor,
+        NSFontAttributeName: [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold],
+    }];
+    return b;
+}
+
 @implementation BFUI
+
+- (void)syncActionButton {
+    if (_working) {
+        NSImage *stopIcon = [NSImage imageWithSystemSymbolName:@"stop.fill" accessibilityDescription:@"Stop"];
+        if (stopIcon) { _actionBtn.image = stopIcon; _actionBtn.title = @""; } else { _actionBtn.title = @"■"; }
+        _actionBtn.contentTintColor = [NSColor colorWithSRGBRed:0.957 green:0.278 blue:0.373 alpha:1];
+        _actionBtn.toolTip = @"Stop (Esc twice)";
+    } else if (_engine) {
+        NSImage *waveIcon = [NSImage imageWithSystemSymbolName:@"waveform" accessibilityDescription:@"Listening"];
+        if (waveIcon) { _actionBtn.image = waveIcon; _actionBtn.title = @""; } else { _actionBtn.title = @"●"; }
+        _actionBtn.contentTintColor = [NSColor colorWithSRGBRed:0.957 green:0.278 blue:0.373 alpha:1];
+        _actionBtn.toolTip = @"Stop listening";
+    } else {
+        NSImage *micIcon = [NSImage imageWithSystemSymbolName:@"mic.fill" accessibilityDescription:@"Voice"];
+        if (micIcon) { _actionBtn.image = micIcon; _actionBtn.title = @""; } else { _actionBtn.title = @"Mic"; }
+        _actionBtn.contentTintColor = [NSColor colorWithSRGBRed:0.65 green:0.64 blue:0.63 alpha:1];
+        _actionBtn.toolTip = @"Talk";
+    }
+}
+
+- (void)onActionButton {
+    if (_working) [self stop];
+    else [self listen];
+}
+
 - (void)updateRunningState:(NSString *)state active:(BOOL)active {
+    _working = active && !_engine;
     NSString *label = state.length ? state : @"Ready";
     _statusMenuItem.title = [NSString stringWithFormat:@"BloodFall: Running (%@)", label];
     _item.button.toolTip = [NSString stringWithFormat:@"BloodFall (%@) - %s", label, kHotkeyPresets[_hotkeyIndex].label];
@@ -184,48 +258,103 @@ static OSStatus hotKey(EventHandlerCallRef handler, EventRef event, void *contex
     } else {
         _item.button.title = active ? @"BF ●" : @"BF";
     }
+    _orb.layer.backgroundColor = (active
+        ? [NSColor colorWithSRGBRed:0.98 green:0.28 blue:0.38 alpha:1]
+        : [NSColor colorWithSRGBRed:0.863 green:0.122 blue:0.227 alpha:0.9]).CGColor;
+    if (active && !_engine) {
+        _field.placeholderString = label;
+    } else if (_engine) {
+        _field.placeholderString = @"Listening...";
+    } else {
+        _field.placeholderString = @"Ask anything...";
+    }
+    [self syncActionButton];
 }
+
 - (void)refreshPermissions {
     bf_perms p = {0};
     bf_get_permissions(&p);
     _permAxItem.title = [NSString stringWithFormat:@"%@ Accessibility (click & type)", p.accessibility ? @"✓" : @"✗"];
     _permScreenItem.title = [NSString stringWithFormat:@"%@ Screen Recording (see screen)", p.screen_recording ? @"✓" : @"✗"];
     _permMicItem.title = [NSString stringWithFormat:@"%@ Microphone (voice)", p.microphone ? @"✓" : @"✗"];
-    _permSpeechItem.title = [NSString stringWithFormat:@"%@ Speech Recognition (on-device)", p.speech_recognition ? @"✓" : @"✗"];
-    if (!p.accessibility && !p.screen_recording) {
-        _status.stringValue = @"Grant Accessibility & Screen Recording (menu bar drop -> Permissions)";
-    } else if (!p.accessibility) {
-        _status.stringValue = @"Grant Accessibility in System Settings (menu bar drop -> Permissions)";
-    } else if (!p.screen_recording) {
-        _status.stringValue = @"Grant Screen Recording in System Settings (menu bar drop -> Permissions)";
+    _permSpeechItem.title = [NSString stringWithFormat:@"%@ Speech Recognition", p.speech_recognition ? @"✓" : @"✗"];
+
+    NSColor *okColor = [NSColor colorWithSRGBRed:0.30 green:0.82 blue:0.48 alpha:1];
+    _cardAxBtn.hidden = p.accessibility != 0;
+    _cardAxState.hidden = p.accessibility == 0;
+    _cardAxState.textColor = okColor;
+
+    _cardScreenBtn.hidden = p.screen_recording != 0;
+    _cardScreenState.hidden = p.screen_recording == 0;
+    _cardScreenState.textColor = okColor;
+
+    BOOL voiceOk = (p.microphone != 0 && p.speech_recognition != 0);
+    _cardVoiceBtn.hidden = voiceOk;
+    _cardVoiceState.hidden = !voiceOk;
+    _cardVoiceState.textColor = okColor;
+
+    if (p.accessibility && p.screen_recording && _permPanel.isVisible) {
+        [_permPanel orderOut:nil];
+        [self show];
     }
 }
+
+- (void)showPermissionsCard {
+    _userDismissedSetup = NO;
+    [self refreshPermissions];
+    NSRect screen = NSScreen.mainScreen.visibleFrame;
+    [_permPanel setFrameOrigin:NSMakePoint(NSMidX(screen) - NSWidth(_permPanel.frame) * 0.5,
+                                           NSMaxY(screen) - NSHeight(_permPanel.frame) - 76)];
+    [_permPanel orderFrontRegardless];
+    [_permPanel makeKeyAndOrderFront:nil];
+}
+
+- (void)dismissPermissionsCard {
+    _userDismissedSetup = YES;
+    [_permPanel orderOut:nil];
+    [self show];
+}
+
 - (void)menuWillOpen:(NSMenu *)menu {
     [self refreshPermissions];
 }
+
 - (void)openPermAccessibility {
     AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)@{@"AXTrustedCheckOptionPrompt": @YES});
     [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"]];
 }
+
 - (void)openPermScreen {
     CGRequestScreenCaptureAccess();
     [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"]];
 }
+
+- (void)openPermVoice {
+    [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
+        [SFSpeechRecognizer requestAuthorization:^(SFSpeechRecognizerAuthorizationStatus status) {
+            onMain(^{ [self refreshPermissions]; });
+        }];
+    }];
+}
+
 - (void)openPermMic {
     [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
         onMain(^{ [self refreshPermissions]; });
     }];
     [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"]];
 }
+
 - (void)openPermSpeech {
     [SFSpeechRecognizer requestAuthorization:^(SFSpeechRecognizerAuthorizationStatus status) {
         onMain(^{ [self refreshPermissions]; });
     }];
     [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_SpeechRecognition"]];
 }
+
 - (void)selectHotkey:(NSMenuItem *)sender {
     [self applyHotkeyIndex:sender.tag];
 }
+
 - (void)applyHotkeyIndex:(NSInteger)index {
     if (index < 0 || index >= kHotkeyPresetCount) index = 0;
     if (_hotKeyRef) {
@@ -236,42 +365,42 @@ static OSStatus hotKey(EventHandlerCallRef handler, EventRef event, void *contex
     [NSUserDefaults.standardUserDefaults setInteger:index forKey:@"BFHotkeyPresetIndex"];
     const BFHotkeyPreset *preset = &kHotkeyPresets[index];
     EventHotKeyID key = {'BFal', 1};
-    OSStatus err = RegisterEventHotKey(preset->keyCode, preset->modifiers, key, GetApplicationEventTarget(), 0, &_hotKeyRef);
+    RegisterEventHotKey(preset->keyCode, preset->modifiers, key, GetApplicationEventTarget(), 0, &_hotKeyRef);
     for (NSMenuItem *mi in _hotkeyMenu.itemArray) {
         mi.state = (mi.tag == index) ? NSControlStateValueOn : NSControlStateValueOff;
     }
     _toggleMenuItem.title = [NSString stringWithFormat:@"Show / Hide Pill (%s)", preset->shortLabel];
-    if (err == noErr) {
-        _status.stringValue = [NSString stringWithFormat:@"%s to talk  /  Esc to hide", preset->label];
-        [self updateRunningState:@"Ready" active:NO];
-    } else {
-        _status.stringValue = [NSString stringWithFormat:@"%s unavailable. Pick another shortcut in the menu bar.", preset->label];
-        [self updateRunningState:@"Shortcut conflict" active:NO];
-    }
+    [self updateRunningState:@"Ready" active:NO];
 }
+
 - (void)toggle {
-    if (_panel.isVisible) {
-        [self hidePanel];
-    } else {
-        [self show];
-    }
+    if (_panel.isVisible) [self hidePanel];
+    else [self show];
 }
+
 - (void)show {
     NSRect screen = NSScreen.mainScreen.visibleFrame;
-    [_panel setFrameOrigin:NSMakePoint(NSMidX(screen) - NSWidth(_panel.frame) * 0.5, NSMaxY(screen) - NSHeight(_panel.frame) - 18)];
+    [_panel setFrameOrigin:NSMakePoint(NSMidX(screen) - NSWidth(_panel.frame) * 0.5,
+                                       NSMaxY(screen) - NSHeight(_panel.frame) - 16)];
     [_panel orderFrontRegardless];
     [_panel makeKeyAndOrderFront:nil];
     [_panel makeFirstResponder:_field];
-    if (!_engine && !_task &&
-        SFSpeechRecognizer.authorizationStatus == SFSpeechRecognizerAuthorizationStatusAuthorized &&
-        [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] == AVAuthorizationStatusAuthorized) {
+    bf_perms p = {0};
+    bf_get_permissions(&p);
+    if ((!p.accessibility || !p.screen_recording) && !_userDismissedSetup) {
+        [self showPermissionsCard];
+        return;
+    }
+    if (!_engine && !_task && p.microphone && p.speech_recognition) {
         [self listen];
     }
 }
+
 - (void)hidePanel {
     [self stopAudio];
     [_panel orderOut:nil];
 }
+
 - (void)stopAudio {
     if (_engine) {
         [_engine stop];
@@ -279,75 +408,75 @@ static OSStatus hotKey(EventHandlerCallRef handler, EventRef event, void *contex
         _engine = nil;
     }
     [_request endAudio];
-    NSImage *micIcon = [NSImage imageWithSystemSymbolName:@"mic.fill" accessibilityDescription:@"Voice"];
-    if (micIcon) { _mic.image = micIcon; _mic.title = @""; } else { _mic.title = @"Mic"; }
-    _mic.contentTintColor = [NSColor colorWithSRGBRed:0.75 green:0.74 blue:0.72 alpha:1];
-    _orb.layer.backgroundColor = [NSColor colorWithSRGBRed:0.863 green:0.122 blue:0.227 alpha:0.9].CGColor;
-    [self updateRunningState:@"Ready" active:NO];
+    if (!_working) [self updateRunningState:@"Ready" active:NO];
 }
+
 - (void)stop {
     bf_input_abort_all();
+    _working = NO;
     [self stopAudio];
     [_task cancel];
     _task = nil;
     _request = nil;
     [_speaker stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
     [_prompts removeAllObjects];
-    _status.stringValue = @"Stopped";
-    [self updateRunningState:@"Stopped" active:NO];
+    [self updateRunningState:@"Ready" active:NO];
 }
+
 - (void)quit {
     [self stop];
     if (_hotKeyRef) { UnregisterEventHotKey(_hotKeyRef); _hotKeyRef = NULL; }
     quitting = true;
+    [_permPanel orderOut:nil];
     [_panel orderOut:nil];
     [_window orderOut:nil];
 }
+
 - (void)submit {
     NSString *text = [_field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (!text.length) return;
+    bf_perms p = {0};
+    bf_get_permissions(&p);
+    if (!p.accessibility) {
+        [self showPermissionsCard];
+        return;
+    }
     [self stopAudio];
-    [_prompts addObject:@{@"data":[text dataUsingEncoding:NSUTF8StringEncoding], @"mode":@(0)}];
+    [_prompts addObject:@{@"data": [text dataUsingEncoding:NSUTF8StringEncoding], @"mode": @(0)}];
     _field.stringValue = @"";
-    _status.stringValue = @"Working...";
     [self updateRunningState:@"Working..." active:YES];
     [_panel makeFirstResponder:nil];
 }
+
 - (void)listen {
     if (_engine) { [self stopAudio]; return; }
     if (_task) return;
     NSBundle *bundle = NSBundle.mainBundle;
     if (![bundle objectForInfoDictionaryKey:@"NSSpeechRecognitionUsageDescription"] ||
-        ![bundle objectForInfoDictionaryKey:@"NSMicrophoneUsageDescription"]) {
-        _status.stringValue = @"Voice requires microphone and speech usage descriptions in the app bundle.";
-        return;
-    }
+        ![bundle objectForInfoDictionaryKey:@"NSMicrophoneUsageDescription"]) return;
     if (SFSpeechRecognizer.authorizationStatus == SFSpeechRecognizerAuthorizationStatusNotDetermined) {
         [SFSpeechRecognizer requestAuthorization:^(SFSpeechRecognizerAuthorizationStatus status) {
-            onMain(^{ [self listen]; });
+            onMain(^{ if (status == SFSpeechRecognizerAuthorizationStatusAuthorized) [self listen]; });
         }];
         return;
     }
     if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] == AVAuthorizationStatusNotDetermined) {
         [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
-            onMain(^{ [self listen]; });
+            onMain(^{ if (granted) [self listen]; });
         }];
         return;
     }
     if (SFSpeechRecognizer.authorizationStatus != SFSpeechRecognizerAuthorizationStatusAuthorized ||
         [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized) {
-        _status.stringValue = @"Allow microphone and speech recognition in System Settings.";
+        [self showPermissionsCard];
         return;
     }
     _recognizer = [SFSpeechRecognizer new];
-    if (!_recognizer.available || !_recognizer.supportsOnDeviceRecognition) {
-        _status.stringValue = @"On-device recognition is unavailable for this language.";
-        return;
-    }
+    if (!_recognizer.available || !_recognizer.supportsOnDeviceRecognition) return;
     AVAudioEngine *engine = [AVAudioEngine new];
     AVAudioInputNode *input = engine.inputNode;
     AVAudioFormat *format = [input outputFormatForBus:0];
-    if (!format.channelCount || !format.sampleRate) { _status.stringValue = @"No microphone available"; return; }
+    if (!format.channelCount || !format.sampleRate) return;
     SFSpeechAudioBufferRecognitionRequest *request = [SFSpeechAudioBufferRecognitionRequest new];
     request.requiresOnDeviceRecognition = YES;
     request.shouldReportPartialResults = YES;
@@ -357,10 +486,7 @@ static OSStatus hotKey(EventHandlerCallRef handler, EventRef event, void *contex
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
     if (@available(macOS 27.0, *)) {
         NSError *tapError;
-        if (![input installTapOnBus:0 bufferSize:8192 format:format error:&tapError block:receive]) {
-            _status.stringValue = tapError.localizedDescription ?: @"Microphone error";
-            return;
-        }
+        if (![input installTapOnBus:0 bufferSize:8192 format:format error:&tapError block:receive]) return;
     }
 #if __MAC_OS_X_VERSION_MIN_REQUIRED < 270000
     else
@@ -381,42 +507,111 @@ static OSStatus hotKey(EventHandlerCallRef handler, EventRef event, void *contex
                 [self stopAudio];
                 self.task = nil;
                 self.request = nil;
-                if (error) self.status.stringValue = error.localizedDescription;
-                else [self submit];
+                if (!error) [self submit];
             }
         });
     }];
     NSError *error;
     if (![_engine startAndReturnError:&error]) {
         [self stop];
-        _status.stringValue = error.localizedDescription ?: @"Microphone error";
         return;
     }
-    _status.stringValue = @"Listening...";
-    NSImage *waveIcon = [NSImage imageWithSystemSymbolName:@"waveform" accessibilityDescription:@"Listening"];
-    if (waveIcon) { _mic.image = waveIcon; _mic.title = @""; } else { _mic.title = @"Done"; }
-    _mic.contentTintColor = [NSColor colorWithSRGBRed:0.957 green:0.278 blue:0.373 alpha:1];
-    _orb.layer.backgroundColor = [NSColor colorWithSRGBRed:0.957 green:0.278 blue:0.373 alpha:1].CGColor;
     [self updateRunningState:@"Listening..." active:YES];
 }
+
 - (void)confirmation:(NSNotification *)note {
     NSDictionary *prompt = note.object;
     onMain(^{
         self.overlay.confirmation = prompt;
         self.overlay.needsDisplay = YES;
         if (prompt) {
-            self.previousStatus = self.status.stringValue;
-            self.status.stringValue = [NSString stringWithFormat:@"%@: %@", prompt[@"title"], prompt[@"reason"]];
+            [self updateRunningState:@"Confirm action..." active:YES];
             [self.panel orderFrontRegardless];
         } else {
-            self.status.stringValue = self.previousStatus ?: @"Ready";
-            self.previousStatus = nil;
+            [self updateRunningState:@"Ready" active:NO];
         }
     });
 }
+
+- (void)buildPermissionsPanel {
+    NSRect frame = NSMakeRect(0, 0, 360, 232);
+    _permPanel = [[BFPanel alloc] initWithContentRect:frame
+        styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+        backing:NSBackingStoreBuffered defer:NO];
+    __weak BFUI *weakSelf = self;
+    _permPanel.onEscape = ^{ [weakSelf dismissPermissionsCard]; };
+    _permPanel.level = NSFloatingWindowLevel;
+    _permPanel.floatingPanel = YES;
+    _permPanel.movableByWindowBackground = YES;
+    _permPanel.opaque = NO;
+    _permPanel.backgroundColor = NSColor.clearColor;
+    _permPanel.hasShadow = YES;
+    _permPanel.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    _permPanel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
+
+    NSView *card = [[NSView alloc] initWithFrame:frame];
+    card.wantsLayer = YES;
+    card.layer.backgroundColor = [NSColor colorWithSRGBRed:0.067 green:0.063 blue:0.067 alpha:0.96].CGColor;
+    card.layer.cornerRadius = 18;
+    card.layer.borderWidth = 1;
+    card.layer.borderColor = [NSColor colorWithSRGBRed:1 green:1 blue:1 alpha:0.13].CGColor;
+    _permPanel.contentView = card;
+
+    NSTextField *title = [NSTextField labelWithString:@"Set up BloodFall"];
+    title.frame = NSMakeRect(20, 188, 260, 24);
+    title.font = [NSFont systemFontOfSize:15 weight:NSFontWeightSemibold];
+    title.textColor = NSColor.whiteColor;
+
+    NSButton *closeCard = pillButton(NSMakeRect(322, 188, 22, 22), @"xmark", @"×",
+        [NSColor colorWithSRGBRed:0.55 green:0.55 blue:0.55 alpha:1], self, @selector(dismissPermissionsCard), @"Close");
+
+    NSTextField *sub = [NSTextField labelWithString:@"Allow access once in System Settings."];
+    sub.frame = NSMakeRect(20, 166, 320, 18);
+    sub.font = [NSFont systemFontOfSize:12];
+    sub.textColor = [NSColor colorWithSRGBRed:0.62 green:0.61 blue:0.60 alpha:1];
+
+    struct { NSString *name; NSString *desc; CGFloat y; SEL sel; } rows[3] = {
+        { @"Accessibility", @"Click, type, and Esc stop", 118, @selector(openPermAccessibility) },
+        { @"Screen Recording", @"Read screen pixels when needed", 70, @selector(openPermScreen) },
+        { @"Microphone & Speech", @"Optional on-device voice", 22, @selector(openPermVoice) },
+    };
+
+    for (int i = 0; i < 3; i++) {
+        NSTextField *n = [NSTextField labelWithString:rows[i].name];
+        n.frame = NSMakeRect(20, rows[i].y + 14, 220, 18);
+        n.font = [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
+        n.textColor = NSColor.whiteColor;
+
+        NSTextField *d = [NSTextField labelWithString:rows[i].desc];
+        d.frame = NSMakeRect(20, rows[i].y - 2, 220, 15);
+        d.font = [NSFont systemFontOfSize:11];
+        d.textColor = [NSColor colorWithSRGBRed:0.55 green:0.54 blue:0.53 alpha:1];
+
+        NSButton *btn = allowButton(NSMakeRect(272, rows[i].y + 4, 68, 24), self, rows[i].sel);
+        NSTextField *ok = [NSTextField labelWithString:@"✓ Granted"];
+        ok.frame = NSMakeRect(266, rows[i].y + 7, 74, 18);
+        ok.alignment = NSTextAlignmentRight;
+        ok.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
+        ok.hidden = YES;
+
+        [card addSubview:n];
+        [card addSubview:d];
+        [card addSubview:btn];
+        [card addSubview:ok];
+
+        if (i == 0) { _cardAxBtn = btn; _cardAxState = ok; }
+        else if (i == 1) { _cardScreenBtn = btn; _cardScreenState = ok; }
+        else { _cardVoiceBtn = btn; _cardVoiceState = ok; }
+    }
+    [card addSubview:title];
+    [card addSubview:closeCard];
+    [card addSubview:sub];
+}
+
 - (void)setup {
     _prompts = [NSMutableArray array];
     _item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
+
     NSMenu *menu = [NSMenu new];
     _statusMenuItem = [[NSMenuItem alloc] initWithTitle:@"BloodFall: Running (Ready)" action:NULL keyEquivalent:@""];
     _statusMenuItem.enabled = NO;
@@ -426,6 +621,7 @@ static OSStatus hotKey(EventHandlerCallRef handler, EventRef event, void *contex
     _toggleMenuItem.target = self;
     [menu addItemWithTitle:@"Stop Task (Esc twice)" action:@selector(stop) keyEquivalent:@""].target = self;
     [menu addItem:NSMenuItem.separatorItem];
+
     NSMenuItem *shortcutParent = [[NSMenuItem alloc] initWithTitle:@"Shortcut" action:NULL keyEquivalent:@""];
     _hotkeyMenu = [[NSMenu alloc] initWithTitle:@"Shortcut"];
     for (NSInteger i = 0; i < kHotkeyPresetCount; i++) {
@@ -436,8 +632,11 @@ static OSStatus hotKey(EventHandlerCallRef handler, EventRef event, void *contex
     }
     shortcutParent.submenu = _hotkeyMenu;
     [menu addItem:shortcutParent];
+
     NSMenuItem *permsParent = [[NSMenuItem alloc] initWithTitle:@"Permissions" action:NULL keyEquivalent:@""];
     _permsMenu = [[NSMenu alloc] initWithTitle:@"Permissions"];
+    [_permsMenu addItemWithTitle:@"Open Setup Card..." action:@selector(showPermissionsCard) keyEquivalent:@""].target = self;
+    [_permsMenu addItem:NSMenuItem.separatorItem];
     _permAxItem = [_permsMenu addItemWithTitle:@"Accessibility" action:@selector(openPermAccessibility) keyEquivalent:@""];
     _permAxItem.target = self;
     _permScreenItem = [_permsMenu addItemWithTitle:@"Screen Recording" action:@selector(openPermScreen) keyEquivalent:@""];
@@ -449,12 +648,15 @@ static OSStatus hotKey(EventHandlerCallRef handler, EventRef event, void *contex
     permsParent.submenu = _permsMenu;
     [menu addItem:permsParent];
     menu.delegate = self;
+
     [menu addItem:NSMenuItem.separatorItem];
     [menu addItemWithTitle:@"Quit BloodFall" action:@selector(quit) keyEquivalent:@"q"].target = self;
     _item.menu = menu;
-    NSRect screen = NSScreen.mainScreen.visibleFrame;
-    NSRect frame = NSMakeRect(NSMidX(screen) - 270, NSMaxY(screen) - 86, 540, 68);
-    _panel = [[BFPanel alloc] initWithContentRect:frame styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+
+    /* Compact Skydive-style 340 x 44 smoked-obsidian capsule pill */
+    NSRect pillRect = NSMakeRect(0, 0, 340, 44);
+    _panel = [[BFPanel alloc] initWithContentRect:pillRect
+        styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
         backing:NSBackingStoreBuffered defer:NO];
     __weak BFUI *weakSelf = self;
     _panel.onEscape = ^{ [weakSelf hidePanel]; };
@@ -467,68 +669,48 @@ static OSStatus hotKey(EventHandlerCallRef handler, EventRef event, void *contex
     _panel.hasShadow = YES;
     _panel.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     _panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
-    NSVisualEffectView *glass = [[NSVisualEffectView alloc] initWithFrame:_panel.contentView.bounds];
-    glass.material = NSVisualEffectMaterialHUDWindow;
+
+    NSVisualEffectView *glass = [[NSVisualEffectView alloc] initWithFrame:pillRect];
+    glass.material = NSVisualEffectMaterialPopover;
     glass.state = NSVisualEffectStateActive;
     glass.blendingMode = NSVisualEffectBlendingModeBehindWindow;
     glass.wantsLayer = YES;
     glass.layer.cornerRadius = 22;
+    glass.layer.backgroundColor = [NSColor colorWithSRGBRed:0.067 green:0.063 blue:0.071 alpha:0.86].CGColor;
     glass.layer.borderWidth = 1;
-    glass.layer.borderColor = [NSColor colorWithSRGBRed:0.20 green:0.18 blue:0.18 alpha:0.9].CGColor;
+    glass.layer.borderColor = [NSColor colorWithSRGBRed:1 green:1 blue:1 alpha:0.12].CGColor;
     glass.layer.masksToBounds = YES;
     _panel.contentView = glass;
-    _orb = [[NSView alloc] initWithFrame:NSMakeRect(18, 34, 12, 12)];
+
+    _orb = [[NSView alloc] initWithFrame:NSMakeRect(16, 17, 10, 10)];
     _orb.wantsLayer = YES;
-    _orb.layer.cornerRadius = 6;
-    _orb.layer.backgroundColor = [NSColor colorWithSRGBRed:0.863 green:0.122 blue:0.227 alpha:0.9].CGColor;
+    _orb.layer.cornerRadius = 5;
+    _orb.layer.backgroundColor = [NSColor colorWithSRGBRed:0.863 green:0.122 blue:0.227 alpha:0.95].CGColor;
+
     _field = [NSTextField textFieldWithString:@""];
-    _field.placeholderString = @"Talk or type anything...";
+    _field.placeholderString = @"Ask anything...";
     _field.bordered = NO;
     _field.drawsBackground = NO;
     _field.focusRingType = NSFocusRingTypeNone;
     _field.textColor = [NSColor colorWithSRGBRed:0.95 green:0.95 blue:0.95 alpha:1];
-    _field.frame = NSMakeRect(38, 28, 386, 26);
-    _field.font = [NSFont systemFontOfSize:15 weight:NSFontWeightMedium];
+    _field.font = [NSFont systemFontOfSize:13.5 weight:NSFontWeightRegular];
+    _field.frame = NSMakeRect(34, 11, 240, 21);
     _field.target = self;
     _field.action = @selector(submit);
-    _mic = [NSButton buttonWithTitle:@"" target:self action:@selector(listen)];
-    _mic.bordered = NO;
-    _mic.bezelStyle = NSBezelStyleInline;
-    NSImage *micIcon = [NSImage imageWithSystemSymbolName:@"mic.fill" accessibilityDescription:@"Voice"];
-    if (micIcon) _mic.image = micIcon; else _mic.title = @"Mic";
-    _mic.contentTintColor = [NSColor colorWithSRGBRed:0.75 green:0.74 blue:0.72 alpha:1];
-    _mic.toolTip = @"Toggle voice listening";
-    _mic.frame = NSMakeRect(430, 26, 30, 28);
-    NSButton *stop = [NSButton buttonWithTitle:@"" target:self action:@selector(stop)];
-    stop.bordered = NO;
-    stop.bezelStyle = NSBezelStyleInline;
-    NSImage *stopIcon = [NSImage imageWithSystemSymbolName:@"stop.circle.fill" accessibilityDescription:@"Stop"];
-    if (stopIcon) stop.image = stopIcon; else stop.title = @"■";
-    stop.contentTintColor = [NSColor colorWithSRGBRed:0.863 green:0.122 blue:0.227 alpha:1];
-    stop.toolTip = @"Stop task (Esc twice)";
-    stop.frame = NSMakeRect(464, 26, 30, 28);
-    NSButton *closeBtn = [NSButton buttonWithTitle:@"" target:self action:@selector(quit)];
-    closeBtn.bordered = NO;
-    closeBtn.bezelStyle = NSBezelStyleInline;
-    NSImage *closeIcon = [NSImage imageWithSystemSymbolName:@"xmark" accessibilityDescription:@"Close"];
-    if (closeIcon) closeBtn.image = closeIcon; else closeBtn.title = @"×";
-    closeBtn.contentTintColor = [NSColor colorWithSRGBRed:0.55 green:0.55 blue:0.55 alpha:1];
-    closeBtn.toolTip = @"Quit BloodFall";
-    closeBtn.frame = NSMakeRect(498, 26, 28, 28);
-    _status = [NSTextField labelWithString:@"Option + Shift + Space to talk  /  Esc to hide"];
-    _status.frame = NSMakeRect(38, 7, 300, 16);
-    _status.font = [NSFont systemFontOfSize:11];
-    _status.textColor = [NSColor colorWithSRGBRed:0.60 green:0.59 blue:0.57 alpha:1];
-    _status.lineBreakMode = NSLineBreakByTruncatingTail;
-    _telemetry = [NSTextField labelWithString:@""];
-    _telemetry.frame = NSMakeRect(340, 7, 182, 16);
-    _telemetry.alignment = NSTextAlignmentRight;
-    _telemetry.font = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightMedium];
-    _telemetry.textColor = [NSColor colorWithSRGBRed:0.82 green:0.74 blue:0.55 alpha:1];
-    for (NSView *view in @[_orb, _field, _mic, stop, closeBtn, _status, _telemetry]) [glass addSubview:view];
+
+    _actionBtn = pillButton(NSMakeRect(280, 10, 24, 24), @"mic.fill", @"Mic",
+        [NSColor colorWithSRGBRed:0.65 green:0.64 blue:0.63 alpha:1], self, @selector(onActionButton), @"Talk");
+    _closeBtn = pillButton(NSMakeRect(307, 10, 22, 24), @"xmark", @"×",
+        [NSColor colorWithSRGBRed:0.42 green:0.41 blue:0.40 alpha:1], self, @selector(quit), @"Quit BloodFall");
+
+    for (NSView *view in @[_orb, _field, _actionBtn, _closeBtn]) [glass addSubview:view];
+
+    [self buildPermissionsPanel];
+
     NSRect desktop = NSScreen.screens.firstObject.frame;
     for (NSScreen *display in NSScreen.screens) desktop = NSUnionRect(desktop, display.frame);
-    _window = [[NSWindow alloc] initWithContentRect:desktop styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    _window = [[NSWindow alloc] initWithContentRect:desktop styleMask:NSWindowStyleMaskBorderless
+        backing:NSBackingStoreBuffered defer:NO];
     _window.opaque = NO;
     _window.backgroundColor = NSColor.clearColor;
     _window.hasShadow = NO;
@@ -540,24 +722,22 @@ static OSStatus hotKey(EventHandlerCallRef handler, EventRef event, void *contex
     _overlay.ripples = [NSMutableArray array];
     _window.contentView = _overlay;
     [_window orderFrontRegardless];
+
     [NSTimer scheduledTimerWithTimeInterval:1.0/30 repeats:YES block:^(NSTimer *timer) {
         if (quitting) { [timer invalidate]; return; }
         BFOverlay *view = ui.overlay;
         if (view.hasCursor || view.ripples.count || view.confirmation) view.needsDisplay = YES;
     }];
+    [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *timer) {
+        if (quitting) { [timer invalidate]; return; }
+        if (ui.permPanel.isVisible) [ui refreshPermissions];
+    }];
+
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(confirmation:) name:@"BFConfirmation" object:nil];
     EventTypeSpec type = {kEventClassKeyboard, kEventHotKeyPressed};
     InstallApplicationEventHandler(hotKey, 1, &type, NULL, NULL);
     NSInteger saved = [NSUserDefaults.standardUserDefaults integerForKey:@"BFHotkeyPresetIndex"];
     [self applyHotkeyIndex:saved];
-    bf_perms initialPerms = {0};
-    bf_get_permissions(&initialPerms);
-    if (!initialPerms.accessibility) {
-        AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)@{@"AXTrustedCheckOptionPrompt": @YES});
-    }
-    if (!initialPerms.screen_recording) {
-        CGRequestScreenCaptureAccess();
-    }
     [self refreshPermissions];
     [self show];
 }
@@ -581,7 +761,6 @@ void bf_ui_status(const uint8_t *text, size_t len) {
         if (!initialized) return;
         NSString *message = decode(text, len);
         if (message) onMain(^{
-            ui.status.stringValue = message;
             BOOL idle = [message isEqualToString:@"Ready"] || [message isEqualToString:@"Stopped"] ||
                         [message containsString:@"ms)"] || [message hasPrefix:@"Done"];
             [ui updateRunningState:idle ? @"Ready" : message active:!idle];
@@ -595,7 +774,7 @@ void bf_ui_say(const uint8_t *text, size_t len, int32_t speak) {
         NSString *message = decode(text, len);
         if (!message) return;
         onMain(^{
-            ui.status.stringValue = message;
+            [ui updateRunningState:message active:NO];
             if (speak) {
                 if (!ui.speaker) ui.speaker = [AVSpeechSynthesizer new];
                 [ui.speaker speakUtterance:[AVSpeechUtterance speechUtteranceWithString:message]];
@@ -617,8 +796,11 @@ void bf_ui_cursor(double x, double y) {
 void bf_ui_ripple(double x, double y, int32_t secondary) {
     @autoreleasepool { @try {
         if (initialized) onMain(^{
-            [ui.overlay.ripples addObject:@{@"point":[NSValue valueWithPoint:[ui.overlay pointX:x y:y]],
-                @"time":@(bf_now_ms()), @"secondary":@(secondary)}];
+            [ui.overlay.ripples addObject:@{
+                @"point": [NSValue valueWithPoint:[ui.overlay pointX:x y:y]],
+                @"time": @(bf_now_ms()),
+                @"secondary": @(secondary),
+            }];
             ui.overlay.needsDisplay = YES;
         });
     } @catch (NSException *ex) { return; } }
@@ -630,9 +812,11 @@ void bf_ui_annotate(uint32_t kind, double x1, double y1, double x2, double y2, d
         if (!initialized) return;
         NSString *text = decode(label, label_len) ?: @"";
         onMain(^{
-            [ui.overlay.marks addObject:@{@"kind":@(kind), @"radius":@(radius), @"label":text,
-                @"from":[NSValue valueWithPoint:[ui.overlay pointX:x1 y:y1]],
-                @"to":[NSValue valueWithPoint:[ui.overlay pointX:x2 y:y2]]}];
+            [ui.overlay.marks addObject:@{
+                @"kind": @(kind), @"radius": @(radius), @"label": text,
+                @"from": [NSValue valueWithPoint:[ui.overlay pointX:x1 y:y1]],
+                @"to": [NSValue valueWithPoint:[ui.overlay pointX:x2 y:y2]],
+            }];
             ui.overlay.needsDisplay = YES;
         });
     } @catch (NSException *ex) { return; } }
@@ -648,13 +832,19 @@ void bf_ui_telemetry(const uint8_t *badge, size_t len) {
     @autoreleasepool { @try {
         if (!initialized) return;
         NSString *text = decode(badge, len);
-        if (text) onMain(^{ ui.telemetry.stringValue = text; });
+        if (text) onMain(^{ ui.item.button.toolTip = [NSString stringWithFormat:@"BloodFall (%@)", text]; });
     } @catch (NSException *ex) { return; } }
 }
 
 void bf_ui_show_hud(void) {
     @autoreleasepool { @try {
         if (initialized) onMain(^{ [ui show]; });
+    } @catch (NSException *ex) { return; } }
+}
+
+void bf_ui_show_permissions(void) {
+    @autoreleasepool { @try {
+        if (initialized) onMain(^{ [ui showPermissionsCard]; });
     } @catch (NSException *ex) { return; } }
 }
 
@@ -686,5 +876,5 @@ int64_t bf_ui_poll_prompt(uint64_t timeout_ms, int32_t *mode_out, uint8_t *out, 
 }
 
 int32_t bf_ui_should_quit(void) {
-    @autoreleasepool { @try { return quitting; } @catch (NSException *ex) { return BF_ERR; } }
+    return quitting ? 1 : 0;
 }

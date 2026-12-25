@@ -10,12 +10,7 @@ trap 'rm -rf "$stage"' EXIT
 app="$stage/BloodFall.app"
 contents="$app/Contents"
 mkdir -p "$contents/MacOS" "$contents/Resources"
-cat > "$contents/MacOS/BloodFall" <<'LAUNCHER'
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ ${1:-} == -psn_* ]]; then shift; fi
-exec "$(dirname "$0")/blood-fall" hud "$@"
-LAUNCHER
+cp dist/blood-fall "$contents/MacOS/BloodFall"
 chmod +x "$contents/MacOS/BloodFall"
 
 plist="$contents/Info.plist"
@@ -42,13 +37,16 @@ PLIST
 
 make_icon() {
     local icons="$stage/AppIcon.iconset"
+    local cropped="$stage/icon-fullbleed.png"
     command -v iconutil >/dev/null || return 1
     mkdir "$icons" || return 1
     if [[ -f assets/logo-mark.png ]] && command -v sips >/dev/null; then
+        # Crop inside the pre-drawn squircle rim so macOS Tahoe's native squircle frames edge-to-edge.
+        sips -c 740 740 assets/logo-mark.png --out "$cropped" >/dev/null || return 1
         for size in 16 32 128 256 512; do
-            sips -z "$size" "$size" assets/logo-mark.png --out "$icons/icon_${size}x${size}.png" >/dev/null || return 1
+            sips -z "$size" "$size" "$cropped" --out "$icons/icon_${size}x${size}.png" >/dev/null || return 1
             local twice=$((size * 2))
-            sips -z "$twice" "$twice" assets/logo-mark.png --out "$icons/icon_${size}x${size}@2x.png" >/dev/null || return 1
+            sips -z "$twice" "$twice" "$cropped" --out "$icons/icon_${size}x${size}@2x.png" >/dev/null || return 1
         done
         iconutil -c icns "$icons" -o "$stage/AppIcon.icns"
         return $?
@@ -75,7 +73,7 @@ if [[ -z $identity ]]; then
     fi
 fi
 codesign --force --sign "$identity" dist/blood-fall
-cp dist/blood-fall "$contents/MacOS/blood-fall"
+cp dist/blood-fall "$contents/MacOS/BloodFall"
 codesign --force --deep --sign "$identity" "$app"
 codesign --verify --deep --strict "$app"
 
