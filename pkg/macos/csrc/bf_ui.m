@@ -2368,11 +2368,7 @@ void bf_ui_show_hud(void) {
 
 void bf_ui_show_permissions(void) {
     @autoreleasepool { @try {
-        if (initialized) onMain(^{
-            // A failed event tap discards the polled prompt before task_begin.
-            if (ui.taskState == BFTaskPending && !ui.prompts.count) [ui stop];
-            [ui showPermissionsCard];
-        });
+        if (initialized) onMain(^{ [ui showPermissionsCard]; });
     } @catch (NSException *ex) { return; } }
 }
 

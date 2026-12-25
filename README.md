@@ -23,7 +23,7 @@ Desktop agents ask for the highest privileges on a Mac (Screen Recording and Acc
 ```text
 workspace.blood
 pkg/
-  core/          caps: []  (action, approval, services, dsl, sse, delta, reflex, policy, gate, agent, mcp, fakes)
+  core/          caps: []  (action, approval, services, dsl, sse, delta, reflex, policy, gate, agent, thread, trace, mcp, fakes)
   macos/         ffi       (private MacosC + Live layers + 6 Objective-C ARC shims: bf_core, bf_ax, bf_capture, bf_input, bf_net, bf_ui)
 app/
   blood-fall/    entry     (CLI, MCP stdio server, live bench, native HUD/overlay/voice launcher)
@@ -62,6 +62,9 @@ Measured on Apple M5 Max (128 GB, macOS 27.3).
 - **Four modes:** `Drive`, `Background` (AX-only, never hijacks cursor), `Guide` (click-through circles/boxes/arrows/labels, compile-time Input-free), `Dry-Run` (compile-time Input-free).
 - **Hardened safety:** Password-manager windows excluded from both ScreenCaptureKit frames and Accessibility reads; live `focused_context()` check before keyboard input; terminal `return`/`enter`/`ctrl+j`/`ctrl+m` always require confirmation; `.defaultTap` swallows `Ctrl+Option+Return` (after 500 ms guard) and `Esc` without leaking keys; `Esc` x2 emergency stop; physical mouse takeover; `IsSecureEventInputEnabled()` guard.
 - **Native macOS HUD + Voice + MCP:** Non-activating floating frosted-glass `NSPanel`, click-through multi-display overlay, `Option+Shift+Space` global hotkey, on-device `SFSpeechRecognizer`, and stdio JSON-RPC 2.0 MCP server (`blood-fall mcp`).
+
+- **Conversation thread:** The HUD sends the last six requests with their replies, actions and windows to the model as one block. Say `new conversation`, or wait ten minutes, to clear it.
+- **Live sessions:** `play with me`, `keep playing`, `play 2048` and `keep watching` start one. A `watch` calls the model only when the screen changes or you speak, and ends after ten idle minutes.
 
 ## Quick Start
 
@@ -112,12 +115,19 @@ MCP server config:
 
 Tools: `run_task`, `get_ax`, `take_screenshot`, `run_dsl`, `get_status`.
 
+## Diagnostics
+
+Every run appends to `~/.config/blood-fall/live.log` (owner-only, trimmed to 2,000 lines when the HUD starts). It records steps, timings, safe key chords, app names and URL hosts. It leaves out typed text, spoken replies, window titles, URL paths and API keys. A prompt is cut after words such as `type` or `password`.
+
+Set `BLOODFALL_TRACE=<path>` to also write one JSON timing row for each HUD task.
+
 ## Development
 
 ```bash
 blood test
 blood check
 blood lint
+blood lint --dead
 blood bench
 ```
 
