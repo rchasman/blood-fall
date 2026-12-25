@@ -28,6 +28,8 @@
         _requests = [NSMutableDictionary dictionary];
         NSURLSessionConfiguration *config = NSURLSessionConfiguration.ephemeralSessionConfiguration;
         config.HTTPMaximumConnectionsPerHost = 4;
+        config.timeoutIntervalForRequest = 15.0;
+        config.timeoutIntervalForResource = 25.0;
         config.URLCache = nil;
         _session = [NSURLSession sessionWithConfiguration:config delegate:self delegateQueue:nil];
     }
