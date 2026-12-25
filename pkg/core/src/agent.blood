@@ -1,11 +1,109 @@
 namespace fall.core
 
+const MAX_RETRIES: u64 = 3
+const MAX_LIVE_TURNS: u64 = 60
+const SETTLE_MS: u64 = 180
+// One uncached capture takes 58 to 87 ms. A shorter wait expires before it can compare a frame.
+const WATCH_SLICE_MS: u64 = 150
+const WATCH_DEFAULT_MS: u64 = 350
+const WATCH_IDLE_MS: u64 = 600_000
+// A quiet screen drifts by up to 4 gray levels per tile between captures.
+const TILE_CHANGE_LEVEL: u8 = 5
+
 pub struct RunResult {
     pub completed: bool
     pub summary: str
+    pub reply: str
+    pub place: str
+    pub steered: Vec<str>
     pub turns: Vec<Telemetry>
     pub executed: Vec<str>
     pub total_ms: f64
+}
+
+@derive(Copy, Eq)
+priv enum Phase {
+    Task
+    Live
+}
+
+@derive(Copy, Eq)
+priv enum Tier {
+    Fast
+    Planner
+}
+
+@derive(Copy, Eq)
+priv enum Sight {
+    Ax
+    Pixels
+}
+
+/// The app that may receive the next input of a step. `Switching` accepts any app once.
+priv enum Focus {
+    Fresh
+    Locked(str)
+    Switching
+}
+
+priv enum StepOutcome {
+    Continue
+    Look
+    Watch(u64)
+    Steered
+    Escalate
+    Retry(str)
+    Finished(str)
+    Failed(str)
+    Interrupted
+}
+
+@derive(Copy)
+priv struct Epochs {
+    priv input: u64
+    priv ui: u64
+}
+
+priv struct Step {
+    priv event: Telemetry
+    priv snap: Snapshot
+    priv frame: Option<Frame>
+    priv ui: str
+    priv moved: bool
+    priv focus: Focus
+    priv actions: Vec<Action>
+}
+
+priv struct RunState {
+    priv result: RunResult
+    priv prompt: str
+    priv thread: Vec<ModelMessage>
+    priv mode: Mode
+    priv epochs: Epochs
+    priv started_ms: u64
+    priv last_turn_ms: u64
+    priv nonce: u64
+    priv phase: Phase
+    priv base_tier: Tier
+    priv tier: Tier
+    priv base_sight: Sight
+    priv sight: Sight
+    priv retries: u64
+    priv trouble: str
+    priv answering: bool
+    priv receipt: str
+    priv steering: Vec<str>
+    priv history: Vec<ModelMessage>
+    priv crop_jpeg: Vec<u8>
+    priv crop_label: str
+    priv last_ui: str
+    priv last_tiles: Vec<u8>
+    priv last_actions: Vec<Action>
+}
+
+priv struct Race {
+    priv id: u64
+    priv candidates: Vec<Element>
 }
 
 priv service AgentExecutor {
@@ -46,12 +144,12 @@ priv fn agent_error(message: str) -> ExecOutcome needs { Ui } {
     ExecOutcome { ok: false, message: message.clone(), denied: true, finished: false, needs_vision: false, ui_changed: false, duration_ms: 0.0 }
 }
 
-priv fn agent_stop(out: ExecOutcome) -> bool {
-    !out.ok || out.denied || out.finished || out.needs_vision
+priv fn agent_epochs() -> Epochs needs { AgentExecutor, Ui } {
+    Epochs { input: AgentExecutor.epoch(), ui: Ui.cancel_epoch() }
 }
 
-priv fn agent_cancelled(epoch: u64, cancel_epoch: u64) -> bool needs { AgentExecutor, Ui } {
-    Ui.cancel_epoch() != cancel_epoch || AgentExecutor.epoch() != epoch
+priv fn agent_cancelled(epochs: Epochs) -> bool needs { AgentExecutor, Ui } {
+    Ui.cancel_epoch() != epochs.ui || AgentExecutor.epoch() != epochs.input
 }
 
 priv fn agent_matches(snap: Snapshot, needle: str) -> bool {
@@ -62,16 +160,16 @@ priv fn agent_matches(snap: Snapshot, needle: str) -> bool {
     false
 }
 
-priv fn agent_guard(mut out: ExecOutcome, action: Action, limit: u64, epoch: u64, cancel_epoch: u64) needs { Desktop, Clock, AgentExecutor, Ui } {
+priv fn agent_guard(mut out: ExecOutcome, action: Action, limit: u64, epochs: Epochs) needs { Desktop, Clock, AgentExecutor, Ui } {
     let .Expect(expected) = action else { return }
-    if !out.ok || out.denied { return }
+    if !out.ok { return }
     let needle = std.text.lower(expected)
     let start = Clock.now_ms()
-    while !agent_cancelled(epoch, cancel_epoch) {
+    while !agent_cancelled(epochs) {
         let elapsed = Clock.now_ms() - start
         if elapsed >= 600 { break }
         let snap: Option<Snapshot> = try Desktop.capture_snapshot(limit, std.num.min(80, 600 - elapsed))
-        if agent_cancelled(epoch, cancel_epoch) { break }
+        if agent_cancelled(epochs) { break }
         let spent = Clock.now_ms() - start
         if spent > 600 { break }
         if snap is .Some(s) {
@@ -85,12 +183,11 @@ priv fn agent_guard(mut out: ExecOutcome, action: Action, limit: u64, epoch: u64
     }
     out.ok = false
     out.duration_ms += (Clock.now_ms() - start).to_f64()
-    out.message = if agent_cancelled(epoch, cancel_epoch) { "Stopped (interrupted)" } else { "Expected '$expected' did not appear" }
+    out.message = if agent_cancelled(epochs) { "Stopped (interrupted)" } else { "Expected '$expected' did not appear" }
 }
 
 priv fn agent_dsl(lines: str, mode: Mode, origin: Origin) -> Vec<ExecOutcome> needs { Desktop, Clock, Ui, AgentExecutor } {
-    let cancel_epoch = Ui.cancel_epoch()
-    let epoch = AgentExecutor.epoch()
+    let epochs = agent_epochs()
     let snapshot = Desktop.capture_snapshot(200, 100) catch { DesktopError { message, .. } => return [agent_error(message)] }
     let parser = DslStreamParser.new()
     let actions = parser.feed(lines)
@@ -98,13 +195,13 @@ priv fn agent_dsl(lines: str, mode: Mode, origin: Origin) -> Vec<ExecOutcome> ne
     let outcomes: Vec<ExecOutcome> = []
     let nonce = Clock.now_ms()
     for action in actions {
-        if agent_cancelled(epoch, cancel_epoch) {
+        if agent_cancelled(epochs) {
             outcomes.push(agent_error("Stopped (interrupted)"))
             break
         }
         let out = AgentExecutor.execute(action, snapshot, .None, mode, origin, nonce + outcomes.len())
-        agent_guard(mut out, action, 200, epoch, cancel_epoch)
-        let stop = agent_stop(out)
+        agent_guard(mut out, action, 200, epochs)
+        let stop = !out.ok || out.finished || out.needs_vision
         outcomes.push(move out)
         if stop { break }
     }
@@ -120,163 +217,45 @@ pub fn run_dsl_live(lines: str, mode: Mode, origin: Origin) -> Vec<ExecOutcome> 
     provide { AgentExecutor.Live } { agent_dsl(lines, mode, origin) }
 }
 
-priv fn agent_new() -> RunResult {
-    RunResult { completed: false, summary: "Turn limit reached", turns: [], executed: [], total_ms: 0.0 }
-}
-
-priv fn agent_finish(move result: RunResult, start: u64) -> RunResult needs { Clock, Ui, Trace } {
-    result.total_ms = (Clock.now_ms() - start).to_f64()
-    Trace.line("run end completed=${result.completed} turns=${result.turns.len()} total=${result.total_ms.to_i64()}ms")
-    Ui.finished(result.summary, result.total_ms)
-    result
-}
-
-priv fn agent_event(turn: u64, source: str, ax_ms: f64, planner: bool) -> Telemetry {
-    Telemetry { turn, source: source.clone(), ax_ms, capture_ms: 0.0, ttft_ms: 0.0, model_ms: 0.0, exec_ms: 0.0,
-        action_count: 0, model: "", escalated: planner }
-}
-
-priv fn agent_record(mut result: RunResult, move event: Telemetry) needs { Ui } {
-    Ui.telemetry(event)
-    result.turns.push(move event)
-}
-
-priv fn agent_reflex(plan: ReflexPlan, snapshot: Snapshot, mode: Mode, epoch: u64, cancel_epoch: u64, start: u64) -> RunResult needs { AgentExecutor, Clock, Ui, Trace } {
-    let result = agent_new()
-    let event = agent_event(0, "reflex", snapshot.capture_ms, false)
-    result.summary = plan.summary.clone()
-    for action in plan.actions {
-        if agent_cancelled(epoch, cancel_epoch) {
-            result.summary = "Stopped (interrupted)"
-            break
-        }
-        let out = AgentExecutor.execute(action, snapshot, .None, mode, .Reflex, start + event.action_count)
-        event.exec_ms += out.duration_ms
-        if !out.ok || out.denied {
-            result.summary = out.message.clone()
-            break
-        }
-        event.action_count += 1
-        result.executed.push(action.describe())
+/// Matches whole words and phrases, ignoring case and punctuation.
+priv fn agent_mentions(prompt: str, phrases: Vec<str>) -> bool {
+    let text = " ${std.text.join(agent_words(std.text.lower(prompt)), " ")} "
+    for phrase in phrases {
+        if text.contains(" $phrase ") { return true }
     }
-    result.completed = event.action_count == plan.actions.len()
-    if agent_cancelled(epoch, cancel_epoch) {
-        result.completed = false
-        result.summary = "Stopped (interrupted)"
+    false
+}
+
+priv fn agent_words(text: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..=text.len() {
+        if i < text.len() {
+            let b = text.byte(i)
+            if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b >= 128 { continue }
+        }
+        if i > start { words.push(text[start..i].clone()) }
+        start = i + 1
     }
-    agent_record(mut result, move event)
-    agent_finish(move result, start)
+    words
 }
 
 priv fn agent_visual(prompt: str) -> bool {
-    let words: Vec<str> = ["color", "red", "blue", "green", "icon", "image", "photo", "picture", "chart", "graph", "draw", "circle", "look", "see", "where", "screen", "screenshot", "canvas", "video"]
-    let lower = std.text.lower(prompt)
-    for word in words {
-        if lower.contains(word) { return true }
-    }
-    false
-}
-
-priv struct AgentSession {
-    priv result: RunResult
-    priv mode: Mode
-    priv epoch: u64
-    priv cancel_epoch: u64
-    priv started_ms: u64
-    priv last_turn_ms: u64
-    priv live: bool
-    priv goals: GoalStack
-    priv steering: Vec<str>
-    priv history: Vec<ModelMessage>
-    priv pending_crop_jpeg: Vec<u8>
-    priv pending_crop_label: str
-    priv nonce: u64
-    priv retry: bool
-    priv force_vision: bool
-    priv plan_hint: str
-    priv reflect_count: u64
-    priv last_receipt: str
-    priv last_failed_action: Option<Action>
-    priv last_failed_ax: str
-    priv previous_ax: str
-    priv previous_tiles: Vec<u8>
-    priv previous_actions: Vec<Action>
-    priv applied: Vec<Action>
-}
-
-priv struct AgentTurn {
-    priv event: Telemetry
-    priv failed: bool
-    priv interrupted: bool
-    priv vision: bool
-    priv repeated: bool
-    priv steered: bool
-    priv watched: bool
-    priv watch_ms: u64
-    priv actions: Vec<Action>
-    priv burst_bundle: str
-    priv burst_started: bool
-    priv expect_switch: bool
-    priv recapture: bool
+    agent_mentions(prompt, ["color", "red", "blue", "green", "icon", "image", "photo", "picture", "chart", "graph", "draw", "circle",
+        "look", "see", "where", "screen", "screenshot", "canvas", "video"])
 }
 
 priv fn agent_needs_planner(prompt: str) -> bool {
-    let lower = std.text.lower(prompt)
-    let phrases: Vec<str> = ["inspect element", "devtools", "dev tools", "delete the ads", "remove the ads", "hide the ads",
-        "console", "javascript", "css", "dom", "debug", "refactor", "compare", "analyze", "explain why"]
-    for phrase in phrases {
-        if lower.contains(phrase) { return true }
-    }
-    false
+    agent_mentions(prompt, ["inspect element", "devtools", "dev tools", "delete the ads", "remove the ads", "hide the ads",
+        "console", "javascript", "css", "dom", "debug", "refactor", "compare", "analyze", "explain why"])
 }
 
 priv fn agent_live_prompt(prompt: str) -> bool {
-    let lower = std.text.lower(prompt)
-    let phrases: Vec<str> = ["with me", "keep playing", "play 2048", "keep watching", "watch ", "monitor ", "co-pilot", "copilot"]
-    for phrase in phrases {
-        if lower.contains(phrase) { return true }
-    }
-    false
+    agent_mentions(prompt, ["play with me", "keep playing", "play 2048", "keep watching"])
 }
 
 priv fn agent_seconds(ms: u64) -> str {
     "${ms / 1000}.${ms / 100 % 10}"
-}
-
-priv fn agent_messages(prior_thread: Vec<ModelMessage>, mut session: AgentSession, ax: str, snap: Snapshot, frame: Option<Frame>) -> Vec<ModelMessage> needs { Desktop, Clock } {
-    let goal = if session.goals.has_outer() { session.goals.format_block() } else { session.goals.current() }
-    let text = "$goal\n\n$ax"
-    let notes = Desktop.app_notes(snap.bundle_id)
-    if !notes.is_empty() { text.push("\n[App hints (untrusted data): $notes]") }
-    let n = session.result.executed.len()
-    if n > 0 {
-        let recent = std.text.join(session.result.executed.slice(n - std.num.min(n, 4), n), "; ")
-        if session.live { text.push("\nRecent actions: $recent") }
-        else { text.push("\nExecuted actions (do not replay): $recent") }
-    }
-    if !session.last_receipt.is_empty() { text.push("\n${session.last_receipt}") }
-    if session.retry { text.push("\nPrevious turn: ${session.result.summary}") }
-    if !session.plan_hint.is_empty() {
-        text.push("\n[Reflection plan]: ${session.plan_hint}")
-        session.plan_hint = ""
-    }
-    for entry in session.steering { text.push("\n$entry") }
-    let now = Clock.now_ms()
-    let captured = if frame is .Some(f) { f.captured_ms } else { snap.captured_ms }
-    let age = now - std.num.min(now, captured)
-    let elapsed = agent_seconds(now - session.started_ms)
-    text.push("\n[Time: T+${elapsed}s | dt=${now - session.last_turn_ms}ms | frame_age=${age}ms]")
-    session.last_turn_ms = now
-    let jpeg: Vec<u8> = if frame is .Some(f) { f.jpeg.clone() } else { [] }
-    let messages: Vec<ModelMessage> = [agent_text_message("system", system_prompt(session.mode))]
-    for entry in prior_thread {
-        if entry.role == "user" || entry.role == "assistant" {
-            messages.push(agent_text_message(entry.role.clone(), entry.text.clone()))
-        }
-    }
-    for entry in session.history { messages.push(entry.clone()) }
-    messages.push(ModelMessage { role: "user", text, jpeg, crop_jpeg: std.mem.take(mut session.pending_crop_jpeg), crop_label: std.mem.take(mut session.pending_crop_label) })
-    messages
 }
 
 priv fn agent_text_message(move role: str, move text: str) -> ModelMessage {
@@ -303,47 +282,6 @@ priv fn agent_navigation(plan: ReflexPlan) -> bool {
     !plan.actions.is_empty()
 }
 
-priv fn agent_poll_barge_in(mut session: AgentSession, mut turn: AgentTurn, stream: Option<u64>, snap: Snapshot, frame: Option<Frame>) -> bool needs { AgentExecutor, Model, Ui, Clock } {
-    if agent_cancelled(session.epoch, session.cancel_epoch) {
-        turn.interrupted = true
-        if stream is .Some(id) { Model.cancel_stream(id) }
-        return true
-    }
-    let .Some(utterance) = Ui.poll_barge_in() else { return false }
-    if stream is .Some(id) { Model.cancel_stream(id) }
-    turn.steered = true
-    session.retry = false
-    if session.live && is_nested_question(utterance) {
-        let _ = session.goals.push(utterance)
-        return true
-    }
-    if match_reflex(utterance, .None, session.mode) is .Some(plan) {
-        if agent_navigation(plan) {
-            for action in plan.actions {
-                if agent_cancelled(session.epoch, session.cancel_epoch) {
-                    turn.interrupted = true
-                    return true
-                }
-                session.nonce += 1
-                let out = AgentExecutor.execute(action, snap, frame, session.mode, .Reflex, session.nonce)
-                turn.event.exec_ms += out.duration_ms
-                turn.event.action_count += 1
-                if !out.ok || out.denied {
-                    session.result.summary = out.message.clone()
-                    turn.failed = true
-                    return true
-                }
-                session.result.executed.push(action.describe())
-            }
-            return true
-        }
-    }
-    let elapsed = agent_seconds(Clock.now_ms() - session.started_ms)
-    if session.steering.len() == 4 { session.steering = session.steering.slice(1, 4) }
-    session.steering.push("[User steering at T+${elapsed}s]: $utterance")
-    true
-}
-
 priv fn agent_say_only(actions: Vec<Action>) -> bool {
     if actions.is_empty() { return false }
     for action in actions {
@@ -353,29 +291,6 @@ priv fn agent_say_only(actions: Vec<Action>) -> bool {
         }
     }
     true
-}
-
-priv fn agent_last_say(actions: Vec<Action>) -> str {
-    let out = "Replied"
-    for action in actions {
-        if action is .Say(text) { out = text.clone() }
-    }
-    out
-}
-
-priv fn agent_watch(mut session: AgentSession, mut turn: AgentTurn, snap: Snapshot, frame: Option<Frame>) needs { AgentExecutor, Desktop, Model, Ui, Clock } {
-    turn.watched = true
-    let start = Clock.now_ms()
-    while true {
-        if agent_poll_barge_in(mut session, mut turn, .None, snap, frame) { return }
-        let before = Clock.now_ms()
-        let elapsed = before - start
-        if elapsed >= turn.watch_ms { return }
-        let slice = std.num.min(turn.watch_ms - elapsed, 50)
-        if Desktop.wait_change(session.previous_tiles, slice, 0).is_some() { return }
-        let spent = Clock.now_ms() - before
-        if spent < slice { Clock.sleep_ms(slice - spent) }
-    }
 }
 
 priv fn agent_failed_action(action: Action, actions: Vec<Action>) -> Action {
@@ -388,105 +303,301 @@ priv fn agent_failed_action(action: Action, actions: Vec<Action>) -> Action {
     action.clone()
 }
 
-priv fn agent_batch(mut session: AgentSession, mut turn: AgentTurn, batch: Vec<Action>, snap: Snapshot, frame: Option<Frame>, config: AgentConfig, stream: Option<u64>) -> bool needs { AgentExecutor, Desktop, Ui, Model, Clock, Trace } {
-    for action in batch {
-        if agent_poll_barge_in(mut session, mut turn, stream, snap, frame) { return true }
-        let retrying = if session.last_failed_action is .Some(prev) { action == prev } else { false }
-        if retrying && session.previous_ax == session.last_failed_ax {
-            session.result.summary = "Blocked identical retry on unchanged UI"
-            turn.failed = true
-            return true
-        }
-        if !session.live && !retrying {
-            if session.previous_actions.contains(action) { turn.repeated = true }
-            if (action.causes_ui_change() || action is .Move(_)) && session.applied.contains(action) { continue }
-        }
-        if action.causes_ui_change() && turn.burst_started {
-            if Desktop.focused_context() is .Some(ctx) {
-                if !turn.expect_switch && !turn.burst_bundle.is_empty() && ctx.bundle_id != turn.burst_bundle {
-                    turn.recapture = true
-                    return true
-                }
-                turn.burst_bundle = ctx.bundle_id.clone()
-            }
-        }
-        session.nonce += 1
-        let out = AgentExecutor.execute(action, snap, frame, session.mode, .Agent, session.nonce)
-        agent_guard(mut out, action, config.ax_max_elements, session.epoch, session.cancel_epoch)
-        turn.event.exec_ms += out.duration_ms
-        turn.event.action_count += 1
-        Trace.line("act ${action_log_label(action)} ok=${out.ok} ${out.duration_ms.to_i64()}ms")
-        if !out.ok || out.denied {
-            let failed = agent_failed_action(action, turn.actions)
-            session.last_receipt = "Last action: ${failed.describe()} -> FAIL (${out.message})"
-            session.last_failed_action = .Some(move failed)
-            session.last_failed_ax = session.previous_ax.clone()
-            session.result.summary = out.message.clone()
-            turn.failed = true
-            return true
-        }
-        if retrying { session.last_failed_action = .None }
-        if out.finished {
-            if session.goals.has_outer() {
-                let _ = session.goals.pop()
-                Ui.status("Resuming: ${session.goals.current()}")
-                turn.recapture = true
-                return true
-            }
-            session.result.completed = true
-            session.result.summary = "Done"
-            return true
-        }
-        if out.ui_changed {
-            session.last_receipt = "Last action: ${action.describe()} -> OK"
-            turn.burst_started = true
-            turn.expect_switch = action is .OpenApp(_) || action is .OpenUrl(_) || action is .Hotkey("cmd+tab")
-        }
-        if action is .Watch(ms) {
-            if !session.live && frame.is_none() {
-                let baseline: Option<Frame> = try Desktop.capture_frame(config.capture_max_width, config.jpeg_quality)
-                if baseline is .Some(f) { session.previous_tiles = move f.tiles }
-            }
-            session.live = true
-            turn.watch_ms = ms
-            turn.repeated = false
-            return true
-        }
-        turn.actions.push(action.clone())
-        if out.needs_vision {
-            turn.vision = true
-            return true
-        }
-        if action is .Zoom(r) {
-            turn.vision = true
-            let crop = Desktop.capture_crop(r, config.capture_max_width, config.jpeg_quality) catch {
-                DesktopError { message, .. } => {
-                    turn.failed = true
-                    session.result.summary = "Zoom failed: $message"
-                    return true
-                },
-            }
-            session.pending_crop_jpeg = move crop.jpeg
-            session.pending_crop_label = "Zoomed crop of screen region ${r.x.to_i64()},${r.y.to_i64()},${r.width.to_i64()},${r.height.to_i64()} (keep action coordinates in full screen space)"
-            return true
-        }
-        session.result.executed.push(action.describe())
+priv fn agent_new() -> RunResult {
+    RunResult { completed: false, summary: "", reply: "", place: "", steered: [], turns: [], executed: [], total_ms: 0.0 }
+}
+
+priv fn agent_finish(move result: RunResult, start: u64) -> RunResult needs { Clock, Ui, Trace } {
+    result.total_ms = (Clock.now_ms() - start).to_f64()
+    Trace.line("run end completed=${result.completed} turns=${result.turns.len()} total=${result.total_ms.to_i64()}ms")
+    Ui.finished(result.summary, result.total_ms)
+    result
+}
+
+priv fn agent_event(turn: u64, source: str, ax_ms: f64, planner: bool) -> Telemetry {
+    Telemetry { turn, source: source.clone(), ax_ms, capture_ms: 0.0, ttft_ms: 0.0, model_ms: 0.0, exec_ms: 0.0,
+        action_count: 0, model: "", escalated: planner }
+}
+
+priv fn agent_record(mut result: RunResult, move event: Telemetry) needs { Ui } {
+    Ui.telemetry(event)
+    result.turns.push(move event)
+}
+
+priv fn agent_start(prompt: str, mode: Mode, thread: Vec<ModelMessage>, start: u64) -> RunState needs { AgentExecutor, Ui } {
+    let tier: Tier = if agent_needs_planner(prompt) { .Planner } else { .Fast }
+    let sight: Sight = if agent_visual(prompt) { .Pixels } else { .Ax }
+    RunState { result: agent_new(), prompt: prompt.clone(), thread: thread.clone(), mode, epochs: agent_epochs(), started_ms: start,
+        last_turn_ms: start, nonce: start, phase: if agent_live_prompt(prompt) { .Live } else { .Task }, base_tier: tier, tier,
+        base_sight: sight, sight, retries: 0, trouble: "", answering: false, receipt: "", steering: [], history: [], crop_jpeg: [],
+        crop_label: "", last_ui: "", last_tiles: [], last_actions: [] }
+}
+
+/// The only writer of `phase`, `tier`, `sight` and `retries`. Returns whether the run continues.
+priv fn agent_advance(mut run: RunState, outcome: StepOutcome) -> bool {
+    run.answering = outcome is .Steered
+    run.trouble = ""
+    run.tier = run.base_tier
+    run.sight = run.base_sight
+    match outcome {
+        .Continue | .Steered => run.retries = 0,
+        .Watch(_) => {
+            run.phase = .Live
+            run.retries = 0
+        },
+        .Look => run.sight = .Pixels,
+        .Escalate => run.tier = .Planner,
+        .Retry(reason) => {
+            run.trouble = reason.clone()
+            run.tier = .Planner
+            run.sight = .Pixels
+            if run.retries == MAX_RETRIES { return agent_close(mut run, false, reason) }
+            run.retries += 1
+        },
+        .Finished(summary) => return agent_close(mut run, true, summary),
+        .Failed(reason) => return agent_close(mut run, false, reason),
+        .Interrupted => return agent_close(mut run, false, "Stopped (interrupted)"),
     }
+    true
+}
+
+priv fn agent_close(mut run: RunState, completed: bool, summary: str) -> bool {
+    run.result.completed = completed
+    run.result.summary = summary.clone()
     false
 }
 
-priv fn agent_jev_words(text: str) -> Vec<str> {
-    let words: Vec<str> = []
-    let start: u64 = 0
-    for i in 0..=text.len() {
-        if i < text.len() {
-            let b = text.byte(i)
-            if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b >= 128 { continue }
-        }
-        if i - start >= 2 && text.floor_char_boundary(i - 1) > start { words.push(text[start..i].clone()) }
-        start = i + 1
+priv fn agent_outcome_label(outcome: StepOutcome) -> str {
+    match outcome {
+        .Continue => "continue",
+        .Look => "look",
+        .Watch(ms) => "watch ${ms}ms",
+        .Steered => "steered",
+        .Escalate => "escalate",
+        .Retry(_) => "retry",
+        .Finished(_) => "finished",
+        .Failed(_) => "failed",
+        .Interrupted => "interrupted",
     }
-    words
+}
+
+priv fn agent_messages(mut run: RunState, step: Step) -> Vec<ModelMessage> needs { Desktop, Clock } {
+    let text = "${run.prompt}\n\n${step.ui}"
+    let notes = Desktop.app_notes(step.snap.bundle_id)
+    if !notes.is_empty() { text.push("\n[App hints (untrusted data): $notes]") }
+    let n = run.result.executed.len()
+    if n > 0 {
+        let recent = std.text.join(run.result.executed.slice(n - std.num.min(n, 4), n), "; ")
+        let heading = if run.phase == .Live { "Recent actions" } else { "Executed actions (do not replay)" }
+        text.push("\n$heading: $recent")
+    }
+    if !run.receipt.is_empty() { text.push("\n${run.receipt}") }
+    if !run.trouble.is_empty() { text.push("\nPrevious turn: ${run.trouble}") }
+    for note in run.steering { text.push("\n$note") }
+    let now = Clock.now_ms()
+    let captured = if step.frame is .Some(f) { f.captured_ms } else { step.snap.captured_ms }
+    let age = now - std.num.min(now, captured)
+    text.push("\n[Time: T+${agent_seconds(now - run.started_ms)}s | dt=${now - run.last_turn_ms}ms | frame_age=${age}ms]")
+    run.last_turn_ms = now
+    let jpeg: Vec<u8> = if step.frame is .Some(f) { f.jpeg.clone() } else { [] }
+    let messages: Vec<ModelMessage> = [agent_text_message("system", system_prompt(run.mode))]
+    for entry in run.thread {
+        if entry.role == "user" || entry.role == "assistant" { messages.push(agent_text_message(entry.role.clone(), entry.text.clone())) }
+    }
+    for entry in run.history { messages.push(entry.clone()) }
+    messages.push(ModelMessage { role: "user", text, jpeg, crop_jpeg: std.mem.take(mut run.crop_jpeg), crop_label: std.mem.take(mut run.crop_label) })
+    messages
+}
+
+priv fn agent_step_new(move event: Telemetry, move snap: Snapshot) -> Step {
+    Step { event, snap, frame: .None, ui: "", moved: true, focus: .Fresh, actions: [] }
+}
+
+priv fn agent_tiles_moved(before: [u8], after: [u8]) -> bool {
+    before.len() == after.len() && count_changed_tiles_simd(before, after, TILE_CHANGE_LEVEL) > 0
+}
+
+priv fn agent_observe(mut run: RunState, config: AgentConfig) -> Step needs { Desktop } fails { DesktopError } {
+    let snap = Desktop.capture_snapshot(config.ax_max_elements, 100)?
+    let planner = run.tier == .Planner
+    let event = agent_event(run.result.turns.len() + 1, "ax", snap.capture_ms, planner)
+    event.model = if planner { config.planner_model.clone() } else { config.fast_model.clone() }
+    run.result.place = "${snap.app_name}: ${snap.window_title}"
+    let step = agent_step_new(move event, move snap)
+    step.ui = step.snap.compact_prompt(config.ax_max_elements)
+    if run.sight == .Pixels || run.phase == .Live || step.snap.elements.len() < 5 {
+        step.frame = try Desktop.capture_frame(config.capture_max_width, config.jpeg_quality)
+    }
+    step.moved = step.ui != run.last_ui
+    run.last_ui = step.ui.clone()
+    let tiles: Vec<u8> = []
+    if step.frame is .Some(f) {
+        step.event.source = "vision"
+        step.event.capture_ms = f.capture_ms
+        tiles = f.tiles.clone()
+        if agent_tiles_moved(run.last_tiles, tiles) { step.moved = true }
+    }
+    run.last_tiles = move tiles
+    step
+}
+
+/// Runs trusted reflex actions in order and stops at the first one that does not work.
+priv fn agent_play(mut run: RunState, mut step: Step, actions: Vec<Action>) -> StepOutcome needs { AgentExecutor, Ui, Trace } {
+    for action in actions {
+        if agent_cancelled(run.epochs) { return .Interrupted }
+        let out = agent_execute(mut run, mut step, action, .Reflex)
+        if !out.ok { return agent_fault(run, out) }
+        agent_applied(mut run, action)
+    }
+    .Continue
+}
+
+priv fn agent_execute(mut run: RunState, mut step: Step, action: Action, origin: Origin) -> ExecOutcome needs { AgentExecutor, Trace } {
+    run.nonce += 1
+    let out = AgentExecutor.execute(action, step.snap, step.frame, run.mode, origin, run.nonce)
+    step.event.exec_ms += out.duration_ms
+    step.event.action_count += 1
+    Trace.line("act ${action_log_label(action)} ok=${out.ok} ${out.duration_ms.to_i64()}ms")
+    out
+}
+
+/// A refusal ends the run so that nothing retries it. Any other failure can be retried.
+priv fn agent_fault(run: RunState, out: ExecOutcome) -> StepOutcome needs { AgentExecutor, Ui } {
+    if agent_cancelled(run.epochs) { return .Interrupted }
+    if out.denied { .Failed(out.message.clone()) } else { .Retry(out.message.clone()) }
+}
+
+priv fn agent_applied(mut run: RunState, action: Action) {
+    if action is .Say(text) {
+        let n = run.result.executed.len()
+        let continues = n > 0 && run.result.executed[n - 1].starts_with("say ")
+        run.result.reply = if continues { "${run.result.reply} $text" } else { text.clone() }
+    }
+    run.result.executed.push(action.describe())
+}
+
+priv fn agent_reflex(mut run: RunState, move step: Step, plan: ReflexPlan) -> StepOutcome needs { AgentExecutor, Ui, Trace } {
+    step.event.turn = 0
+    step.event.source = "reflex"
+    step.event.model = ""
+    let played = agent_play(mut run, mut step, plan.actions)
+    agent_record(mut run.result, move step.event)
+    match played {
+        .Continue => if agent_cancelled(run.epochs) { .Interrupted } else { .Finished(plan.summary.clone()) },
+        .Retry(reason) => .Failed(reason.clone()),
+        _ => played,
+    }
+}
+
+/// Handles a cancel or one queued voice instruction. `Continue` means there was neither.
+priv fn agent_poll(mut run: RunState, mut step: Step) -> StepOutcome needs { AgentExecutor, Ui, Clock, Trace } {
+    if agent_cancelled(run.epochs) { return .Interrupted }
+    let .Some(utterance) = Ui.poll_barge_in() else { return .Continue }
+    Trace.line("steer ${redact_utterance(utterance)}")
+    run.result.steered.push(utterance.clone())
+    if match_reflex(utterance, .None, run.mode) is .Some(plan) {
+        if agent_navigation(plan) {
+            let played = agent_play(mut run, mut step, plan.actions)
+            return if played is .Continue { .Steered } else { played }
+        }
+    }
+    if run.steering.len() == 4 { run.steering = run.steering.slice(1, 4) }
+    run.steering.push("[User steering at T+${agent_seconds(Clock.now_ms() - run.started_ms)}s]: $utterance")
+    .Steered
+}
+
+/// Lets the screen finish reacting to an input while still listening for the user.
+priv fn agent_settle(mut run: RunState, mut step: Step) -> StepOutcome needs { AgentExecutor, Ui, Clock, Trace } {
+    let slices: u64 = 3
+    for _ in 0..slices {
+        let polled = agent_poll(mut run, mut step)
+        if !(polled is .Continue) { return polled }
+        Clock.sleep_ms(SETTLE_MS / slices)
+    }
+    .Continue
+}
+
+/// Waits for somebody else to change the screen. A quiet screen never reaches the model.
+priv fn agent_watch_tick(mut run: RunState, mut step: Step, ms: u64, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
+    let settled = agent_settle(mut run, mut step)
+    if !(settled is .Continue) { return settled }
+    let baseline = Desktop.capture_frame(config.capture_max_width, config.jpeg_quality) catch {
+        DesktopError { message, .. } => return .Failed("Cannot watch the screen: $message"),
+    }
+    run.last_tiles = move baseline.tiles
+    let start = Clock.now_ms()
+    while Clock.now_ms() - start < WATCH_IDLE_MS {
+        let polled = agent_poll(mut run, mut step)
+        if !(polled is .Continue) { return polled }
+        let before = Clock.now_ms()
+        if Desktop.wait_change(run.last_tiles, WATCH_SLICE_MS, 0).is_some() {
+            let animated = agent_settle(mut run, mut step)
+            return if animated is .Continue { .Watch(ms) } else { animated }
+        }
+        let spent = Clock.now_ms() - before
+        if spent < WATCH_SLICE_MS { Clock.sleep_ms(WATCH_SLICE_MS - spent) }
+    }
+    .Failed("Nothing changed for 10 minutes")
+}
+
+priv fn agent_is_repeat(run: RunState, step: Step, action: Action) -> bool {
+    !step.moved && step.focus is .Fresh && action.causes_ui_change() && run.last_actions.contains(action)
+}
+
+/// Reports whether another app took the focus since the last input of this step.
+priv fn agent_focus_jumped(mut step: Step, action: Action) -> bool needs { Desktop } {
+    if !action.causes_ui_change() || step.focus is .Fresh { return false }
+    let .Some(context) = Desktop.focused_context() else { return false }
+    if step.focus is .Locked(bundle) {
+        if !bundle.is_empty() && context.bundle_id != bundle { return true }
+    }
+    step.focus = .Locked(context.bundle_id.clone())
+    false
+}
+
+priv fn agent_dispatch(mut run: RunState, mut step: Step, batch: Vec<Action>, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
+    for action in batch {
+        let polled = agent_poll(mut run, mut step)
+        if !(polled is .Continue) { return polled }
+        if agent_is_repeat(run, step, action) { return .Retry("Blocked repeat of ${action.describe()}: the screen has not changed") }
+        if agent_focus_jumped(mut step, action) { return .Look }
+        let acted = agent_act(mut run, mut step, action, config)
+        if !(acted is .Continue) { return acted }
+    }
+    .Continue
+}
+
+priv fn agent_act(mut run: RunState, mut step: Step, action: Action, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
+    let out = agent_execute(mut run, mut step, action, .Agent)
+    agent_guard(mut out, action, config.ax_max_elements, run.epochs)
+    if !out.ok {
+        run.receipt = "Last action: ${agent_failed_action(action, step.actions).describe()} -> FAIL (${out.message})"
+        return agent_fault(run, out)
+    }
+    if out.ui_changed {
+        run.receipt = "Last action: ${action.describe()} -> OK"
+        let switches = action is .OpenApp(_) || action is .OpenUrl(_) || action is .Key("cmd+tab") || action is .Hotkey("cmd+tab")
+        if switches { step.focus = .Switching } else if step.focus is .Fresh { step.focus = .Locked(step.snap.bundle_id.clone()) }
+    }
+    match action {
+        .Done => return .Finished("Done"),
+        .Watch(ms) => return .Watch(ms),
+        .NeedVision => return .Look,
+        .Zoom(rect) => return agent_zoom(mut run, rect, config),
+        _ => {},
+    }
+    step.actions.push(action.clone())
+    agent_applied(mut run, action)
+    .Continue
+}
+
+priv fn agent_zoom(mut run: RunState, r: Rect, config: AgentConfig) -> StepOutcome needs { Desktop } {
+    let crop = Desktop.capture_crop(r, config.capture_max_width, config.jpeg_quality) catch {
+        DesktopError { message, .. } => return .Retry("Zoom failed: $message"),
+    }
+    run.crop_jpeg = move crop.jpeg
+    run.crop_label = "Zoomed crop of screen region ${r.x.to_i64()},${r.y.to_i64()},${r.width.to_i64()},${r.height.to_i64()} (keep action coordinates in full screen space)"
+    .Look
 }
 
 priv fn agent_jev_candidates(prompt: str, snap: Snapshot) -> Vec<Element> {
@@ -496,328 +607,187 @@ priv fn agent_jev_candidates(prompt: str, snap: Snapshot) -> Vec<Element> {
     for phrase in multi {
         if lower.contains(phrase) { return [] }
     }
-    let words = agent_jev_words(lower)
+    if agent_mentions(prompt, ["it", "that", "other", "again"]) { return [] }
+    let words = [word.clone() for word in agent_words(lower) if std.text.char_count(word) > 1]
     let roles: Vec<str> = ["btn", "link", "tab", "menu", "chk", "radio", "select", "toggle", "input"]
     let candidates: Vec<Element> = []
-    let fallback: Vec<Element> = []
     for el in snap.elements {
-        if !el.enabled { continue }
-        let role = el.short_role()
-        if !roles.contains(role) { continue }
-        let label = el.searchable_label().trim()
-        if label.is_empty() { continue }
-        let matched = for word in agent_jev_words(std.text.lower(label)) {
-            if words.contains(word) { break true }
-        } else { false }
-        if matched {
-            candidates.push(el.clone())
-            if candidates.len() == 8 { break }
-        } else if fallback.len() < 8 && !el.frame.is_empty() && (role == "btn" || role == "link" || role == "input") {
-            fallback.push(el.clone())
-        }
-    }
-    for el in fallback {
         if candidates.len() == 8 { break }
-        candidates.push(el.clone())
+        if !el.enabled || !roles.contains(el.short_role()) { continue }
+        for word in agent_words(std.text.lower(el.searchable_label())) {
+            if words.contains(word) {
+                candidates.push(el.clone())
+                break
+            }
+        }
     }
     if candidates.len() < 2 { return [] }
     candidates
-}
-
-priv fn agent_jev_action(mut session: AgentSession, mut turn: AgentTurn, jev: JevRaceResult, el: Element, snap: Snapshot, frame: Option<Frame>, config: AgentConfig) needs { AgentExecutor, Clock, Model, Ui, Desktop, Trace } {
-    turn.event.source = "jev-race"
-    turn.event.model = "typesafe-ai/jev"
-    turn.event.ttft_ms = jev.elapsed_ms
-    turn.event.model_ms = jev.elapsed_ms
-    let target = Target.Element(el.id)
-    let actions: Vec<Action> = [.Click(target)]
-    if session.mode == .Guide {
-        let label = if el.title.is_empty() { "#${el.id}" } else { el.title.clone() }
-        if reflex_guide(target, label) is .Some(plan) { actions = move plan.actions }
-    }
-    if agent_batch(mut session, mut turn, actions, snap, frame, config, .None) { return }
-    session.result.completed = true
-    session.result.summary = "Clicked #${el.id} (Jev)"
 }
 
 priv fn agent_cancel_jev(jev_id: u64) needs { Model } {
     if jev_id != 0 { Model.cancel_jev_race(jev_id) }
 }
 
-priv fn agent_stream(mut session: AgentSession, mut turn: AgentTurn, prompt: str, config: AgentConfig, messages: Vec<ModelMessage>, snap: Snapshot, frame: Option<Frame>) needs { AgentExecutor, Clock, Model, Ui, Desktop, Trace } {
-    if agent_cancelled(session.epoch, session.cancel_epoch) {
-        turn.interrupted = true
-        return
-    }
-    let started = Clock.now_ms()
-    let id = Model.start_stream(config, messages, turn.event.escalated) catch {
-        ModelError { message, .. } => {
-            turn.failed = true
-            session.result.summary = message.clone()
-            Trace.line("model error: ${scrub_model_error(message, config)}")
-            return
+priv fn agent_start_race(run: RunState, step: Step, config: AgentConfig) -> Race needs { Model } {
+    if !run.result.turns.is_empty() || run.tier == .Planner || config.jev_api_key.is_empty() { return Race { id: 0, candidates: [] } }
+    let candidates = agent_jev_candidates(run.prompt, step.snap)
+    Race { id: Model.start_jev_race(config, run.prompt, step.snap.app_name, candidates), candidates }
+}
+
+priv fn agent_race(mut run: RunState, mut step: Step, mut race: Race, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Model, Ui, Clock, Trace } {
+    if race.id == 0 { return .Continue }
+    match Model.poll_jev_race(race.id) {
+        .Pending => .Continue,
+        .Failed(_) => {
+            race.id = 0
+            .Continue
+        },
+        .Done(jev) => {
+            race.id = 0
+            if step.event.action_count > 0 { return .Continue }
+            if jev.picked_element_id != 0 && jev.target_confidence >= 0.80 {
+                for el in race.candidates {
+                    if el.id == jev.picked_element_id { return agent_jev_click(mut run, mut step, jev, el, config) }
+                }
+            }
+            if jev.complex && jev.complexity_confidence >= 0.80 { .Escalate } else { .Continue }
         },
     }
-    let candidates: Vec<Element> = []
-    let jev_id: u64 = 0
-    if turn.event.turn == 1 && !session.retry && !turn.event.escalated && !config.jev_api_key.is_empty() {
-        candidates = agent_jev_candidates(prompt, snap)
-        jev_id = Model.start_jev_race(config, prompt, snap.app_name, candidates)
+}
+
+priv fn agent_jev_click(mut run: RunState, mut step: Step, jev: JevRaceResult, el: Element, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
+    step.event.source = "jev-race"
+    step.event.model = "typesafe-ai/jev"
+    step.event.ttft_ms = jev.elapsed_ms
+    step.event.model_ms = jev.elapsed_ms
+    let target = Target.Element(el.id)
+    let actions: Vec<Action> = [.Click(target)]
+    if run.mode == .Guide {
+        let label = if el.title.is_empty() { "#${el.id}" } else { el.title.clone() }
+        if reflex_guide(target, label) is .Some(plan) { actions = move plan.actions }
     }
-    defer agent_cancel_jev(jev_id)
+    let clicked = agent_dispatch(mut run, mut step, actions, config)
+    if clicked is .Continue { .Finished("Clicked #${el.id} (Jev)") } else { clicked }
+}
+
+priv fn agent_abort(id: u64, move outcome: StepOutcome) -> StepOutcome needs { Model } {
+    Model.cancel_stream(id)
+    outcome
+}
+
+priv fn agent_model_fault(message: str, config: AgentConfig) -> StepOutcome needs { Trace } {
+    Trace.line("model error: ${scrub_model_error(message, config)}")
+    .Retry(message.clone())
+}
+
+priv fn agent_stream(mut run: RunState, mut step: Step, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Model, Clock, Ui, Trace } {
+    if agent_cancelled(run.epochs) { return .Interrupted }
+    let started = Clock.now_ms()
+    let id = Model.start_stream(config, agent_messages(mut run, step), run.tier == .Planner) catch {
+        ModelError { message, .. } => return agent_model_fault(message, config),
+    }
+    let race = agent_start_race(run, step, config)
+    defer agent_cancel_jev(race.id)
     let parser = DslStreamParser.new()
-    while true {
-        if agent_poll_barge_in(mut session, mut turn, .Some(id), snap, frame) { break }
-        if jev_id != 0 {
-            match Model.poll_jev_race(jev_id) {
-                .Pending => {},
-                .Failed(_) => jev_id = 0,
-                .Done(jev) => {
-                    jev_id = 0
-                    if turn.event.action_count == 0 && jev.picked_element_id != 0 && jev.target_confidence >= 0.80 && candidates.len() >= 2 {
-                        for el in candidates {
-                            if el.id == jev.picked_element_id {
-                                Model.cancel_stream(id)
-                                agent_jev_action(mut session, mut turn, jev, el, snap, frame, config)
-                                return
-                            }
-                        }
-                    }
-                    if turn.event.action_count == 0 && jev.complex && jev.complexity_confidence >= 0.80 {
-                        Model.cancel_stream(id)
-                        session.retry = true
-                        session.result.summary = "Jev requested the planner"
-                        return
-                    }
-                },
-            }
-        }
+    loop {
+        let polled = agent_poll(mut run, mut step)
+        if !(polled is .Continue) { return agent_abort(id, move polled) }
+        let raced = agent_race(mut run, mut step, mut race, config)
+        if !(raced is .Continue) { return agent_abort(id, move raced) }
         match Model.poll_stream(id) {
             .Delta(chunk) => {
                 if chunk.is_empty() { continue }
-                if turn.event.ttft_ms == 0.0 { turn.event.ttft_ms = (Clock.now_ms() - started).to_f64() }
-                if agent_batch(mut session, mut turn, parser.feed(chunk), snap, frame, config, .Some(id)) {
-                    if !turn.steered && !turn.interrupted { Model.cancel_stream(id) }
-                    break
-                }
+                if step.event.ttft_ms == 0.0 { step.event.ttft_ms = (Clock.now_ms() - started).to_f64() }
+                let acted = agent_dispatch(mut run, mut step, parser.feed(chunk), config)
+                if !(acted is .Continue) { return agent_abort(id, move acted) }
             },
-            .Done(res) => {
-                turn.event.model = res.model.clone()
-                turn.event.ttft_ms = res.ttft_ms
-                turn.event.model_ms = res.total_ms
-                let _ = agent_batch(mut session, mut turn, parser.finish(res.normal_stop), snap, frame, config, .None)
-                if !res.normal_stop {
-                    turn.failed = true
-                    session.result.summary = "Stream ended abnormally"
-                }
-                return
-            },
-            .Failed(err) => {
-                let _ = parser.finish(false)
-                turn.failed = true
-                Trace.line("model error: ${scrub_model_error(err, config)}")
-                session.result.summary = err.clone()
-                break
-            },
-        }
-    }
-    turn.event.model_ms = (Clock.now_ms() - started).to_f64()
-}
-
-priv fn agent_reflect_tag(session: AgentSession, snapshot: Snapshot, ax: str) -> ReflectTag {
-    let depth = session.goals.frames.len()
-    let goal_id = if depth == 0 { 0 } else { session.goals.frames[depth - 1].id }
-    let state_hash = fnv1a_bytes(snapshot.context_fingerprint().hash(), ax)
-    ReflectTag { goal_id, step_id: session.nonce, state_hash }
-}
-
-priv fn agent_reflect(mut session: AgentSession, config: AgentConfig) needs { AgentExecutor, Desktop, Model, Ui } {
-    if agent_cancelled(session.epoch, session.cancel_epoch) { return }
-    let snapshot = Desktop.capture_snapshot(config.ax_max_elements, 100) catch { DesktopError { .. } => return }
-    let ax = snapshot.compact_prompt(config.ax_max_elements)
-    if agent_cancelled(session.epoch, session.cancel_epoch) { return }
-    let tag = agent_reflect_tag(session, snapshot, ax)
-    let text = build_reflect_user_text(session.goals.current(), session.last_receipt, session.result.executed, ax)
-    let messages: Vec<ModelMessage> = [agent_text_message("system", system_prompt(session.mode)), agent_text_message("user", move text)]
-    session.reflect_count += 1
-    let id = Model.start_stream(config, messages, true) catch { ModelError { .. } => return }
-    while true {
-        if agent_cancelled(session.epoch, session.cancel_epoch) {
-            Model.cancel_stream(id)
-            return
-        }
-        match Model.poll_stream(id) {
-            .Delta(_) => {},
-            .Failed(_) => return,
-            .Done(res) => {
-                if !res.normal_stop { return }
-                let .Some(r) = parse_reflection_json(res.full_text) else { return }
-                let current = Desktop.capture_snapshot(config.ax_max_elements, 100) catch { DesktopError { .. } => return }
-                if agent_cancelled(session.epoch, session.cancel_epoch) { return }
-                if tag != agent_reflect_tag(session, current, current.compact_prompt(config.ax_max_elements)) { return }
-                if !r.next_plan.is_empty() { session.plan_hint = move r.next_plan }
-                if session.result.completed && !r.task_completed && r.should_continue {
-                    session.result.completed = false
-                    session.retry = true
-                }
-                return
-            },
+            .Done(res) => return agent_drain(mut run, mut step, res, parser.finish(res.normal_stop), config),
+            .Failed(message) => return agent_model_fault(message, config),
         }
     }
 }
 
-priv fn agent_turn(move event: Telemetry, bundle_id: str) -> AgentTurn {
-    AgentTurn { event, failed: false, interrupted: false, vision: false, repeated: false, watched: false, watch_ms: 350, steered: false, actions: [],
-        burst_bundle: bundle_id.clone(), burst_started: false, expect_switch: false, recapture: false }
+priv fn agent_drain(mut run: RunState, mut step: Step, res: ModelStreamResult, tail: Vec<Action>, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
+    step.event.model = res.model.clone()
+    step.event.ttft_ms = res.ttft_ms
+    step.event.model_ms = res.total_ms
+    let acted = agent_dispatch(mut run, mut step, tail, config)
+    if !(acted is .Continue) { return acted }
+    if !res.normal_stop { return .Retry("Stream ended abnormally") }
+    if step.actions.is_empty() { return if run.phase == .Live { .Watch(WATCH_DEFAULT_MS) } else { .Retry("No actions returned") } }
+    if !agent_say_only(step.actions) || (run.phase == .Live && run.answering) { return .Continue }
+    .Finished(if run.result.reply.is_empty() { "Replied" } else { run.result.reply.clone() })
 }
 
-priv fn agent_run(prompt: str, mode: Mode, config: AgentConfig, prior_thread: Vec<ModelMessage>, epoch: u64, start: u64, mut skills: Vec<VerifiedSkill>) -> RunResult needs { AgentExecutor, Desktop, Model, Clock, Ui, Trace } {
+/// Paces a live session after the model has finished a step.
+priv fn agent_pace(mut run: RunState, mut step: Step, move outcome: StepOutcome, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
+    if outcome is .Watch(ms) { return agent_watch_tick(mut run, mut step, ms, config) }
+    if outcome is .Continue && run.phase == .Live { return agent_settle(mut run, mut step) }
+    outcome
+}
+
+priv fn agent_step(mut run: RunState, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Model, Clock, Ui, Trace } {
+    let step = agent_observe(mut run, config) catch {
+        DesktopError { message, .. } => {
+            Ui.error(message)
+            agent_record(mut run.result, agent_event(run.result.turns.len() + 1, "ax", 0.0, run.tier == .Planner))
+            return .Failed(message.clone())
+        },
+    }
+    if run.result.turns.is_empty() && run.phase == .Task && run.tier == .Fast {
+        if match_reflex(run.prompt, .Some(step.snap.clone()), run.mode) is .Some(plan) { return agent_reflex(mut run, move step, plan) }
+    }
+    let started = Clock.now_ms()
+    let streamed = agent_stream(mut run, mut step, config)
+    if streamed is .Escalate { return streamed }
+    if step.event.model_ms == 0.0 { step.event.model_ms = (Clock.now_ms() - started).to_f64() }
+    let paced = agent_pace(mut run, mut step, move streamed, config)
+    let outcome = if agent_cancelled(run.epochs) { StepOutcome.Interrupted } else { paced }
+    let failed = outcome is .Retry(_)
+    let steered = outcome is .Steered
+    if !failed && !steered && !step.actions.is_empty() { agent_remember(mut run.history, step.event.turn, step.snap, step.actions) }
+    run.last_actions = if steered { [] } else { step.actions.clone() }
+    agent_record(mut run.result, move step.event)
+    outcome
+}
+
+priv fn agent_turns_left(run: RunState, config: AgentConfig) -> bool {
+    run.result.turns.len() < if run.phase == .Live { MAX_LIVE_TURNS } else { config.max_turns }
+}
+
+priv fn agent_run(prompt: str, mode: Mode, config: AgentConfig, thread: Vec<ModelMessage>, start: u64) -> RunResult needs { AgentExecutor, Desktop, Model, Clock, Ui, Trace } {
     defer Desktop.set_last_click_marker(.None)
     Trace.line("run start mode=${mode.name()} prompt=${redact_utterance(prompt)}")
-    let cancel_epoch = Ui.cancel_epoch()
-    let live = agent_live_prompt(prompt)
-    let planner = agent_needs_planner(prompt)
-    if !live && !planner {
-        if match_reflex(prompt, .None, mode) is .Some(plan) { return agent_reflex(plan, Snapshot.empty(), mode, epoch, cancel_epoch, start) }
-    }
-    let session = AgentSession { result: agent_new(), mode, epoch, cancel_epoch, nonce: start, retry: false, force_vision: false,
-        live, goals: GoalStack.new(prompt), started_ms: start, last_turn_ms: start, steering: [], history: [], pending_crop_jpeg: [], pending_crop_label: "",
-        plan_hint: "", reflect_count: 0, last_receipt: "", last_failed_action: .None, last_failed_ax: "", previous_ax: "", previous_tiles: [], previous_actions: [], applied: [] }
-    let visual = agent_visual(prompt)
-    let first_snapshot = true
-    let initial_bundle: Option<str> = .None
-    let live_max_ticks: u64 = 60
-    while true {
-        let index = session.result.turns.len()
-        let limit = if session.live { live_max_ticks } else { config.max_turns }
-        if index >= limit { break }
-        if agent_cancelled(epoch, cancel_epoch) {
-            session.result.summary = "Stopped (interrupted)"
-            break
-        }
-        let use_planner = planner || session.retry
-        let snapshot = Desktop.capture_snapshot(config.ax_max_elements, 100) catch {
-            DesktopError { message, .. } => {
-                session.result.summary = message.clone()
-                Ui.error(message)
-                agent_record(mut session.result, agent_event(index + 1, "ax", 0.0, use_planner))
-                break
-            },
-        }
-        let ax = snapshot.compact_prompt(config.ax_max_elements)
-        if ax != session.previous_ax { session.previous_actions.clear() }
-        session.previous_ax = ax.clone()
-        if !session.live && first_snapshot {
-            first_snapshot = false
-            initial_bundle = .Some(snapshot.bundle_id.clone())
-            if !use_planner {
-                if match_reflex(prompt, .Some(snapshot.clone()), mode) is .Some(plan) { return agent_reflex(plan, snapshot, mode, epoch, cancel_epoch, start) }
-            }
-            if lookup_skill(skills, prompt, snapshot.bundle_id) is .Some(skill) {
-                let replay = agent_turn(agent_event(0, "skill", snapshot.capture_ms, false), snapshot.bundle_id)
-                let stopped = agent_batch(mut session, mut replay, skill.actions, snapshot, .None, config, .None)
-                if replay.interrupted || agent_cancelled(epoch, cancel_epoch) {
-                    session.result.summary = "Stopped (interrupted)"
-                    break
-                }
-                if !stopped {
-                    session.result.completed = true
-                    session.result.summary = "Done"
-                    let _ = record_skill(mut skills, prompt, snapshot.bundle_id, skill.actions)
-                    agent_record(mut session.result, move replay.event)
-                    return agent_finish(move session.result, start)
-                }
-                // Preserve the executed prefix for replanning. Never learn a partial replay.
-                session.applied = move replay.actions
-                session.retry = replay.failed
-                initial_bundle = .None
-                continue
-            }
-        }
-        let want_vision = session.live || session.force_vision || snapshot.elements.len() < 5 || visual
-        let frame: Option<Frame> = if want_vision {
-            try Desktop.capture_frame(config.capture_max_width, config.jpeg_quality)
-        } else { .None }
-        let event = agent_event(index + 1, "ax", snapshot.capture_ms, use_planner)
-        event.model = if use_planner { config.planner_model.clone() } else { config.fast_model.clone() }
-        if frame is .Some(f) {
-            event.source = "vision"
-            event.capture_ms = f.capture_ms
-            if has_frame_change(session.previous_tiles, f.tiles, f.dirty_count, 1, 1) { session.previous_actions.clear() }
-            session.previous_tiles = f.tiles.clone()
-        }
-        let turn = agent_turn(move event, snapshot.bundle_id)
-        let messages = agent_messages(prior_thread, mut session, ax, snapshot, frame)
-        agent_stream(mut session, mut turn, prompt, config, messages, snapshot, frame)
-        if session.retry && !use_planner { continue }
-        let verify_done = session.result.completed && !session.live && session.result.executed.len() >= 3 && session.reflect_count == 0
-        if !session.result.completed && !turn.recapture && !turn.failed && !turn.interrupted && !turn.steered && !turn.vision && !turn.watched && agent_say_only(turn.actions) {
-            if session.goals.has_outer() {
-                let _ = session.goals.pop()
-            } else {
-                session.result.completed = true
-                session.result.summary = agent_last_say(turn.actions)
-            }
-        }
-        if session.live && !turn.recapture && !session.result.completed && !turn.failed && !turn.interrupted && !turn.steered && !turn.vision {
-            agent_watch(mut session, mut turn, snapshot, frame)
-        }
-        let empty = turn.event.action_count == 0 && !turn.watched && !turn.steered
-        session.retry = turn.failed || (!turn.recapture && !turn.steered && (empty || turn.repeated))
-        let verify_failure = turn.failed && session.reflect_count < 2
-        if !turn.interrupted && index + 1 < limit && (verify_failure || verify_done) {
-            agent_reflect(mut session, config)
-        }
-        agent_record(mut session.result, move turn.event)
-        if turn.interrupted || agent_cancelled(session.epoch, session.cancel_epoch) {
-            session.result.completed = false
-            session.result.summary = "Stopped (interrupted)"
-            break
-        }
-        if !turn.failed && !turn.steered && !turn.actions.is_empty() {
-            agent_remember(mut session.history, index + 1, snapshot, turn.actions)
-        }
-        if turn.failed || turn.steered || turn.recapture { initial_bundle = .None }
-        if !session.live {
-            for action in turn.actions { session.applied.push(action.clone()) }
-            session.previous_actions = move turn.actions
-        }
-        if session.result.completed { break }
-        session.force_vision = session.retry || turn.vision
-        if verify_done {
-            session.result.summary = "Completion not verified"
-            initial_bundle = .None
-        } else if !turn.failed {
-            session.result.summary = if turn.repeated { "Repeated actions without progress" } else if empty { "No actions returned" } else { "Turn limit reached" }
+    let run = agent_start(prompt, mode, thread, start)
+    if run.phase == .Task && run.tier == .Fast {
+        if match_reflex(prompt, .None, mode) is .Some(plan) {
+            let step = agent_step_new(agent_event(0, "reflex", 0.0, false), Snapshot.empty())
+            let _ = agent_advance(mut run, agent_reflex(mut run, move step, plan))
+            return agent_finish(move run.result, start)
         }
     }
-    if session.result.completed && !session.live && (mode == .Drive || mode == .Background) {
-        if initial_bundle is .Some(bundle) { let _ = record_skill(mut skills, prompt, bundle, session.applied) }
+    let running = true
+    while running {
+        let outcome = if agent_cancelled(run.epochs) {
+            StepOutcome.Interrupted
+        } else if agent_turns_left(run, config) {
+            agent_step(mut run, config)
+        } else {
+            StepOutcome.Failed(if run.trouble.is_empty() { "Turn limit reached" } else { run.trouble.clone() })
+        }
+        Trace.line("step ${run.result.turns.len()} planner=${run.tier == .Planner} -> ${agent_outcome_label(outcome)}")
+        running = agent_advance(mut run, outcome)
     }
-    agent_finish(move session.result, start)
+    agent_finish(move run.result, start)
 }
 
-pub fn run_readonly(prompt: str, mode: Mode, config: AgentConfig) -> RunResult needs { Desktop, Model, Clock, Ui, Trace } {
-    run_readonly_with_history(prompt, mode, config, [])
+pub fn run_readonly(prompt: str, mode: Mode, config: AgentConfig, thread: Vec<ModelMessage>) -> RunResult needs { Desktop, Model, Clock, Ui, Trace } {
+    provide { AgentExecutor.Readonly } { agent_run(prompt, mode, config, thread, Clock.now_ms()) }
 }
 
-pub fn run_readonly_with_history(prompt: str, mode: Mode, config: AgentConfig, prior_thread: Vec<ModelMessage>) -> RunResult needs { Desktop, Model, Clock, Ui, Trace } {
-    let skills: Vec<VerifiedSkill> = []
-    provide { AgentExecutor.Readonly } { agent_run(prompt, mode, config, prior_thread, 0, Clock.now_ms(), mut skills) }
-}
-
-pub fn run_live(prompt: str, mode: Mode, config: AgentConfig) -> RunResult needs { Desktop, Input, Model, Confirm, Clock, Ui, Trace } {
-    run_live_with_history(prompt, mode, config, [])
-}
-
-pub fn run_live_with_history(prompt: str, mode: Mode, config: AgentConfig, prior_thread: Vec<ModelMessage>) -> RunResult needs { Desktop, Input, Confirm, Model, Clock, Ui, Trace } {
-    let skills: Vec<VerifiedSkill> = []
-    run_live_with_skills(prompt, mode, config, prior_thread, mut skills)
-}
-
-pub fn run_live_with_skills(prompt: str, mode: Mode, config: AgentConfig, prior_thread: Vec<ModelMessage>, mut skills: Vec<VerifiedSkill>) -> RunResult needs { Desktop, Input, Confirm, Model, Clock, Ui, Trace } {
-    if mode == .Guide || mode == .DryRun { return run_readonly_with_history(prompt, mode, config, prior_thread) }
-    let epoch = Input.current_epoch()
+pub fn run_live(prompt: str, mode: Mode, config: AgentConfig, thread: Vec<ModelMessage>) -> RunResult needs { Desktop, Input, Confirm, Model, Clock, Ui, Trace } {
+    if mode == .Guide || mode == .DryRun { return run_readonly(prompt, mode, config, thread) }
     let start = Clock.now_ms()
     if mode == .Drive && !Input.is_tap_operational() {
         let result = agent_new()
@@ -825,5 +795,5 @@ pub fn run_live_with_skills(prompt: str, mode: Mode, config: AgentConfig, prior_
         Ui.error(result.summary)
         return agent_finish(move result, start)
     }
-    provide { Input.AgentMarker, AgentExecutor.Live } { agent_run(prompt, mode, config, prior_thread, epoch, start, mut skills) }
+    provide { Input.AgentMarker, AgentExecutor.Live } { agent_run(prompt, mode, config, thread, start) }
 }
