@@ -130,7 +130,9 @@ static void onMain(dispatch_block_t block) {
 @end
 
 /* Frameless floating crimson Blood-Cloud emblem with integrated voice-reactive waveform pulse */
-@interface BFEmblemView : NSView
+@interface BFEmblemView : NSView {
+    double _smoothLvl;
+}
 @property NSImage *emblem;
 @property BFTaskState taskState;
 @property BFMicState micState;
@@ -154,22 +156,26 @@ static void onMain(dispatch_block_t block) {
     CGPoint center = CGPointMake(NSMidX(self.bounds), NSMidY(self.bounds));
 
     int milli = atomic_load(&g_audio_level_milli);
-    if (_taskState == BFTaskIdle && _micState == BFMicListening && milli >= BFVoiceThresholdMilli) {
-        double lvl = milli / 1000.0;
+    double targetLvl = (_taskState == BFTaskIdle && _micState == BFMicListening && milli >= BFVoiceThresholdMilli)
+        ? fmin(1.0, (milli - BFVoiceThresholdMilli) / (1000.0 - BFVoiceThresholdMilli))
+        : 0.0;
+    _smoothLvl += (targetLvl - _smoothLvl) * (targetLvl > _smoothLvl ? 0.28 : 0.16);
+    if (_smoothLvl < 0.015) _smoothLvl = 0.0;
+    if (_smoothLvl > 0.015) {
+        double lvl = _smoothLvl;
         for (int k = 0; k < 2; k++) {
-            double phase = fmod(t * 1.35 + k * 0.5, 1.0);
-            CGFloat rad = 25.0 + (12.0 + 10.0 * lvl) * phase;
-            double alpha = (1.0 - phase) * (0.28 + 0.45 * lvl);
+            double phase = fmod(t * 1.2 + k * 0.5, 1.0);
+            CGFloat rad = 25.0 + (11.0 + 9.0 * lvl) * phase;
+            double alpha = (1.0 - phase) * (0.18 + 0.45 * lvl);
             [[NSColor colorWithSRGBRed:0.96 green:0.18 blue:0.30 alpha:alpha] setStroke];
             NSBezierPath *waveRing = [NSBezierPath bezierPathWithOvalInRect:
                 NSMakeRect(center.x - rad, center.y - rad, 2 * rad, 2 * rad)];
-            waveRing.lineWidth = 1.6 + 1.4 * lvl * (1.0 - phase);
+            waveRing.lineWidth = 1.4 + 1.2 * lvl * (1.0 - phase);
             [waveRing stroke];
         }
-        scale = 0.99 + 0.04 * sin(t * 7.0) + 0.12 * lvl;
-        glowAlpha = 0.45 + 0.45 * lvl;
-        glowBlur = 14.0 + 12.0 * lvl;
-        dy = 1.0 * sin(t * 5.0);
+        scale = 1.0 + 0.09 * lvl;
+        glowAlpha = 0.34 + 0.45 * lvl;
+        glowBlur = 11.0 + 11.0 * lvl;
     }
 
     CGFloat base = 54.0;
@@ -276,20 +282,27 @@ static void caption(NSString *text, NSPoint p) {
 
 static CGFloat unit(CGFloat value) { return fmin(1, fmax(0, value)); }
 
-@interface BFWaveBarsView : NSView
+@interface BFWaveBarsView : NSView {
+    CGFloat _smooth;
+}
 @end
 
 @implementation BFWaveBarsView
 - (void)drawRect:(NSRect)dirtyRect {
     int milli = atomic_load(&g_audio_level_milli);
-    BOOL speaking = milli >= BFVoiceThresholdMilli;
-    CGFloat level = speaking ? unit(milli / 1000.0) : 0;
-    CGFloat phase = speaking ? bf_now_ms() * 0.006 : 0;
+    CGFloat target = milli >= BFVoiceThresholdMilli
+        ? pow(unit((milli - BFVoiceThresholdMilli) / (1000.0 - BFVoiceThresholdMilli)), 1.15)
+        : 0;
+    _smooth += (target - _smooth) * (target > _smooth ? 0.28 : 0.16);
+    if (_smooth < 0.015) _smooth = 0;
+    BOOL speaking = _smooth > 0.015;
+    CGFloat phase = speaking ? bf_now_ms() * 0.0055 : 0;
     for (int i = 0; i < 5; i++) {
-        CGFloat wave = speaking ? 0.5 + 0.5 * sin(phase - i * 1.2) : 0;
-        CGFloat height = 3 + 4 * wave + level * (9 - 1.5 * abs(i - 2));
-        CGFloat light = 0.22 * wave + 0.78 * level;
-        [[NSColor colorWithSRGBRed:1 green:0.18 + 0.82 * light blue:0.32 + 0.68 * light alpha:speaking ? 1 : 0.55] setFill];
+        CGFloat wave = speaking ? (0.5 + 0.5 * sin(phase - i * 1.15)) * _smooth : 0;
+        CGFloat height = 3.0 + 3.5 * wave + _smooth * (9.5 - 1.5 * abs(i - 2));
+        CGFloat light = 0.20 * wave + 0.80 * _smooth;
+        CGFloat alpha = 0.45 + 0.55 * unit(_smooth * 2.5);
+        [[NSColor colorWithSRGBRed:1 green:0.18 + 0.82 * light blue:0.32 + 0.68 * light alpha:alpha] setFill];
         NSRect bar = NSMakeRect(NSMidX(self.bounds) + (i - 2) * 5 - 1.5,
                                 NSMidY(self.bounds) - height / 2, 3, height);
         [[NSBezierPath bezierPathWithRoundedRect:bar xRadius:1.5 yRadius:1.5] fill];
@@ -682,6 +695,7 @@ static NSString *voiceWords(NSString *spoken);
     float _preRoll[BFPreRoll], _window[BFWindow], _samples[BFMaxSamples];
     size_t _head, _filled, _windowCount, _count, _duration, _quiet;
     int _peak;
+    double _noiseFloor;
     uint64_t _utteranceEpoch, _speechStartMs;
     size_t _nextPartial;
     NSString *_lastPartialText;
@@ -699,6 +713,7 @@ static NSString *voiceWords(NSString *spoken);
     _converter = [[AVAudioConverter alloc] initFromFormat:format toFormat:mono];
     if (!_converter) return nil;
     _converter.downmix = YES;
+    _noiseFloor = 0.008;
     return self;
 }
 
@@ -722,9 +737,17 @@ static NSString *voiceWords(NSString *spoken);
 }
 
 - (void)processWindow {
-    double rms = audioRMS(_window, BFWindow, 1);
+    double sum = 0;
+    for (size_t i = 0; i < BFWindow; ++i) sum += (double)_window[i] * (double)_window[i];
+    double rms = sqrt(sum / BFWindow);
+    /* Adaptive ambient noise floor: calibrates to room/fan/mic gain in ~300 ms */
+    double startThresh = fmax(0.018, _noiseFloor * 2.5);
+    double endThresh = fmax(0.012, _noiseFloor * 1.65);
     if (!_count) {
-        if (rms <= 0.014) {
+        if (rms <= startThresh) {
+            double alpha = rms < _noiseFloor ? 0.12 : 0.04;
+            _noiseFloor = fmin(0.05, fmax(0.002, _noiseFloor + (rms - _noiseFloor) * alpha));
+            atomic_store(&g_audio_level_milli, 0);
             memcpy(_preRoll + _head, _window, sizeof(_window));
             _head = (_head + BFWindow) % BFPreRoll;
             _filled = MIN(_filled + BFWindow, BFPreRoll);
@@ -737,14 +760,20 @@ static NSString *voiceWords(NSString *spoken);
         _nextPartial = BFPartialStart;
         _count = _filled;
         _head = _filled = 0;
+    } else if (rms < _noiseFloor) {
+        _noiseFloor = fmax(0.002, _noiseFloor + (rms - _noiseFloor) * 0.08);
     }
+    double above = fmax(0.0, rms - _noiseFloor * 1.4);
+    int displayMilli = (int)fmin(1000.0, above * 9500.0);
+    atomic_store(&g_audio_level_milli, displayMilli);
+
     memcpy(_samples + _count, _window, sizeof(_window));
     _count += BFWindow;
     _duration += BFWindow;
-    _peak = MAX(_peak, atomic_load(&g_audio_level_milli));
-    _quiet = rms < 0.010 ? _quiet + BFWindow : 0;
+    _peak = MAX(_peak, MAX(displayMilli, (int)fmin(1000.0, rms * 8500.0)));
+    _quiet = rms < endThresh ? _quiet + BFWindow : 0;
     size_t speech = _duration - _quiet;
-    size_t endSilence = speech < 600 * 16 ? 140 * 16 : 220 * 16;
+    size_t endSilence = speech < 700 * 16 ? 160 * 16 : 240 * 16;
     BOOL final = _quiet >= endSilence || _count == BFMaxSamples;
     if (!final) {
         if (_duration < _nextPartial || g_speech_queue.operationCount) return;
@@ -752,7 +781,10 @@ static NSString *voiceWords(NSString *spoken);
     }
     BFVoiceSlice slice = {_utteranceEpoch, _speechStartMs, _speechStartMs + speech / 16, _peak, !final};
     _utterance([NSData dataWithBytes:_samples length:_count * sizeof(float)], slice);
-    if (final) [self resetUtterance];
+    if (final) {
+        atomic_store(&g_audio_level_milli, 0);
+        [self resetUtterance];
+    }
 }
 
 - (BOOL)receive:(AVAudioPCMBuffer *)buffer {
