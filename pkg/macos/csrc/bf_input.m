@@ -216,27 +216,45 @@ void bf_input_stop_tap(void) {
     } @catch (NSException *ex) { return; } }
 }
 
+static BOOL getCursorPos(CGPoint *out) {
+    CGEventRef probe = CGEventCreate(NULL);
+    if (!probe) return NO;
+    *out = CGEventGetLocation(probe);
+    CFRelease(probe);
+    return YES;
+}
+
+static void restoreCursorPos(CGPoint saved, BOOL hasSaved) {
+    if (!hasSaved) return;
+    CGWarpMouseCursorPosition(saved);
+    CGAssociateMouseAndMouseCursorPosition(true);
+}
+
 int32_t bf_input_move(double x, double y, uint64_t expected_epoch) {
     @autoreleasepool { @try {
+        if (bf_input_epoch() != expected_epoch) return BF_EPOCH_STALE;
         bf_ui_cursor(x, y);
-        return post(CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, CGPointMake(x, y), kCGMouseButtonLeft), expected_epoch);
+        return BF_OK;
     } @catch (NSException *ex) { return BF_ERR; } }
 }
 
 int32_t bf_input_click(double x, double y, int32_t button, int32_t count, uint64_t expected_epoch) {
     @autoreleasepool { @try {
         if (button < 0 || button > 1 || count < 1 || count > 3) return BF_ERR;
+        CGPoint saved = CGPointZero;
+        BOOL hasSaved = getCursorPos(&saved);
         bf_ui_cursor(x, y);
         CGEventType types[] = {kCGEventLeftMouseDown, kCGEventLeftMouseUp, kCGEventRightMouseDown, kCGEventRightMouseUp};
         for (int i = 1; i <= count; i++) {
             for (int up = 0; up <= 1; up++) {
                 CGEventRef ev = CGEventCreateMouseEvent(NULL, types[2 * button + up], CGPointMake(x, y), button);
-                if (!ev) { bf_input_abort_all(); return BF_ERR; }
+                if (!ev) { restoreCursorPos(saved, hasSaved); bf_input_abort_all(); return BF_ERR; }
                 CGEventSetIntegerValueField(ev, kCGMouseEventClickState, i);
                 int32_t status = post(ev, expected_epoch);
-                if (status != BF_OK) return status;
+                if (status != BF_OK) { restoreCursorPos(saved, hasSaved); return status; }
             }
         }
+        restoreCursorPos(saved, hasSaved);
         bf_ui_ripple(x, y, button);
         return BF_OK;
     } @catch (NSException *ex) { return BF_ERR; } }
@@ -244,6 +262,8 @@ int32_t bf_input_click(double x, double y, int32_t button, int32_t count, uint64
 
 int32_t bf_input_drag(double x1, double y1, double x2, double y2, uint64_t expected_epoch) {
     @autoreleasepool { @try {
+        CGPoint saved = CGPointZero;
+        BOOL hasSaved = getCursorPos(&saved);
         for (int i = 0; i <= 13; i++) {
             CGEventType type = kCGEventLeftMouseDragged;
             if (!i) type = kCGEventLeftMouseDown;
@@ -253,9 +273,10 @@ int32_t bf_input_drag(double x1, double y1, double x2, double y2, uint64_t expec
             bf_ui_cursor(point.x, point.y);
             int32_t status = post(CGEventCreateMouseEvent(NULL, type, point, kCGMouseButtonLeft), expected_epoch);
             if (status == BF_ERR) bf_input_abort_all();
-            if (status != BF_OK) return status;
+            if (status != BF_OK) { restoreCursorPos(saved, hasSaved); return status; }
             if (i < 13) bf_sleep_ms(12);
         }
+        restoreCursorPos(saved, hasSaved);
         bf_ui_ripple(x2, y2, 0);
         return BF_OK;
     } @catch (NSException *ex) { return BF_ERR; } }

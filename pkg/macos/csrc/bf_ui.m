@@ -1288,6 +1288,11 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
     SFSpeechAudioBufferRecognitionRequest *request = [SFSpeechAudioBufferRecognitionRequest new];
     request.requiresOnDeviceRecognition = _recognizer.supportsOnDeviceRecognition && !_triedNonOnDeviceSpeech;
     request.shouldReportPartialResults = YES;
+    request.contextualStrings = @[
+        @"2048", @"DevTools", @"Inspect Element", @"BloodFall", @"GitHub", @"Chrome", @"Safari",
+        @"Ghostty", @"Linear", @"Slack", @"Cursor", @"Figma", @"left", @"right", @"up", @"down",
+        @"scroll up", @"scroll down", @"click this", @"new tab", @"close tab", @"stop"
+    ];
     self.request = request;
     uint64_t taskId = atomic_load(&g_active_task_id);
     uint64_t epoch = bf_ui_cancel_epoch();
