@@ -20,6 +20,8 @@
 @end
 
 @interface BFCapture : NSObject <SCStreamOutput, SCStreamDelegate>
+@property SCShareableContent *content;
+@property uint64_t contentMs;
 @property SCStream *stream;
 @property SCContentFilter *filter;
 @property SCStreamConfiguration *config;
@@ -29,7 +31,7 @@
 @property NSSet<NSNumber *> *excluded;
 @end
 
-static BFCapture *active;
+static BFCapture *active, *cached;
 static BFFrame *latest;
 static os_unfair_lock frameLock = OS_UNFAIR_LOCK_INIT;
 static _Atomic uint64_t frameCounter;
@@ -54,7 +56,7 @@ static BOOL exclusionsCurrent(BFCapture *capture) {
     return YES;
 }
 
-static BFCapture *prepare(CGDirectDisplayID displayID, uint32_t maxWidth, double quality, dispatch_time_t deadline) {
+static SCShareableContent *fetchContent(dispatch_time_t deadline) {
     dispatch_semaphore_t ready = dispatch_semaphore_create(0);
     __block SCShareableContent *content;
     [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:NO
@@ -63,6 +65,10 @@ static BFCapture *prepare(CGDirectDisplayID displayID, uint32_t maxWidth, double
             dispatch_semaphore_signal(ready);
         }];
     if (dispatch_semaphore_wait(ready, deadline)) return nil;
+    return content;
+}
+
+static BFCapture *prepare(SCShareableContent *content, CGDirectDisplayID displayID, uint32_t maxWidth, double quality) {
     SCDisplay *target = nil;
     for (SCDisplay *display in content.displays) {
         if (display.displayID == displayID) target = display;
@@ -77,6 +83,7 @@ static BFCapture *prepare(CGDirectDisplayID displayID, uint32_t maxWidth, double
         }
     }
     BFCapture *capture = [BFCapture new];
+    capture.content = content;
     capture.display = displayID;
     capture.excluded = pids;
     capture.filter = [[SCContentFilter alloc] initWithDisplay:target excludingApplications:excluded exceptingWindows:@[]];
@@ -204,7 +211,7 @@ int32_t bf_capture_start_stream(uint32_t max_width, double jpeg_quality) {
         @synchronized (BFCapture.class) {
             stopStream();
             dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC);
-            BFCapture *capture = prepare(targetDisplay(), max_width, jpeg_quality, deadline);
+            BFCapture *capture = prepare(fetchContent(deadline), targetDisplay(), max_width, jpeg_quality);
             if (!capture) return BF_ERR;
             dispatch_queue_t queue = dispatch_queue_create("com.bloodfall.capture.serial", DISPATCH_QUEUE_SERIAL);
             capture.stream = [[SCStream alloc] initWithFilter:capture.filter configuration:capture.config delegate:capture];
@@ -253,10 +260,40 @@ static CGImageRef createCrop(CGImageRef image, CGRect bounds, CGRect rect, uint3
     return scaled;
 }
 
-static BFFrame *screenshot(CGDirectDisplayID display, CGRect crop, uint32_t maxWidth, double quality, uint64_t start) {
-    dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC);
-    BFCapture *capture = prepare(display, CGRectIsNull(crop) ? maxWidth : 0, quality, deadline);
-    if (!capture) return nil;
+static BFCapture *prepareShot(CGDirectDisplayID display, uint32_t width, double quality,
+                              dispatch_time_t deadline, BOOL forceFresh) {
+    BFCapture *snapshot;
+    @synchronized (BFCapture.class) { snapshot = cached; }
+    if (!forceFresh && snapshot && bf_now_ms() - snapshot.contentMs < 2000 && exclusionsCurrent(snapshot)) {
+        BFCapture *capture = prepare(snapshot.content, display, width, quality);
+        if (capture) return capture;
+    }
+    SCShareableContent *content = fetchContent(deadline);
+    BFCapture *capture = prepare(content, display, width, quality);
+    if ([capture.excluded containsObject:@(getpid())]) {
+        capture.contentMs = bf_now_ms();
+        @synchronized (BFCapture.class) { cached = capture; }
+    }
+    return capture;
+}
+
+static BOOL staleContent(NSError *error) {
+    if (![error.domain isEqualToString:SCStreamErrorDomain]) return NO;
+    switch (error.code) {
+        case SCStreamErrorFailedNoMatchingApplicationContext:
+        case SCStreamErrorInvalidParameter:
+        case SCStreamErrorNoWindowList:
+        case SCStreamErrorNoDisplayList:
+        case SCStreamErrorNoCaptureSource:
+            return YES;
+        default:
+            return NO;
+    }
+}
+
+static BFFrame *captureShot(BFCapture *capture, CGRect crop, uint32_t maxWidth, uint64_t start,
+                            dispatch_time_t deadline, BOOL *stale) {
+    __block BOOL invalid = NO;
     dispatch_semaphore_t ready = dispatch_semaphore_create(0);
     __block BFFrame *shot;
     [SCScreenshotManager captureImageWithFilter:capture.filter configuration:capture.config
@@ -264,9 +301,10 @@ static BFFrame *screenshot(CGDirectDisplayID display, CGRect crop, uint32_t maxW
             @autoreleasepool {
                 CGImageRef region = NULL;
                 @try {
-                    if (error || !image) return;
+                    if (error) { invalid = staleContent(error); return; }
+                    if (!image) return;
                     if (!CGRectIsNull(crop)) {
-                        region = createCrop(image, CGDisplayBounds(display), crop, maxWidth);
+                        region = createCrop(image, CGDisplayBounds(capture.display), crop, maxWidth);
                         if (!region) return;
                     }
                     shot = encode(capture, region ? region : image, 0, start, crop);
@@ -278,7 +316,23 @@ static BFFrame *screenshot(CGDirectDisplayID display, CGRect crop, uint32_t maxW
             }
         }];
     if (dispatch_semaphore_wait(ready, deadline)) return nil;
+    *stale = invalid;
     return shot;
+}
+
+static BFFrame *screenshot(CGDirectDisplayID display, CGRect crop, uint32_t maxWidth, double quality, uint64_t start) {
+    dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC);
+    for (int attempt = 0; attempt < 2; attempt++) {
+        BFCapture *capture = prepareShot(display, CGRectIsNull(crop) ? maxWidth : 0, quality, deadline, attempt > 0);
+        if (!capture) return nil;
+        BOOL stale = NO;
+        BFFrame *shot = captureShot(capture, crop, maxWidth, start, deadline, &stale);
+        if (!stale) return shot;
+        @synchronized (BFCapture.class) {
+            if (cached.content == capture.content) cached = nil;
+        }
+    }
+    return nil;
 }
 
 static int64_t copyFrame(BFFrame *frame, bf_frame_meta *meta, uint8_t *out, size_t cap) {

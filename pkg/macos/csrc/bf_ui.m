@@ -294,6 +294,25 @@ static void caption(NSString *text, NSPoint p) {
 
 static CGFloat unit(CGFloat value) { return fmin(1, fmax(0, value)); }
 
+@interface BFWaveBarsView : NSView
+@end
+
+@implementation BFWaveBarsView
+- (void)drawRect:(NSRect)dirtyRect {
+    CGFloat level = unit(atomic_load(&g_audio_level_milli) / 1000.0);
+    CGFloat phase = bf_now_ms() * 0.006;
+    for (int i = 0; i < 5; i++) {
+        CGFloat wave = 0.5 + 0.5 * sin(phase - i * 1.2);
+        CGFloat height = 3 + 4 * wave + level * (9 - 1.5 * abs(i - 2));
+        CGFloat light = 0.22 * wave + 0.78 * level;
+        [[NSColor colorWithSRGBRed:1 green:0.18 + 0.82 * light blue:0.32 + 0.68 * light alpha:1] setFill];
+        NSRect bar = NSMakeRect(NSMidX(self.bounds) + (i - 2) * 5 - 1.3,
+                                NSMidY(self.bounds) - height / 2, 2.6, height);
+        [[NSBezierPath bezierPathWithRoundedRect:bar xRadius:1.3 yRadius:1.3] fill];
+    }
+}
+@end
+
 static CGFloat easeOutCubic(CGFloat t) {
     CGFloat rest = 1 - unit(t);
     return 1 - rest * rest * rest;
@@ -623,6 +642,7 @@ static const NSInteger kHotkeyPresetCount = (NSInteger)(sizeof(kHotkeyPresets) /
 @property BFPanel *panel;
 @property BFEmblemView *emblemView;
 @property NSVisualEffectView *statusPill;
+@property BFWaveBarsView *waveView;
 @property NSTextField *pillStateLabel;
 @property BFStopCircleButton *stopCircleBtn;
 @property NSButton *micBtn, *kbBtn, *hideBtn;
@@ -778,13 +798,16 @@ static BOOL isNoiseTranscript(NSString *spoken, int peakMilli, BOOL isLiveMic) {
     _field.frame = NSMakeRect(12, 4, clamped - 24, 19);
 }
 
+- (void)refreshCapsule {
+    if (!_panel.isVisible) return;
+    _emblemView.needsDisplay = YES;
+    if (!_waveView.hidden) _waveView.needsDisplay = YES;
+}
+
 - (void)syncCapsuleControls {
     BOOL live = _micState != BFMicOff || _taskState != BFTaskIdle;
-    _micBtn.hidden = _taskState != BFTaskIdle;
-    _micBtn.contentTintColor = live ? [NSColor colorWithSRGBRed:1 green:0.25 blue:0.35 alpha:1] : NSColor.whiteColor;
-    _micBtn.toolTip = live ? @"Stop listening" : @"Start listening";
-    _micBtn.accessibilityLabel = _micBtn.toolTip;
-    _micBtn.frame = NSMakeRect(live ? 106 : 82, 4, 24, 22);
+    _micBtn.hidden = live;
+    _waveView.hidden = !live;
     _stopCircleBtn.hidden = !live;
     _kbBtn.hidden = live;
     _hideBtn.hidden = live;
@@ -1570,27 +1593,30 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
     NSView *root = [[NSView alloc] initWithFrame:hostRect];
     _panel.contentView = root;
 
-    _statusPill = makeCapsule(NSMakeRect(NSMidX(hostRect) - 84, 38, 168, 30));
+    _statusPill = makeCapsule(NSMakeRect(NSMidX(hostRect) - 92, 38, 184, 30));
     _pillStateLabel = [NSTextField labelWithString:@"Ready"];
-    _pillStateLabel.frame = NSMakeRect(16, 6, 76, 17);
+    _pillStateLabel.frame = NSMakeRect(16, 6, 80, 17);
     _pillStateLabel.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
     _pillStateLabel.textColor = [NSColor colorWithSRGBRed:0.95 green:0.95 blue:0.95 alpha:1];
 
-    _stopCircleBtn = [[BFStopCircleButton alloc] initWithFrame:NSMakeRect(136, 4, 22, 22)];
+    _waveView = [[BFWaveBarsView alloc] initWithFrame:NSMakeRect(104, 7, 28, 16)];
+    _waveView.hidden = YES;
+    _stopCircleBtn = [[BFStopCircleButton alloc] initWithFrame:NSMakeRect(152, 4, 22, 22)];
     _stopCircleBtn.bordered = NO;
     _stopCircleBtn.target = self;
     _stopCircleBtn.action = @selector(stop);
     _stopCircleBtn.toolTip = @"Stop (Esc twice)";
     _stopCircleBtn.hidden = YES;
 
-    _micBtn = iconBtn(NSMakeRect(82, 4, 24, 22), @"mic.fill", @"Mic", NSColor.whiteColor,
+    _micBtn = iconBtn(NSMakeRect(98, 4, 24, 22), @"mic.fill", @"Mic", NSColor.whiteColor,
         self, @selector(onEmblemClick), @"Start listening");
-    _kbBtn = iconBtn(NSMakeRect(110, 4, 24, 22), @"keyboard", @"Kb",
+    _micBtn.accessibilityLabel = _micBtn.toolTip;
+    _kbBtn = iconBtn(NSMakeRect(126, 4, 24, 22), @"keyboard", @"Kb",
         [NSColor colorWithSRGBRed:0.74 green:0.73 blue:0.72 alpha:1], self, @selector(openTypingMode), @"Type a command");
-    _hideBtn = iconBtn(NSMakeRect(138, 4, 20, 22), @"xmark", @"×",
+    _hideBtn = iconBtn(NSMakeRect(154, 4, 20, 22), @"xmark", @"×",
         [NSColor colorWithSRGBRed:0.50 green:0.49 blue:0.48 alpha:1], self, @selector(hidePanel), @"Hide (Esc)");
 
-    for (NSView *v in @[_pillStateLabel, _stopCircleBtn, _micBtn, _kbBtn, _hideBtn]) [_statusPill addSubview:v];
+    for (NSView *v in @[_pillStateLabel, _waveView, _stopCircleBtn, _micBtn, _kbBtn, _hideBtn]) [_statusPill addSubview:v];
     [root addSubview:_statusPill];
 
     /* Top floating Blood-Cloud emblem with integrated pulse rings, tucked right over the capsule */
@@ -1651,12 +1677,10 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
     [NSTimer scheduledTimerWithTimeInterval:1.0/30 repeats:YES block:^(NSTimer *timer) {
         if (quitting) { [timer invalidate]; return; }
         uint64_t now = bf_now_ms();
-        if (ui.panel.isVisible) {
-            ui.emblemView.needsDisplay = YES;
-        }
+        [ui refreshCapsule];
         NSString *spoken = ui.pendingSpoken;
         if (ui.micState == BFMicListening && spoken.length && ui.lastSpeechMs) {
-            uint64_t silenceMs = isInstantVoiceCommand(voiceWords(spoken)) ? 220 : 750;
+            uint64_t silenceMs = isInstantVoiceCommand(voiceWords(spoken)) ? 160 : 420;
             if (now - ui.lastSpeechMs >= silenceMs) [ui submitSpoken];
         }
         if (ui.micState == BFMicResuming && now >= ui.resumeAfterMs) {
@@ -1710,7 +1734,7 @@ void bf_ui_pump(void) {
             if (!event) break;
             [NSApp sendEvent:event];
         }
-        if (ui.panel.isVisible) ui.emblemView.needsDisplay = YES;
+        [ui refreshCapsule];
         [ui.overlay refreshAnimations];
         [NSApp updateWindows];
     } @catch (NSException *ex) { return; } }
