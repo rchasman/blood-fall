@@ -299,6 +299,7 @@ int32_t bf_input_type(const uint8_t *text, size_t len, uint64_t expected_epoch) 
             if (status != BF_OK) return status;
             i += count;
         }
+        bf_ui_key_badge((const uint8_t *)"typing", sizeof("typing") - 1, 0, 0);
         return BF_OK;
     } @catch (NSException *ex) { return BF_ERR; } }
 }
@@ -353,7 +354,27 @@ static int32_t combo(NSString *spec, uint64_t epoch) {
     };
     NSString *keyToken = normalizeKeyToken(parts.lastObject);
     NSNumber *key = codes[keyToken];
-    return key ? keystroke(key.unsignedShortValue, flags, NULL, 0, epoch) : BF_ERR;
+    if (!key) return BF_ERR;
+    CGKeyCode code = key.unsignedShortValue;
+    int32_t status = keystroke(code, flags, NULL, 0, epoch);
+    if (status != BF_OK) return status;
+
+    NSDictionary *symbols = @{
+        @123:@"←", @124:@"→", @125:@"↓", @126:@"↑", @36:@"⏎", @48:@"⇥", @49:@"␣", @51:@"⌫",
+        @53:@"⎋", @57:@"⇪", @115:@"↖", @116:@"⇞", @117:@"⌦", @119:@"↘", @121:@"⇟",
+        @24:@"=", @27:@"-", @43:@",", @44:@"/", @47:@".", @50:@"`"
+    };
+    NSMutableString *label = [NSMutableString string];
+    if (flags & kCGEventFlagMaskSecondaryFn) [label appendString:@"fn "];
+    if (flags & kCGEventFlagMaskControl) [label appendString:@"⌃"];
+    if (flags & kCGEventFlagMaskAlternate) [label appendString:@"⌥"];
+    if (flags & kCGEventFlagMaskShift) [label appendString:@"⇧"];
+    if (flags & kCGEventFlagMaskCommand) [label appendString:@"⌘"];
+    [label appendString:symbols[key] ?: keyToken.uppercaseString];
+    double dx = (code == kVK_RightArrow) - (code == kVK_LeftArrow);
+    double dy = (code == kVK_DownArrow) - (code == kVK_UpArrow);
+    bf_ui_key_badge((const uint8_t *)label.UTF8String, [label lengthOfBytesUsingEncoding:NSUTF8StringEncoding], dx, dy);
+    return BF_OK;
 }
 
 int32_t bf_input_key(const uint8_t *spec, size_t len, uint64_t expected_epoch) {

@@ -169,6 +169,11 @@ static void onMain(dispatch_block_t block) {
 /* Full-screen click-through overlay with BloodFall's own animated blood mouse cursor, swipe trail, ripples & annotations */
 @interface BFOverlay : NSView
 @property NSMutableArray<NSDictionary *> *marks;
+@property NSMutableArray<NSDictionary *> *keyBadges;
+@property NSString *calloutText;
+@property uint64_t calloutTimeMs;
+@property NSPoint swipeStart;
+@property BOOL swiping;
 @property NSMutableArray<NSDictionary *> *ripples;
 @property NSMutableArray<NSDictionary *> *trail;
 @property NSDictionary *confirmation;
@@ -230,7 +235,185 @@ static void caption(NSString *text, NSPoint p) {
     [text drawAtPoint:p withAttributes:style];
 }
 
+static CGFloat unit(CGFloat value) { return fmin(1, fmax(0, value)); }
+
+static CGFloat easeOutCubic(CGFloat t) {
+    CGFloat rest = 1 - unit(t);
+    return 1 - rest * rest * rest;
+}
+
+static NSPoint interpolate(NSPoint p, NSPoint q, CGFloat t) {
+    return NSMakePoint(p.x + (q.x - p.x) * t, p.y + (q.y - p.y) * t);
+}
+
+static NSPoint bowedPoint(NSPoint p, NSPoint q, CGFloat t, CGFloat bow) {
+    NSPoint point = interpolate(p, q, t);
+    CGFloat angle = atan2(q.y - p.y, q.x - p.x);
+    CGFloat offset = 2 * t * (1 - t) * bow;
+    return NSMakePoint(point.x - sin(angle) * offset, point.y + cos(angle) * offset);
+}
+
+static void inkGlow(NSColor *color) {
+    NSShadow *glow = [NSShadow new];
+    glow.shadowColor = color;
+    glow.shadowBlurRadius = 10;
+    glow.shadowOffset = NSZeroSize;
+    [glow set];
+}
+
+static void strokeInk(NSBezierPath *path, CGFloat width) {
+    path.lineWidth = width;
+    path.lineCapStyle = NSLineCapStyleRound;
+    path.lineJoinStyle = NSLineJoinStyleRound;
+    [path stroke];
+}
+
+static void inkArrow(NSPoint p, NSPoint q, CGFloat progress, CGFloat seed, CGFloat width) {
+    NSBezierPath *path = [NSBezierPath bezierPath];
+    [path moveToPoint:p];
+    CGFloat bow = 8 * sin(seed);
+    NSPoint tip = p;
+    for (int i = 1; i <= 24; i++) {
+        tip = bowedPoint(p, q, progress * i / 24, bow);
+        [path lineToPoint:tip];
+    }
+    if (progress > 0.72) {
+        NSPoint last = bowedPoint(p, q, progress - 0.04, bow);
+        CGFloat angle = atan2(tip.y - last.y, tip.x - last.x);
+        CGFloat length = 15 * (progress - 0.72) / 0.28;
+        for (int side = -1; side <= 1; side += 2) {
+            CGFloat a = angle + side * 0.52 + 0.06 * cos(seed);
+            NSPoint end = NSMakePoint(tip.x - length * cos(a), tip.y - length * sin(a));
+            [path moveToPoint:tip];
+            [path lineToPoint:bowedPoint(tip, end, 0.5, side * 1.4)];
+            [path lineToPoint:end];
+        }
+    }
+    strokeInk(path, width);
+}
+
+static NSPoint boxSample(NSPoint p, NSPoint q, int i, CGFloat seed) {
+    NSPoint corners[] = {p, NSMakePoint(q.x, p.y), q, NSMakePoint(p.x, q.y)};
+    int edge = i / 12, step = i % 12;
+    NSPoint a = corners[edge], b = corners[(edge + 1) % 4], c = corners[(edge + 2) % 4];
+    CGFloat radius = MIN(6, MIN(fabs(q.x - p.x), fabs(q.y - p.y)) / 3);
+    CGFloat inset = radius / MAX(1, hypot(b.x - a.x, b.y - a.y));
+    NSPoint start = interpolate(a, b, inset), end = interpolate(b, a, inset);
+    if (step <= 9) return bowedPoint(start, end, step / 9.0, 3.6 * sin(seed + edge * 2));
+    NSPoint next = interpolate(b, c, radius / MAX(1, hypot(c.x - b.x, c.y - b.y)));
+    CGFloat t = (step - 9) / 3.0;
+    return interpolate(interpolate(end, b, t), interpolate(b, next, t), t);
+}
+
+static void drawMark(NSDictionary *mark, CGFloat age) {
+    NSPoint p = [mark[@"from"] pointValue], q = [mark[@"to"] pointValue];
+    NSInteger kind = [mark[@"kind"] integerValue];
+    CGFloat seed = [mark[@"seed"] doubleValue];
+    CGFloat progress = easeOutCubic(age / 180);
+    CGFloat alpha = unit((9000 - age) / 600);
+    [NSGraphicsContext saveGraphicsState];
+    CGContextRef context = NSGraphicsContext.currentContext.CGContext;
+    CGContextSetAlpha(context, alpha);
+    if (kind == 3) {
+        inkArrow(p, q, progress, seed, 3.2);
+    } else {
+        NSBezierPath *path = [NSBezierPath bezierPath];
+        for (int i = 0; i <= floor(progress * 47); i++) {
+            NSPoint point;
+            if (kind == 2) {
+                point = boxSample(p, q, i, seed);
+            } else {
+                CGFloat angle = 2.12 * M_PI * i / 47;
+                CGFloat wobble = 1.5 * sin(angle * 3 + seed) + 0.7 * cos(angle * 5 - seed);
+                CGFloat r = MAX(1, [mark[@"radius"] doubleValue] + wobble);
+                point = NSMakePoint(p.x + r * cos(angle), p.y + r * sin(angle));
+            }
+            if (i == 0) [path moveToPoint:point];
+            else [path lineToPoint:point];
+        }
+        strokeInk(path, 3.2);
+    }
+    if (progress > 0.35) {
+        CGContextSetAlpha(context, alpha * unit((progress - 0.35) / 0.65));
+        caption(mark[@"label"], NSMakePoint(p.x + 12, p.y + 14));
+    }
+    [NSGraphicsContext restoreGraphicsState];
+}
+
+static NSColor *obsidian(void) {
+    return [NSColor colorWithSRGBRed:14 / 255.0 green:12 / 255.0 blue:13 / 255.0 alpha:0.92];
+}
+
+static void drawCallout(NSString *text, CGFloat age, NSRect screen, NSColor *crimson) {
+    NSDictionary *style = @{NSFontAttributeName: [NSFont systemFontOfSize:14 weight:NSFontWeightMedium],
+                            NSForegroundColorAttributeName: NSColor.whiteColor};
+    NSStringDrawingOptions options = NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading;
+    NSSize limit = NSMakeSize(346, MAX(20, NSHeight(screen) - 210));
+    NSRect bounds = [text boundingRectWithSize:limit options:options attributes:style];
+    CGFloat width = MIN(limit.width, ceil(NSWidth(bounds))), height = MIN(limit.height, ceil(NSHeight(bounds)));
+    NSRect card = NSMakeRect(round(NSMidX(screen) - width / 2 - 17), NSMaxY(screen) - 165 - height - 24,
+                             width + 34, height + 24);
+    [NSGraphicsContext saveGraphicsState];
+    CGFloat reveal = unit(age / 200);
+    CGContextSetAlpha(NSGraphicsContext.currentContext.CGContext, easeOutCubic(reveal) * unit((6100 - age) / 600));
+    [obsidian() setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:card xRadius:12 yRadius:12] fill];
+    NSUInteger count = ceil(text.length * reveal);
+    NSString *visible = [text substringWithRange:[text rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, count)]];
+    [visible drawWithRect:NSInsetRect(card, 17, 12) options:options attributes:style];
+    inkGlow(crimson);
+    [crimson setFill];
+    NSRect bar = NSMakeRect(NSMinX(card) + 3, NSMinY(card) + 8, 3.5, NSHeight(card) - 16);
+    [[NSBezierPath bezierPathWithRoundedRect:bar xRadius:1.75 yRadius:1.75] fill];
+    [NSGraphicsContext restoreGraphicsState];
+}
+
 @implementation BFOverlay
+- (void)refreshAnimations {
+    if (_hasCursor || _ripples.count || _trail.count || _confirmation || _marks.count || _calloutText.length ||
+        _keyBadges.count) self.needsDisplay = YES;
+}
+- (NSRect)mainScreenRect {
+    return [self.window convertRectFromScreen:NSScreen.mainScreen.visibleFrame];
+}
+- (void)drawBadgesAt:(uint64_t)now color:(NSColor *)ink {
+    for (NSDictionary *badge in _keyBadges.copy) {
+        if (now - [badge[@"time"] unsignedLongLongValue] >= 650) [_keyBadges removeObjectIdenticalTo:badge];
+    }
+    if (!_keyBadges.count) return;
+    NSRect screen = self.mainScreenRect;
+    NSDictionary *style = @{NSFontAttributeName: [NSFont systemFontOfSize:21 weight:NSFontWeightSemibold],
+                            NSForegroundColorAttributeName: NSColor.whiteColor};
+    CGFloat total = -12;
+    for (NSDictionary *badge in _keyBadges) total += MAX(50, ceil([badge[@"label"] sizeWithAttributes:style].width) + 26) + 12;
+    CGFloat x = NSMidX(screen) - total / 2;
+    for (NSDictionary *badge in _keyBadges) {
+        NSString *label = badge[@"label"];
+        NSSize size = [label sizeWithAttributes:style];
+        CGFloat age = now - [badge[@"time"] unsignedLongLongValue];
+        CGFloat progress = easeOutCubic(age / 160);
+        NSRect key = NSMakeRect(x, NSMinY(screen) + 68 + 10 * progress, MAX(50, ceil(size.width) + 26), 42);
+        x = NSMaxX(key) + 12;
+        [NSGraphicsContext saveGraphicsState];
+        CGContextSetAlpha(NSGraphicsContext.currentContext.CGContext, unit((650 - age) / 240));
+        NSBezierPath *rim = [NSBezierPath bezierPathWithRoundedRect:key xRadius:11 yRadius:11];
+        [obsidian() setFill];
+        [rim fill];
+        [label drawAtPoint:NSMakePoint(round(NSMidX(key) - size.width / 2), round(NSMidY(key) - size.height / 2)) withAttributes:style];
+        inkGlow(ink);
+        [ink setStroke];
+        rim.lineWidth = 1.8;
+        [rim stroke];
+        CGFloat dx = [badge[@"dx"] doubleValue], dy = -[badge[@"dy"] doubleValue];
+        if (dx || dy) {
+            NSPoint center = NSMakePoint(NSMidX(key), NSMaxY(key) + 42);
+            NSPoint p = NSMakePoint(center.x - 22 * dx, center.y - 22 * dy);
+            NSPoint q = NSMakePoint(center.x + 22 * dx, center.y + 22 * dy);
+            inkArrow(p, q, progress, [badge[@"seed"] doubleValue], 4.6);
+        }
+        [NSGraphicsContext restoreGraphicsState];
+    }
+}
 - (NSPoint)pointX:(double)x y:(double)y {
     CGFloat primaryHeight = CGDisplayBounds(CGMainDisplayID()).size.height;
     return [self.window convertPointFromScreen:NSMakePoint(x, primaryHeight - y)];
@@ -248,6 +431,7 @@ static void caption(NSString *text, NSPoint p) {
         }
         if (_trail.count > 48) [_trail removeObjectsInRange:NSMakeRange(0, _trail.count - 48)];
     }
+    _swiping = NO;
     _targetCursor = pt;
     _hasCursor = YES;
     _lastCursorMs = now;
@@ -272,29 +456,12 @@ static void caption(NSString *text, NSPoint p) {
 
     /* Annotations (circles, boxes, arrows, labels) */
     [NSGraphicsContext saveGraphicsState];
-    NSShadow *glow = [NSShadow new];
-    glow.shadowColor = crimson;
-    glow.shadowBlurRadius = 10;
-    glow.shadowOffset = NSZeroSize;
-    [glow set];
+    inkGlow(crimson);
     [brightRed setStroke];
-    for (NSDictionary *mark in _marks) {
-        NSPoint p = [mark[@"from"] pointValue], q = [mark[@"to"] pointValue];
-        NSInteger kind = [mark[@"kind"] integerValue];
-        if (kind == 2) {
-            NSRect box = NSMakeRect(MIN(p.x, q.x), MIN(p.y, q.y), fabs(q.x - p.x), fabs(q.y - p.y));
-            [[NSBezierPath bezierPathWithRoundedRect:box xRadius:6 yRadius:6] stroke];
-        } else if (kind == 3) {
-            CGFloat angle = atan2(q.y - p.y, q.x - p.x);
-            [NSBezierPath strokeLineFromPoint:p toPoint:q];
-            for (int side = -1; side <= 1; side += 2) {
-                CGFloat a = angle + side * 0.48;
-                [NSBezierPath strokeLineFromPoint:q toPoint:NSMakePoint(q.x - 15 * cos(a), q.y - 15 * sin(a))];
-            }
-        } else {
-            [ring(p, MAX(1.0, [mark[@"radius"] doubleValue])) stroke];
-        }
-        caption(mark[@"label"], NSMakePoint(p.x + 12, p.y + 14));
+    for (NSDictionary *mark in _marks.copy) {
+        CGFloat age = now - [mark[@"created"] unsignedLongLongValue];
+        if (age >= 9000) [_marks removeObjectIdenticalTo:mark];
+        else drawMark(mark, age);
     }
     for (NSDictionary *ripple in _ripples.copy) {
         double progress = (now - [ripple[@"time"] unsignedLongLongValue]) / 420.0;
@@ -314,11 +481,22 @@ static void caption(NSString *text, NSPoint p) {
     }
     [NSGraphicsContext restoreGraphicsState];
 
+    if (_calloutText.length) {
+        CGFloat age = now - _calloutTimeMs;
+        if (age >= 6100) _calloutText = nil;
+        else drawCallout(_calloutText, age, self.mainScreenRect, brightRed);
+    }
+    [self drawBadgesAt:now color:brightRed];
+
     /* Smoothly interpolated Blood Mouse Pointer */
     if (_hasCursor) {
-        _cursor.x += (_targetCursor.x - _cursor.x) * 0.42;
-        _cursor.y += (_targetCursor.y - _cursor.y) * 0.42;
         uint64_t idleMs = now > _lastCursorMs ? (now - _lastCursorMs) : 0;
+        if (_swiping) {
+            _cursor = bowedPoint(_swipeStart, _targetCursor, easeOutCubic(idleMs / 180.0), 12);
+            if (idleMs >= 180) _swiping = NO;
+        } else {
+            _cursor = interpolate(_cursor, _targetCursor, 0.42);
+        }
         CGFloat alpha = idleMs < 2000 ? 1.0 : MAX(0.0, 1.0 - (double)(idleMs - 2000) / 600.0);
         if (alpha <= 0.02) {
             _hasCursor = NO;
@@ -359,7 +537,7 @@ static const NSInteger kHotkeyPresetCount = (NSInteger)(sizeof(kHotkeyPresets) /
 @property NSVisualEffectView *statusPill;
 @property NSTextField *pillStateLabel;
 @property BFStopCircleButton *stopCircleBtn;
-@property NSButton *kbBtn, *hideBtn;
+@property NSButton *micBtn, *kbBtn, *hideBtn;
 
 @property NSVisualEffectView *missionPill;
 @property NSTextField *missionLabel;
@@ -370,7 +548,8 @@ static const NSInteger kHotkeyPresetCount = (NSInteger)(sizeof(kHotkeyPresets) /
 @property BOOL audioEnded;
 @property uint64_t activeTaskId;
 @property uint64_t listenSession;
-@property NSUInteger emptyRestarts;
+@property BOOL voiceStopped;
+@property int utterancePeakMilli;
 @property uint64_t resumeAfterMs;
 @property dispatch_source_t commandTimer;
 @property BOOL voiceSessionWanted;
@@ -451,6 +630,49 @@ static NSVisualEffectView *makeCapsule(NSRect frame) {
     return v;
 }
 
+static BOOL isInstantVoiceCommand(NSString *spoken) {
+    static NSSet<NSString *> *commands, *directions;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        commands = [NSSet setWithArray:@[@"move left", @"move right", @"move up", @"move down",
+            @"go left", @"go right", @"go up", @"go down", @"scroll up", @"scroll down", @"copy", @"paste",
+            @"undo", @"redo", @"enter", @"space", @"tab", @"click this", @"new tab", @"close tab", @"refresh"]];
+        directions = [NSSet setWithArray:@[@"left", @"right", @"up", @"down"]];
+    });
+    NSString *text = spoken.lowercaseString;
+    if ([commands containsObject:text]) return YES;
+    for (NSString *word in [text componentsSeparatedByString:@" "]) {
+        if (![directions containsObject:word]) return NO;
+    }
+    return text.length > 0;
+}
+
+static NSString *voiceWords(NSString *spoken) {
+    NSString *text = [spoken.lowercaseString stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSUInteger length = text.length;
+    while (length && [NSCharacterSet.punctuationCharacterSet characterIsMember:[text characterAtIndex:length - 1]]) length--;
+    return [[text substringToIndex:length] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+}
+
+static BOOL isNoiseTranscript(NSString *spoken, int peakMilli, BOOL isLiveMic) {
+    static NSSet<NSString *> *commands, *fillers;
+    static NSArray<NSString *> *prefixes;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        commands = [NSSet setWithArray:@[@"stop", @"save", @"return", @"delete", @"backspace", @"escape",
+                                        @"reload", @"find", @"home", @"end"]];
+        prefixes = @[@"scroll ", @"click ", @"open ", @"go to ", @"type ", @"key ", @"menu ", @"play ", @"draw ", @"show "];
+        fillers = [NSSet setWithArray:@[@"uh", @"um", @"umm", @"hmm", @"hm", @"ah", @"oh", @"eh", @"mm", @"mhm",
+            @"huh", @"shh", @"ha", @"haha", @"yeah", @"yep", @"nope", @"ok", @"okay", @"well", @"so", @"and", @"the",
+            @"it", @"you", @"thanks", @"thank you", @"bye", @"hello", @"hey"]];
+    });
+    NSString *text = voiceWords(spoken);
+    if (text.length <= 1 || [fillers containsObject:text]) return YES;
+    if (!isLiveMic || peakMilli >= 45 || isInstantVoiceCommand(text) || [commands containsObject:text]) return NO;
+    for (NSString *prefix in prefixes) if ([text hasPrefix:prefix]) return NO;
+    return YES;
+}
+
 @implementation BFUI
 
 - (void)resizeMissionPillForWidth:(CGFloat)w {
@@ -463,7 +685,12 @@ static NSVisualEffectView *makeCapsule(NSRect frame) {
 }
 
 - (void)syncCapsuleControls {
-    BOOL live = _listening || _working;
+    BOOL live = _listening || _resumeAfterMs || _working;
+    _micBtn.hidden = _working;
+    _micBtn.contentTintColor = live ? [NSColor colorWithSRGBRed:1 green:0.25 blue:0.35 alpha:1] : NSColor.whiteColor;
+    _micBtn.toolTip = live ? @"Stop listening" : @"Start listening";
+    _micBtn.accessibilityLabel = _micBtn.toolTip;
+    _micBtn.frame = NSMakeRect(live ? 106 : 82, 4, 24, 22);
     _stopCircleBtn.hidden = !live;
     _kbBtn.hidden = live;
     _hideBtn.hidden = live;
@@ -513,19 +740,21 @@ static NSVisualEffectView *makeCapsule(NSRect frame) {
     if (_working) {
         [self stop];
     } else if (_listening || _voiceSessionWanted) {
+        _voiceStopped = YES;
         _voiceSessionWanted = NO;
         [self endListening:@"stopped" detail:@""];
     } else {
         _typingMode = NO;
         _voiceSessionWanted = !simMode;
-        _emptyRestarts = 0;
+        _voiceStopped = NO;
         [self startRecognitionWithFile:nil];
     }
 }
 
 - (void)updateRunningState:(NSString *)state active:(BOOL)active {
-    active = active || _activeTaskId || _listening;
-    _working = active && !_listening;
+    BOOL voiceActive = _listening || _resumeAfterMs;
+    active = active || _activeTaskId || voiceActive;
+    _working = active && !voiceActive;
     NSString *previous = _pillStateLabel.stringValue;
     NSString *label = state.length ? state : @"Ready";
     _statusMenuItem.title = [NSString stringWithFormat:@"BloodFall: Running (%@)", label];
@@ -544,7 +773,7 @@ static NSVisualEffectView *makeCapsule(NSRect frame) {
         _item.button.title = active ? @"BF ●" : @"BF";
     }
 
-    NSInteger visualState = _working ? 2 : _listening;
+    NSInteger visualState = _working ? 2 : voiceActive;
     _emblemView.state = visualState;
     _emblemView.needsDisplay = YES;
 
@@ -684,14 +913,12 @@ static NSVisualEffectView *makeCapsule(NSRect frame) {
         [self showPermissionsCard];
         return;
     }
-    if (_working || _listening || _resumeAfterMs || simMode) return;
-    if (p.microphone && p.speech_recognition) {
-        _typingMode = NO;
+    if (_working || _listening || _resumeAfterMs || _typingMode) return;
+    if (!simMode && !_voiceStopped && p.microphone && p.speech_recognition) {
         _voiceSessionWanted = YES;
-        _emptyRestarts = 0;
         [self startRecognitionWithFile:nil];
     } else {
-        [self openTypingMode];
+        [self updateRunningState:@"Ready" active:NO];
     }
 }
 
@@ -703,6 +930,10 @@ static NSVisualEffectView *makeCapsule(NSRect frame) {
 }
 
 - (void)endListening:(NSString *)reason detail:(NSString *)detail {
+    if (_resumeAfterMs) {
+        _resumeAfterMs = 0;
+        if (!_working) [self updateRunningState:@"Ready" active:NO];
+    }
     if (!_listening) return;
     _listening = NO;
     simEvent(@"listen_end", @{@"session": @(_listenSession), @"reason": reason, @"detail": detail});
@@ -717,13 +948,15 @@ static NSVisualEffectView *makeCapsule(NSRect frame) {
     SFSpeechAudioBufferRecognitionRequest *request = self.request;
     self.request = nil;
     @synchronized (request) { if (!_audioEnded) [request endAudio]; }
+    self.utterancePeakMilli = 0;
     _audioEnded = NO;
     [_task cancel];
     _task = nil;
-    if (!_working && ![reason isEqualToString:@"submitted"]) [self updateRunningState:@"Ready" active:NO];
+    if (!_working && !_voiceSessionWanted && ![reason isEqualToString:@"submitted"]) [self updateRunningState:@"Ready" active:NO];
 }
 
 - (void)stop {
+    _voiceStopped = YES;
     _voiceSessionWanted = NO;
     bf_input_abort_all();
     _resumeAfterMs = 0;
@@ -748,6 +981,7 @@ static NSVisualEffectView *makeCapsule(NSRect frame) {
     bf_perms p = {0};
     bf_get_permissions(&p);
     if (!p.accessibility) {
+        _voiceSessionWanted = NO;
         [self endListening:@"error" detail:@"accessibility_denied"];
         [self showPermissionsCard];
         return NO;
@@ -767,7 +1001,22 @@ static NSVisualEffectView *makeCapsule(NSRect frame) {
     return [self submitText:_field.stringValue];
 }
 
-static void appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMBuffer *buffer) {
+- (void)resumeVoice {
+    _resumeAfterMs = bf_now_ms() + 100;
+    [self updateRunningState:@"Listening" active:YES];
+}
+
+- (void)submitSpoken {
+    if (!isNoiseTranscript(_pendingSpoken, self.utterancePeakMilli, _engine != nil)) {
+        [self submitText:_pendingSpoken];
+        return;
+    }
+    [self endListening:@"silence_timeout" detail:@""];
+    if (_voiceSessionWanted && !simMode) [self resumeVoice];
+}
+
+static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMBuffer *buffer) {
+    int level = 0;
     if (buffer.floatChannelData && buffer.frameLength) {
         const float *samples = buffer.floatChannelData[0];
         double sum = 0;
@@ -776,9 +1025,11 @@ static void appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCM
             sum += sample * sample;
         }
         double rms = sqrt(sum / buffer.frameLength);
-        atomic_store(&g_audio_level_milli, (int)fmin(1000.0, rms * 8500.0));
+        level = (int)fmin(1000.0, rms * 8500.0);
+        atomic_store(&g_audio_level_milli, level);
     }
     [request appendAudioPCMBuffer:buffer];
+    return level;
 }
 
 - (BOOL)feedFile:(NSURL *)url request:(SFSpeechAudioBufferRecognitionRequest *)request {
@@ -821,7 +1072,8 @@ static void appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCM
     AVAudioFormat *format = [input outputFormatForBus:0];
     if (!format.channelCount || !format.sampleRate) return NO;
     AVAudioNodeTapBlock receive = ^(AVAudioPCMBuffer *buffer, AVAudioTime *time) {
-        appendPCM(request, buffer);
+        int level = appendPCM(request, buffer);
+        if (level > self.utterancePeakMilli && self.request == request) self.utterancePeakMilli = level;
     };
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
     if (@available(macOS 27.0, *)) {
@@ -840,18 +1092,8 @@ static void appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCM
     return [engine startAndReturnError:nil];
 }
 
-- (void)retryVoice {
-    uint64_t session = _listenSession;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 400 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-        if (session == self.listenSession && self.voiceSessionWanted && !self.working &&
-            !self.listening && !self.resumeAfterMs && self.panel.isVisible && !simMode) {
-            [self startRecognitionWithFile:nil];
-        }
-    });
-}
-
 - (void)startRecognitionWithFile:(NSURL *)wavURL {
-    if (_listening || _working || quitting || (!wavURL && simMode)) return;
+    if (_listening || _working || quitting || (!wavURL && (simMode || !_voiceSessionWanted || !_panel.isVisible))) return;
     if (wavURL) _voiceSessionWanted = NO;
     uint64_t session = ++_listenSession;
     NSBundle *bundle = NSBundle.mainBundle;
@@ -866,6 +1108,7 @@ static void appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCM
     if (speech != SFSpeechRecognizerAuthorizationStatusAuthorized) {
         _voiceSessionWanted = NO;
         simEvent(@"listen_end", @{@"session": @(session), @"reason": @"speech_denied", @"detail": @""});
+        [self updateRunningState:@"Ready" active:NO];
         if (!wavURL) [self showPermissionsCard];
         return;
     }
@@ -879,6 +1122,7 @@ static void appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCM
         }
         if (mic != AVAuthorizationStatusAuthorized) {
             _voiceSessionWanted = NO;
+            [self updateRunningState:@"Ready" active:NO];
             simEvent(@"listen_end", @{@"session": @(session), @"reason": @"error", @"detail": @"mic_denied"});
             [self showPermissionsCard];
             return;
@@ -887,9 +1131,13 @@ static void appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCM
     _typingMode = NO;
     _resumeAfterMs = 0;
     _listening = YES;
+    self.utterancePeakMilli = 0;
     _listenStartedMs = bf_now_ms();
     simEvent(@"listen_start", @{@"session": @(session), @"source": wavURL ? @"file" : @"mic"});
     [self updateRunningState:@"Listening" active:YES];
+    bf_ui_pump();
+    if (!_listening || session != _listenSession) return;
+    [_panel displayIfNeeded];
     _recognizer = [SFSpeechRecognizer new];
     if (!_recognizer.available) {
         _voiceSessionWanted = NO;
@@ -906,28 +1154,26 @@ static void appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCM
             NSString *spoken = [result.bestTranscription.formattedString
                 stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
             if (spoken.length && ![spoken isEqualToString:self.pendingSpoken]) {
-                self.emptyRestarts = 0;
                 self.pendingSpoken = spoken;
                 self.lastSpeechMs = bf_now_ms();
-                [self showMissionText:spoken error:NO autoHideMs:0];
+                BOOL noise = isNoiseTranscript(spoken, self.utterancePeakMilli, !wavURL);
+                [self showMissionText:noise ? nil : spoken error:NO autoHideMs:0];
             }
             if (!result.isFinal && !error) return;
             if (self.pendingSpoken.length) {
-                [self submitText:self.pendingSpoken];
+                [self submitSpoken];
                 return;
             }
             BOOL timeout = result.isFinal || bf_now_ms() - self.listenStartedMs >= 2500;
+            BOOL retry = !wavURL && self.voiceSessionWanted;
+            if (retry && !timeout && request.requiresOnDeviceRecognition) self.triedNonOnDeviceSpeech = YES;
             [self endListening:timeout ? @"silence_timeout" : @"error" detail:error ? @(error.code).stringValue : @""];
-            if (wavURL || !self.voiceSessionWanted) return;
-            if (timeout && self.emptyRestarts < 3) {
-                self.emptyRestarts++;
-                [self retryVoice];
-            } else if (!timeout && request.requiresOnDeviceRecognition && !self.triedNonOnDeviceSpeech) {
-                self.triedNonOnDeviceSpeech = YES;
-                [self retryVoice];
-            } else {
-                self.voiceSessionWanted = NO;
-                [self showMissionText:error.localizedDescription ?: @"No speech detected" error:YES autoHideMs:4000];
+            if (retry && timeout) {
+                [self resumeVoice];
+            } else if (retry) {
+                self.resumeAfterMs = bf_now_ms() + 1000;
+                [self updateRunningState:@"Listening" active:YES];
+                [self showMissionText:error.localizedDescription ?: @"Retrying speech recognition" error:YES autoHideMs:1000];
             }
         });
     }];
@@ -1162,11 +1408,6 @@ static void appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCM
     [menu addItemWithTitle:@"Quit BloodFall" action:@selector(quit) keyEquivalent:@"q"].target = self;
     _item.menu = menu;
 
-    /* Compact transparent host (360 x 140) holding:
-     * Top:  82 x 82 frameless pulsing Blood-Cloud Emblem with integrated crimson voice rings
-     * Mid: 142 x 30 tight frosted capsule ("Listening (■)" / "Working (■)" / "Ready ⌨ ×")
-     * Bot: auto-sized compact text / typing capsule (hidden when idle)
-     */
     NSRect hostRect = NSMakeRect(0, 0, 360, 144);
     _panel = [[BFPanel alloc] initWithContentRect:hostRect
         styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
@@ -1194,27 +1435,27 @@ static void appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCM
     NSView *root = [[NSView alloc] initWithFrame:hostRect];
     _panel.contentView = root;
 
-    /* Tight Skydive-sized status capsule (142 x 30) */
-    _statusPill = makeCapsule(NSMakeRect(109, 38, 142, 30));
-
+    _statusPill = makeCapsule(NSMakeRect(NSMidX(hostRect) - 84, 38, 168, 30));
     _pillStateLabel = [NSTextField labelWithString:@"Ready"];
     _pillStateLabel.frame = NSMakeRect(16, 6, 76, 17);
     _pillStateLabel.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
     _pillStateLabel.textColor = [NSColor colorWithSRGBRed:0.95 green:0.95 blue:0.95 alpha:1];
 
-    _stopCircleBtn = [[BFStopCircleButton alloc] initWithFrame:NSMakeRect(110, 4, 22, 22)];
+    _stopCircleBtn = [[BFStopCircleButton alloc] initWithFrame:NSMakeRect(136, 4, 22, 22)];
     _stopCircleBtn.bordered = NO;
     _stopCircleBtn.target = self;
     _stopCircleBtn.action = @selector(stop);
     _stopCircleBtn.toolTip = @"Stop (Esc twice)";
     _stopCircleBtn.hidden = YES;
 
-    _kbBtn = iconBtn(NSMakeRect(92, 4, 22, 22), @"keyboard", @"Kb",
+    _micBtn = iconBtn(NSMakeRect(82, 4, 24, 22), @"mic.fill", @"Mic", NSColor.whiteColor,
+        self, @selector(onEmblemClick), @"Start listening");
+    _kbBtn = iconBtn(NSMakeRect(110, 4, 24, 22), @"keyboard", @"Kb",
         [NSColor colorWithSRGBRed:0.74 green:0.73 blue:0.72 alpha:1], self, @selector(openTypingMode), @"Type a command");
-    _hideBtn = iconBtn(NSMakeRect(116, 4, 18, 22), @"xmark", @"×",
+    _hideBtn = iconBtn(NSMakeRect(138, 4, 20, 22), @"xmark", @"×",
         [NSColor colorWithSRGBRed:0.50 green:0.49 blue:0.48 alpha:1], self, @selector(hidePanel), @"Hide (Esc)");
 
-    for (NSView *v in @[_pillStateLabel, _stopCircleBtn, _kbBtn, _hideBtn]) [_statusPill addSubview:v];
+    for (NSView *v in @[_pillStateLabel, _stopCircleBtn, _micBtn, _kbBtn, _hideBtn]) [_statusPill addSubview:v];
     [root addSubview:_statusPill];
 
     /* Top floating Blood-Cloud emblem with integrated pulse rings, tucked right over the capsule */
@@ -1226,7 +1467,7 @@ static void appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCM
     _emblemView.onClick = ^{ [weakSelf onEmblemClick]; };
     [root addSubview:_emblemView];
 
-    /* Compact auto-sized mission / on-screen reply / typing capsule */
+    /* Compact auto-sized mission / typing capsule */
     _missionPill = makeCapsule(NSMakeRect(100, 4, 160, 28));
     _missionPill.hidden = YES;
 
@@ -1267,6 +1508,7 @@ static void appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCM
     _window.collectionBehavior = _panel.collectionBehavior | NSWindowCollectionBehaviorIgnoresCycle;
     _overlay = [[BFOverlay alloc] initWithFrame:_window.contentView.bounds];
     _overlay.marks = [NSMutableArray array];
+    _overlay.keyBadges = [NSMutableArray array];
     _overlay.ripples = [NSMutableArray array];
     _overlay.trail = [NSMutableArray array];
     _window.contentView = _overlay;
@@ -1278,9 +1520,10 @@ static void appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCM
         if (ui.panel.isVisible) {
             ui.emblemView.needsDisplay = YES;
         }
-        /* Post-speech silence auto-submit (850ms pause after spoken words) */
-        if (ui.listening && ui.pendingSpoken.length && ui.lastSpeechMs && (now - ui.lastSpeechMs >= 850)) {
-            [ui submitText:ui.pendingSpoken];
+        NSString *spoken = ui.pendingSpoken;
+        if (ui.listening && spoken.length && ui.lastSpeechMs) {
+            uint64_t silenceMs = isInstantVoiceCommand(voiceWords(spoken)) ? 220 : 750;
+            if (now - ui.lastSpeechMs >= silenceMs) [ui submitSpoken];
         }
         if (ui.resumeAfterMs && now >= ui.resumeAfterMs) {
             ui.resumeAfterMs = 0;
@@ -1292,8 +1535,7 @@ static void appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCM
             ui.missionHideAtMs = 0;
             if (!ui.typingMode) ui.missionPill.hidden = YES;
         }
-        BFOverlay *view = ui.overlay;
-        if (view.hasCursor || view.ripples.count || view.trail.count || view.confirmation) view.needsDisplay = YES;
+        [ui.overlay refreshAnimations];
     }];
     [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *timer) {
         if (quitting) { [timer invalidate]; return; }
@@ -1304,6 +1546,7 @@ static void appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCM
     EventTypeSpec type = {kEventClassKeyboard, kEventHotKeyPressed};
     InstallApplicationEventHandler(hotKey, 1, &type, NULL, NULL);
     NSInteger saved = [NSUserDefaults.standardUserDefaults integerForKey:@"BFHotkeyPresetIndex"];
+    initialized = true;
     [self applyHotkeyIndex:saved];
     [self refreshPermissions];
     [self show];
@@ -1324,7 +1567,6 @@ void bf_ui_init_app(void) {
             [NSApp finishLaunching];
             ui = [BFUI new];
             [ui setup];
-            initialized = true;
         });
     } @catch (NSException *ex) { return; } }
 }
@@ -1338,9 +1580,7 @@ void bf_ui_pump(void) {
             [NSApp sendEvent:event];
         }
         if (ui.panel.isVisible) ui.emblemView.needsDisplay = YES;
-        if (ui.overlay.hasCursor || ui.overlay.ripples.count || ui.overlay.trail.count || ui.overlay.confirmation) {
-            ui.overlay.needsDisplay = YES;
-        }
+        [ui.overlay refreshAnimations];
         [NSApp updateWindows];
     } @catch (NSException *ex) { return; } }
 }
@@ -1371,9 +1611,15 @@ void bf_ui_task_end(uint64_t task_id, int32_t ok, const uint8_t *summary, size_t
             ui.activeTaskId = 0;
             ui.working = NO;
             simEvent(@"task_end", @{@"task_id": @(task_id), @"ok": @((BOOL)(ok != 0))});
-            [ui updateRunningState:@"Ready" active:NO];
-            [ui showMissionText:message error:!ok autoHideMs:4000];
-            ui.resumeAfterMs = bf_now_ms() + 4000;
+            if (ui.voiceSessionWanted && !simMode && ui.panel.isVisible) {
+                [ui resumeVoice];
+                if (!ok) [ui showMissionText:message error:YES autoHideMs:4000];
+            } else {
+                ui.voiceSessionWanted = NO;
+                ui.resumeAfterMs = 0;
+                [ui updateRunningState:@"Ready" active:NO];
+                [ui showMissionText:message error:!ok autoHideMs:4000];
+            }
             bf_ui_pump();
         });
     } @catch (NSException *ex) { return; } }
@@ -1408,7 +1654,9 @@ void bf_ui_say(const uint8_t *text, size_t len, int32_t speak) {
         NSString *message = decode(text, len);
         if (!message) return;
         onMain(^{
-            [ui showMissionText:message error:NO autoHideMs:5500];
+            ui.overlay.calloutText = message;
+            ui.overlay.calloutTimeMs = bf_now_ms();
+            ui.overlay.needsDisplay = YES;
             bf_ui_pump();
         });
     } @catch (NSException *ex) { return; } }
@@ -1440,6 +1688,35 @@ void bf_ui_ripple(double x, double y, int32_t secondary) {
     } @catch (NSException *ex) { return; } }
 }
 
+void bf_ui_key_badge(const uint8_t *label, size_t len, double dx, double dy) {
+    @autoreleasepool { @try {
+        if (!initialized) return;
+        NSString *text = decode(label, len);
+        if (!text.length) return;
+        onMain(^{
+            BFOverlay *view = ui.overlay;
+            [view.keyBadges addObject:@{@"label": text, @"dx": @(dx), @"dy": @(dy),
+                                        @"time": @(bf_now_ms()), @"seed": @(arc4random())}];
+            if (view.keyBadges.count > 4) [view.keyBadges removeObjectAtIndex:0];
+            if (dx || dy) {
+                NSRect screen = view.mainScreenRect;
+                NSPoint start = view.hasCursor ? view.cursor : NSMakePoint(NSMidX(screen), NSMidY(screen));
+                NSPoint end = NSMakePoint(start.x + 28 * dx, start.y - 28 * dy);
+                if (!NSPointInRect(end, NSInsetRect(screen, 20, 26))) {
+                    start = NSMakePoint(NSMidX(screen), NSMidY(screen));
+                    end = NSMakePoint(start.x + 28 * dx, start.y - 28 * dy);
+                }
+                view.swipeStart = start;
+                view.cursor = start;
+                [view moveBloodCursorTo:end];
+                view.swiping = YES;
+            }
+            view.needsDisplay = YES;
+            bf_ui_pump();
+        });
+    } @catch (NSException *ex) { return; } }
+}
+
 void bf_ui_annotate(uint32_t kind, double x1, double y1, double x2, double y2, double radius,
                     const uint8_t *label, size_t label_len) {
     @autoreleasepool { @try {
@@ -1448,6 +1725,7 @@ void bf_ui_annotate(uint32_t kind, double x1, double y1, double x2, double y2, d
         onMain(^{
             [ui.overlay.marks addObject:@{
                 @"kind": @(kind), @"radius": @(radius), @"label": text,
+                @"created": @(bf_now_ms()), @"seed": @(arc4random()),
                 @"from": [NSValue valueWithPoint:[ui.overlay pointX:x1 y:y1]],
                 @"to": [NSValue valueWithPoint:[ui.overlay pointX:x2 y:y2]],
             }];

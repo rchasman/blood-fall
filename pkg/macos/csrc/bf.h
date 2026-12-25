@@ -118,6 +118,7 @@ void bf_ui_status(const uint8_t *text, size_t len);
 void bf_ui_say(const uint8_t *text, size_t len, int32_t speak);
 void bf_ui_cursor(double x, double y);
 void bf_ui_ripple(double x, double y, int32_t secondary);
+void bf_ui_key_badge(const uint8_t *label, size_t len, double dx, double dy);
 void bf_ui_annotate(uint32_t kind, double x1, double y1, double x2, double y2, double radius,
                     const uint8_t *label, size_t label_len);
 void bf_ui_clear_annotations(void);
