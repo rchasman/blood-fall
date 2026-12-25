@@ -16,7 +16,7 @@ static CFMachPortRef tap;
 static CFRunLoopRef tapLoop;
 static uint64_t lastEscape;
 static dispatch_semaphore_t waiting;
-static uint64_t armed, decided, duration;
+static uint64_t armed, decided, duration, lastInjectedMs;
 static BOOL approved;
 
 static NSString *utf8(const uint8_t *bytes, size_t len) {
@@ -59,6 +59,7 @@ static int32_t postLocked(CGEventRef event, uint64_t epoch) {
         }
         CGEventSetIntegerValueField(event, kCGEventSourceUserData, BF_SYNTHETIC_TAG);
         CGEventPost(kCGHIDEventTap, event);
+        lastInjectedMs = bf_now_ms();
         result = BF_OK;
     }
     CFRelease(event);
@@ -90,7 +91,6 @@ void bf_input_abort_all(void) {
 static CGEventRef handleEvent(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *context) {
     @autoreleasepool {
         if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
-            bf_input_abort_all();
             os_unfair_lock_lock(&lock);
             if (tap) CGEventTapEnable(tap, true);
             os_unfair_lock_unlock(&lock);
@@ -104,7 +104,8 @@ static CGEventRef handleEvent(CGEventTapProxy proxy, CGEventType type, CGEventRe
         if (type == kCGEventMouseMoved || type == kCGEventLeftMouseDragged || type == kCGEventRightMouseDragged) {
             double dx = CGEventGetIntegerValueField(event, kCGMouseEventDeltaX);
             double dy = CGEventGetIntegerValueField(event, kCGMouseEventDeltaY);
-            abort = g_drive_active && hypot(dx, dy) > 40;
+            /* Only treat mouse movement as human takeover while BloodFall is actively driving the pointer. */
+            abort = g_drive_active && lastInjectedMs && (now - lastInjectedMs < 1500) && hypot(dx, dy) > 85;
         } else {
             CGKeyCode key = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
             BOOL repeat = CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat);
@@ -216,6 +217,7 @@ void bf_input_stop_tap(void) {
 
 int32_t bf_input_move(double x, double y, uint64_t expected_epoch) {
     @autoreleasepool { @try {
+        bf_ui_cursor(x, y);
         return post(CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, CGPointMake(x, y), kCGMouseButtonLeft), expected_epoch);
     } @catch (NSException *ex) { return BF_ERR; } }
 }
@@ -223,6 +225,7 @@ int32_t bf_input_move(double x, double y, uint64_t expected_epoch) {
 int32_t bf_input_click(double x, double y, int32_t button, int32_t count, uint64_t expected_epoch) {
     @autoreleasepool { @try {
         if (button < 0 || button > 1 || count < 1 || count > 3) return BF_ERR;
+        bf_ui_cursor(x, y);
         CGEventType types[] = {kCGEventLeftMouseDown, kCGEventLeftMouseUp, kCGEventRightMouseDown, kCGEventRightMouseUp};
         for (int i = 1; i <= count; i++) {
             for (int up = 0; up <= 1; up++) {
@@ -233,6 +236,7 @@ int32_t bf_input_click(double x, double y, int32_t button, int32_t count, uint64
                 if (status != BF_OK) return status;
             }
         }
+        bf_ui_ripple(x, y, button);
         return BF_OK;
     } @catch (NSException *ex) { return BF_ERR; } }
 }
@@ -245,11 +249,13 @@ int32_t bf_input_drag(double x1, double y1, double x2, double y2, uint64_t expec
             if (i == 13) type = kCGEventLeftMouseUp;
             double t = MIN(i, 12) / 12.0;
             CGPoint point = CGPointMake(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t);
+            bf_ui_cursor(point.x, point.y);
             int32_t status = post(CGEventCreateMouseEvent(NULL, type, point, kCGMouseButtonLeft), expected_epoch);
             if (status == BF_ERR) bf_input_abort_all();
             if (status != BF_OK) return status;
-            if (i < 13) bf_sleep_ms(8);
+            if (i < 13) bf_sleep_ms(12);
         }
+        bf_ui_ripple(x2, y2, 0);
         return BF_OK;
     } @catch (NSException *ex) { return BF_ERR; } }
 }
