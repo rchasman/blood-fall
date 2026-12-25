@@ -131,11 +131,21 @@ int64_t bf_http_stream_poll(uint64_t request_id, uint64_t timeout_ms, int32_t *s
         *http_status_out = 0;
         BFRequest *request = [client() request:request_id remove:NO];
         if (!request) return BF_ERR;
-        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeout_ms / 1000.0];
+        uint64_t start = bf_now_ms();
         [request.condition lock];
         @try {
             while (!request.chunks.count && !request.terminal && timeout_ms) {
-                if (![request.condition waitUntilDate:deadline]) break;
+                uint64_t elapsed = bf_now_ms() - start;
+                if (elapsed >= timeout_ms) break;
+                uint64_t rem = timeout_ms - elapsed;
+                uint64_t slice = rem > 16 ? 16 : rem;
+                NSDate *until = [NSDate dateWithTimeIntervalSinceNow:slice / 1000.0];
+                [request.condition waitUntilDate:until];
+                if (!request.chunks.count && !request.terminal) {
+                    [request.condition unlock];
+                    bf_ui_pump();
+                    [request.condition lock];
+                }
             }
             *http_status_out = request.status;
             NSData *chunk = request.chunks.firstObject;

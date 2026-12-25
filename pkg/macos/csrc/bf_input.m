@@ -405,7 +405,8 @@ int32_t bf_confirm_wait(uint64_t nonce, uint64_t expected_epoch, uint64_t timeou
             dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, MIN(timeout_ms, INT64_MAX / NSEC_PER_MSEC) * NSEC_PER_MSEC);
             if (NSThread.isMainThread && NSApp) {
                 while (bf_now_ms() - armed < timeout_ms && dispatch_semaphore_wait(signal, DISPATCH_TIME_NOW)) {
-                    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+                    bf_ui_pump();
+                    usleep(12000);
                 }
             } else dispatch_semaphore_wait(signal, deadline);
             os_unfair_lock_lock(&lock);

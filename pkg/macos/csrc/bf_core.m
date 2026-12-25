@@ -17,12 +17,13 @@ uint64_t bf_now_ms(void) {
 
 void bf_sleep_ms(uint64_t ms) {
     @autoreleasepool { @try {
-        while (ms >= 1000) {
-            usleep(500000);
-            usleep(500000);
-            ms -= 1000;
+        uint64_t end = bf_now_ms() + ms;
+        while (bf_now_ms() < end) {
+            bf_ui_pump();
+            uint64_t rem = end - bf_now_ms();
+            uint64_t slice = rem > 16 ? 16 : rem;
+            if (slice > 0) usleep((useconds_t)(slice * 1000));
         }
-        usleep((useconds_t)(ms * 1000));
     } @catch (NSException *ex) { return; } }
 }
 
