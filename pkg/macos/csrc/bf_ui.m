@@ -826,10 +826,10 @@ static NSString *voiceWords(NSString *spoken);
     _peak = MAX(_peak, MAX(displayMilli, (int)fmin(1000.0, rms * 8500.0)));
     _quiet = rms < endThresh ? _quiet + BFWindow : 0;
     size_t speech = _duration - _quiet;
-    size_t endSilence = speech < 700 * 16 ? 160 * 16 : 240 * 16;
+    size_t endSilence = speech < 700 * 16 ? 90 * 16 : 210 * 16;
     BOOL final = _quiet >= endSilence || _count == BFMaxSamples;
     if (!final) {
-        if (_stream || _duration < _nextPartial || g_speech_queue.operationCount) return;
+        if (_stream || !atomic_load(&g_active_task_id) || _duration < _nextPartial || g_speech_queue.operationCount) return;
         _nextPartial = _duration + BFPartialStep;
     }
     BFVoiceSlice slice = {_utteranceEpoch, _speechStartMs, _speechStartMs + speech / 16, _peak, !final};
