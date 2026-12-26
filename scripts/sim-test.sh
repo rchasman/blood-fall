@@ -345,7 +345,7 @@ try:
 
     scenario = 'Freehand drawing and on-screen writing'
     focus()
-    start, deadline = send_cmd('draw', 'guide', 'click Tap Me', 6)
+    start, deadline = send_cmd('draw', 'guide', 'circle Tap Me and say what it does', 12)
     task_end(start, deadline)
     event(start, 'annot_drawn', deadline)
     event(start, 'callout_shown', deadline)
