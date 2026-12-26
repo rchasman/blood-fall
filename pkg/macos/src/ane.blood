@@ -9,7 +9,6 @@ pub enum AneState {
 }
 
 pub struct AneSymbols {
-    pub last_error_message: u64
     pub settings_create: u64
     pub settings_delete: u64
     pub set_max_tokens: u64
@@ -54,7 +53,6 @@ pub fn AneSymbols.load() -> Option<AneSymbols> needs { LibDl, std.sys.Fs, std.sy
     let lib = dl_open(dl_resolve_lib("liblitert-lm.dylib", "BLOOD_FALL_LITERT_LIB"), true)
     if lib == 0 { return .None }
     .Some(AneSymbols {
-        last_error_message: ane_symbol(lib, "litert_lm_get_last_error_message") ?? return .None,
         settings_create: ane_symbol(lib, "litert_lm_engine_settings_create") ?? return .None,
         settings_delete: ane_symbol(lib, "litert_lm_engine_settings_delete") ?? return .None,
         set_max_tokens: ane_symbol(lib, "litert_lm_engine_settings_set_max_num_tokens") ?? return .None,
@@ -90,16 +88,40 @@ pub fn AneSymbols.load() -> Option<AneSymbols> needs { LibDl, std.sys.Fs, std.sy
     })
 }
 
-pub fn AneSymbols.last_error(s: AneSymbols) -> str needs { LibDl, std.Unsafe } {
-    cstr_to_str(LibDl.call_void_ptr(s.last_error_message), 4096)
+priv const ANE_BASE_CACHE_CAP: u64 = 4
+
+@derive(Copy)
+pub struct AneBaseSlot {
+    pub key: u64
+    pub session: u64
+}
+
+// The oldest session is first. A zero handle means a miss or no eviction.
+priv fn ane_lru_touch(mut slots: Vec<AneBaseSlot>, key: u64) -> u64 {
+    for i in 0..slots.len() {
+        if slots[i].key != key { continue }
+        let hit = slots[i]
+        for j in i + 1..slots.len() { slots[j - 1] = slots[j] }
+        slots[slots.len() - 1] = hit
+        return hit.session
+    }
+    0
+}
+
+priv fn ane_lru_insert(mut slots: Vec<AneBaseSlot>, slot: AneBaseSlot) -> u64 {
+    let evicted: u64 = 0
+    if slots.len() == ANE_BASE_CACHE_CAP {
+        evicted = slots[0].session
+        slots = slots.slice(1, slots.len())
+    }
+    slots.push(slot)
+    evicted
 }
 
 pub struct AneEngine {
-    pub state: AneState
     pub symbols: AneSymbols
     pub engine_handle: u64
-    pub base_session: u64
-    pub base_key: u64
+    pub bases: Vec<AneBaseSlot>
     pub judge_session: u64
 }
 
@@ -140,26 +162,18 @@ pub fn AneEngine.open(model_path: str, dispatch_dir: str, cache_dir: str) -> Opt
     if LibDl.litert_set_cstr(s.set_dispatch_dir, settings, nul_bytes(dispatch).view_of()) != 0 { return .None }
     if LibDl.litert_set_cstr(s.set_cache_dir, settings, nul_bytes(path).view_of()) != 0 { return .None }
     if LibDl.call_ptr_i32_i32(s.set_max_tokens, settings, 4096) != 0 { return .None }
-    let eng = AneEngine { state: .Loading, symbols: s, engine_handle: 0, base_session: 0, base_key: 0, judge_session: 0 }
+    let eng = AneEngine { symbols: s, engine_handle: 0, bases: [], judge_session: 0 }
     if LibDl.litert_ptr_out_ptr(eng.symbols.engine_create, settings, mut eng.engine_handle) != 0 || eng.engine_handle == 0 {
         eng.close()
         return .None
     }
     std.sys.Fs.write("$path/.ready", []) ?? { eng.close(); return .None }
-    eng.state = .Ready
     .Some(eng)
 }
 
-priv fn AneEngine.clear_base(mut eng: AneEngine) needs { LibDl } {
-    if eng.base_session != 0 {
-        LibDl.call_ptr_void(eng.symbols.session_delete, eng.base_session)
-        eng.base_session = 0
-        eng.base_key = 0
-    }
-}
-
 pub fn AneEngine.close(mut eng: AneEngine) needs { LibDl } {
-    eng.clear_base()
+    for slot in eng.bases { LibDl.call_ptr_void(eng.symbols.session_delete, slot.session) }
+    eng.bases = []
     if eng.judge_session != 0 {
         LibDl.call_ptr_void(eng.symbols.session_delete, eng.judge_session)
         eng.judge_session = 0
@@ -168,7 +182,6 @@ pub fn AneEngine.close(mut eng: AneEngine) needs { LibDl } {
         LibDl.call_ptr_void(eng.symbols.engine_delete, eng.engine_handle)
         eng.engine_handle = 0
     }
-    eng.state = .Absent
 }
 
 priv fn ane_prefill(s: AneSymbols, session: u64, text: str) -> bool needs { LibDl } {
@@ -199,18 +212,24 @@ priv fn ane_new_session(s: AneSymbols, engine: u64, max_output_tokens: i32, mut 
     LibDl.litert_2ptr_out_ptr(s.create_session, engine, config, mut session) == 0 && session != 0
 }
 
-pub fn AneEngine.prepare_base(mut eng: AneEngine, sel: fall.core.AneSelection) -> bool needs { LibDl } {
-    if eng.engine_handle == 0 { return false }
-    if eng.base_session != 0 && eng.base_key == sel.cache_key { return true }
-    eng.clear_base()
-    if !ane_new_session(eng.symbols, eng.engine_handle, 1, mut eng.base_session) || !ane_prefill(eng.symbols, eng.base_session, sel.prefix) {
-        eng.clear_base()
-        eng.state = .Failed
-        return false
+priv fn AneEngine.prefilled(eng: AneEngine, prefix: str) -> u64 needs { LibDl } {
+    if eng.engine_handle == 0 { return 0 }
+    let session: u64 = 0
+    if !ane_new_session(eng.symbols, eng.engine_handle, 1, mut session) || !ane_prefill(eng.symbols, session, prefix) {
+        if session != 0 { LibDl.call_ptr_void(eng.symbols.session_delete, session) }
+        return 0
     }
-    eng.base_key = sel.cache_key
-    eng.state = .Ready
-    true
+    session
+}
+
+priv fn AneEngine.prepare_base(mut eng: AneEngine, sel: fall.core.AneSelection) -> u64 needs { LibDl } {
+    let hit = ane_lru_touch(mut eng.bases, sel.cache_key)
+    if hit != 0 { return hit }
+    let session = eng.prefilled(sel.prefix)
+    if session == 0 { return 0 }
+    let evicted = ane_lru_insert(mut eng.bases, AneBaseSlot { key: sel.cache_key, session })
+    if evicted != 0 { LibDl.call_ptr_void(eng.symbols.session_delete, evicted) }
+    session
 }
 
 priv fn ane_scores(s: AneSymbols, base: u64, suffix: str, targets: Vec<std.bytes.Bytes>) -> Option<Vec<f32>> needs { LibDl } {
@@ -240,11 +259,14 @@ priv fn ane_scores(s: AneSymbols, base: u64, suffix: str, targets: Vec<std.bytes
 
 pub fn AneEngine.score(mut eng: AneEngine, elements: Vec<fall.core.Element>, task: str, shortlist: u64) -> Option<fall.core.AneDecision> needs { LibDl } {
     let sel = fall.core.ane_select(elements, task, shortlist)
-    if sel.candidates.is_empty() || !eng.prepare_base(sel) { return .None }
+    if sel.candidates.is_empty() { return .None }
+    let base = if sel.overflow { eng.prefilled(sel.prefix) } else { eng.prepare_base(sel) }
+    if base == 0 { return .None }
+    defer { if sel.overflow { LibDl.call_ptr_void(eng.symbols.session_delete, base) } }
     let targets: Vec<std.bytes.Bytes> = []
     for candidate in sel.candidates { targets.push(nul_bytes(candidate.id)) }
     targets.push(nul_bytes("none"))
-    let raw = ane_scores(eng.symbols, eng.base_session, fall.core.ane_suffix(task), targets) ?? return .None
+    let raw = ane_scores(eng.symbols, base, fall.core.ane_suffix(task), targets) ?? return .None
     let scores: Vec<f64> = []
     for value in raw { scores.push(value.to_f64()) }
     .Some(fall.core.ane_decide(sel.candidates, scores, 0.85, 1.5))
@@ -257,15 +279,8 @@ priv fn ane_judge_prompt() -> str { ANE_JUDGE_PROMPT }
 priv fn ane_is_command_diff(diff: f64) -> bool { diff >= 4.0 }
 
 priv fn AneEngine.prepare_judge(mut eng: AneEngine) -> bool needs { LibDl } {
-    if eng.engine_handle == 0 { return false }
-    if eng.judge_session != 0 { return true }
-    let session: u64 = 0
-    if !ane_new_session(eng.symbols, eng.engine_handle, 1, mut session) || !ane_prefill(eng.symbols, session, ane_judge_prompt()) {
-        if session != 0 { LibDl.call_ptr_void(eng.symbols.session_delete, session) }
-        return false
-    }
-    eng.judge_session = session
-    true
+    if eng.judge_session == 0 { eng.judge_session = eng.prefilled(ane_judge_prompt()) }
+    eng.judge_session != 0
 }
 
 pub fn AneEngine.is_command(mut eng: AneEngine, text: str) -> Option<bool> needs { LibDl } {
@@ -276,27 +291,38 @@ pub fn AneEngine.is_command(mut eng: AneEngine, text: str) -> Option<bool> needs
 }
 
 priv struct SharedAne {
-    state: AneState
-    engine: Option<AneEngine>
+    prefetching: std.sync.Shared<std.sync.Mutex<bool>>
+    state: std.sync.Shared<std.sync.Mutex<AneState>>
+    engine: std.sync.Shared<std.sync.Mutex<Option<AneEngine>>>
+}
+
+priv fn ane_release_registry(move registry: SharedAne) {
+    std.sync.Shared.release_mutex(move registry.prefetching)
+    std.sync.Shared.release_mutex(move registry.state)
+    std.sync.Shared.release_mutex(move registry.engine)
 }
 
 priv fn ane_drop_registry_slots(slots: Vec<u64>) {
     for slot in slots {
-        std.sync.Shared.release_mutex(std.hot.box_into_inner<std.sync.Shared<std.sync.Mutex<SharedAne>>>(slot))
+        ane_release_registry(std.hot.box_into_inner<SharedAne>(slot))
     }
 }
 
 // Blood sets bit zero of the process seed. Publish only odd hot handles and
 // keep skipped slots reserved until publication so the allocator can advance.
-priv fn ane_registry(wait: bool) -> Option<std.sync.Shared<std.sync.Mutex<SharedAne>>> {
+priv fn ane_registry(wait: bool) -> Option<SharedAne> {
     let pending: Vec<u64> = []
     defer ane_drop_registry_slots(pending)
     let id = loop {
-        let candidate = std.sync.Shared.new_mutex(SharedAne { state: .Absent, engine: .None })
+        let candidate = SharedAne {
+            prefetching: std.sync.Shared.new_mutex(false),
+            state: std.sync.Shared.new_mutex<AneState>(.Absent),
+            engine: std.sync.Shared.new_mutex<Option<AneEngine>>(.None),
+        }
         let slot = match std.hot.try_box_new_shared(move candidate) {
             .Ok(raw) => raw,
             .Err(unused) => {
-                std.sync.Shared.release_mutex(move unused)
+                ane_release_registry(move unused)
                 return .None
             },
         }
@@ -306,10 +332,10 @@ priv fn ane_registry(wait: bool) -> Option<std.sync.Shared<std.sync.Mutex<Shared
     let shared = std.sync.latch_process_seed(id)
     if shared != id { pending.push(id) }
     loop {
-        match std.hot.try_box_claim<std.sync.Shared<std.sync.Mutex<SharedAne>>>(shared) {
+        match std.hot.try_box_claim<SharedAne>(shared) {
             .Claimed(value) => {
                 defer std.hot.box_put(shared, move value)
-                return .Some(value.share())
+                return .Some(SharedAne { prefetching: value.prefetching.share(), state: value.state.share(), engine: value.engine.share() })
             },
             .Busy => { if !wait { return .None } },
             .Invalid => return .None,
@@ -318,64 +344,75 @@ priv fn ane_registry(wait: bool) -> Option<std.sync.Shared<std.sync.Mutex<Shared
 }
 
 pub fn ane_shared_status() -> fall.core.HeadStatus {
-    let registry = ane_registry(false) ?? return .Loading
-    defer std.sync.Shared.release_mutex(move registry)
-    std.sync.Shared.try_with_mutex<SharedAne, fall.core.HeadStatus>(registry) { mut shared =>
-        match shared.state {
+    let registry = ane_registry(true) ?? return .Loading
+    defer ane_release_registry(move registry)
+    std.sync.Shared.with_mutex<AneState, fall.core.HeadStatus>(registry.state) { mut state =>
+        match state {
             .Absent => .Absent,
             .Loading => .Loading,
             .Ready => .Ready,
             .Failed => .Failed,
         }
-    } ?? .Loading
+    }
 }
 
-priv fn ane_load() -> SharedAne needs { LibDl, std.sys.Fs, std.sys.Env, std.Unsafe } {
+priv fn ane_load() -> (AneState, Option<AneEngine>) needs { LibDl, std.sys.Fs, std.sys.Env, std.Unsafe } {
     let path = "${dl_models_root()}/gemma-4-E2B-skyfall_coreai_4k.litertlm"
-    if !dl_probe_file(path) { return SharedAne { state: .Absent, engine: .None } }
+    if !dl_probe_file(path) { return (.Absent, .None) }
     let dispatch = dl_resolve_dir(ANE_DISPATCH, "BLOOD_FALL_DISPATCH_DIR")
-    let eng = AneEngine.open(path, dispatch, "") ?? return SharedAne { state: .Failed, engine: .None }
+    let eng = AneEngine.open(path, dispatch, "") ?? return (.Failed, .None)
     if !eng.prepare_judge() {
         eng.close()
-        return SharedAne { state: .Failed, engine: .None }
+        return (.Failed, .None)
     }
-    SharedAne { state: .Ready, engine: .Some(move eng) }
+    (.Ready, .Some(move eng))
 }
 
 pub fn ane_shared_warmup() needs { LibDl, std.sys.Fs, std.sys.Env, std.Unsafe } {
     if (std.sys.Env.var("BLOODFALL_ANE") ?? "") == "0" { return }
     let registry = ane_registry(true) ?? return
-    defer std.sync.Shared.release_mutex(move registry)
-    let start = std.sync.Shared.with_mutex(registry) { mut shared =>
-        if shared.state != .Absent { return false }
-        shared.state = .Loading
+    defer ane_release_registry(move registry)
+    let start = std.sync.Shared.with_mutex(registry.state) { mut state =>
+        if state != .Absent { return false }
+        state = .Loading
         true
     }
     if !start { return }
-    let loaded = ane_load()
-    std.sync.Shared.with_mutex(registry) { mut shared => shared = loaded }
+    let (status, loaded) = ane_load()
+    std.sync.Shared.with_mutex(registry.engine) { mut engine => engine = loaded }
+    std.sync.Shared.with_mutex(registry.state) { mut state => state = status }
+}
+
+pub fn ane_shared_prewarm(elements: Vec<fall.core.Element>) -> bool needs { LibDl } {
+    if elements.len() < 2 { return false }
+    let registry = ane_registry(false) ?? return false
+    defer ane_release_registry(move registry)
+    std.sync.Shared.try_with_mutex<Option<AneEngine>, bool>(registry.engine) { mut engine =>
+        let eng = std.mem.replace(mut engine, .None) ?? return false
+        let ready = eng.prepare_base(fall.core.ane_select(elements, "", 0)) != 0
+        engine = .Some(move eng)
+        ready
+    } ?? false
 }
 
 pub fn ane_shared_score(candidates: Vec<fall.core.Element>, prompt: str, shortlist: u64) -> Option<fall.core.AneDecision> needs { LibDl } {
     let registry = ane_registry(true) ?? return .None
-    defer std.sync.Shared.release_mutex(move registry)
-    std.sync.Shared.with_mutex<SharedAne, Option<fall.core.AneDecision>>(registry) { mut shared =>
-        if shared.state != .Ready { return .None }
-        let eng = shared.engine ?? return .None
+    defer ane_release_registry(move registry)
+    std.sync.Shared.with_mutex<Option<AneEngine>, Option<fall.core.AneDecision>>(registry.engine) { mut engine =>
+        let eng = std.mem.replace(mut engine, .None) ?? return .None
         let decision = eng.score(candidates, prompt, shortlist)
-        shared.engine = .Some(move eng)
+        engine = .Some(move eng)
         decision
     }
 }
 
 pub fn ane_shared_is_command(text: str) -> i32 needs { LibDl } {
     let registry = ane_registry(true) ?? return -1
-    defer std.sync.Shared.release_mutex(move registry)
-    std.sync.Shared.with_mutex<SharedAne, i32>(registry) { mut shared =>
-        if shared.state != .Ready { return -1 }
-        let eng = shared.engine ?? return -1
+    defer ane_release_registry(move registry)
+    std.sync.Shared.with_mutex<Option<AneEngine>, i32>(registry.engine) { mut engine =>
+        let eng = std.mem.replace(mut engine, .None) ?? return -1
         let result = eng.is_command(text)
-        shared.engine = .Some(move eng)
+        engine = .Some(move eng)
         match result {
             .Some(true) => 1,
             .Some(false) => 0,
@@ -427,10 +464,9 @@ pub fn ane_format_messages(messages: Vec<fall.core.ModelMessage>) -> str {
 priv fn ane_shared_create_gen_session(max_output_tokens: i32) -> Option<(AneSymbols, u64)> needs { LibDl, std.sys.Fs, std.sys.Env, std.Unsafe } {
     ane_shared_warmup()
     let registry = ane_registry(true) ?? return .None
-    defer std.sync.Shared.release_mutex(move registry)
-    std.sync.Shared.with_mutex<SharedAne, Option<(AneSymbols, u64)>>(registry) { mut shared =>
-        if shared.state != .Ready { return .None }
-        let eng = shared.engine ?? return .None
+    defer ane_release_registry(move registry)
+    std.sync.Shared.with_mutex<Option<AneEngine>, Option<(AneSymbols, u64)>>(registry.engine) { mut engine =>
+        let eng = engine ?? return .None
         let s = eng.symbols.clone()
         let session: u64 = 0
         if !ane_new_session(s, eng.engine_handle, max_output_tokens, mut session) {
