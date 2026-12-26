@@ -1612,7 +1612,9 @@ static BOOL isNoiseTranscript(NSString *spoken, int peakMilli, BOOL isLiveMic) {
     _panel.allowsKey = NO;
     _currentMission = formatMissionPillLabel(text);
     _taskState = BFTaskPending;
-    [self endListening:@"submitted" detail:@""];
+    if (simMode || !self.capture || !_voiceSessionWanted) {
+        [self endListening:@"submitted" detail:@""];
+    }
     [_prompts addObject:@{@"data": [text dataUsingEncoding:NSUTF8StringEncoding], @"mode": @(mode)}];
     _field.stringValue = @"";
     [_panel makeFirstResponder:nil];
