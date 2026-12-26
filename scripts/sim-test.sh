@@ -214,7 +214,7 @@ def tap(identifier):
     before = fixture_state()['tapCount']
     start, deadline = send_cmd(identifier, 'submit', 'click Tap Me', 15)
     require(task_end(start, deadline)['ok'] is True, 'Tap task failed')
-    wait_for('Tap Me increment', lambda: fixture_state()['tapCount'] > before, deadline)
+    wait_for('Tap Me increment', lambda: fixture_state()['tapCount'] == before + 1, deadline)
     require('Stopped (interrupted)' not in json.dumps(rows()[start:]), 'Tap interrupted')
 
 def credentials():
