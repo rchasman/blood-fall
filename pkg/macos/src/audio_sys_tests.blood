@@ -5,13 +5,14 @@ test "WAV replay decodes PCM and resamples to mono 16 kHz" {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move temp)?
         let path = temp.join("tone.wav")?
-        let samples: Vec<f32> = [0.5f32, 0.0f32, 0.0f32, -0.25f32, 0.0f32, 0.0f32]
-        let wav = audio.encode_wav_mono_i16(samples.view_of(), 48000)?
+        let samples: Vec<f32> = [0.5f32, -0.25f32]
+        let wav = audio.encode_wav_mono_i16(samples.view_of(), 8000)?
         std.sys.Fs.write(path, wav)?
         let out = audio_read_wav_16k(path) ?? []
-        assert out.len() == 2
+        assert out.len() == 4
         assert (out[0] - 0.5f32).abs() < 0.0001f32
-        assert (out[1] + 0.25f32).abs() < 0.0001f32
+        assert (out[1] - 0.125f32).abs() < 0.0001f32
+        assert (out[2] + 0.25f32).abs() < 0.0001f32
     }
 }
 
@@ -59,16 +60,16 @@ test "capture converts 44100 and 48000 Hz sine waves to exactly 16000 samples" {
                     base += n
                 }
                 assert out.len() == 16000
-                for i in 0..16000 {
-                    let expected = (omega * i.to_f64() / 16000.0).sin()
-                    assert (out[i].to_f64() - expected).abs() < 0.0006
+                for i in 3..16000 {
+                    let expected = (omega * (i.to_f64() / 16000.0 - 3.0 / rate.to_f64())).sin()
+                    assert (out[i].to_f64() - expected).abs() < 0.0035
                 }
             }
         }
     }
 }
 
-test "live AudioUnit reports its format and drains for 150 ms" {
+test "live AudioUnit reports its format and delivers frames within the stall deadline" {
     provide { std.Unsafe } {
         provide { LibDl, AudioApi, AudioCallbacks, std.sys.Host } {
             let id = audio_capture_open(true) ?? audio_capture_open(false) ?? 0
@@ -79,13 +80,129 @@ test "live AudioUnit reports its format and drains for 150 ms" {
             let sleep = dl_sym(DL_RTLD_DEFAULT, "usleep")
             assert sleep != 0
             let out: Vec<f32> = []
-            for _ in 0..15 {
+            for tick in 0..60 {
                 let _ = LibDl.sleep_us(sleep, 10000)
                 let before = out.len()
                 let added = audio_capture_drain_16k(id, mut out)
                 assert out.len() == before + added
+                if tick >= 14 && !out.is_empty() { break }
             }
             assert !out.is_empty()
+            assert audio_capture_health(id).callbacks > 0
         }
     }
+}
+
+priv fn audio_tone_rms(hz: f64) -> f64 {
+    let state = AudioResampler { rate: 48000.0 }
+    let out: Vec<f32> = []
+    for i in 0..48000 { state.push((6.283185307179586 * hz * i.to_f64() / 48000.0).sin().to_f32(), mut out) }
+    let energy = 0.0
+    for sample in out { energy += sample.to_f64() * sample.to_f64() }
+    (energy / out.len().to_f64()).sqrt()
+}
+
+test "capture passes speech and attenuates 14 kHz by more than 12 dB" {
+    let speech = audio_tone_rms(1000.0)
+    assert speech > 0.90 / 2.0f64.sqrt()
+    assert audio_tone_rms(14000.0) < speech * 0.25118864
+}
+
+test "capture mixes planar and interleaved channels and reports overflow and render errors" {
+    provide { std.Unsafe } { provide { LibDl, AudioApi } {
+        let ctx = audio_allocate()
+        assert ctx != 0
+        defer audio_free(ctx)
+        let src: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw(audio_scratch(ctx))
+        let state = AudioResampler { rate: 16000.0 }
+        let out: Vec<f32> = []
+        for planar in [true, false] {
+            let fmt = AudioFormat { rate: 16000.0, channels: 2 }
+            if !planar { fmt.flags = 9; fmt.frame_bytes = 8; fmt.packet_bytes = 8 }
+            assert audio_prepare(ctx, 0, 0, fmt)
+            std.ffi.MutPtr.write_at(src, 0, 0.25f32)
+            std.ffi.MutPtr.write_at(src, if planar { 16384 } else { 1 }, 0.75f32)
+            audio_publish(ctx, 1)
+            assert audio_consume(ctx, mut state, mut out) == 1
+        }
+        assert out[0] == 0.5f32 && out[1] == 0.5f32
+        for _ in 0..4 { audio_publish(ctx, 16384) }
+        audio_publish(ctx, 19)
+        assert bf_audio_vpio_cb(ctx, 0, 0, 1, 16385, 0) == -10874
+        let h = audio_health(ctx, true)
+        assert h.callbacks == 1 && h.last_status == -10874 && h.dropped == 19 && h.vpio
+    } }
+}
+
+priv fn audio_test_drain(id: u64) needs { std.sys.Clock } {
+    loop {
+        match std.hot.try_box_claim<AudioCapture>(id) {
+            .Busy => continue,
+            .Invalid => return,
+            .Claimed(capture) => {
+                std.sys.Clock.sleep(std.time.millis(30))
+                std.hot.box_put(id, move capture)
+                break
+            },
+        }
+    }
+    for i in 0..10000 {
+        let _ = audio_drain_reader(id) { mut reader =>
+            if i == 0 { std.sys.Clock.sleep(std.time.millis(5)) }
+            reader.ctx
+        }
+    }
+}
+
+test "close retires a contended capture while a worker drains" {
+    provide { std.Unsafe } { provide { LibDl, AudioApi, AudioCallbacks, std.sys.Host, std.sys.Threads.Live } {
+        let id = audio_capture_open(true) ?? 0
+        assert id != 0
+        defer audio_capture_close(id)
+        let worker = match std.sys.Thread.spawn(id, { move handle => audio_test_drain(handle) }) {
+            .Ok(thread) => thread,
+            .Err(_) => { assert false; return },
+        }
+        let sleep = dl_sym(DL_RTLD_DEFAULT, "usleep")
+        let out: Vec<f32> = []
+        for _ in 0..100 {
+            let _ = audio_capture_drain_16k(id, mut out)
+            let _ = LibDl.sleep_us(sleep, 1000)
+            if audio_capture_channels(id) == 0 { break }
+        }
+        audio_capture_close(id)
+        std.sys.Thread.join(move worker)
+        assert audio_capture_channels(id) == 0
+        assert audio_capture_drain_16k(id, mut out) == 0
+    } }
+}
+
+test "voice retries silent VPIO with HAL and caps backoff until frames arrive" {
+    let r = VoiceRecovery { last_frame: 100 }
+    let health = AudioHealth { vpio: true }
+    assert !r.observe(699, 0, health)
+    assert r.observe(700, 0, health)
+    assert !r.use_aec
+    r.retry(700)
+    assert r.retry_at == 1200
+    r.retry(1200)
+    assert r.retry_at == 2200
+    r.retry(2200)
+    assert r.retry_at == 4200
+    r.retry(4200)
+    assert r.retry_at == 6200
+    assert !r.observe(6300, 256, health)
+    assert r.delay == 500
+    assert r.observe(6900, 0, health) && r.use_aec
+}
+
+test "voice distinguishes persistent render errors from transient failures" {
+    let r = VoiceRecovery { last_frame: 100 }
+    assert !r.observe(150, 0, AudioHealth { callbacks: 1, last_status: -1 })
+    assert !r.observe(350, 256, AudioHealth { callbacks: 2 })
+    assert !r.observe(400, 0, AudioHealth { callbacks: 3, last_status: -1 })
+    assert !r.observe(699, 0, AudioHealth { callbacks: 4, last_status: -1 })
+    assert r.observe(700, 0, AudioHealth { callbacks: 5, last_status: -1 })
+    assert !audio_is_stalled(1, 2, 600, 0)
+    assert audio_is_stalled(2, 2, 600, 0)
 }
