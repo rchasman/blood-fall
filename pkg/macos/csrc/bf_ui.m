@@ -723,6 +723,37 @@ __attribute__((used)) static int32_t (*sileroStep)(uint64_t, const float *, size
 __attribute__((used)) static void (*sileroReset)(uint64_t) = bf_silero_reset;
 __attribute__((used)) static void (*sileroClose)(uint64_t) = bf_silero_close;
 
+typedef void (*BFAneWarmupFn)(void);
+typedef int32_t (*BFAneIsCommandFn)(const uint8_t *, size_t);
+
+extern void bf_ane_warmup(void) __attribute__((weak_import));
+extern int32_t bf_ane_is_command(const uint8_t *, size_t) __attribute__((weak_import));
+__attribute__((used)) static BFAneWarmupFn g_ane_warmup = bf_ane_warmup;
+__attribute__((used)) static BFAneIsCommandFn g_ane_is_command = bf_ane_is_command;
+static dispatch_queue_t g_ane_queue;
+static _Atomic bool g_ane_warming;
+
+static void startAne(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        if ([environment("BLOODFALL_ANE") isEqualToString:@"0"]) {
+            g_ane_warmup = NULL;
+            g_ane_is_command = NULL;
+            return;
+        }
+        g_ane_warmup = dlsym(RTLD_DEFAULT, "bf_ane_warmup");
+        g_ane_is_command = dlsym(RTLD_DEFAULT, "bf_ane_is_command");
+        g_ane_queue = dispatch_queue_create("bloodfall.ane", DISPATCH_QUEUE_SERIAL);
+        if (g_ane_warmup) {
+            atomic_store(&g_ane_warming, true);
+            dispatch_async(g_ane_queue, ^{
+                g_ane_warmup();
+                atomic_store(&g_ane_warming, false);
+            });
+        }
+    });
+}
+
 static uint64_t openSilero(void) {
     if ([environment("BLOODFALL_SILERO") isEqualToString:@"0"]) return 0;
     static dispatch_once_t once;
@@ -1166,13 +1197,8 @@ static BOOL localOmlxEnabled(void) {
     return [NSFileManager.defaultManager fileExistsAtPath:[@"~/.omlx/settings.json" stringByExpandingTildeInPath]];
 }
 
-static void isAddressedToAgent(NSString *spoken, void (^complete)(BOOL)) {
-    if (localOmlxEnabled()) { complete(YES); return; }
-    NSString *words = voiceWords(spoken);
-    if (simMode || isStopWord(words)) { complete(YES); return; }
-    if (humanTyping()) { complete(NO); return; }
-    if ((isInstantVoiceCommand(words) && ![words isEqualToString:@"redo"]) ||
-        [environment("BLOODFALL_DISABLE_JEV") isEqualToString:@"1"] || !gatewayKey().length) {
+static void checkIntentFallback(NSString *spoken, NSString *words, void (^complete)(BOOL)) {
+    if (localOmlxEnabled() || [environment("BLOODFALL_DISABLE_JEV") isEqualToString:@"1"] || !gatewayKey().length) {
         complete(YES);
         return;
     }
@@ -1196,6 +1222,25 @@ static void isAddressedToAgent(NSString *spoken, void (^complete)(BOOL)) {
         BOOL allowed = error || http.statusCode != 200 ? hasExplicitVoiceAction(words) : acceptsIntent(data);
         [g_speech_queue addOperationWithBlock:^{ complete(allowed); }];
     }] resume];
+}
+
+static void isAddressedToAgent(NSString *spoken, void (^complete)(BOOL)) {
+    NSString *words = voiceWords(spoken);
+    if (simMode || isStopWord(words)) { complete(YES); return; }
+    if (humanTyping()) { complete(NO); return; }
+    if (isInstantVoiceCommand(words) && ![words isEqualToString:@"redo"]) { complete(YES); return; }
+    if (!g_ane_is_command || atomic_load(&g_ane_warming)) {
+        checkIntentFallback(spoken, words, complete);
+        return;
+    }
+    dispatch_async(g_ane_queue, ^{
+        const char *utf8 = spoken.UTF8String;
+        size_t len = [spoken lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+        int32_t verdict = g_ane_is_command((const uint8_t *)utf8, len);
+        if (verdict == 1) { complete(YES); return; }
+        if (verdict == 0) { complete(NO); return; }
+        checkIntentFallback(spoken, words, complete);
+    });
 }
 
 static BOOL isNoiseTranscript(NSString *spoken, int peakMilli, BOOL isLiveMic) {
@@ -2186,6 +2231,7 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
     simMode = [environment("BLOODFALL_SIM") isEqualToString:@"1"] && simToken.length && simCommandPath.length;
     bf_stt_warmup();
     if (!simMode) {
+        startAne();
         _warming = YES;
         bf_stt_after_warmup(^{
             self.warming = NO;
