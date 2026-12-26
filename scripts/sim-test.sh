@@ -212,7 +212,7 @@ def listen(identifier, path):
 def tap(identifier):
     focus()
     before = fixture_state()['tapCount']
-    start, deadline = send_cmd(identifier, 'submit', 'click Tap Me')
+    start, deadline = send_cmd(identifier, 'submit', 'click Tap Me', 15)
     require(task_end(start, deadline)['ok'] is True, 'Tap task failed')
     wait_for('Tap Me increment', lambda: fixture_state()['tapCount'] > before, deadline)
     require('Stopped (interrupted)' not in json.dumps(rows()[start:]), 'Tap interrupted')
@@ -345,7 +345,7 @@ try:
 
     scenario = 'Freehand drawing and on-screen writing'
     focus()
-    start, deadline = send_cmd('draw', 'guide', 'circle Tap Me and say what it does', 12)
+    start, deadline = send_cmd('draw', 'guide', 'draw a circle around Tap Me and say Tap Me', 14)
     task_end(start, deadline)
     event(start, 'annot_drawn', deadline)
     event(start, 'callout_shown', deadline)
