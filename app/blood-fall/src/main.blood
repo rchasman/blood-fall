@@ -238,7 +238,7 @@ priv fn append_line(path: str, line: str) needs { std.sys.Fs } fails { std.sys.I
     written?
 }
 
-priv fn write_private(path: str, data: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn write_private(path: str, data: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let file = std.sys.AtomicFile.create(path, 0o600)?
     let written = try file.write_all(data)
     if written is .Err(err) {
@@ -286,14 +286,104 @@ priv fn hud_run(p: fall.macos.HudPrompt, cfg: fall.core.AgentConfig, thread: fal
     fall.core.run_live(p.text, p.mode, cfg, thread)
 }
 
-priv fn hud_task(task_id: u64, p: fall.macos.HudPrompt, cfg: fall.core.AgentConfig, mut thread: fall.core.AgentThread) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, fall.core.Desktop, fall.core.Model, fall.core.Clock, fall.core.Ui, fall.core.Trace, fall.core.Input, fall.core.Confirm, fall.macos.HostBridge } {
-    fall.macos.HostBridge.task_begin(task_id, p.text)
-    if thread.begin(p.text, fall.core.Clock.now_ms()) {
-        fall.macos.HostBridge.task_end(task_id, true, "Started a new conversation")
+priv struct CompactJob {
+    priv stream_id: u64
+    priv count: u64
+    priv started_ms: u64
+    priv text: std.bytes.Bytes
+}
+
+priv struct HudSession {
+    priv path: str
+    priv thread: fall.core.AgentThread
+    priv sample: bool
+    priv last_sample_ms: u64
+    priv last_timeline_save_ms: u64
+    priv timeline_dirty: bool
+    priv last_activity_ms: u64
+    priv compact: Option<CompactJob>
+    priv task_id: u64
+    priv pending: Option<fall.macos.HudPrompt>
+    priv pending_epoch: u64
+}
+
+priv fn hud_session(sim: bool) -> HudSession needs { std.sys.Env, std.sys.Fs, std.sys.Clock, fall.core.Clock } {
+    let path = if sim { "" } else { fall.app.main.session_file_path() }
+    let thread = if path.is_empty() { fall.core.AgentThread.new() } else { fall.app.main.session_load_at(path, fall.app.main.wall_now_ms()) }
+    let now = fall.core.Clock.now_ms()
+    HudSession { path, thread, sample: !sim && std.sys.Env.var("BLOODFALL_TIMELINE_OFF") != .Some("1"),
+        last_sample_ms: now, last_timeline_save_ms: now, timeline_dirty: false, last_activity_ms: now,
+        compact: .None, task_id: 0, pending: .None, pending_epoch: 0 }
+}
+
+priv fn HudSession.save(mut s: HudSession) needs { std.sys.Fs, fall.core.Clock } {
+    if s.path.is_empty() { return }
+    fall.app.main.session_save_at(s.path, s.thread)
+    s.timeline_dirty = false
+    s.last_timeline_save_ms = fall.core.Clock.now_ms()
+}
+
+priv fn HudSession.cancel_compaction(mut s: HudSession) needs { fall.core.Model } {
+    if std.mem.take(mut s.compact) is .Some(job) { fall.core.Model.cancel_stream(job.stream_id) }
+}
+
+priv fn start_compaction(cfg: fall.core.AgentConfig, thread: fall.core.AgentThread, now: u64) -> Option<CompactJob> needs { fall.core.Model } {
+    let local = fall.app.main.local_compaction_config(cfg) ?? return .None
+    let id = fall.core.Model.start_stream(local, fall.core.brief_messages(thread, 4), false) ?? return .None
+    .Some(CompactJob { stream_id: id, count: 4, started_ms: now, text: std.bytes.Bytes.new() })
+}
+
+priv fn hud_compact(mut s: HudSession, cfg: fall.core.AgentConfig, now: u64) needs { fall.core.Model, std.sys.Fs, fall.core.Clock } {
+    let .Some(job) = std.mem.take(mut s.compact) else {
+        s.compact = start_compaction(cfg, s.thread, now)
+        if s.compact.is_none() {
+            s.thread.fold(4)
+            s.save()
+        }
         return
     }
-    let res = hud_run(p, cfg, thread)
-    thread.record(p.text, res, fall.core.Clock.now_ms())
+    match fall.core.Model.poll_stream(job.stream_id) {
+        .Delta(chunk) => {
+            job.text.push_str(chunk)
+            if now - job.started_ms < 20_000 {
+                s.compact = .Some(move job)
+                return
+            }
+            fall.core.Model.cancel_stream(job.stream_id)
+            s.thread.fold(job.count)
+        },
+        .Done(res) => if !s.thread.apply_brief(res.full_text, job.count) { s.thread.fold(job.count) },
+        .Failed(_) => s.thread.fold(job.count),
+    }
+    s.save()
+}
+
+priv fn hud_idle(mut s: HudSession, cfg: fall.core.AgentConfig) needs { std.sys.Fs, std.sys.Clock, fall.core.Clock, fall.core.Desktop, fall.core.Model } {
+    let now = fall.core.Clock.now_ms()
+    if s.sample && now - s.last_sample_ms >= 500 {
+        s.last_sample_ms = now
+        if fall.core.Desktop.focused_context() is .Some(snap) {
+            if s.thread.timeline.observe(snap.bundle_id, snap.app_name, snap.window_title, fall.app.main.wall_now_ms()) { s.timeline_dirty = true }
+        }
+    }
+    if s.timeline_dirty && now - s.last_timeline_save_ms >= 60_000 { s.save() }
+    if s.thread.exchanges.len() > 6 && now - s.last_activity_ms >= 5000 { hud_compact(mut s, cfg, now) }
+}
+
+priv fn hud_task(mut s: HudSession, p: fall.macos.HudPrompt, cfg: fall.core.AgentConfig) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Stdio, fall.core.Desktop, fall.core.Model, fall.core.Clock, fall.core.Ui, fall.core.Trace, fall.core.Input, fall.core.Confirm, fall.macos.HostBridge } {
+    s.task_id += 1
+    let task_id = s.task_id
+    fall.macos.HostBridge.task_begin(task_id, p.text)
+    if s.thread.begin_turn(p.text, fall.app.main.wall_now_ms()) is .Reply(msg) {
+        fall.core.Ui.say(msg)
+        s.save()
+        fall.macos.HostBridge.task_end(task_id, true, msg)
+        return
+    }
+    let res = hud_run(p, cfg, s.thread)
+    s.thread.record(p.text, res, fall.app.main.wall_now_ms())
+    s.thread.timeline.reset_candidate()
+    s.save()
     fall.macos.HostBridge.task_end(task_id, res.completed, res.summary)
     let .Some(path) = env("BLOODFALL_TRACE") else { return }
     append_line(path, fall.core.format_trace_run_jsonl(task_id, p.mode, res.completed, res.total_ms, res.turns)) catch {
@@ -301,31 +391,34 @@ priv fn hud_task(task_id: u64, p: fall.macos.HudPrompt, cfg: fall.core.AgentConf
     }
 }
 
-priv fn hud(cfg: fall.core.AgentConfig) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, fall.core.Desktop, fall.core.Model, fall.core.Clock, fall.core.Ui, fall.core.Trace, fall.core.Input, fall.core.Confirm, fall.macos.HostBridge } {
-    let task_id: u64 = 0
-    let thread = fall.core.AgentThread.new()
-    let pending: Option<fall.macos.HudPrompt> = .None
-    let pending_epoch: u64 = 0
+priv fn hud_tick(mut s: HudSession, cfg: fall.core.AgentConfig, mut tap_ready: bool) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Stdio, fall.core.Desktop, fall.core.Model, fall.core.Clock, fall.core.Ui, fall.core.Trace, fall.core.Input, fall.core.Confirm, fall.macos.HostBridge } {
+    let arrived = fall.macos.HostBridge.poll_hud_prompt(50)
+    let asked = arrived.is_some()
+    if asked {
+        s.cancel_compaction()
+        s.pending = move arrived
+        s.pending_epoch = fall.core.Ui.cancel_epoch()
+    } else if fall.core.Ui.cancel_epoch() != s.pending_epoch { s.pending = .None }
+    if !tap_ready && (asked || fall.core.Desktop.permissions().accessibility) { tap_ready = fall.macos.HostBridge.start_tap() }
+    if !tap_ready {
+        if asked { fall.macos.HostBridge.show_permissions() }
+        if s.pending.is_none() { hud_idle(mut s, cfg) }
+        return
+    }
+    if std.mem.take(mut s.pending) is .Some(p) {
+        hud_task(mut s, p, cfg)
+        s.last_activity_ms = fall.core.Clock.now_ms()
+    } else { hud_idle(mut s, cfg) }
+}
+
+priv fn hud(cfg: fall.core.AgentConfig) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Stdio, fall.core.Desktop, fall.core.Model, fall.core.Clock, fall.core.Ui, fall.core.Trace, fall.core.Input, fall.core.Confirm, fall.macos.HostBridge } {
+    let session = hud_session(std.sys.Env.var("BLOODFALL_SIM") == .Some("1"))
     fall.macos.HostBridge.init_hud_app()
     let tap_ready = fall.macos.HostBridge.start_tap()
     defer fall.macos.HostBridge.stop_tap()
-    while !fall.macos.HostBridge.hud_should_quit() {
-        let arrived = fall.macos.HostBridge.poll_hud_prompt(50)
-        let asked = arrived.is_some()
-        if asked {
-            pending = move arrived
-            pending_epoch = fall.core.Ui.cancel_epoch()
-        } else if fall.core.Ui.cancel_epoch() != pending_epoch { pending = .None }
-        if !tap_ready && (asked || fall.core.Desktop.permissions().accessibility) { tap_ready = fall.macos.HostBridge.start_tap() }
-        if !tap_ready {
-            if asked { fall.macos.HostBridge.show_permissions() }
-            continue
-        }
-        if std.mem.take(mut pending) is .Some(p) {
-            task_id += 1
-            hud_task(task_id, p, cfg, mut thread)
-        }
-    }
+    while !fall.macos.HostBridge.hud_should_quit() { hud_tick(mut session, cfg, mut tap_ready) }
+    session.cancel_compaction()
+    if session.timeline_dirty { session.save() }
 }
 
 priv fn tool_result(id: str, result: Outcome) -> str {
