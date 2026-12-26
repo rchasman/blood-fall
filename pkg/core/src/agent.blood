@@ -69,6 +69,7 @@ priv struct Step {
     priv actions: Vec<Action>
     priv streamed_say: str = ""
     priv previewed: bool = false
+    priv ui_changed: bool = false
 }
 
 priv struct CloseupView {
@@ -78,6 +79,13 @@ priv struct CloseupView {
     priv bundle: str
     priv pid: i32
     priv mapper: CoordinateMapper
+}
+
+priv struct AxSummary {
+    priv pid: i32
+    priv bundle: str
+    priv window: str
+    priv controls: u64
 }
 
 priv struct RunState {
@@ -96,6 +104,7 @@ priv struct RunState {
     priv trouble: str
     priv answering: bool
     priv receipt: str
+    priv receipt_ax: Option<AxSummary> = .None
     priv steering: Vec<str>
     priv history: Vec<ModelMessage>
     priv closeup: Option<CloseupView> = .None
@@ -194,6 +203,7 @@ priv fn agent_dsl(lines: str, mode: Mode, origin: Origin) -> Vec<ExecOutcome> ne
     let actions = parser.feed(lines)
     for tail in parser.finish(true) { actions.push(tail.clone()) }
     let outcomes: Vec<ExecOutcome> = []
+    let focus = Focus.Fresh
     let nonce = Clock.now_ms()
     for action in actions {
         if agent_cancelled(epochs) {
@@ -202,7 +212,12 @@ priv fn agent_dsl(lines: str, mode: Mode, origin: Origin) -> Vec<ExecOutcome> ne
         }
         if action is .Ignore { break }
         if action is .Note(_) { continue }
+        if agent_focus_jumped(mut focus, snapshot, action) {
+            outcomes.push(agent_error("Focused app changed"))
+            break
+        }
         let out = AgentExecutor.execute(action, snapshot, .None, mode, origin, nonce + outcomes.len())
+        if out.ui_changed { agent_track_focus(mut focus, snapshot, action) }
         agent_guard(mut out, action, 200, epochs)
         let stop = !out.ok || out.finished || out.needs_vision
         outcomes.push(move out)
@@ -442,6 +457,15 @@ pub fn agent_receipt_note(receipt: str, moved: bool, last_actions: Vec<Action>) 
     receipt.clone()
 }
 
+priv fn agent_ax_diff(before: AxSummary, snap: Snapshot) -> str {
+    let changes: Vec<str> = []
+    if before.pid != snap.pid || before.bundle != snap.bundle_id { changes.push("app switched") }
+    if before.window != snap.window_title { changes.push("window changed") }
+    if before.controls != snap.elements.len() { changes.push("controls ${before.controls}->${snap.elements.len()}") }
+    if changes.is_empty() { return "" }
+    " [AX: ${std.text.join(changes, ", ")}]"
+}
+
 priv fn agent_messages(mut run: RunState, step: Step) -> Vec<ModelMessage> needs { Desktop, Clock, Ui } {
     let text = ""
     let notes = Desktop.app_notes(step.snap.bundle_id)
@@ -456,7 +480,10 @@ priv fn agent_messages(mut run: RunState, step: Step) -> Vec<ModelMessage> needs
         let heading = if run.phase == .Live { "Recent actions" } else { "Executed actions (do not replay)" }
         text.push("\n$heading: $recent")
     }
-    if !run.receipt.is_empty() { text.push("\n${agent_receipt_note(run.receipt, step.moved, run.last_actions)}") }
+    if !run.receipt.is_empty() {
+        let diff = if std.mem.replace(mut run.receipt_ax, .None) is .Some(before) { agent_ax_diff(before, step.snap) } else { "" }
+        text.push("\n${agent_receipt_note(run.receipt, step.moved || !diff.is_empty(), run.last_actions)}$diff")
+    }
     if !run.trouble.is_empty() { text.push("\nPrevious turn: ${run.trouble}") }
     for note in run.steering { text.push("\n$note") }
     if !text.is_empty() { text.push("\n\n") }
@@ -553,6 +580,7 @@ priv fn agent_play(mut run: RunState, mut step: Step, actions: Vec<Action>) -> S
 priv fn agent_execute(mut run: RunState, mut step: Step, action: Action, origin: Origin) -> ExecOutcome needs { AgentExecutor, Trace } {
     run.nonce += 1
     let out = AgentExecutor.execute(action, step.snap, step.frame, run.mode, origin, run.nonce)
+    if out.ui_changed { step.ui_changed = true }
     if is_click_action(action) {
         let model = if origin == .Reflex { "reflex" } else { step.event.model.clone() }
         run.pending_clicks.push(ClickSample { model, on_control: out.on_control, snapped: out.snapped, changed_nothing: false, failed: !out.ok })
@@ -628,12 +656,12 @@ priv fn agent_settle(mut run: RunState, mut step: Step) -> StepOutcome needs { A
 
 /// Waits for somebody else to change the screen. A quiet screen never reaches the model.
 priv fn agent_watch_tick(mut run: RunState, mut step: Step, ms: u64, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
-    let settled = agent_settle(mut run, mut step)
-    if !(settled is .Continue) { return settled }
     let baseline = Desktop.capture_frame(config.capture_max_width, config.jpeg_quality) catch {
         DesktopError { message, .. } => return .Failed("Cannot watch the screen: $message"),
     }
     run.last_tiles = move baseline.tiles
+    let settled = agent_settle(mut run, mut step)
+    if !(settled is .Continue) { return settled }
     let start = Clock.now_ms()
     while Clock.now_ms() - start < WATCH_IDLE_MS {
         let polled = agent_poll(mut run, mut step)
@@ -653,15 +681,20 @@ priv fn agent_is_repeat(run: RunState, step: Step, action: Action) -> bool {
     !step.moved && step.focus is .Fresh && action.causes_ui_change() && run.last_actions.contains(action)
 }
 
-/// Reports whether another app took the focus since the last input of this step.
-priv fn agent_focus_jumped(mut step: Step, action: Action) -> bool needs { Desktop } {
-    if !action.causes_ui_change() || step.focus is .Fresh { return false }
-    let .Some(context) = Desktop.focused_context() else { return false }
-    if step.focus is .Locked(bundle) {
-        if !bundle.is_empty() && context.bundle_id != bundle { return true }
-    }
-    step.focus = .Locked(context.bundle_id.clone())
+priv fn agent_focus_jumped(mut focus: Focus, snap: Snapshot, action: Action) -> bool needs { Desktop } {
+    if !action.causes_ui_change() || action is .OpenApp(_) || action is .OpenUrl(_) { return false }
+    if focus is .Fresh && snap.pid == 0 { return false }
+    let .Some(context) = Desktop.focused_context() else { return snap.pid != 0 }
+    if focus is .Fresh { return context.pid != snap.pid || context.bundle_id != snap.bundle_id }
+    if focus is .Locked(bundle) { return !bundle.is_empty() && context.bundle_id != bundle }
+    focus = .Locked(context.bundle_id.clone())
     false
+}
+
+priv fn agent_track_focus(mut focus: Focus, snap: Snapshot, action: Action) {
+    if action is .OpenApp(_) || action is .OpenUrl(_) || action is .Key("cmd+tab") || action is .Hotkey("cmd+tab") {
+        focus = .Switching
+    } else if focus is .Fresh { focus = .Locked(snap.bundle_id.clone()) }
 }
 
 priv fn agent_dispatch(mut run: RunState, mut step: Step, batch: Vec<Action>, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
@@ -678,7 +711,7 @@ priv fn agent_dispatch(mut run: RunState, mut step: Step, batch: Vec<Action>, co
             }
         }
         if agent_is_repeat(run, step, action) { return .Retry("Blocked repeat of ${action.describe()}: the screen has not changed") }
-        if agent_focus_jumped(mut step, action) { return .Look }
+        if agent_focus_jumped(mut step.focus, step.snap, action) { return .Look }
         let acted = agent_act(mut run, mut step, action, config)
         if !(acted is .Continue) { return acted }
     }
@@ -694,13 +727,14 @@ priv fn agent_act(mut run: RunState, mut step: Step, action: Action, config: Age
     let out = agent_execute(mut run, mut step, action, .Agent)
     agent_guard(mut out, action, config.ax_max_elements, run.epochs)
     if !out.ok {
+        run.receipt_ax = .None
         run.receipt = "Last action: ${agent_failed_action(action, step.actions).describe()} -> FAIL (${out.message})"
         return agent_fault(run, out)
     }
     if out.ui_changed {
         run.receipt = "Last action: ${action.describe()} -> OK"
-        let switches = action is .OpenApp(_) || action is .OpenUrl(_) || action is .Key("cmd+tab") || action is .Hotkey("cmd+tab")
-        if switches { step.focus = .Switching } else if step.focus is .Fresh { step.focus = .Locked(step.snap.bundle_id.clone()) }
+        run.receipt_ax = .Some(AxSummary { pid: step.snap.pid, bundle: step.snap.bundle_id.clone(), window: step.snap.window_title.clone(), controls: step.snap.elements.len() })
+        agent_track_focus(mut step.focus, step.snap, action)
     }
     match action {
         .Done => return .Finished("Done"),
@@ -896,10 +930,13 @@ priv fn agent_drain(mut run: RunState, mut step: Step, res: ModelStreamResult, t
     .Finished(if run.result.reply.is_empty() { "Replied" } else { run.result.reply.clone() })
 }
 
-/// Paces a live session after the model has finished a step.
 priv fn agent_pace(mut run: RunState, mut step: Step, move outcome: StepOutcome, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
     if outcome is .Watch(ms) { return agent_watch_tick(mut run, mut step, ms, config) }
-    if outcome is .Continue && run.phase == .Live { return agent_settle(mut run, mut step) }
+    if step.ui_changed || (outcome is .Continue && run.phase == .Live) {
+        if outcome is .Interrupted || outcome is .Failed(_) { return outcome }
+        let settled = agent_settle(mut run, mut step)
+        if !(settled is .Continue) { return settled }
+    }
     outcome
 }
 
@@ -922,7 +959,7 @@ priv fn agent_step(mut run: RunState, config: AgentConfig) -> StepOutcome needs 
     let steered = outcome is .Steered
     if !failed && !steered && !step.actions.is_empty() { agent_remember(mut run.history, step.event.turn, step.snap, step.actions) }
     if run.phase == .Task && outcome is .Continue { outcome = agent_check_loop(mut run, step) }
-    run.last_actions = if steered { [] } else { step.actions.clone() }
+    if steered { run.last_actions = [] } else if step.ui_changed || !(outcome is .Retry(_)) { run.last_actions = step.actions.clone() }
     agent_record(mut run.result, move step.event)
     outcome
 }

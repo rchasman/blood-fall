@@ -1,5 +1,24 @@
 namespace fall.macos
 
+pub struct AudioInputDevice {
+    pub id: u32, pub uid: str, pub name: str, pub is_built_in: bool, pub is_bluetooth: bool,
+}
+
+pub enum AudioDeviceChoice { FollowSystemDefault, Pin(AudioInputDevice) }
+
+pub fn resolve_input_device(devices: Vec<AudioInputDevice>, preferred_uid: str, default_uid: str, lid_closed: bool) -> AudioDeviceChoice {
+    let preferred = preferred_uid.trim()
+    let bluetooth = false
+    for device in devices {
+        if !preferred.is_empty() && device.uid == preferred { return .Pin(device.clone()) }
+        if device.uid == default_uid && device.is_bluetooth { bluetooth = true }
+    }
+    if bluetooth && !lid_closed {
+        for device in devices { if device.is_built_in { return .Pin(device.clone()) } }
+    }
+    .FollowSystemDefault
+}
+
 @derive(Copy)
 struct AudioResampler {
     rate: f64
@@ -63,7 +82,13 @@ extern service AudioApi {
     @indirect fn set_word(f: u64, unit: u64, prop: u32, scope: u32, bus: u32, mut data: u32, size: u32) -> i32
     @indirect fn set_format(f: u64, unit: u64, prop: u32, scope: u32, bus: u32, mut data: AudioFormat, size: u32) -> i32
     @indirect fn get_format(f: u64, unit: u64, prop: u32, scope: u32, bus: u32, mut data: AudioFormat, mut size: u32) -> i32
-    @indirect fn default_device(f: u64, obj: u32, @ptr prop: [u8], size: u32, qualifier: u64, mut bytes: u32, mut device: u32) -> i32
+    @indirect fn property_word(f: u64, obj: u32, @ptr prop: [u8], size: u32, qualifier: u64, mut bytes: u32, mut value: u32) -> i32
+    @indirect fn property_string(f: u64, obj: u32, @ptr prop: [u8], size: u32, qualifier: u64, mut bytes: u32, mut value: u64) -> i32
+    @indirect fn property_size(f: u64, obj: u32, @ptr prop: [u8], size: u32, qualifier: u64, mut bytes: u32) -> i32
+    @indirect fn property_words(f: u64, obj: u32, @ptr prop: [u8], size: u32, qualifier: u64, mut bytes: u32, @ptr mut words: [u32]) -> i32
+    @indirect fn matching_service(f: u64, port: u32, matching: u64) -> u32
+    @indirect fn registry_property(f: u64, entry: u32, key: u64, allocator: u64, options: u32) -> u64
+    @indirect fn release_service(f: u64, entry: u32) -> i32
     @indirect fn render(f: u64, unit: u64, flags: u64, time: u64, bus: u32, frames: u32, buffers: u64) -> i32
     @indirect fn clear(f: u64, dst: u64, value: i32, size: u64) -> u64
     @indirect fn load_status(f: u64, addr: u64, order: i32) -> i32
@@ -216,16 +241,104 @@ priv fn audio_functions() -> Option<AudioFunctions> needs { LibDl } {
     .Some(move api)
 }
 
-priv fn audio_default_input(unit: u64, set: u64) -> bool needs { LibDl, AudioApi } {
-    let get = dl_sym(DL_RTLD_DEFAULT, "AudioObjectGetPropertyData")
-    if get == 0 { return false }
+priv fn audio_property(selector: u32, scope: u32 = 0x676c6f62) -> std.bytes.Bytes {
     let prop = std.bytes.Bytes.zeroed(12)
-    prop.put_u32_le(0, 0x64496e20) // 'dIn '
-    prop.put_u32_le(4, 0x676c6f62) // 'glob'
+    prop.put_u32_le(0, selector)
+    prop.put_u32_le(4, scope)
+    prop
+}
+
+priv fn audio_word(get: u64, id: u32, selector: u32) -> u32 needs { AudioApi } {
     let size = 4u32
-    let device = 0u32
-    if AudioApi.default_device(get, 1, prop.view_of(), 0, 0, mut size, mut device) != 0 || device == 0 { return false }
-    AudioApi.set_word(set, unit, 2000, 0, 0, mut device, 4) == 0
+    let value = 0u32
+    let prop = audio_property(selector)
+    if AudioApi.property_word(get, id, prop.view_of(), 0, 0, mut size, mut value) != 0 || size != 4 { return 0 }
+    value
+}
+
+priv fn audio_string(rt: ObjcRt, get: u64, id: u32, selector: u32) -> str needs { AudioApi, LibDl, ObjcApi, std.Unsafe } {
+    let size = 8u32
+    let value = 0u64
+    let prop = audio_property(selector)
+    if AudioApi.property_string(get, id, prop.view_of(), 0, 0, mut size, mut value) != 0 || size != 8 || value == 0 { return "" }
+    defer rt.cf_release_safe(value)
+    rt.from_ns_string(value)
+}
+
+priv fn audio_words(get: u64, measure: u64, id: u32, prop: std.bytes.Bytes) -> Vec<u32> needs { AudioApi } {
+    let bytes = 0u32
+    if AudioApi.property_size(measure, id, prop.view_of(), 0, 0, mut bytes) != 0 || bytes == 0 || bytes % 4 != 0 { return [] }
+    let count = bytes.to_u64() / 4
+    let words = Vec.filled(count, 0u32)
+    if AudioApi.property_words(get, id, prop.view_of(), 0, 0, mut bytes, mut words.slice_mut(0, count)) != 0 || bytes.to_u64() != count * 4 { return [] }
+    words
+}
+
+priv fn audio_has_input(get: u64, measure: u64, id: u32) -> bool needs { AudioApi } {
+    let words = audio_words(get, measure, id, audio_property(0x736c6179, 0x696e7074)) // 'slay', 'inpt'
+    // On macOS each AudioBuffer starts with its channel count after the padded list header.
+    if words.len() < 2 || words[0].to_u64() > (words.len() - 2) / 4 { return false }
+    for i in 0..words[0].to_u64() { if words[2 + 4 * i] != 0 { return true } }
+    false
+}
+
+priv fn audio_lid_closed(rt: ObjcRt) -> bool needs { AudioApi, LibDl, ObjcApi, std.Unsafe } {
+    let io = dl_open("/System/Library/Frameworks/IOKit.framework/IOKit", false)
+    let matching = dl_sym(io, "IOServiceMatching")
+    let service = dl_sym(io, "IOServiceGetMatchingService")
+    let property = dl_sym(io, "IORegistryEntryCreateCFProperty")
+    let release = dl_sym(io, "IOObjectRelease")
+    let truth = dl_sym(DL_RTLD_DEFAULT, "kCFBooleanTrue")
+    if matching == 0 || service == 0 || property == 0 || release == 0 || truth == 0 { return false }
+    let domain = ObjcApi.lookup(matching, nul_bytes("IOPMrootDomain").view_of())
+    if domain == 0 { return false }
+    let root = AudioApi.matching_service(service, 0, domain)
+    if root == 0 { return false }
+    defer { let _ = AudioApi.release_service(release, root) }
+    let key = rt.cf_string("AppleClamshellState")
+    if key == 0 { return false }
+    defer rt.cf_release_safe(key)
+    let value = AudioApi.registry_property(property, root, key, 0, 0)
+    if value == 0 { return false }
+    defer rt.cf_release_safe(value)
+    let yes: std.ffi.Ptr<u64> = std.ffi.Ptr.from_raw(truth)
+    value == std.ffi.Ptr.read(yes)
+}
+
+@derive(Copy)
+priv struct AudioSelection { system: u32 = 0, pin: u32 = 0 }
+
+priv fn audio_selection(rt: ObjcRt, preferred: str) -> AudioSelection needs { LibDl, AudioApi, ObjcApi, std.Unsafe } {
+    let core = dl_open("/System/Library/Frameworks/CoreAudio.framework/CoreAudio", false)
+    let get = dl_sym(core, "AudioObjectGetPropertyData")
+    let measure = dl_sym(core, "AudioObjectGetPropertyDataSize")
+    if get == 0 { return AudioSelection {} }
+    let system = audio_word(get, 1, 0x64496e20)
+    if measure == 0 { return AudioSelection { system } }
+    let devices: Vec<AudioInputDevice> = []
+    let default_uid = ""
+    let lid_closed = false
+    for id in audio_words(get, measure, 1, audio_property(0x64657623)) {
+        let transport = audio_word(get, id, 0x7472616e)
+        if transport == 0x67727570 || transport == 0x76697274 || !audio_has_input(get, measure, id) { continue }
+        let uid = audio_string(rt, get, id, 0x75696420)
+        if uid.is_empty() { continue }
+        let is_bluetooth = transport == 0x626c7565 || transport == 0x626c6561
+        if id == system {
+            default_uid = uid.clone()
+            lid_closed = is_bluetooth && audio_lid_closed(rt)
+        }
+        devices.push(AudioInputDevice { id, uid, name: audio_string(rt, get, id, 0x6c6e616d), is_built_in: transport == 0x626c746e, is_bluetooth })
+    }
+    match resolve_input_device(devices, preferred, default_uid, lid_closed) {
+        .Pin(device) => AudioSelection { system, pin: device.id },
+        .FollowSystemDefault => AudioSelection { system },
+    }
+}
+
+priv fn audio_set_input(unit: u64, set: u64, id: u32) -> bool needs { AudioApi } {
+    let device = id
+    device != 0 && AudioApi.set_word(set, unit, 2000, 0, 0, mut device, 4) == 0
 }
 
 priv fn audio_format(unit: u64, get: u64, scope: u32) -> Option<AudioFormat> needs { AudioApi } {
@@ -241,16 +354,17 @@ priv fn audio_initialize(unit: u64, api: AudioFunctions, format: AudioFormat) ->
     AudioApi.set_format(api.set, unit, 8, 2, 1, mut fmt, 40) == 0 && LibDl.call_ptr_i32(api.initialize, unit) == 0
 }
 
-priv fn audio_configure(unit: u64, api: AudioFunctions, ctx: u64, voice: bool) -> bool needs { LibDl, AudioApi, AudioCallbacks } {
+priv fn audio_configure(unit: u64, api: AudioFunctions, ctx: u64, voice: bool, selection: AudioSelection) -> bool needs { LibDl, AudioApi, AudioCallbacks } {
     let on = 1u32
     let off = 0u32
     if AudioApi.set_word(api.set, unit, 2003, 1, 1, mut on, 4) != 0 ||
         AudioApi.set_word(api.set, unit, 2003, 2, 0, mut off, 4) != 0 { return false }
+    let pinned = audio_set_input(unit, api.set, selection.pin)
     if voice {
         let duck = std.bytes.Bytes.zeroed(8)
         duck.put_u32_le(4, 10)
         let _ = AudioApi.set(api.set, unit, 2108, 0, 0, duck.view_of(), 8)
-    } else if !audio_default_input(unit, api.set) { return false }
+    } else if !pinned && !audio_set_input(unit, api.set, selection.system) { return false }
     let callback = std.bytes.Bytes.zeroed(16)
     callback.put_u64_le(0, std.ffi.CFn.raw(AudioCallbacks.input()))
     callback.put_u64_le(8, ctx)
@@ -310,7 +424,7 @@ priv fn audio_finish(move capture: AudioCapture) needs { LibDl } {
     std.sync.Shared.release_mutex(move capture.reader)
 }
 
-priv fn audio_try_open(api: AudioFunctions, voice: bool) -> Option<u64> needs { std.Unsafe, LibDl, AudioApi, AudioCallbacks } {
+priv fn audio_try_open(api: AudioFunctions, voice: bool, selection: AudioSelection) -> Option<u64> needs { std.Unsafe, LibDl, AudioApi, AudioCallbacks } {
     let desc = std.bytes.Bytes.zeroed(20)
     desc.put_u32_le(0, 0x61756f75)
     desc.put_u32_le(4, if voice { 0x7670696f } else { 0x6168616c })
@@ -321,7 +435,7 @@ priv fn audio_try_open(api: AudioFunctions, voice: bool) -> Option<u64> needs { 
     if ctx == 0 { return .None }
     let unit = 0u64
     if AudioApi.create(api.create, component, mut unit) != 0 || unit == 0 { audio_free(ctx); return .None }
-    let initialized = audio_configure(unit, api, ctx, voice)
+    let initialized = audio_configure(unit, api, ctx, voice, selection)
     if !initialized { audio_release(api.cleanup, unit, ctx, false); return .None }
     let fmt = audio_format(unit, api.get, 2) ?? { audio_release(api.cleanup, unit, ctx, true); return .None }
     if !audio_prepare(ctx, unit, api.render, fmt) || LibDl.call_ptr_i32(api.start, unit) != 0 {
@@ -336,12 +450,15 @@ priv fn audio_try_open(api: AudioFunctions, voice: bool) -> Option<u64> needs { 
     }
 }
 
-pub fn audio_capture_open(use_aec: bool) -> Option<u64> needs { std.Unsafe, LibDl, AudioApi, AudioCallbacks, std.sys.Env } {
+pub fn audio_capture_open(use_aec: bool) -> Option<u64> needs { std.Unsafe, LibDl, AudioApi, AudioCallbacks, ObjcApi, std.sys.Env } {
     let api = audio_functions() ?? return .None
+    let preferred = std.sys.Env.var("BLOODFALL_MIC_UID") ?? ""
+    let rt = ObjcRt.open()
+    let selection = rt.with_pool() { audio_selection(rt, preferred) }
     if use_aec && (std.sys.Env.var("BLOODFALL_AEC") ?? "") != "0" {
-        if audio_try_open(api, true) is .Some(id) { return .Some(id) }
+        if audio_try_open(api, true, selection) is .Some(id) { return .Some(id) }
     }
-    audio_try_open(api, false)
+    audio_try_open(api, false, selection)
 }
 
 pub fn audio_capture_sample_rate(id: u64) -> f64 {

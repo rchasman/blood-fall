@@ -12,13 +12,13 @@ test "uptime advances during sleep and local speech needs no Apple permission" {
     }
 }
 
-test "stream sends POST headers and body, yields SSE before EOF and retires cancelled IDs" {
+test "stream sends POST headers and body, yields SSE before EOF and reuses the socket for GET" {
     provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup, NetWorker.Live } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close(move listener) ?? ()
         let port = std.sys.Net.local_port(listener)?
         let url = "http://127.0.0.1:$port/stream"
-        let id = NetWorker.start(url, "X-Test: left:right\nAccept: text/event-stream\n", "hello")
+        let id = NetWorker.start(url, [("X-Test", "left:right"), ("Accept", "text/event-stream")], "hello")
         assert id != 0
         defer net_stream_cancel(id)
         assert net_stream_read(id, 0).code == -2
@@ -43,20 +43,18 @@ test "stream sends POST headers and body, yields SSE before EOF and retires canc
         assert std.text.from_utf8_slice(next.data)? == "data: two\n\n"
         assert net_stream_read(id, 2000).code == 0
         assert net_stream_read(id, 0).code == 0
-        let pending = NetWorker.start(url, "", "")
+        let pending = NetWorker.start(url, [], "")
         assert pending != 0
-        let waiting = std.sys.Net.accept(listener)?
-        defer std.sys.Net.close(move waiting) ?? ()
         let get = std.bytes.Bytes.new()
         while !(get.to_str() ?? "").ends_with("\r\n\r\n") {
-            assert std.sys.Net.recv_upto(waiting, mut get, 4096)? > 0
+            assert std.sys.Net.recv_upto(peer, mut get, 4096)? > 0
         }
         assert get.to_str()?.starts_with("GET /stream HTTP/1.1\r\n")
         let start = std.sys.Clock.now()
         net_stream_cancel(pending)
-        assert std.sys.Clock.now() - start < 1000000000
-        assert std.sys.Net.recv_upto(waiting, mut get, 1)? == 0
-        let cancelled = NetWorker.start(url, "", "")
+        assert std.sys.Clock.now() - start < 60_000_000
+        assert std.sys.Net.recv_upto(peer, mut get, 1)? == 0
+        let cancelled = NetWorker.start(url, [], "")
         assert cancelled != 0
         net_stream_cancel(cancelled)
         assert net_stream_read(cancelled, 0).code == -1
@@ -68,7 +66,7 @@ test "HTTP error includes the status and diagnostic body across reads" {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close(move listener) ?? ()
         let port = std.sys.Net.local_port(listener)?
-        let id = NetWorker.start("http://127.0.0.1:$port/error", "", "")
+        let id = NetWorker.start("http://127.0.0.1:$port/error", [], "")
         assert id != 0
         defer net_stream_cancel(id)
         let peer = std.sys.Net.accept(listener)?
@@ -87,34 +85,6 @@ test "HTTP error includes the status and diagnostic body across reads" {
     }
 }
 
-test "cancel retires a blocked worker before its join completes" {
-    provide { std.sys.Host, std.sys.Threads.Live } {
-        let reaper = std.sync.Shared.new_mutex(NetReaper { occupied: 1, pending: std.Vec.new_linear<std.sys.Thread<()>>() })
-        defer release_reaper(move reaper)
-        let gate = std.sync.Channel.new<u64>(1)
-        let unblock = gate.sink()
-        defer std.sync.Sink.release(move unblock)
-        let thread = match std.sys.Thread.spawn(move gate, { move wait =>
-            let _ = wait.recv_timeout(500_000_000)
-            std.sync.Channel.release(move wait)
-        }) {
-            .Ok(worker) => worker,
-            .Err(err) => { std.sync.Channel.release(move err.arg); assert false; return },
-        }
-        let state = std.sync.Shared.new_mutex(NetStreamState {})
-        let id = match std.hot.try_box_new_shared(NetStream { state, thread, reaper: reaper.share() }) {
-            .Ok(handle) => handle,
-            .Err(unused) => { net_stop(move unused); assert false; return },
-        }
-        let start = std.sys.Clock.now()
-        net_stream_cancel(id)
-        assert std.sys.Clock.now() - start < 200_000_000
-        assert net_stream_read(id, 0).code == -1
-        assert (std.sync.Shared.with_mutex(reaper) { mut r => r.pending.len() }) == 1
-        assert unblock.send(1) is .Ok(_)
-    }
-}
-
 test "HTTP diagnostics cap the body and suppress credentials" {
     assert net_diagnostic("authorization: Bearer abc") == "[redacted]"
     assert net_diagnostic("sk-abc") == "[redacted]"
@@ -123,4 +93,64 @@ test "HTTP diagnostics cap the body and suppress credentials" {
     assert net_diagnostic(body) == body
     body.push("y")
     assert net_diagnostic(body).len() == 512
+}
+
+priv layer SlowLookup: http.HostLookup needs { std.sys.Clock } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        std.sys.Clock.sleep(std.time.millis(250))
+        ["127.0.0.1"]
+    }
+}
+
+test "cancelling two blocked DNS lookups does not wait for either worker" {
+    provide { std.sys.Host, std.sys.Threads.Live, SlowLookup, NetWorker.Live } {
+        let first = NetWorker.start("http://slow.test/one", [], "")
+        let second = NetWorker.start("http://slow.test/two", [], "")
+        assert first != 0 && second != 0
+        assert net_stream_read(first, 20).code == -2
+        assert net_stream_read(second, 20).code == -2
+        let start = std.sys.Clock.now()
+        net_stream_cancel(first)
+        net_stream_cancel(second)
+        assert std.sys.Clock.now() - start <= 60_000_000
+        assert net_stream_read(first, 0).code == -1
+        assert net_stream_read(second, 0).code == -1
+    }
+}
+
+test "a slow reader gets coalesced data and resumes after the 256 KiB limit" {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup, NetWorker.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close(move listener) ?? ()
+        let port = std.sys.Net.local_port(listener)?
+        let id = NetWorker.start("http://127.0.0.1:$port/burst", [], "")
+        assert id != 0
+        defer net_stream_cancel(id)
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close(move peer) ?? ()
+        let wire = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(peer, mut wire, 4096)? > 0
+        let body = std.Vec.zeroed_u8(262_145)
+        body[262_144] = 42
+        std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 262145\r\n\r\n"))?
+        std.sys.Net.send(peer, body)?
+        let state = std.hot.try_with_box<NetStream, std.sync.Shared<std.sync.Mutex<NetStreamState>>>(id) { stream => stream.state.share() } ?? fail NotFound {}
+        defer release_net_state(move state)
+        let deadline = std.sys.Clock.now() + 2_000_000_000
+        while (std.sync.Shared.with_mutex(state) { mut s => s.data.len() }) < 262_144 {
+            let now = std.sys.Clock.now()
+            assert now < deadline
+            net_wait(state, deadline - now)
+        }
+        let first = net_stream_read(id, 0)
+        assert first.data.len() == 262_144
+        let received = move first.data
+        loop {
+            let read = net_stream_read(id, 2000)
+            if read.code == 0 { break }
+            assert read.code == 1 && read.data.len() <= 262_144
+            received.push_bytes(read.data)
+        }
+        assert received == body
+    }
 }
