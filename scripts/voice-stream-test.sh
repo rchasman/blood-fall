@@ -29,6 +29,7 @@ if ((guard)); then
     exports=$(nm -gU "$binary" | awk '$2 == "T" {print $3}')
     weak=$(nm -gmU "$binary" | awk '/weak/ {print $NF}')
     for symbol in bf_voice_{open,feed,level,commit_len,take_commit,close,classify} \
+                  bf_voice_{spec_len,take_spec,enable_hold,clear_hold,rewrite,split_stop,is_incomplete,carry_verb} \
                   bf_hud_{open,event,view,close} bf_ane_{warmup,is_command,stream_cb} \
                   bf_parakeet_{open,transcribe,close}; do
         if ! grep -Fxq "_$symbol" <<<"$exports" || grep -Fxq "_$symbol" <<<"$weak"; then
@@ -71,6 +72,8 @@ save('arcane_shot_quiet', pad + [x * 0.08 for x in arcane] + pad)
 opening = speech('open_2048_now', 'open 2048 now')
 speech('what_am_i_doing', 'what am I doing right now')
 speech('delete_ads', 'delete the ads using inspect element')
+speech('self_correct', 'Open Chrome, actually Safari')
+speech('stop_and_run', 'Stop, arcane shot')
 left = speech('left', 'left')
 speech('down', 'down')
 save('silence', pad + pad)

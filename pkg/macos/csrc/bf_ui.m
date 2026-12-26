@@ -766,6 +766,14 @@ __attribute__((weak)) int32_t bf_voice_feed(uint64_t id, const float *pcm, size_
 __attribute__((weak)) int32_t bf_voice_level(uint64_t id) { return -1; }
 __attribute__((weak)) int64_t bf_voice_commit_len(uint64_t id) { return -1; }
 __attribute__((weak)) int64_t bf_voice_take_commit(uint64_t id, uint64_t dst, uint64_t cap, uint64_t meta) { return -1; }
+__attribute__((weak)) int64_t bf_voice_spec_len(uint64_t id) { return -1; }
+__attribute__((weak)) int64_t bf_voice_take_spec(uint64_t id, uint64_t dst, uint64_t cap, uint64_t meta) { return -1; }
+__attribute__((weak)) int32_t bf_voice_enable_hold(uint64_t id, uint64_t gen, uint64_t seq) { return -1; }
+__attribute__((weak)) void bf_voice_clear_hold(uint64_t id) {}
+__attribute__((weak)) int64_t bf_voice_rewrite(const uint8_t *text, size_t n, uint64_t dst, uint64_t cap) { return -1; }
+__attribute__((weak)) int64_t bf_voice_split_stop(const uint8_t *text, size_t n, uint64_t dst, uint64_t cap) { return -1; }
+__attribute__((weak)) int32_t bf_voice_is_incomplete(const uint8_t *text, size_t n) { return 0; }
+__attribute__((weak)) int64_t bf_voice_carry_verb(const uint8_t *prev, size_t m, const uint8_t *cur, size_t n, uint64_t dst, uint64_t cap) { return -1; }
 __attribute__((weak)) void bf_voice_close(uint64_t id) {}
 __attribute__((weak)) int32_t bf_voice_classify(const uint8_t *text, size_t n, int32_t peak, uint32_t flags) { return 0; }
 __attribute__((weak)) int32_t bf_voice_has_explicit_action(const uint8_t *text, size_t n) { return 0; }
@@ -785,6 +793,14 @@ BF_KEEP(bf_voice_feed);
 BF_KEEP(bf_voice_level);
 BF_KEEP(bf_voice_commit_len);
 BF_KEEP(bf_voice_take_commit);
+BF_KEEP(bf_voice_spec_len);
+BF_KEEP(bf_voice_take_spec);
+BF_KEEP(bf_voice_enable_hold);
+BF_KEEP(bf_voice_clear_hold);
+BF_KEEP(bf_voice_rewrite);
+BF_KEEP(bf_voice_split_stop);
+BF_KEEP(bf_voice_is_incomplete);
+BF_KEEP(bf_voice_carry_verb);
 BF_KEEP(bf_voice_close);
 BF_KEEP(bf_voice_classify);
 BF_KEEP(bf_voice_has_explicit_action);
@@ -795,7 +811,7 @@ BF_KEEP(bf_hud_view);
 BF_KEEP(bf_hud_close);
 #undef BF_KEEP
 
-static NSString *transcribeLocal16k(const float *samples, size_t count, BOOL partial) {
+static NSString *transcribeLocal16k(const float *samples, size_t count) {
     os_unfair_lock_lock(&g_parakeet_lock);
     uint64_t handle = atomic_load(&g_parakeet_handle);
     if (!handle) {
@@ -803,7 +819,7 @@ static NSString *transcribeLocal16k(const float *samples, size_t count, BOOL par
         return bf_stt_transcribe_16k(samples, count, nil);
     }
     uint8_t buf[65536];
-    int64_t n = partial ? -1 : parakeetTranscribe(handle, samples, count, (uint64_t)buf, sizeof(buf));
+    int64_t n = parakeetTranscribe(handle, samples, count, (uint64_t)buf, sizeof(buf));
     os_unfair_lock_unlock(&g_parakeet_lock);
     if (n < 0 || (uint64_t)n > sizeof(buf)) return nil;
     return [[NSString alloc] initWithBytes:buf length:(NSUInteger)n encoding:NSUTF8StringEncoding];
@@ -820,7 +836,7 @@ enum {
     HUD_FX_SHOW_LISTENING = 16, HUD_FX_SHOW_READY = 32, HUD_FX_RESTART_CAPTURE = 64
 };
 enum { HUD_TYPING = 4, HUD_CAPTURE_MASK = 768, HUD_STARTING = 256, HUD_ON = 512 };
-enum { BFIgnore, BFStop, BFInstant, BFSubmit, BFNeedsGate };
+enum { BFIgnore, BFStop, BFInstant, BFSubmit, BFNeedsGate, BFStopAndRun };
 
 typedef void (*BFAneWarmupFn)(void);
 typedef int32_t (*BFAneIsCommandFn)(const uint8_t *, size_t);
@@ -857,7 +873,7 @@ static void startAne(void) {
 }
 
 typedef struct {
-    uint64_t utteranceEpoch, speechStartMs, speechEndMs;
+    uint64_t utteranceEpoch, speechStartMs, speechEndMs, specSeq;
     int peak;
 } BFVoiceSlice;
 
@@ -873,7 +889,15 @@ static void traceDecode(BFVoiceSlice slice, uint64_t elapsed) {
     AVAudioConverter *_converter;
     uint64_t _voiceHandle;
     dispatch_queue_t _voiceQueue;
+    uint64_t _specSeq;
+    _Atomic uint64_t _committedGeneration;
+    uint64_t _stoppedGeneration, _stoppedEpoch;
+    // Access the verdict only on g_ane_queue, including a final lookup behind an in-flight check.
+    uint64_t _gateGeneration, _gateSeq, _gateEpoch;
+    NSString *_gateText, *_gatePrompt;
+    int32_t _gateVerdict;
 }
+@property (nonatomic, copy) void (^speculate)(NSData *, BFVoiceSlice);
 @property (nonatomic, copy) void (^utterance)(NSData *, BFVoiceSlice);
 @end
 
@@ -921,18 +945,48 @@ static AVAudioPCMBuffer *convertMono16k(AVAudioPCMBuffer *buffer, AVAudioFormat 
     return status == AVAudioConverterOutputStatus_Error ? nil : pcm;
 }
 
+static dispatch_queue_t g_ax_prefetch_queue;
+static _Atomic bool g_ax_prefetch_busy;
+
+static void prefetchVoiceSnapshot(void) {
+    if (atomic_exchange(&g_ax_prefetch_busy, true)) return;
+    dispatch_async(g_ax_prefetch_queue, ^{
+        @try {
+            NSString *bundle = NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier.lowercaseString;
+            if (!bundle.length || [bundle isEqualToString:@"com.blizzard.worldofwarcraft"] ||
+                bf_is_password_manager_bundle(bundle.UTF8String) || [bundle containsString:@"protonpass"]) return;
+            // The observer cache is populated before the size-only copy.
+            bf_ax_capture_snapshot(120, 60, NULL, 0);
+        } @finally { atomic_store(&g_ax_prefetch_busy, false); }
+    });
+}
+
 static BOOL BFAudioReceive(BFVoiceCapture *capture, AVAudioPCMBuffer *buffer) {
     uint64_t handle = capture->_voiceHandle;
     if (!handle || !buffer.frameLength) return YES;
     AVAudioPCMBuffer *pcm = convertMono16k(buffer, capture->_monoSource, capture->_converter, NO);
-    if (!pcm || bf_voice_feed(handle, pcm.floatChannelData[0], pcm.frameLength) < 0) return NO;
+    if (!pcm) return NO;
+    int32_t feedBits = bf_voice_feed(handle, pcm.floatChannelData[0], pcm.frameLength);
+    if (feedBits < 0) return NO;
     atomic_store(&g_audio_level_milli, bf_voice_level(handle));
+    if ((feedBits & 4) && !simMode) prefetchVoiceSnapshot();
+    if ((feedBits & 2) && !simMode) {
+        int64_t n = bf_voice_spec_len(handle);
+        if (n <= 0) return NO;
+        NSMutableData *data = [NSMutableData dataWithLength:n * sizeof(float)];
+        uint64_t meta[4], now = bf_now_ms();
+        if (bf_voice_take_spec(handle, (uintptr_t)data.mutableBytes, n, (uintptr_t)meta) != n) return NO;
+        capture->_specSeq = meta[3];
+        capture.speculate(data, (BFVoiceSlice){meta[2], now - MIN(now, meta[1]), now, meta[3], (int)meta[0]});
+    }
+    if (!(feedBits & 1)) return YES;
     int64_t n;
     while ((n = bf_voice_commit_len(handle)) > 0) {
         NSMutableData *data = [NSMutableData dataWithLength:n * sizeof(float)];
         uint64_t meta[3], now = bf_now_ms();
         if (bf_voice_take_commit(handle, (uintptr_t)data.mutableBytes, n, (uintptr_t)meta) != n) return NO;
-        capture.utterance(data, (BFVoiceSlice){meta[2], now - MIN(now, meta[1]), now, (int)meta[0]});
+        atomic_store(&capture->_committedGeneration, meta[2]);
+        capture.utterance(data, (BFVoiceSlice){meta[2], now - MIN(now, meta[1]), now, capture->_specSeq, (int)meta[0]});
     }
     return n == 0;
 }
@@ -942,7 +996,8 @@ typedef struct { uint64_t ms; NSPoint point; } BFCursorSample;
 @interface BFUI : NSObject <NSMenuDelegate> {
     BFCursorSample _cursorHistory[60];
     NSUInteger _cursorHead;
-    uint64_t _hudHandle, _captureEpoch;
+    uint64_t _hudHandle, _captureEpoch, _lastSubmittedMs;
+    NSString *_lastSubmittedPrompt;
 }
 @property NSStatusItem *item;
 @property NSMenuItem *statusMenuItem, *toggleMenuItem;
@@ -1120,24 +1175,44 @@ static void checkIntentFallback(NSString *spoken, void (^complete)(BOOL)) {
     }] resume];
 }
 
-static void isAddressedToAgent(NSString *spoken, void (^complete)(BOOL)) {
+static NSString *voiceText(NSString *text, NSString *previous, BOOL splitStop) {
+    NSData *input = [text dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *prior = [previous dataUsingEncoding:NSUTF8StringEncoding];
+    NSMutableData *output = [NSMutableData dataWithLength:input.length + prior.length + 1];
+    uintptr_t dst = (uintptr_t)output.mutableBytes;
+    int64_t n;
+    if (splitStop) n = bf_voice_split_stop(input.bytes, input.length, dst, output.length);
+    else if (prior.length) n = bf_voice_carry_verb(prior.bytes, prior.length, input.bytes, input.length, dst, output.length);
+    else n = bf_voice_rewrite(input.bytes, input.length, dst, output.length);
+    if (n <= 0 || (uint64_t)n > output.length) return nil;
+    return decode(output.bytes, n);
+}
+
+static void gateSpeech(NSString *spoken, NSString *prompt, BFVoiceCapture *source, BFVoiceSlice slice, uint64_t epoch, void (^complete)(BOOL)) {
     if (!g_ane_is_command || atomic_load(&g_ane_warming)) {
-        checkIntentFallback(spoken, complete);
+        if (complete) checkIntentFallback(prompt, complete);
         return;
     }
     dispatch_async(g_ane_queue, ^{
-        const char *utf8 = spoken.UTF8String;
-        size_t len = [spoken lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
-        int32_t verdict = g_ane_is_command((const uint8_t *)utf8, len);
-        if (verdict == 1) { complete(YES); return; }
-        if (verdict == 0) { complete(NO); return; }
-        checkIntentFallback(spoken, complete);
+        if (epoch != bf_ui_cancel_epoch()) { if (complete) complete(NO); return; }
+        BOOL cached = source && source->_gateGeneration == slice.utteranceEpoch && source->_gateSeq == slice.specSeq &&
+            source->_gateEpoch == epoch && [source->_gateText isEqualToString:spoken] && [source->_gatePrompt isEqualToString:prompt];
+        int32_t verdict = cached ? source->_gateVerdict : g_ane_is_command((const uint8_t *)prompt.UTF8String,
+            [prompt lengthOfBytesUsingEncoding:NSUTF8StringEncoding]);
+        if (!complete) {
+            if (verdict == 0 || verdict == 1) {
+                source->_gateGeneration = slice.utteranceEpoch;
+                source->_gateSeq = slice.specSeq;
+                source->_gateEpoch = epoch;
+                source->_gateText = spoken;
+                source->_gatePrompt = prompt;
+                source->_gateVerdict = verdict;
+            }
+            return;
+        }
+        if (verdict == 0 || verdict == 1) complete(verdict == 1);
+        else checkIntentFallback(prompt, complete);
     });
-}
-
-static void routeSpeech(int32_t action, NSString *spoken, void (^complete)(BOOL)) {
-    if (action == BFNeedsGate) isAddressedToAgent(spoken, complete);
-    else complete(action == BFInstant || action == BFSubmit);
 }
 
 @implementation BFUI
@@ -1171,6 +1246,7 @@ static void routeSpeech(int32_t action, NSString *spoken, void (^complete)(BOOL)
     }
     if (fx & HUD_FX_CLEAR_PROMPTS) {
         [_prompts removeAllObjects];
+        _lastSubmittedPrompt = nil;
         if (_taskState == BFTaskIdle) _currentMission = nil;
         if (simMode) [self endListening:@"stopped" detail:@""];
     }
@@ -1500,34 +1576,97 @@ static void routeSpeech(int32_t action, NSString *spoken, void (^complete)(BOOL)
     _resumeAfterMs = bf_now_ms() + delay;
 }
 
+- (void)finishTask:(uint64_t)taskId ok:(BOOL)ok {
+    setActiveTask(0);
+    _currentMission = nil;
+    simEvent(@"task_end", @{@"task_id": @(taskId), @"ok": @(ok)});
+    [self applyHudEvent:HUD_EV_TASK_END arg:taskId];
+}
+
+- (void)stopTask {
+    if (_taskState == BFTaskPending) {
+        [self stop];
+        if (!simMode) [self applyHudEvent:HUD_EV_MANUAL_MIC_ON arg:0];
+        return;
+    }
+    // The input abort increments the cancellation epoch and clears the old barge-in queue.
+    bf_input_abort_all();
+    uint64_t taskId = atomic_load(&g_active_task_id);
+    if (taskId) [self finishTask:taskId ok:NO];
+}
+
+- (void)stopEarly:(BFVoiceCapture *)source generation:(uint64_t)generation {
+    [self stopTask];
+    source->_stoppedGeneration = generation;
+    source->_stoppedEpoch = bf_ui_cancel_epoch();
+}
+
+- (NSString *)voicePrompt:(NSString *)spoken {
+    NSString *previous = bf_now_ms() - _lastSubmittedMs <= 6000 ? _lastSubmittedPrompt : nil;
+    // Carry before rewriting as well: a leading correction marker disappears during rewrite.
+    NSString *input = previous ? voiceText(spoken, previous, NO) : spoken;
+    NSString *rewritten = voiceText(input, nil, NO);
+    return previous ? voiceText(rewritten, previous, NO) : rewritten;
+}
+
 - (void)submitSpoken:(NSString *)spoken {
-    if (_taskState == BFTaskIdle) [self submitText:spoken];
+    BOOL submitted = NO;
+    if (_taskState == BFTaskIdle) submitted = [self submitText:spoken];
     else if (_taskState == BFTaskRunning) {
         os_unfair_lock_lock(&g_barge_lock);
         uint64_t taskId = atomic_load(&g_active_task_id);
-        if (taskId) [g_barge_queue addObject:@{@"taskId": @(taskId), @"text": spoken}];
+        if (taskId && g_barge_queue) {
+            [g_barge_queue addObject:@{@"taskId": @(taskId), @"text": spoken}];
+            submitted = YES;
+        }
         os_unfair_lock_unlock(&g_barge_lock);
+    }
+    if (submitted) {
+        _lastSubmittedPrompt = spoken;
+        _lastSubmittedMs = bf_now_ms();
     }
     if (self.request) [self finishAppleRequest:@"submitted" detail:@"" delay:100];
     else if (simMode) [self endListening:@"submitted" detail:@""];
 }
 
+- (void)routeSpeech:(NSString *)spoken action:(int32_t)action source:(BFVoiceCapture *)source slice:(BFVoiceSlice)slice {
+    if (action == BFStopAndRun) {
+        NSString *remainder = voiceText(spoken, nil, YES);
+        if (!source || source->_stoppedGeneration != slice.utteranceEpoch) [self stopTask];
+        if (remainder.length) [self submitSpoken:remainder];
+        return;
+    }
+    if (action == BFStop) [self stopTask];
+    if (action == BFStop || action == BFIgnore) {
+        if (self.request) [self finishAppleRequest:@"silence_timeout" detail:@"" delay:100];
+        else if (simMode) [self endListening:action == BFStop ? @"stopped" : @"ignored" detail:@""];
+        return;
+    }
+    NSString *prompt = [self voicePrompt:spoken];
+    if (!prompt.length) { [self showMissionError:@"Please repeat the command."]; return; }
+    if (action == BFInstant || action == BFSubmit) { [self submitSpoken:prompt]; return; }
+    if (action != BFNeedsGate) return;
+    SFSpeechAudioBufferRecognitionRequest *request = self.request;
+    if (request) _checkingSpeech = YES;
+    uint64_t epoch = bf_ui_cancel_epoch(), session = _listenSession;
+    gateSpeech(spoken, prompt, source, slice, epoch, ^(BOOL allowed) {
+        onMain(^{
+            if (self.listenSession != session || self.capture != source || self.request != request) return;
+            if (request) {
+                self.checkingSpeech = NO;
+                if (![self.pendingSpoken isEqualToString:spoken]) return;
+            }
+            if (allowed && epoch == bf_ui_cancel_epoch() && !humanTyping()) [self submitSpoken:prompt];
+            else if (request) [self finishAppleRequest:@"silence_timeout" detail:@"" delay:100];
+            else if (simMode) [self endListening:@"ignored" detail:@""];
+        });
+    });
+}
+
 - (void)checkAppleTranscript:(NSString *)spoken {
     if (_checkingSpeech || !self.request) return;
     int32_t action = classifySpeech(spoken, self.utterancePeakMilli, _engine != nil);
-    if (action == BFStop) { [self stop]; return; }
-    _checkingSpeech = YES;
-    SFSpeechAudioBufferRecognitionRequest *request = self.request;
-    uint64_t epoch = bf_ui_cancel_epoch();
-    routeSpeech(action, spoken, ^(BOOL allowed) {
-        onMain(^{
-            if (self.request != request) return;
-            self.checkingSpeech = NO;
-            if (![self.pendingSpoken isEqualToString:spoken]) return;
-            if (allowed && epoch == bf_ui_cancel_epoch() && (action != BFNeedsGate || !humanTyping())) [self submitSpoken:spoken];
-            else [self finishAppleRequest:@"silence_timeout" detail:@"" delay:100];
-        });
-    });
+    [self routeSpeech:spoken action:action source:nil slice:(BFVoiceSlice){0}];
 }
 
 static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMBuffer *buffer) {
@@ -1629,28 +1768,52 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
         if (!capture) return NO;
         self.capture = capture;
         __weak BFVoiceCapture *weakCapture = capture;
+        capture.speculate = ^(NSData *pcm, BFVoiceSlice slice) {
+            uint64_t epoch = bf_ui_cancel_epoch(), taskId = atomic_load(&g_active_task_id);
+            [g_speech_queue addOperationWithBlock:^{
+                BFVoiceCapture *source = weakCapture;
+                if (!source || epoch != bf_ui_cancel_epoch() || atomic_load(&source->_committedGeneration) >= slice.utteranceEpoch) return;
+                NSString *spoken = transcribeLocal16k(pcm.bytes, pcm.length / sizeof(float));
+                if (!spoken.length || epoch != bf_ui_cancel_epoch()) return;
+                if (bf_voice_is_incomplete((const uint8_t *)spoken.UTF8String, [spoken lengthOfBytesUsingEncoding:NSUTF8StringEncoding])) {
+                    dispatch_async(source->_voiceQueue, ^{
+                        if (source->_voiceHandle && epoch == bf_ui_cancel_epoch())
+                            bf_voice_enable_hold(source->_voiceHandle, slice.utteranceEpoch, slice.specSeq);
+                    });
+                    return;
+                }
+                int32_t action = classifySpeech(spoken, slice.peak, YES);
+                onMain(^{
+                    if (self.capture != source || epoch != bf_ui_cancel_epoch() ||
+                        atomic_load(&source->_committedGeneration) >= slice.utteranceEpoch) return;
+                    if (action == BFStop && taskId && taskId == atomic_load(&g_active_task_id))
+                        [self stopEarly:source generation:slice.utteranceEpoch];
+                    if (action == BFNeedsGate) {
+                        NSString *prompt = [self voicePrompt:spoken];
+                        if (prompt.length) gateSpeech(spoken, prompt, source, slice, epoch, nil);
+                    }
+                });
+            }];
+        };
         capture.utterance = ^(NSData *pcm, BFVoiceSlice slice) {
             uint64_t epoch = bf_ui_cancel_epoch();
             void (^decodeSpeech)(NSString *) = ^(NSString *streamed) {
                 [g_speech_queue addOperationWithBlock:^{
                     BFVoiceCapture *source = weakCapture;
-                    if (!source || self.capture != source || epoch != bf_ui_cancel_epoch()) return;
-                    NSString *spoken = streamed ?: transcribeLocal16k(pcm.bytes, pcm.length / sizeof(float), NO);
-                    if (!spoken.length) {
-                        if (bf_ws_stt_enabled()) onMain(^{
-                            if (self.capture == source && epoch == bf_ui_cancel_epoch()) [self showMissionError:@"Transcription unavailable. Please repeat."];
-                        });
-                        return;
-                    }
-                    int32_t action = classifySpeech(spoken, slice.peak, YES);
-                    if (action == BFIgnore || self.capture != source || epoch != bf_ui_cancel_epoch()) return;
-                    traceDecode(slice, bf_now_ms() - slice.speechEndMs);
-                    routeSpeech(action, spoken, ^(BOOL allowed) {
-                        onMain(^{
-                            if (self.capture != source || epoch != bf_ui_cancel_epoch()) return;
-                            if (action == BFStop) [self stop];
-                            else if (allowed && (action != BFNeedsGate || !humanTyping())) [self submitSpoken:spoken];
-                        });
+                    if (!source || self.capture != source) return;
+                    NSString *spoken = streamed ?: transcribeLocal16k(pcm.bytes, pcm.length / sizeof(float));
+                    onMain(^{
+                        if (self.capture != source) return;
+                        BOOL stopped = source->_stoppedGeneration == slice.utteranceEpoch;
+                        if ((stopped ? source->_stoppedEpoch : epoch) != bf_ui_cancel_epoch()) return;
+                        if (!spoken.length) {
+                            if (bf_ws_stt_enabled()) [self showMissionError:@"Transcription unavailable. Please repeat."];
+                            return;
+                        }
+                        int32_t action = classifySpeech(spoken, slice.peak, YES);
+                        if (action == BFIgnore || (stopped && action == BFStop)) return;
+                        traceDecode(slice, bf_now_ms() - slice.speechEndMs);
+                        [self routeSpeech:spoken action:action source:source slice:slice];
                     });
                 }];
             };
@@ -1658,7 +1821,11 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
             BFWsSttSession *stream = [BFWsSttSession new];
             [stream startWithApiKey:gatewayKey() onPartial:^(NSString *text) {
                 if (classifySpeech(text, slice.peak, YES) != BFStop) return;
-                onMain(^{ if (weakCapture && self.capture == weakCapture && epoch == bf_ui_cancel_epoch()) [self stop]; });
+                onMain(^{
+                    BFVoiceCapture *source = weakCapture;
+                    if (!source || self.capture != source || epoch != bf_ui_cancel_epoch() || !atomic_load(&g_active_task_id)) return;
+                    [self stopEarly:source generation:slice.utteranceEpoch];
+                });
             }];
             [stream sendFloat16k:pcm.bytes count:pcm.length / sizeof(float)];
             [stream endUtterance:decodeSpeech onError:^{ decodeSpeech(nil); }];
@@ -1724,19 +1891,15 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
             float maxAbs = 0;
             for (size_t i = 0; i < count; ++i) maxAbs = fmaxf(maxAbs, fabsf(samples[i]));
             int peakMilli = (int)fmin(1000.0, (double)maxAbs * 1000.0);
-            NSString *spoken = transcribeLocal16k(samples, count, NO);
+            NSString *spoken = transcribeLocal16k(samples, count);
             int32_t action = classifySpeech(spoken, peakMilli, NO);
             if (!spoken.length || action == BFIgnore) {
                 onMain(^{ if (session == self.listenSession) [self endListening:@"silence" detail:@""]; });
                 return;
             }
-            routeSpeech(action, spoken, ^(BOOL allowed) {
-                onMain(^{
-                    if (session != self.listenSession || !self.listenStartedMs) return;
-                    if (action == BFStop) { [self stop]; return; }
-                    if (!allowed) { [self endListening:@"ignored" detail:@""]; return; }
-                    [self submitSpoken:spoken];
-                });
+            onMain(^{
+                if (session != self.listenSession || !self.listenStartedMs) return;
+                [self routeSpeech:spoken action:action source:nil slice:(BFVoiceSlice){0}];
             });
         }
     }];
@@ -1816,7 +1979,8 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
             stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
         onMain(^{
             if (self.request != request) return;
-            if (spoken.length && classifySpeech(spoken, self.utterancePeakMilli, !wavURL) == BFStop) { [self stop]; return; }
+            if (!result.isFinal && atomic_load(&g_active_task_id) && spoken.length &&
+                classifySpeech(spoken, self.utterancePeakMilli, !wavURL) == BFStop) [self stopTask];
             if (spoken.length && ![spoken isEqualToString:self.pendingSpoken]) {
                 self.pendingSpoken = spoken;
                 self.lastSpeechMs = bf_now_ms();
@@ -2040,6 +2204,7 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
             if (self.micState == BFMicResuming) [self startRecognitionWithFile:nil];
         });
     }
+    g_ax_prefetch_queue = dispatch_queue_create("bloodfall.ax.prefetch", DISPATCH_QUEUE_SERIAL);
     g_speech_queue = [NSOperationQueue new];
     g_speech_queue.name = @"com.bloodfall.speech";
     g_speech_queue.maxConcurrentOperationCount = 1;
@@ -2304,10 +2469,7 @@ void bf_ui_task_end(uint64_t task_id, int32_t ok, const uint8_t *summary, size_t
         NSString *message = decode(summary, summary_len);
         onMain(^{
             if (atomic_load(&g_active_task_id) != task_id) return;
-            setActiveTask(0);
-            ui.currentMission = nil;
-            simEvent(@"task_end", @{@"task_id": @(task_id), @"ok": @((BOOL)(ok != 0))});
-            [ui applyHudEvent:HUD_EV_TASK_END arg:task_id];
+            [ui finishTask:task_id ok:ok != 0];
             if (!ok) [ui showMissionError:message];
             bf_ui_pump();
         });
