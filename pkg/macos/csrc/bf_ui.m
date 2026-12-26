@@ -5,6 +5,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <Speech/Speech.h>
 #import <os/lock.h>
+#include <dlfcn.h>
 #include <stdatomic.h>
 #include <math.h>
 #include <fcntl.h>
@@ -707,7 +708,33 @@ static double audioRMS(const float *samples, size_t count, size_t stride) {
     return rms;
 }
 
-enum { BFPreRoll = 4800, BFMaxSamples = 240000, BFWindow = 320, BFPartialStart = 5120, BFPartialStep = 1920 };
+enum { BFPreRoll = 4800, BFMaxSamples = 240000, BFWindow = 160, BFPartialStart = 5120, BFPartialStep = 1920,
+       BFSileroWindow = 512, BFSileroIdleSamples = 16000 };
+
+// Mach-O dead-strips exports referenced only by dlsym. Retain relocations to
+// the strong Blood exports, with weak defaults for standalone UI builds.
+__attribute__((weak)) uint64_t bf_silero_open(float threshold) { return 0; }
+__attribute__((weak)) int32_t bf_silero_step(uint64_t id, const float *samples, size_t count) { return -1; }
+__attribute__((weak)) void bf_silero_reset(uint64_t id) {}
+__attribute__((weak)) void bf_silero_close(uint64_t id) {}
+
+__attribute__((used)) static uint64_t (*sileroOpen)(float) = bf_silero_open;
+__attribute__((used)) static int32_t (*sileroStep)(uint64_t, const float *, size_t) = bf_silero_step;
+__attribute__((used)) static void (*sileroReset)(uint64_t) = bf_silero_reset;
+__attribute__((used)) static void (*sileroClose)(uint64_t) = bf_silero_close;
+
+static uint64_t openSilero(void) {
+    if ([environment("BLOODFALL_SILERO") isEqualToString:@"0"]) return 0;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        sileroOpen = dlsym(RTLD_DEFAULT, "bf_silero_open");
+        sileroStep = dlsym(RTLD_DEFAULT, "bf_silero_step");
+        sileroReset = dlsym(RTLD_DEFAULT, "bf_silero_reset");
+        sileroClose = dlsym(RTLD_DEFAULT, "bf_silero_close");
+    });
+    if (!sileroOpen || !sileroStep || !sileroReset || !sileroClose) return 0;
+    return sileroOpen(0.45f);
+}
 
 typedef struct {
     uint64_t utteranceEpoch, speechStartMs, speechEndMs;
@@ -728,6 +755,10 @@ static NSString *voiceWords(NSString *spoken);
     AVAudioFormat *_monoSource;
     AVAudioConverter *_converter;
     float _preRoll[BFPreRoll], _window[BFWindow], _samples[BFMaxSamples];
+    uint64_t _sileroHandle;
+    float _sileroBuf[BFSileroWindow];
+    size_t _sileroFill, _sileroIdle;
+    BOOL _sileroSpeech;
     size_t _head, _filled, _windowCount, _count, _duration, _quiet;
     int _peak;
     double _noiseFloor;
@@ -754,11 +785,20 @@ static NSString *voiceWords(NSString *spoken);
     _converter = [[AVAudioConverter alloc] initFromFormat:_monoSource toFormat:mono];
     if (!_monoSource || !_converter) return nil;
     _noiseFloor = 0.004;
+    _sileroHandle = openSilero();
     return self;
+}
+
+- (void)dealloc {
+    if (_sileroHandle) sileroClose(_sileroHandle);
 }
 
 - (void)close {
     _closed = YES;
+    if (_sileroHandle) {
+        sileroClose(_sileroHandle);
+        _sileroHandle = 0;
+    }
     [_stream close];
     _stream = nil;
 }
@@ -790,8 +830,36 @@ static NSString *voiceWords(NSString *spoken);
     /* Conservative adaptive noise floor: tracks room hum (both raw ~0.010 and AEC ~0.0003) */
     double startThresh = fmax(0.005, _noiseFloor * 1.65);
     double endThresh = fmax(0.0035, _noiseFloor * 1.25);
+    if (_sileroHandle) {
+        for (size_t offset = 0; offset < BFWindow;) {
+            size_t n = MIN(BFSileroWindow - _sileroFill, BFWindow - offset);
+            memcpy(_sileroBuf + _sileroFill, _window + offset, n * sizeof(float));
+            _sileroFill += n;
+            offset += n;
+            if (_sileroFill == BFSileroWindow) {
+                int32_t result = sileroStep(_sileroHandle, _sileroBuf, BFSileroWindow);
+                _sileroFill = 0;
+                if (result < 0) {
+                    sileroClose(_sileroHandle);
+                    _sileroHandle = 0;
+                    break;
+                }
+                _sileroSpeech = result == 1;
+            }
+        }
+    }
+    BOOL voiced = _count ? rms >= endThresh : rms > startThresh;
+    if (_sileroHandle) {
+        voiced = _sileroSpeech && rms > 0.002;
+        _sileroIdle = !_count && !voiced ? _sileroIdle + BFWindow : 0;
+        if (_sileroIdle >= BFSileroIdleSamples) {
+            sileroReset(_sileroHandle);
+            _sileroIdle = 0;
+            _sileroSpeech = NO;
+        }
+    }
     if (!_count) {
-        if (rms <= startThresh) {
+        if (!voiced) {
             double alpha = rms < _noiseFloor ? 0.15 : 0.015;
             _noiseFloor = fmin(0.018, fmax(0.0004, _noiseFloor + (rms - _noiseFloor) * alpha));
             atomic_store(&g_audio_level_milli, 0);
@@ -824,7 +892,7 @@ static NSString *voiceWords(NSString *spoken);
     _count += BFWindow;
     _duration += BFWindow;
     _peak = MAX(_peak, MAX(displayMilli, (int)fmin(1000.0, rms * 8500.0)));
-    _quiet = rms < endThresh ? _quiet + BFWindow : 0;
+    _quiet = voiced ? 0 : _quiet + BFWindow;
     size_t speech = _duration - _quiet;
     size_t endSilence = speech < 700 * 16 ? 90 * 16 : 210 * 16;
     BOOL final = _quiet >= endSilence || _count == BFMaxSamples;
@@ -1092,7 +1160,14 @@ static BOOL hasExplicitVoiceAction(NSString *words) {
     return NO;
 }
 
+static BOOL localOmlxEnabled(void) {
+    if ([environment("BLOODFALL_LOCAL_OFF") isEqualToString:@"1"] ||
+        [environment("BLOODFALL_FORCE_JEV") isEqualToString:@"1"]) return NO;
+    return [NSFileManager.defaultManager fileExistsAtPath:[@"~/.omlx/settings.json" stringByExpandingTildeInPath]];
+}
+
 static void isAddressedToAgent(NSString *spoken, void (^complete)(BOOL)) {
+    if (localOmlxEnabled()) { complete(YES); return; }
     NSString *words = voiceWords(spoken);
     if (simMode || isStopWord(words)) { complete(YES); return; }
     if (humanTyping()) { complete(NO); return; }
@@ -1537,6 +1612,10 @@ static BOOL isNoiseTranscript(NSString *spoken, int peakMilli, BOOL isLiveMic) {
 - (void)checkAppleTranscript:(NSString *)spoken {
     if (simMode) { [self submitSpoken:spoken]; return; }
     if (_checkingSpeech || !self.request) return;
+    if (isNoiseTranscript(spoken, self.utterancePeakMilli, _engine != nil)) {
+        [self submitSpoken:spoken];
+        return;
+    }
     _checkingSpeech = YES;
     SFSpeechAudioBufferRecognitionRequest *request = self.request;
     uint64_t epoch = bf_ui_cancel_epoch();
