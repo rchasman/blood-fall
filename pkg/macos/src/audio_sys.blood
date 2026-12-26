@@ -1,0 +1,314 @@
+namespace fall.macos
+
+@derive(Copy)
+struct AudioResampler {
+    rate: f64
+    previous: f32 = 0.0f32
+    phase: f64 = 16000.0
+}
+
+// Phase is relative to the current input frame in units of 1/16000 frame.
+fn AudioResampler.push(mut state: AudioResampler, sample: f32, mut out: Vec<f32>) {
+    if state.rate == 16000.0 { out.push(sample); return }
+    state.phase -= 16000.0
+    while state.phase <= 0.0 {
+        let weight = (-state.phase / 16000.0).to_f32()
+        out.push(sample + (state.previous - sample) * weight)
+        state.phase += state.rate
+    }
+    state.previous = sample
+}
+
+pub fn audio_read_wav_16k(path: str) -> Option<Vec<f32>> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) ?? return .None
+    let clip = audio.decode_wav_mono(bytes.view_of()) ?? return .None
+    if clip.sample_rate == 0 { return .None }
+    let state = AudioResampler { rate: clip.sample_rate.to_f64() }
+    let out: Vec<f32> = []
+    for sample in clip.samples { state.push(sample, mut out) }
+    while state.phase < 16000.0 {
+        out.push(state.previous)
+        state.phase += state.rate
+    }
+    .Some(move out)
+}
+
+@repr(C) @derive(Copy)
+struct AudioFormat {
+    rate: f64, format: u32 = 0x6c70636d, flags: u32 = 0x29,
+    packet_bytes: u32 = 4, packet_frames: u32 = 1, frame_bytes: u32 = 4,
+    channels: u32 = 1, bits: u32 = 32, reserved: u32 = 0,
+}
+
+extern service AudioCallbacks {
+    @c_symbol("bf_audio_vpio_cb") fn input() -> std.ffi.CFn<fn(u64, u64, u64, u32, u32, u64) -> i32>
+}
+
+extern service AudioApi {
+    @indirect fn find(f: u64, prev: u64, @ptr desc: [u8]) -> u64
+    @indirect fn create(f: u64, component: u64, mut unit: u64) -> i32
+    @indirect fn set(f: u64, unit: u64, prop: u32, scope: u32, bus: u32, @ptr data: [u8], size: u32) -> i32
+    @indirect fn set_word(f: u64, unit: u64, prop: u32, scope: u32, bus: u32, mut data: u32, size: u32) -> i32
+    @indirect fn set_format(f: u64, unit: u64, prop: u32, scope: u32, bus: u32, mut data: AudioFormat, size: u32) -> i32
+    @indirect fn get_format(f: u64, unit: u64, prop: u32, scope: u32, bus: u32, mut data: AudioFormat, mut size: u32) -> i32
+    @indirect fn default_device(f: u64, obj: u32, @ptr prop: [u8], size: u32, qualifier: u64, mut bytes: u32, mut device: u32) -> i32
+    @indirect fn render(f: u64, unit: u64, flags: u64, time: u64, bus: u32, frames: u32, buffers: u64) -> i32
+    @indirect fn clear(f: u64, dst: u64, value: i32, size: u64) -> u64
+    @indirect fn load(f: u64, addr: u64, order: i32) -> u64
+    @indirect fn store(f: u64, addr: u64, value: u64, order: i32)
+}
+
+// Clang __atomic memory orders on Darwin.
+priv const AUDIO_ACQUIRE: i32 = 2
+priv const AUDIO_RELEASE: i32 = 3
+priv const AUDIO_RING_SIZE: u64 = 65536
+priv const AUDIO_SLICE: u64 = 16384
+priv const AUDIO_CHANNEL_LIMIT: u64 = 9
+
+@repr(C) @derive(Copy)
+priv struct AudioRenderState {
+    unit: u64, render: u64, channels: u64, load: u64, store: u64,
+}
+
+// One allocation: producer and consumer cursors, immutable render state,
+// 9-plane AudioBufferList, ring, then one scratch plane per possible channel.
+priv fn audio_list(ctx: u64) -> u64 { ctx + 16 + std.mem.size_of<AudioRenderState>() }
+priv fn audio_ring(ctx: u64) -> u64 { audio_list(ctx) + 8 + AUDIO_CHANNEL_LIMIT * 16 }
+fn audio_scratch(ctx: u64) -> u64 { audio_ring(ctx) + AUDIO_RING_SIZE * 4 }
+
+priv fn audio_header(ctx: u64) -> std.ffi.MutPtr<AudioRenderState> needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw(ctx + 16)
+}
+
+fn audio_allocate() -> u64 needs { LibDl, AudioApi, std.Unsafe } {
+    let load = dl_sym(DL_RTLD_DEFAULT, "__atomic_load_8")
+    let store = dl_sym(DL_RTLD_DEFAULT, "__atomic_store_8")
+    if load == 0 || store == 0 { return 0 }
+    let alloc = dl_sym(DL_RTLD_DEFAULT, "malloc")
+    let clear = dl_sym(DL_RTLD_DEFAULT, "memset")
+    if alloc == 0 || clear == 0 || dl_sym(DL_RTLD_DEFAULT, "free") == 0 { return 0 }
+    let size = audio_scratch(0) + AUDIO_SLICE * AUDIO_CHANNEL_LIMIT * 4
+    let ctx = LibDl.call_ptr_ptr(alloc, size)
+    if ctx != 0 {
+        // Touch every page before the render thread starts.
+        let _ = AudioApi.clear(clear, ctx, 0, size)
+        std.ffi.MutPtr.write(audio_header(ctx), AudioRenderState { unit: 0, render: 0, channels: 0, load, store })
+    }
+    ctx
+}
+
+fn audio_free(ctx: u64) needs { LibDl } {
+    LibDl.call_ptr_void(dl_sym(DL_RTLD_DEFAULT, "free"), ctx)
+}
+
+// Never overwrite unread frames. Only the producer publishes the write cursor.
+fn audio_publish(ctx: u64, frames: u64) needs { std.Unsafe, AudioApi } {
+    let api = std.ffi.MutPtr.read(audio_header(ctx))
+    let write = AudioApi.load(api.load, ctx, 0)
+    let read = AudioApi.load(api.load, ctx + 8, AUDIO_ACQUIRE)
+    let available = AUDIO_RING_SIZE - (write - read)
+    let count = if frames < available { frames } else { available }
+    let src: std.ffi.Ptr<f32> = std.ffi.Ptr.from_raw(audio_scratch(ctx))
+    let dst: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw(audio_ring(ctx))
+    for i in 0..count {
+        std.ffi.MutPtr.write_at(dst, (write + i) & (AUDIO_RING_SIZE - 1), std.ffi.Ptr.read_at(src, i))
+    }
+    AudioApi.store(api.store, ctx, write + count, AUDIO_RELEASE)
+}
+
+fn audio_consume(ctx: u64, mut state: AudioResampler, mut out: Vec<f32>) -> u64 needs { std.Unsafe, AudioApi } {
+    let api = std.ffi.MutPtr.read(audio_header(ctx))
+    let read = AudioApi.load(api.load, ctx + 8, 0)
+    let write = AudioApi.load(api.load, ctx, AUDIO_ACQUIRE)
+    let src: std.ffi.Ptr<f32> = std.ffi.Ptr.from_raw(audio_ring(ctx))
+    let before = out.len()
+    for i in read..write {
+        state.push(std.ffi.Ptr.read_at(src, i & (AUDIO_RING_SIZE - 1)), mut out)
+    }
+    AudioApi.store(api.store, ctx + 8, write, AUDIO_RELEASE)
+    out.len() - before
+}
+
+@c_fn("bf_audio_vpio_cb")
+pub fn bf_audio_vpio_cb(ctx: u64, flags: u64, time: u64, _bus: u32, frames: u32, _data: u64) -> i32 {
+    if frames.to_u64() > AUDIO_SLICE { return -10874 }
+    provide { std.Unsafe } {
+        provide { AudioApi } {
+            let api = std.ffi.MutPtr.read(audio_header(ctx))
+            let list = audio_list(ctx)
+            let words: std.ffi.MutPtr<u32> = std.ffi.MutPtr.from_raw(list)
+            for i in 0..api.channels { std.ffi.MutPtr.write_at(words, 3 + i * 4, frames * 4) }
+            let status = AudioApi.render(api.render, api.unit, flags, time, 1, frames, list)
+            if status == 0 { audio_publish(ctx, frames.to_u64()) }
+            status
+        }
+    }
+}
+
+priv struct AudioFunctions {
+    find: u64, create: u64, get: u64, set: u64, render: u64,
+    initialize: u64, start: u64, cleanup: AudioCleanup,
+}
+
+@derive(Copy)
+priv struct AudioCleanup {
+    stop: u64, uninitialize: u64, dispose: u64,
+}
+
+priv fn audio_functions() -> Option<AudioFunctions> needs { LibDl } {
+    let api = AudioFunctions {
+        find: dl_sym(DL_RTLD_DEFAULT, "AudioComponentFindNext"),
+        create: dl_sym(DL_RTLD_DEFAULT, "AudioComponentInstanceNew"),
+        get: dl_sym(DL_RTLD_DEFAULT, "AudioUnitGetProperty"),
+        set: dl_sym(DL_RTLD_DEFAULT, "AudioUnitSetProperty"),
+        render: dl_sym(DL_RTLD_DEFAULT, "AudioUnitRender"),
+        initialize: dl_sym(DL_RTLD_DEFAULT, "AudioUnitInitialize"),
+        start: dl_sym(DL_RTLD_DEFAULT, "AudioOutputUnitStart"),
+        cleanup: AudioCleanup {
+            stop: dl_sym(DL_RTLD_DEFAULT, "AudioOutputUnitStop"),
+            uninitialize: dl_sym(DL_RTLD_DEFAULT, "AudioUnitUninitialize"),
+            dispose: dl_sym(DL_RTLD_DEFAULT, "AudioComponentInstanceDispose"),
+        },
+    }
+    if api.find == 0 || api.create == 0 || api.get == 0 || api.set == 0 || api.render == 0 ||
+        api.initialize == 0 || api.start == 0 || api.cleanup.stop == 0 || api.cleanup.uninitialize == 0 || api.cleanup.dispose == 0 { return .None }
+    .Some(move api)
+}
+
+priv fn audio_default_input(unit: u64, set: u64) -> bool needs { LibDl, AudioApi } {
+    let get = dl_sym(DL_RTLD_DEFAULT, "AudioObjectGetPropertyData")
+    if get == 0 { return false }
+    let prop = std.bytes.Bytes.zeroed(12)
+    prop.put_u32_le(0, 0x64496e20) // 'dIn '
+    prop.put_u32_le(4, 0x676c6f62) // 'glob'
+    let size = 4u32
+    let device = 0u32
+    if AudioApi.default_device(get, 1, prop.view_of(), 0, 0, mut size, mut device) != 0 || device == 0 { return false }
+    AudioApi.set_word(set, unit, 2000, 0, 0, mut device, 4) == 0
+}
+
+priv fn audio_format(unit: u64, get: u64, scope: u32) -> Option<AudioFormat> needs { AudioApi } {
+    let fmt = AudioFormat { rate: 0.0 }
+    let size = 40u32
+    if AudioApi.get_format(get, unit, 8, scope, 1, mut fmt, mut size) != 0 || size != 40 { return .None }
+    if !(fmt.rate >= 1.0 && fmt.rate <= 768000.0) || fmt.channels == 0 { return .None }
+    .Some(fmt)
+}
+
+priv fn audio_initialize(unit: u64, api: AudioFunctions, format: AudioFormat) -> bool needs { LibDl, AudioApi } {
+    let fmt = format
+    AudioApi.set_format(api.set, unit, 8, 2, 1, mut fmt, 40) == 0 && LibDl.call_ptr_i32(api.initialize, unit) == 0
+}
+
+priv fn audio_configure(unit: u64, api: AudioFunctions, ctx: u64, voice: bool) -> bool needs { LibDl, AudioApi, AudioCallbacks } {
+    let on = 1u32
+    let off = 0u32
+    if AudioApi.set_word(api.set, unit, 2003, 1, 1, mut on, 4) != 0 ||
+        AudioApi.set_word(api.set, unit, 2003, 2, 0, mut off, 4) != 0 { return false }
+    if voice {
+        let duck = std.bytes.Bytes.zeroed(8)
+        duck.put_u32_le(4, 10)
+        let _ = AudioApi.set(api.set, unit, 2108, 0, 0, duck.view_of(), 8)
+    } else if !audio_default_input(unit, api.set) { return false }
+    let callback = std.bytes.Bytes.zeroed(16)
+    callback.put_u64_le(0, std.ffi.CFn.raw(AudioCallbacks.input()))
+    callback.put_u64_le(8, ctx)
+    if AudioApi.set(api.set, unit, 2005, 0, 1, callback.view_of(), 16) != 0 { return false }
+    let fmt = AudioFormat { rate: 16000.0 }
+    // HAL can accept a mismatched rate yet deliver no input callbacks.
+    if voice && audio_initialize(unit, api, fmt) { return true }
+    let hardware = audio_format(unit, api.get, 1) ?? return false
+    fmt.rate = hardware.rate
+    if audio_initialize(unit, api, fmt) { return true }
+    fmt.channels = hardware.channels
+    if fmt.channels == 1 || fmt.channels.to_u64() > AUDIO_CHANNEL_LIMIT { return false }
+    audio_initialize(unit, api, fmt)
+}
+
+priv fn audio_prepare(ctx: u64, unit: u64, render: u64, fmt: AudioFormat) -> bool needs { std.Unsafe } {
+    if fmt.format != 0x6c70636d || (fmt.flags & 1) == 0 || (fmt.flags & 2) != 0 || fmt.bits != 32 ||
+        fmt.frame_bytes != 4 || fmt.channels.to_u64() > AUDIO_CHANNEL_LIMIT ||
+        (fmt.channels > 1 && (fmt.flags & 32) == 0) { return false }
+    let state = std.ffi.MutPtr.read(audio_header(ctx))
+    state.unit = unit
+    state.render = render
+    state.channels = fmt.channels.to_u64()
+    std.ffi.MutPtr.write(audio_header(ctx), state)
+    let list = audio_list(ctx)
+    let words: std.ffi.MutPtr<u32> = std.ffi.MutPtr.from_raw(list)
+    let ptrs: std.ffi.MutPtr<u64> = std.ffi.MutPtr.from_raw(list)
+    std.ffi.MutPtr.write(words, fmt.channels)
+    for i in 0..state.channels {
+        std.ffi.MutPtr.write_at(words, 2 + i * 4, 1)
+        std.ffi.MutPtr.write_at(ptrs, 2 + i * 2, audio_scratch(ctx) + i * AUDIO_SLICE * 4)
+    }
+    true
+}
+
+priv struct AudioCapture {
+    ctx: u64, unit: u64, cleanup: AudioCleanup, channels: u32, state: AudioResampler,
+}
+
+priv fn audio_release(api: AudioCleanup, unit: u64, ctx: u64, initialized: bool, started: bool) needs { LibDl } {
+    if started { let _ = LibDl.call_ptr_i32(api.stop, unit) }
+    if initialized { let _ = LibDl.call_ptr_i32(api.uninitialize, unit) }
+    let _ = LibDl.call_ptr_i32(api.dispose, unit)
+    audio_free(ctx)
+}
+
+priv fn audio_try_open(api: AudioFunctions, voice: bool) -> Option<u64> needs { std.Unsafe, LibDl, AudioApi, AudioCallbacks } {
+    let desc = std.bytes.Bytes.zeroed(20)
+    desc.put_u32_le(0, 0x61756f75)
+    desc.put_u32_le(4, if voice { 0x7670696f } else { 0x6168616c })
+    desc.put_u32_le(8, 0x6170706c)
+    let component = AudioApi.find(api.find, 0, desc.view_of())
+    if component == 0 { return .None }
+    let ctx = audio_allocate()
+    if ctx == 0 { return .None }
+    let unit = 0u64
+    if AudioApi.create(api.create, component, mut unit) != 0 || unit == 0 { audio_free(ctx); return .None }
+    let initialized = audio_configure(unit, api, ctx, voice)
+    if !initialized { audio_release(api.cleanup, unit, ctx, false, false); return .None }
+    let fmt = audio_format(unit, api.get, 2) ?? { audio_release(api.cleanup, unit, ctx, true, false); return .None }
+    if !audio_prepare(ctx, unit, api.render, fmt) || LibDl.call_ptr_i32(api.start, unit) != 0 {
+        audio_release(api.cleanup, unit, ctx, true, false)
+        return .None
+    }
+    let capture = AudioCapture { ctx, unit, cleanup: api.cleanup, channels: fmt.channels, state: AudioResampler { rate: fmt.rate } }
+    match std.hot.try_box_new_shared(move capture) {
+        .Ok(id) => .Some(id),
+        .Err(_) => { audio_release(api.cleanup, unit, ctx, true, true); .None },
+    }
+}
+
+pub fn audio_capture_open(use_aec: bool) -> Option<u64> needs { std.Unsafe, LibDl, AudioApi, AudioCallbacks, std.sys.Env } {
+    let api = audio_functions() ?? return .None
+    if use_aec && (std.sys.Env.var("BLOODFALL_AEC") ?? "") != "0" {
+        if audio_try_open(api, true) is .Some(id) { return .Some(id) }
+    }
+    audio_try_open(api, false)
+}
+
+pub fn audio_capture_sample_rate(id: u64) -> f64 {
+    let capture = std.hot.try_box_take<AudioCapture>(id) ?? return 0.0
+    defer std.hot.box_put(id, move capture)
+    capture.state.rate
+}
+
+pub fn audio_capture_channels(id: u64) -> u32 {
+    let capture = std.hot.try_box_take<AudioCapture>(id) ?? return 0
+    defer std.hot.box_put(id, move capture)
+    capture.channels
+}
+
+pub fn audio_capture_drain_16k(id: u64, mut out: Vec<f32>) -> u64 needs { AudioApi, std.Unsafe } {
+    let capture = std.hot.try_box_take<AudioCapture>(id) ?? return 0
+    defer std.hot.box_put(id, move capture)
+    audio_consume(capture.ctx, mut capture.state, mut out)
+}
+
+pub fn audio_capture_close(id: u64) needs { LibDl } {
+    if std.hot.try_box_into_inner<AudioCapture>(id) is .Some(capture) {
+        audio_release(capture.cleanup, capture.unit, capture.ctx, true, true)
+    }
+}
