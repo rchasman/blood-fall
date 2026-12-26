@@ -59,24 +59,8 @@ void bf_sleep_ms(uint64_t ms);
 int32_t bf_is_password_manager_bundle(const char *bundle_id);
 void bf_get_permissions(bf_perms *out);
 
-uint64_t bf_ax_change_count(void);
-int32_t bf_ax_wait_quiet(uint64_t after_count, uint64_t quiet_ms, uint64_t max_ms);
-int32_t bf_ax_running_apps(uint8_t *out, size_t cap, size_t *out_len);
-int32_t bf_ax_installed_apps(uint8_t *out, size_t cap, size_t *out_len);
-int32_t bf_ax_pointed_control(uint8_t *out, size_t cap, size_t *out_len);
-
-/* Accessibility indexer & AX execution (bf_ax.m)
- * Returns JSON UTF-8 bytes into caller-owned buffer, or negative required size / BF_ERR.
- */
+/* HUD snapshot prefetch (out = NULL, cap = 0). */
 int64_t bf_ax_capture_snapshot(uint64_t max_elements, uint64_t time_budget_ms, uint8_t *out, size_t cap);
-int64_t bf_ax_focused_context(uint8_t *out, size_t cap);
-int64_t bf_ax_revalidate(uint64_t snapshot_id, uint64_t element_id, uint8_t *out, size_t cap);
-int64_t bf_ax_hit_test(double x, double y, uint8_t *out, size_t cap);
-int64_t bf_ax_cursor_element(uint8_t *out, size_t cap);
-int32_t bf_ax_press(uint64_t handle, uint64_t expected_epoch);
-int32_t bf_ax_set_value(uint64_t handle, const uint8_t *text, size_t text_len, uint64_t expected_epoch);
-int32_t bf_ax_invoke_menu(const uint8_t *name, size_t name_len, uint64_t expected_epoch);
-void bf_ax_invalidate_cache(void);
 
 /* ScreenCaptureKit capture (bf_capture.m) */
 int32_t bf_capture_ocr_text(uint64_t limit_ms, uint8_t *out, size_t cap, size_t *out_len);
@@ -88,29 +72,8 @@ int64_t bf_capture_crop(double x, double y, double w, double h, uint32_t max_wid
                         bf_frame_meta *meta, uint8_t *jpeg_out, size_t jpeg_cap);
 void bf_capture_set_marker(double x, double y, int32_t active);
 
-/* Tagged CGEvent input & dedicated-thread .defaultTap takeover/confirm (bf_input.m) */
-uint64_t bf_input_epoch(void);
 uint64_t bf_input_last_human_key_ms(void);
-int32_t bf_input_start_tap(void);
-void bf_input_stop_tap(void);
-int32_t bf_input_tap_operational(void);
-void bf_input_set_drive_active(int32_t active);
 void bf_input_abort_all(void);
-int32_t bf_input_move(double x, double y, uint64_t expected_epoch);
-int32_t bf_input_click(double x, double y, int32_t button, int32_t count, uint64_t expected_epoch);
-int32_t bf_input_drag(double x1, double y1, double x2, double y2, uint64_t expected_epoch);
-int32_t bf_input_scroll(int32_t dx, int32_t dy, double x, double y, int32_t has_point, uint64_t expected_epoch);
-int32_t bf_input_type(const uint8_t *text, size_t len, uint64_t expected_epoch);
-int32_t bf_input_key(const uint8_t *spec, size_t len, uint64_t expected_epoch);
-int32_t bf_input_hold_key(const uint8_t *spec, size_t len, uint64_t duration_ms, uint64_t expected_epoch);
-int32_t bf_input_hotkey(const uint8_t *name, size_t len, uint64_t expected_epoch);
-int32_t bf_input_open_app(const uint8_t *name, size_t len, uint64_t expected_epoch);
-int32_t bf_input_open_url(const uint8_t *url, size_t len, uint64_t expected_epoch);
-int32_t bf_confirm_wait(uint64_t nonce, uint64_t expected_epoch, uint64_t timeout_ms,
-                        const uint8_t *title, size_t title_len,
-                        const uint8_t *reason, size_t reason_len,
-                        double x, double y, int32_t has_point,
-                        uint64_t *decided_ms_out);
 
 /* Native macOS HUD, click-through overlay, menu bar & on-device voice (bf_ui.m) */
 void bf_ui_init_app(void);
