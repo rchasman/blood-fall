@@ -1,0 +1,164 @@
+namespace fall.macos
+
+pub struct NetReadResult {
+    pub code: i32
+    pub status: i32
+    pub data: Vec<u8>
+}
+
+priv struct NetStreamState {
+    status: i32 = 0
+    data: Vec<u8> = []
+    terminal: i32 = -2
+    cancelled: bool = false
+}
+
+priv struct NetJob {
+    state: std.sync.Shared<std.sync.Mutex<NetStreamState>>
+    request: http.ClientRequest
+}
+
+priv struct NetStream {
+    state: std.sync.Shared<std.sync.Mutex<NetStreamState>>
+    thread: std.sys.Thread<()>
+}
+
+priv fn net_request(url: str, headers_blob: str, body: str) -> Option<http.ClientRequest> {
+    let .Ok(_) = try http.parse_url(url) else { return .None }
+    let req = if body.is_empty() { http.ClientRequest.get(url) } else { http.ClientRequest.post(url).with_json_body(body) }
+    req.timeout = http.ClientTimeout { headers_ms: 15000, idle_ms: 15000, total_ms: 25000 }
+    for line in move headers_blob.split("\n") {
+        if line.is_empty() { continue }
+        let colon = line.find(":") ?? return .None
+        let value = line[colon + 1..line.len()].trim()
+        let .Ok(_) = try req.headers.set(line[0..colon].clone(), value) else { return .None }
+    }
+    .Some(move req)
+}
+
+priv fn net_run(move job: NetJob) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let NetJob { state, request } = move job
+    defer std.sync.Shared.release_mutex(move state)
+    defer std.sync.Shared.with_mutex(state) { mut s => if s.terminal == -2 { s.terminal = -1 } }
+    if (std.sync.Shared.with_mutex(state) { mut s => s.cancelled }) { return }
+    let config = http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_total: 0 }
+    let roots: Option<tls.TrustStore> = if request.url.starts_with("https://") { .Some(tls.TrustStore.system() ?? return) } else { .None }
+    let core = http.ClientReactorCore.open(config) ?? return
+    defer core.shutdown()
+    let prepared = config.resolve_request(move request, move roots) ?? return
+    let _ = core.submit_open(move prepared, std.sys.Clock.now())
+    let handle: Option<http.BodyHandle> = .None
+    let success = false
+    let diagnostic = std.bytes.Bytes.new()
+    let read = false
+    let done = false
+    loop {
+        let (cancelled, full) = std.sync.Shared.with_mutex(state) { mut s => (s.cancelled, !s.data.is_empty()) }
+        if cancelled || done { break }
+        if full {
+            std.sys.Clock.sleep(std.time.millis(1))
+            continue
+        }
+        if read && handle is .Some(h) {
+            if core.submit_read(h, 65536, std.sys.Clock.now()) is .Err(_) { break }
+            read = false
+        }
+        if !core.has_events() {
+            let .Ok(_) = try core.poll_once(.Some(5000000)) else { break }
+        }
+        let events = core.take_events()
+        for event in move events {
+            match move event {
+                .Opened { response, .. } => {
+                    let (status, _, body) = response.into_parts()
+                    success = status >= 200 && status < 300
+                    std.sync.Shared.with_mutex(state) { mut s => s.status = status.to_i32() }
+                    let old = std.mem.replace(mut handle, .Some(move body))
+                    if move old is .Some(prev) { let _ = core.submit_close(move prev, true, std.sys.Clock.now()) }
+                    read = true
+                },
+                .ReadDone { chunk, .. } => {
+                    done = chunk.done
+                    if success {
+                        let data = move chunk.data
+                        std.sync.Shared.with_mutex(state) { mut s =>
+                            s.data = move data
+                            if done { s.terminal = 0 }
+                        }
+                    } else {
+                        let count = std.num.min(chunk.data.len(), 65536 - diagnostic.len())
+                        diagnostic.push_bytes(chunk.data[0..count])
+                        if diagnostic.len() == 65536 { done = true }
+                    }
+                    read = true
+                },
+                .OpenFailed { .. } => done = true,
+                .ReadFailed { .. } => done = true,
+                .Closed { .. } => done = true,
+            }
+        }
+    }
+    if !success {
+        let data = diagnostic.into_vec()
+        std.sync.Shared.with_mutex(state) { mut s => s.data = move data; s.terminal = -1 }
+    }
+    if move handle is .Some(body) { let _ = core.submit_close(move body, true, std.sys.Clock.now()) }
+}
+
+priv fn net_stop(move stream: NetStream) {
+    let NetStream { state, thread } = move stream
+    std.sync.Shared.with_mutex(state) { mut s => s.cancelled = true }
+    std.sys.Thread.join(move thread)
+    std.sync.Shared.release_mutex(move state)
+}
+
+pub fn net_stream_start(url: str, headers_blob: str, body: str) -> u64 needs { std.sys.Threads, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let request = net_request(url, headers_blob, body) ?? return 0
+    let state = std.sync.Shared.new_mutex(NetStreamState {})
+    let job = NetJob { state: state.share(), request }
+    let thread = match std.sys.Thread.spawn(move job, { move input =>
+        net_run(move input)
+    }) {
+        .Ok(worker) => worker,
+        .Err(err) => {
+            std.sync.Shared.release_mutex(move err.arg.state)
+            std.sync.Shared.release_mutex(move state)
+            return 0
+        },
+    }
+    match std.hot.try_box_new_shared(NetStream { state, thread }) {
+        .Ok(id) => id,
+        .Err(unused) => { net_stop(move unused); 0 },
+    }
+}
+
+pub fn net_stream_cancel(id: u64) {
+    loop {
+        match std.hot.try_box_lease<NetStream>(id, std.hot.box_key<NetStream>()) {
+            .Invalid => return,
+            .Busy => continue,
+            .Claimed(pair) => {
+                let (lease, stream) = move pair
+                std.hot.box_retire(move lease)
+                net_stop(move stream)
+                return
+            },
+        }
+    }
+}
+
+pub fn net_stream_read(id: u64, timeout_ms: u64) -> NetReadResult needs { std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    loop {
+        let result = std.hot.try_with_box<NetStream, NetReadResult>(id) { stream =>
+            std.sync.Shared.with_mutex(stream.state) { mut s =>
+                let data = std.mem.replace(mut s.data, [])
+                let code = if data.is_empty() || s.terminal == -1 { s.terminal } else { 1 }
+                NetReadResult { code, status: s.status, data }
+            }
+        } ?? return NetReadResult { code: -1, status: 0, data: [] }
+        if result.code == 0 || result.code == -1 { net_stream_cancel(id) }
+        if result.code != -2 || (std.sys.Clock.now() - start) / 1000000 >= timeout_ms { return result }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
