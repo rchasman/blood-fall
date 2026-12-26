@@ -1,0 +1,706 @@
+namespace fall.macos
+
+priv fn ax_menu_title(title: str) -> str {
+    if title.ends_with("…") || title.ends_with("...") { return title[0..title.len() - 3].clone() }
+    title.clone()
+}
+
+priv fn ax_excluded_bundle(identifier: str) -> bool {
+    let context = fall.core.Snapshot.empty()
+    context.bundle_id = identifier.clone()
+    std.text.lower(identifier) == "com.bloodfall.agent" || fall.core.is_password_manager_context(.Some(move context))
+}
+
+pub extern service AxApi {
+    @indirect fn get(f: u64, obj: u64, key: u64) -> u64
+    @indirect fn associate(f: u64, obj: u64, key: u64, value: u64, policy: u64)
+    @indirect fn process(f: u64) -> i32
+    @indirect fn application(f: u64, pid: i32) -> u64
+    @indirect fn pid(f: u64, el: u64, mut out: i32) -> i32
+    @indirect fn timeout(f: u64, el: u64, seconds: f32) -> i32
+    @indirect fn hit(f: u64, el: u64, x: f32, y: f32, mut out: u64) -> i32
+    @indirect fn attr(f: u64, el: u64, key: u64, mut out: u64) -> i32
+    @indirect fn attrs(f: u64, el: u64, keys: u64, flags: u64, mut out: u64) -> i32
+    @indirect fn actions(f: u64, el: u64, mut out: u64) -> i32
+    @indirect fn set(f: u64, el: u64, key: u64, value: u64) -> i32
+    @indirect fn geometry(f: u64, value: u64, kind: u32, mut out: CgPoint) -> u8
+    @indirect fn cursor(f: u64, event: u64) -> CgPoint
+    @indirect fn windows(f: u64, options: u32, window: u32) -> u64
+    @indirect fn bounds(f: u64, dict: u64, mut out: CgRect) -> u8
+    @indirect fn observe(f: u64, pid: i32, callback: u64, mut out: u64) -> i32
+    @indirect fn subscribe(f: u64, observer: u64, app: u64, key: u64, context: u64) -> i32
+    @indirect fn source(f: u64, run_loop: u64, source: u64, mode: u64)
+    @indirect fn pump(f: u64, mode: u64, seconds: f64, once: u8) -> i32
+}
+
+priv extern service AxCallbacks {
+    @c_symbol("bf_ax_observer_cb") fn observer() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> ()>
+}
+
+pub bundle AxSystem = { LibDl, ObjcApi, CoreSysApi, AxApi, AxCallbacks }
+
+priv fn ax_sym(name: str) -> u64 needs { LibDl } {
+    let address = dl_sym(DL_RTLD_DEFAULT, name)
+    assert address != 0
+    address
+}
+
+@derive(Copy)
+priv struct AxEvents {
+    observer: u64 = 0
+    count: u64 = 0
+    last: u64 = 0
+}
+
+priv struct AxState {
+    events: u64
+    pid: i32 = 0
+    observer: u64 = 0
+    generation: u64 = 0
+    handles: u64 = 0
+    cache: Option<fall.core.Snapshot> = .None
+    revision: u64 = 0
+    limit: u64 = 0
+    manual: Vec<i32> = []
+    enhanced: Vec<i32> = []
+    installed: str = ""
+    refreshed: u64 = 0
+}
+
+// Publish a process-lifetime box under a private selector. The process seed is shared with ANE.
+priv fn ax_registry(rt: ObjcRt) -> u64 needs { AxSystem } {
+    let owner = rt.cls("NSWorkspace")
+    let key = rt.sel("bf_ax_state")
+    let existing = AxApi.get(ax_sym("objc_getAssociatedObject"), owner, key)
+    if existing != 0 { return rt.msg0(existing, rt.sel("unsignedLongLongValue")) }
+    let events = std.hot.box_new_shared(AxEvents {})
+    let slot = std.hot.box_new_shared(AxState { events })
+    let number = rt.msg1(rt.cls("NSNumber"), rt.sel("numberWithUnsignedLongLong:"), slot)
+    AxApi.associate(ax_sym("objc_setAssociatedObject"), owner, key, number, 1)
+    slot
+}
+
+priv fn ax_unlock(owner: u64) needs { LibDl } {
+    let _ = LibDl.call_ptr_i32(ax_sym("objc_sync_exit"), owner)
+}
+
+priv fn ax_with<R>(work: (ObjcRt, mut AxState) -> R) -> R needs { AxSystem } {
+    let rt = ObjcRt.open()
+    let pool = LibDl.call_void_ptr(rt.pool_push)
+    defer LibDl.call_ptr_void(rt.pool_pop, pool)
+    let owner = rt.cls("NSWorkspace")
+    let _ = LibDl.call_ptr_i32(ax_sym("objc_sync_enter"), owner)
+    defer ax_unlock(owner)
+    let id = ax_registry(rt)
+    let state = std.hot.box_take<AxState>(id)
+    defer std.hot.box_put(id, move state)
+    work(rt, mut state)
+}
+
+priv fn ax_events<R>(id: u64, work: (mut AxEvents) -> R) -> R {
+    loop {
+        match std.hot.try_box_claim<AxEvents>(id) {
+            .Busy => continue,
+            .Invalid => {
+                let empty = AxEvents {}
+                return work(mut empty)
+            },
+            .Claimed(current) => {
+                let events = current
+                defer std.hot.box_put(id, move events)
+                return work(mut events)
+            },
+        }
+    }
+}
+
+@c_fn("bf_ax_observer_cb")
+pub fn bf_ax_observer_cb(observer: u64, _el: u64, _note: u64, context: u64) {
+    provide { std.Unsafe } {
+        provide { LibDl, CoreSysApi } {
+            let now = sys_now_ms()
+            ax_events(context) { mut events =>
+                if observer == events.observer {
+                    events.count += 1
+                    events.last = now
+                }
+            }
+        }
+    }
+}
+
+priv fn ax_workspace(rt: ObjcRt) -> u64 needs { ObjcApi } {
+    rt.msg0(rt.cls("NSWorkspace"), rt.sel("sharedWorkspace"))
+}
+
+priv fn ax_front(rt: ObjcRt) -> u64 needs { ObjcApi } {
+    rt.msg0(ax_workspace(rt), rt.sel("frontmostApplication"))
+}
+
+priv fn ax_text(rt: ObjcRt, obj: u64, selector: str) -> str needs { ObjcApi, std.Unsafe } {
+    rt.from_ns_string(rt.msg0(obj, rt.sel(selector)))
+}
+
+priv fn ax_add_name(mut names: Vec<str>, identifier: str, raw: str) {
+    let name = raw.trim()
+    if identifier.is_empty() || ax_excluded_bundle(identifier) || name.is_empty() || std.text.lower(name) == "bloodfall" { return }
+    if !name.contains("\n") && !name.contains("\r") && !names.contains(name) { names.push(name) }
+}
+
+priv fn ax_running(rt: ObjcRt) -> Vec<str> needs { ObjcApi, std.Unsafe } {
+    let apps = rt.msg0(ax_workspace(rt), rt.sel("runningApplications"))
+    let names: Vec<str> = []
+    for i in 0..rt.msg0(apps, rt.sel("count")) {
+        let app = rt.msg1(apps, rt.sel("objectAtIndex:"), i)
+        if rt.msg0(app, rt.sel("activationPolicy")) == 0 && rt.msg0_u8(app, rt.sel("isTerminated")) == 0 {
+            ax_add_name(mut names, ax_text(rt, app, "bundleIdentifier"), ax_text(rt, app, "localizedName"))
+        }
+    }
+    names
+}
+
+priv fn ax_scan(rt: ObjcRt, path: str, depth: u64, mut names: Vec<str>) needs { ObjcApi, std.Unsafe, std.sys.Fs } {
+    let entries = std.sys.Fs.list(path) ?? return
+    for entry in entries {
+        if entry.name.starts_with(".") { continue }
+        let full = std.path.join(path, entry.name)
+        if std.text.lower(entry.name).ends_with(".app") {
+            let app = rt.msg1(rt.cls("NSBundle"), rt.sel("bundleWithPath:"), rt.ns_string(full))
+            let display = rt.msg1(app, rt.sel("objectForInfoDictionaryKey:"), rt.ns_string("CFBundleDisplayName"))
+            let name = if display != 0 && rt.msg1(display, rt.sel("isKindOfClass:"), rt.cls("NSString")) != 0 { rt.from_ns_string(display) } else { entry.name[0..entry.name.len() - 4].clone() }
+            ax_add_name(mut names, ax_text(rt, app, "bundleIdentifier"), name)
+        } else if entry.kind == .Dir && depth > 0 {
+            ax_scan(rt, full, depth - 1, mut names)
+        }
+    }
+}
+
+pub fn ax_running_apps() -> str needs { AxSystem, std.Unsafe } {
+    ax_with() { rt, mut _state =>
+        let names = ax_running(rt)
+        names.sort()
+        std.text.join(names.slice(0, std.num.min(names.len(), 24)), ", ")
+    }
+}
+
+pub fn ax_installed_apps() -> str needs { AxSystem, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    ax_with() { rt, mut state =>
+        if state.installed.is_empty() || sys_now_ms() - state.refreshed >= 60000 {
+            let names = ax_running(rt)
+            for root in ["/Applications", "/System/Applications", "/System/Applications/Utilities"] { ax_scan(rt, root, 2, mut names) }
+            if std.sys.Env.var("HOME") is .Some(home) { ax_scan(rt, "$home/Applications", 2, mut names) }
+            names.sort()
+            state.installed = std.text.join(names, ", ")
+            state.refreshed = sys_now_ms()
+        }
+        state.installed.clone()
+    }
+}
+
+priv fn ax_trusted() -> bool needs { LibDl, CoreSysApi } {
+    CoreSysApi.check(ax_sym("AXIsProcessTrusted")) != 0
+}
+
+priv fn ax_allowed(rt: ObjcRt, app: u64) -> bool needs { ObjcApi, LibDl, AxApi, std.Unsafe } {
+    if app == 0 || rt.msg0_i32(app, rt.sel("processIdentifier")) == AxApi.process(ax_sym("getpid")) { return false }
+    !ax_excluded_bundle(ax_text(rt, app, "bundleIdentifier"))
+}
+
+priv fn ax_app(rt: ObjcRt, app: u64, timeout: f32) -> u64 needs { AxSystem, std.Unsafe } {
+    if !ax_allowed(rt, app) || !ax_trusted() { return 0 }
+    let el = AxApi.application(ax_sym("AXUIElementCreateApplication"), rt.msg0_i32(app, rt.sel("processIdentifier")))
+    if el != 0 { let _ = AxApi.timeout(ax_sym("AXUIElementSetMessagingTimeout"), el, timeout) }
+    el
+}
+
+priv fn ax_source(observer: u64, operation: str) needs { AxSystem, std.Unsafe } {
+    let source = LibDl.call_ptr_ptr(ax_sym("AXObserverGetRunLoopSource"), observer)
+    AxApi.source(ax_sym(operation), LibDl.call_void_ptr(ax_sym("CFRunLoopGetMain")), source, core_constant("kCFRunLoopDefaultMode"))
+}
+
+priv fn ax_track(rt: ObjcRt, mut state: AxState, front: u64) needs { AxSystem, std.Unsafe } {
+    let pid = if ax_allowed(rt, front) && ax_trusted() { rt.msg0_i32(front, rt.sel("processIdentifier")) } else { 0i32 }
+    if state.pid == pid && (pid == 0 || state.observer != 0) { return }
+    state.cache = .None
+    if state.observer != 0 {
+        ax_events(state.events) { mut events => events.observer = 0 }
+        ax_source(state.observer, "CFRunLoopRemoveSource")
+        rt.cf_release_safe(state.observer)
+        state.observer = 0
+    }
+    state.pid = pid
+    if pid == 0 { return }
+    let app = ax_app(rt, front, 0.25)
+    if app == 0 { return }
+    defer rt.cf_release_safe(app)
+    let observer = 0u64
+    if AxApi.observe(ax_sym("AXObserverCreate"), pid, std.ffi.CFn.raw(AxCallbacks.observer()), mut observer) != 0 || observer == 0 { return }
+    let active = false
+    for name in [
+        "AXApplicationActivated", "AXApplicationDeactivated", "AXFocusedUIElementChanged", "AXFocusedWindowChanged",
+        "AXMainWindowChanged", "AXWindowCreated", "AXWindowMoved", "AXWindowResized", "AXSheetCreated",
+        "AXMenuOpened", "AXMenuClosed", "AXValueChanged", "AXTitleChanged", "AXLayoutChanged",
+        "AXRowCountChanged", "AXSelectedRowsChanged", "AXSelectedChildrenChanged", "AXLoadComplete", "AXUIElementDestroyed",
+    ] {
+        let key = rt.cf_string(name)
+        defer rt.cf_release_safe(key)
+        if AxApi.subscribe(ax_sym("AXObserverAddNotification"), observer, app, key, state.events) == 0 { active = true }
+    }
+    if !active { rt.cf_release_safe(observer); return }
+    state.observer = observer
+    ax_events(state.events) { mut events => events.observer = observer }
+    ax_source(observer, "CFRunLoopAddSource")
+}
+
+priv fn ax_pump(ms: u64) needs { AxSystem, std.Unsafe } {
+    let _ = AxApi.pump(ax_sym("CFRunLoopRunInMode"), core_constant("kCFRunLoopDefaultMode"), ms.to_f64() / 1000.0, 0)
+}
+
+priv fn ax_revision(state: AxState) -> (u64, u64) {
+    ax_events(state.events) { mut events => (events.count, events.last) }
+}
+
+priv fn ax_changes() -> (u64, u64) needs { AxSystem, std.Unsafe } {
+    ax_pump(0)
+    ax_with() { rt, mut state =>
+        ax_track(rt, mut state, ax_front(rt))
+        ax_revision(state)
+    }
+}
+
+pub fn ax_change_count() -> u64 needs { AxSystem, std.Unsafe } {
+    let (count, _) = ax_changes()
+    count
+}
+
+pub fn ax_wait_quiet(after_count: u64, quiet_ms: u64, max_ms: u64) -> bool needs { AxSystem, std.Unsafe } {
+    let start = sys_now_ms()
+    while sys_now_ms() - start < max_ms {
+        let (count, last) = ax_changes()
+        let now = sys_now_ms()
+        if now - start >= max_ms { break }
+        if count > after_count && now - last >= quiet_ms && count == ax_change_count() { return true }
+        ax_pump(std.num.min(10, max_ms - (now - start)))
+    }
+    false
+}
+
+priv fn ax_is(value: u64, symbol: str) -> bool needs { LibDl } {
+    value != 0 && LibDl.call_ptr_ptr(ax_sym("CFGetTypeID"), value) == LibDl.call_void_ptr(ax_sym(symbol))
+}
+
+priv fn ax_owner(rt: ObjcRt, el: u64) -> u64 needs { AxSystem, std.Unsafe } {
+    if !ax_trusted() || !ax_is(el, "AXUIElementGetTypeID") { return 0 }
+    let pid = 0i32
+    if AxApi.pid(ax_sym("AXUIElementGetPid"), el, mut pid) != 0 { return 0 }
+    let app = rt.msg1_i32(rt.cls("NSRunningApplication"), rt.sel("runningApplicationWithProcessIdentifier:"), pid)
+    if ax_allowed(rt, app) { app } else { 0 }
+}
+
+// Copy results stay alive until the surrounding operation drains its autorelease pool.
+priv fn ax_autorelease(value: u64) -> u64 needs { LibDl } {
+    if value == 0 { return 0 }
+    LibDl.call_ptr_ptr(ax_sym("CFAutorelease"), value)
+}
+
+priv fn ax_attr(rt: ObjcRt, el: u64, name: str) -> u64 needs { AxSystem } {
+    if el == 0 || !ax_trusted() { return 0 }
+    let key = rt.cf_string(name)
+    defer rt.cf_release_safe(key)
+    let value = 0u64
+    if AxApi.attr(ax_sym("AXUIElementCopyAttributeValue"), el, key, mut value) != 0 { return 0 }
+    ax_autorelease(value)
+}
+
+priv fn ax_string(rt: ObjcRt, value: u64) -> str needs { ObjcApi, LibDl, std.Unsafe } {
+    if ax_is(value, "CFStringGetTypeID") { return rt.from_ns_string(value) }
+    if ax_is(value, "CFNumberGetTypeID") || ax_is(value, "CFBooleanGetTypeID") { return ax_text(rt, value, "stringValue") }
+    ""
+}
+
+priv fn ax_clip(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let bytes = 0u64
+    for _ in 0..limit {
+        if bytes >= text.len() { break }
+        bytes += std.text.decode_char(text, bytes).len
+    }
+    text[0..bytes].clone()
+}
+
+priv fn ax_geometry(value: u64, kind: u32) -> CgPoint needs { AxApi, LibDl } {
+    let point = CgPoint { x: 0.0, y: 0.0 }
+    if ax_is(value, "AXValueGetTypeID") { let _ = AxApi.geometry(ax_sym("AXValueGetValue"), value, kind, mut point) }
+    point
+}
+
+priv fn ax_frame(position: u64, size: u64) -> fall.core.Rect needs { AxApi, LibDl } {
+    let p = ax_geometry(position, 1)
+    let s = ax_geometry(size, 2)
+    fall.core.Rect { x: p.x, y: p.y, width: s.x, height: s.y }
+}
+
+priv fn ax_visible(frame: fall.core.Rect, viewport: fall.core.Rect) -> bool {
+    !frame.is_empty() && (viewport.is_empty() || (frame.x < viewport.x + viewport.width + 4.0 && frame.y < viewport.y + viewport.height + 4.0 && frame.x + frame.width > viewport.x - 4.0 && frame.y + frame.height > viewport.y - 4.0))
+}
+
+priv fn ax_array(rt: ObjcRt) -> u64 needs { ObjcApi } {
+    rt.msg0(rt.cls("NSMutableArray"), rt.sel("array"))
+}
+
+priv fn ax_at(rt: ObjcRt, array: u64, index: u64) -> u64 needs { ObjcApi } {
+    rt.msg1(array, rt.sel("objectAtIndex:"), index)
+}
+
+priv fn ax_keys(rt: ObjcRt, walk: bool) -> u64 needs { ObjcApi, LibDl } {
+    let keys = ax_array(rt)
+    for name in ["AXRole", "AXSubrole", "AXTitle", "AXPlaceholderValue", "AXPosition", "AXSize", "AXEnabled", "AXFocused", "AXChildren"] {
+        if !walk && name == "AXChildren" { break }
+        let key = rt.cf_string(name)
+        defer rt.cf_release_safe(key)
+        rt.msg1_void(keys, rt.sel("addObject:"), key)
+    }
+    keys
+}
+
+priv fn ax_has_press(rt: ObjcRt, el: u64) -> bool needs { AxSystem } {
+    let names = 0u64
+    if !ax_trusted() || AxApi.actions(ax_sym("AXUIElementCopyActionNames"), el, mut names) != 0 { return false }
+    defer rt.cf_release_safe(names)
+    if !ax_is(names, "CFArrayGetTypeID") { return false }
+    let press = rt.cf_string("AXPress")
+    defer rt.cf_release_safe(press)
+    rt.msg1(names, rt.sel("containsObject:"), press) != 0
+}
+
+priv const AX_MASK: u64 = 1048575
+
+priv fn ax_describe(rt: ObjcRt, el: u64, generation: u64, index: u64, keys: u64, pending: u64, viewport: fall.core.Rect) -> Option<fall.core.Element> needs { AxSystem, std.Unsafe } {
+    if ax_owner(rt, el) == 0 { return .None }
+    let values = 0u64
+    if AxApi.attrs(ax_sym("AXUIElementCopyMultipleAttributeValues"), el, keys, 0, mut values) != 0 { return .None }
+    defer rt.cf_release_safe(values)
+    if !ax_is(values, "CFArrayGetTypeID") || rt.msg0(values, rt.sel("count")) != rt.msg0(keys, rt.sel("count")) { return .None }
+    if pending != 0 {
+        let children = ax_at(rt, values, 8)
+        if ax_is(children, "CFArrayGetTypeID") { rt.msg1_void(pending, rt.sel("addObjectsFromArray:"), children) }
+    }
+    let role = ax_string(rt, ax_at(rt, values, 0))
+    let frame = ax_frame(ax_at(rt, values, 4), ax_at(rt, values, 5))
+    if role.is_empty() || (pending != 0 && !ax_visible(frame, viewport)) { return .None }
+    let enabled = ax_at(rt, values, 6)
+    let focus = ax_at(rt, values, 7)
+    let focused = ax_is(focus, "CFBooleanGetTypeID") && rt.msg0_u8(focus, rt.sel("boolValue")) != 0
+    let press = ax_has_press(rt, el)
+    let groups: Vec<str> = ["AXGroup", "AXSplitGroup", "AXScrollArea", "AXLayoutArea", "AXToolbar", "AXSplitter", "AXWebArea", "AXList", "AXOutline"]
+    if pending != 0 && !focused && !press && groups.contains(role) { return .None }
+    let sub = ax_at(rt, values, 1)
+    let subrole = ax_string(rt, sub)
+    let inputs: Vec<str> = ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "AXCheckBox", "AXSlider"]
+    let value = ""
+    if inputs.contains(role) && subrole != "AXSecureTextField" && (role != "AXTextField" || ax_is(sub, "CFStringGetTypeID")) {
+        value = ax_clip(ax_string(rt, ax_attr(rt, el, "AXValue")), 96)
+    }
+    let title = ax_string(rt, ax_at(rt, values, 2))
+    if title.is_empty() { title = ax_string(rt, ax_attr(rt, el, "AXDescription")) }
+    .Some(fall.core.Element {
+        id: index, handle: (generation << 20) | index, role, subrole, title: ax_clip(title, 96), value,
+        placeholder: ax_clip(ax_string(rt, ax_at(rt, values, 3)), 96), frame,
+        enabled: !ax_is(enabled, "CFBooleanGetTypeID") || rt.msg0_u8(enabled, rt.sel("boolValue")) != 0,
+        focused, has_press: press,
+    })
+}
+
+priv fn ax_single(rt: ObjcRt, el: u64, generation: u64, index: u64) -> Option<fall.core.Element> needs { AxSystem, std.Unsafe } {
+    ax_describe(rt, el, generation, index, ax_keys(rt, false), 0, fall.core.Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 })
+}
+
+priv fn ax_new_table(rt: ObjcRt, mut state: AxState) needs { ObjcApi, LibDl } {
+    if state.handles != 0 { LibDl.call_ptr_void(rt.release, state.handles) }
+    state.handles = rt.msg0(rt.cls("NSMutableArray"), rt.sel("new"))
+    state.generation += 1
+    state.cache = .None
+}
+
+priv fn ax_lookup(rt: ObjcRt, state: AxState, generation: u64, index: u64) -> u64 needs { ObjcApi } {
+    if generation == 0 || state.generation != generation || index == 0 || index > AX_MASK || index > rt.msg0(state.handles, rt.sel("count")) { return 0 }
+    ax_at(rt, state.handles, index - 1)
+}
+
+pub fn ax_revalidate(snapshot_id: u64, element_id: u64) -> Option<fall.core.Element> needs { AxSystem, std.Unsafe } {
+    ax_with() { rt, mut state => ax_single(rt, ax_lookup(rt, state, snapshot_id, element_id), snapshot_id, element_id) }
+}
+
+priv fn ax_chromium(rt: ObjcRt, front: u64, identifier: str) -> bool needs { ObjcApi, std.Unsafe, std.sys.Fs } {
+    let lower = std.text.lower(identifier)
+    for part in ["chrome", "chromium", "brave", "edgemac", "electron", "vivaldi", "company.thebrowser.browser", "cursor", "todesktop.", "vscode", "slack", "linear", "notion", "discord", "figma", "obsidian", "spotify"] {
+        if lower.contains(part) { return true }
+    }
+    let path = ax_text(rt, rt.msg0(front, rt.sel("bundleURL")), "path")
+    !path.is_empty() && (std.sys.Fs.exists("$path/Contents/Frameworks/Electron Framework.framework") ?? false)
+}
+
+priv fn ax_set(rt: ObjcRt, el: u64, name: str, value: u64) -> i32 needs { AxSystem } {
+    if el == 0 || value == 0 || !ax_trusted() { return -6 }
+    let key = rt.cf_string(name)
+    defer rt.cf_release_safe(key)
+    AxApi.set(ax_sym("AXUIElementSetAttributeValue"), el, key, value)
+}
+
+priv fn ax_context(rt: ObjcRt, front: u64) -> fall.core.Snapshot needs { AxSystem, std.Unsafe } {
+    let snap = fall.core.Snapshot.empty()
+    snap.captured_ms = sys_now_ms()
+    snap.pid = rt.msg0_i32(front, rt.sel("processIdentifier"))
+    snap.app_name = ax_text(rt, front, "localizedName")
+    snap.bundle_id = ax_text(rt, front, "bundleIdentifier")
+    snap
+}
+
+priv fn ax_window(rt: ObjcRt, app: u64, mut snap: fall.core.Snapshot) -> u64 needs { AxSystem, std.Unsafe } {
+    let window = ax_attr(rt, app, "AXFocusedWindow")
+    if window == 0 { window = ax_attr(rt, app, "AXMainWindow") }
+    if ax_owner(rt, window) == 0 { return 0 }
+    snap.window_title = ax_string(rt, ax_attr(rt, window, "AXTitle"))
+    window
+}
+
+pub fn ax_focused_context() -> Option<fall.core.Snapshot> needs { AxSystem, std.Unsafe } {
+    ax_with() { rt, mut _state =>
+        let front = ax_front(rt)
+        if front == 0 { return .None }
+        let snap = ax_context(rt, front)
+        let app = ax_app(rt, front, 0.08)
+        if app != 0 {
+            defer rt.cf_release_safe(app)
+            let _ = ax_window(rt, app, mut snap)
+            if ax_single(rt, ax_attr(rt, app, "AXFocusedUIElement"), 0, 0) is .Some(item) { snap.elements.push(move item) }
+        }
+        snap.capture_ms = (sys_now_ms() - snap.captured_ms).to_f64()
+        .Some(move snap)
+    }
+}
+
+priv fn ax_walk(rt: ObjcRt, root: u64, handles: u64, limit: u64, budget: u64, mut snap: fall.core.Snapshot) needs { AxSystem, std.Unsafe } {
+    let viewport = ax_frame(ax_attr(rt, root, "AXPosition"), ax_attr(rt, root, "AXSize"))
+    let pending = ax_array(rt)
+    rt.msg1_void(pending, rt.sel("addObject:"), root)
+    let seen = rt.msg0(rt.cls("NSMutableSet"), rt.sel("set"))
+    let keys = ax_keys(rt, true)
+    let i = 0u64
+    while i < rt.msg0(pending, rt.sel("count")) {
+        if sys_now_ms() - snap.captured_ms >= budget { snap.truncated = true; break }
+        let el = ax_at(rt, pending, i)
+        i += 1
+        if rt.msg1(seen, rt.sel("containsObject:"), el) != 0 { continue }
+        rt.msg1_void(seen, rt.sel("addObject:"), el)
+        let index = snap.elements.len() + 1
+        if ax_describe(rt, el, snap.id, index, keys, pending, viewport) is .Some(item) {
+            if index > limit || index > AX_MASK { snap.truncated = true; break }
+            rt.msg1_void(handles, rt.sel("addObject:"), el)
+            snap.elements.push(move item)
+        }
+    }
+}
+
+priv fn ax_cached(state: AxState, count: u64, last: u64, limit: u64) -> Option<fall.core.Snapshot> needs { LibDl, CoreSysApi } {
+    if state.observer == 0 || state.revision != count || limit > state.limit { return .None }
+    let .Some(cached) = state.cache else { return .None }
+    let now = sys_now_ms()
+    let ttl = if last != 0 && now - last < 1000 { 10000u64 } else { 2000u64 }
+    if now - cached.captured_ms >= ttl || cached.pid != state.pid { return .None }
+    let snap = cached.clone()
+    if snap.elements.len() > limit {
+        snap.elements = snap.elements.slice(0, limit)
+        snap.truncated = true
+    }
+    .Some(move snap)
+}
+
+pub fn ax_capture_snapshot(max_elements: u64, time_budget_ms: u64) -> Option<fall.core.Snapshot> needs { AxSystem, std.Unsafe, std.sys.Fs } {
+    ax_pump(0)
+    ax_with() { rt, mut state =>
+        let front = ax_front(rt)
+        ax_track(rt, mut state, front)
+        let (count, last) = ax_revision(state)
+        if ax_cached(state, count, last, max_elements) is .Some(hit) { return .Some(move hit) }
+        ax_new_table(rt, mut state)
+        if front == 0 { return .None }
+        let snap = ax_context(rt, front)
+        snap.id = state.generation
+        if !ax_allowed(rt, front) { return .Some(move snap) }
+        let chromium = ax_chromium(rt, front, snap.bundle_id)
+        let app = ax_app(rt, front, if chromium { 0.25f32 } else { 0.08f32 })
+        if app == 0 { return .None }
+        defer rt.cf_release_safe(app)
+        if chromium && !state.manual.contains(snap.pid) {
+            state.manual.push(snap.pid)
+            let _ = ax_set(rt, app, "AXManualAccessibility", core_constant("kCFBooleanTrue"))
+        }
+        let window = ax_window(rt, app, mut snap)
+        ax_walk(rt, if window == 0 { app } else { window }, state.handles, max_elements, time_budget_ms, mut snap)
+        snap.capture_ms = (sys_now_ms() - snap.captured_ms).to_f64()
+        let (current, _) = ax_revision(state)
+        if chromium && snap.elements.len() < 5 && !state.enhanced.contains(snap.pid) {
+            state.enhanced.push(snap.pid)
+            let _ = ax_set(rt, app, "AXEnhancedUserInterface", core_constant("kCFBooleanTrue"))
+        } else if state.observer != 0 && count == current && snap.pid == rt.msg0_i32(ax_front(rt), rt.sel("processIdentifier")) {
+            state.cache = .Some(snap.clone())
+            state.revision = current
+            state.limit = max_elements
+        }
+        .Some(move snap)
+    }
+}
+
+priv fn ax_cursor() -> Option<fall.core.Point> needs { AxApi, LibDl } {
+    let event = LibDl.call_ptr_ptr(ax_sym("CGEventCreate"), 0)
+    if event == 0 { return .None }
+    defer LibDl.call_ptr_void(ax_sym("CFRelease"), event)
+    let p = AxApi.cursor(ax_sym("CGEventGetLocation"), event)
+    .Some(fall.core.Point { x: p.x, y: p.y })
+}
+
+priv fn ax_hit(rt: ObjcRt, pt: fall.core.Point) -> u64 needs { AxSystem, std.Unsafe } {
+    if !ax_allowed(rt, ax_front(rt)) || !ax_trusted() { return 0 }
+    let system = LibDl.call_void_ptr(ax_sym("AXUIElementCreateSystemWide"))
+    if system == 0 { return 0 }
+    defer rt.cf_release_safe(system)
+    let el = 0u64
+    if AxApi.hit(ax_sym("AXUIElementCopyElementAtPosition"), system, pt.x.to_f32(), pt.y.to_f32(), mut el) != 0 { return 0 }
+    ax_autorelease(el)
+}
+
+pub fn ax_hit_test(pt: fall.core.Point) -> Option<fall.core.Element> needs { AxSystem, std.Unsafe } {
+    ax_with() { rt, mut state =>
+        let el = ax_hit(rt, pt)
+        if ax_owner(rt, el) == 0 { return .None }
+        if state.handles == 0 { ax_new_table(rt, mut state) }
+        let n = rt.msg0(state.handles, rt.sel("count"))
+        let index = rt.msg1(state.handles, rt.sel("indexOfObject:"), el)
+        if index >= n {
+            if n >= AX_MASK { return .None }
+            rt.msg1_void(state.handles, rt.sel("addObject:"), el)
+            index = n
+        }
+        ax_single(rt, el, state.generation, index + 1)
+    }
+}
+
+pub fn ax_cursor_element() -> Option<fall.core.Element> needs { AxSystem, std.Unsafe } {
+    ax_hit_test(ax_cursor()?)
+}
+
+priv fn ax_cursor_window(rt: ObjcRt, point: fall.core.Point) -> bool needs { AxSystem, std.Unsafe } {
+    let windows = AxApi.windows(ax_sym("CGWindowListCopyWindowInfo"), 17, 0)
+    defer rt.cf_release_safe(windows)
+    if !ax_is(windows, "CFArrayGetTypeID") { return false }
+    for i in 0..rt.msg0(windows, rt.sel("count")) {
+        let info = ax_at(rt, windows, i)
+        let bounds = rt.msg1(info, rt.sel("objectForKey:"), core_constant("kCGWindowBounds"))
+        let frame = CgRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        if bounds == 0 || AxApi.bounds(ax_sym("CGRectMakeWithDictionaryRepresentation"), bounds, mut frame) == 0 { continue }
+        if point.x < frame.x || point.y < frame.y || point.x >= frame.x + frame.w || point.y >= frame.y + frame.h { continue }
+        let owner = rt.msg1(info, rt.sel("objectForKey:"), core_constant("kCGWindowOwnerPID"))
+        let pid = rt.msg0_i32(owner, rt.sel("intValue"))
+        return ax_allowed(rt, rt.msg1_i32(rt.cls("NSRunningApplication"), rt.sel("runningApplicationWithProcessIdentifier:"), pid))
+    }
+    false
+}
+
+pub fn ax_pointed_control() -> Option<fall.core.PointedInfo> needs { AxSystem, std.Unsafe } {
+    let point = ax_cursor()?
+    ax_with() { rt, mut _state =>
+        let front = ax_front(rt)
+        if !ax_allowed(rt, front) { return .None }
+        let node = ax_hit(rt, point)
+        if node == 0 && !ax_cursor_window(rt, point) { return .None }
+        let roles: Vec<str> = ["AXButton", "AXLink", "AXMenuItem", "AXCheckBox", "AXSwitch", "AXRadioButton", "AXPopUpButton", "AXTab", "AXTextField", "AXTextArea", "AXSlider", "AXRow", "AXDockItem"]
+        for depth in 0..6 {
+            if node == 0 { break }
+            let owner = ax_owner(rt, node)
+            if owner == 0 { return .None }
+            if ax_single(rt, node, 0, 0) is .Some(item) {
+                let frame = item.frame
+                if !frame.is_empty() && (roles.contains(item.role) || (item.has_press && frame.width < 640.0 && frame.height < 240.0)) {
+                    let help = ax_string(rt, ax_attr(rt, node, "AXHelp"))
+                    return .Some(fall.core.PointedInfo {
+                        app_name: ax_text(rt, owner, "localizedName"), role: item.role.clone(),
+                        label: if item.title.is_empty() { item.placeholder.clone() } else { item.title.clone() },
+                        help: ax_clip(help, 256), enabled: item.enabled,
+                        x: frame.x, y: frame.y, w: frame.width, h: frame.height,
+                    })
+                }
+            }
+            if depth < 5 { node = ax_attr(rt, node, "AXParent") }
+        }
+        .Some(fall.core.PointedInfo { app_name: ax_text(rt, front, "localizedName"), role: "", label: "", help: "", enabled: true, x: point.x, y: point.y, w: 0.0, h: 0.0 })
+    }
+}
+
+priv fn ax_press_element(rt: ObjcRt, mut state: AxState, el: u64, epoch: u64) -> i32 needs { AxSystem, std.Unsafe, fall.core.Input } {
+    if fall.core.Input.current_epoch() != epoch { return -3 }
+    if ax_owner(rt, el) == 0 { return -6 }
+    let press = rt.cf_string("AXPress")
+    defer rt.cf_release_safe(press)
+    if fall.core.Input.current_epoch() != epoch { return -3 }
+    state.cache = .None
+    let result = LibDl.call_2ptr_i32(ax_sym("AXUIElementPerformAction"), el, press)
+    if result == 0 || result == -25204 { 0 } else { -6 }
+}
+
+pub fn ax_press(handle: u64, expected_epoch: u64) -> i32 needs { AxSystem, std.Unsafe, fall.core.Input } {
+    ax_with() { rt, mut state =>
+        let el = ax_lookup(rt, state, handle >> 20, handle & AX_MASK)
+        ax_press_element(rt, mut state, el, expected_epoch)
+    }
+}
+
+pub fn ax_set_value(handle: u64, text: str, expected_epoch: u64) -> i32 needs { AxSystem, std.Unsafe, fall.core.Input } {
+    ax_with() { rt, mut state =>
+        if fall.core.Input.current_epoch() != expected_epoch { return -3 }
+        let el = ax_lookup(rt, state, handle >> 20, handle & AX_MASK)
+        if ax_owner(rt, el) == 0 { return -6 }
+        let value = rt.cf_string(text)
+        defer rt.cf_release_safe(value)
+        if value == 0 { return -1 }
+        if fall.core.Input.current_epoch() != expected_epoch { return -3 }
+        state.cache = .None
+        let _ = ax_set(rt, el, "AXFocused", core_constant("kCFBooleanTrue"))
+        if fall.core.Input.current_epoch() != expected_epoch { return -3 }
+        if ax_set(rt, el, "AXValue", value) == 0 { 0 } else { -6 }
+    }
+}
+
+priv fn ax_menu_item(rt: ObjcRt, root: u64, title: str, depth: u64, epoch: u64) -> u64 needs { AxSystem, std.Unsafe, fall.core.Input } {
+    if ax_owner(rt, root) == 0 { return 0 }
+    let children = ax_attr(rt, root, "AXChildren")
+    if !ax_is(children, "CFArrayGetTypeID") { return 0 }
+    for i in 0..rt.msg0(children, rt.sel("count")) {
+        if fall.core.Input.current_epoch() != epoch { break }
+        let el = ax_at(rt, children, i)
+        if ax_owner(rt, el) == 0 { continue }
+        if ax_string(rt, ax_attr(rt, el, "AXRole")) != "AXMenu" {
+            let label = ax_menu_title(ax_string(rt, ax_attr(rt, el, "AXTitle")))
+            if std.text.lower(label) == title { return el }
+        }
+        if depth > 0 {
+            let found = ax_menu_item(rt, el, title, depth - 1, epoch)
+            if found != 0 { return found }
+        }
+    }
+    0
+}
+
+pub fn ax_invoke_menu(title: str, expected_epoch: u64) -> i32 needs { AxSystem, std.Unsafe, fall.core.Input } {
+    let name = std.text.lower(ax_menu_title(title))
+    if name.is_empty() { return -1 }
+    ax_with() { rt, mut state =>
+        if fall.core.Input.current_epoch() != expected_epoch { return -3 }
+        let app = ax_app(rt, ax_front(rt), 0.25)
+        if app == 0 { return -6 }
+        defer rt.cf_release_safe(app)
+        let bar = ax_attr(rt, app, "AXMenuBar")
+        let item = ax_menu_item(rt, bar, name, 4, expected_epoch)
+        ax_press_element(rt, mut state, item, expected_epoch)
+    }
+}
