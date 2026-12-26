@@ -3,18 +3,20 @@ set -euo pipefail
 umask 077
 
 skip_build=0
+no_speech=0
 live_model=0
 if [[ -n ${AI_GATEWAY_API_KEY:-} || -f $HOME/.config/blood-fall/env ]]; then live_model=1; fi
 screenshot=/tmp/bf-sim-screenshot.png
 while (($#)); do
     case $1 in
         --skip-build) skip_build=1 ;;
+        --no-speech) no_speech=1 ;;
         --live-model) live_model=1 ;;
         --keep-screenshot)
             [[ -n ${2:-} ]] || { echo 'Expected a screenshot path' >&2; exit 2; }
             shift
             screenshot=$1 ;;
-        *) echo "Usage: $0 [--skip-build] [--live-model] [--keep-screenshot path]" >&2; exit 2 ;;
+        *) echo "Usage: $0 [--skip-build] [--live-model] [--no-speech] [--keep-screenshot path]" >&2; exit 2 ;;
     esac
     shift
 done
@@ -62,7 +64,6 @@ EVENTS=/tmp/bf-sim-events.$$.jsonl
 CMDS=/tmp/bf-sim-cmds.$$.jsonl
 STATE=/tmp/bf-sim-state.$$.json
 TRACE=/tmp/bf-sim-trace.$$.jsonl
-VOICE=/tmp/bf-sim-voice.$$.aiff
 TOKEN=$(openssl rand -hex 16)
 owned=()
 launched=0
@@ -122,7 +123,7 @@ if ((!skip_build)) || [[ ! -d $app ]]; then app=$PWD/dist/BloodFall.app; fi
 [[ -x $app/Contents/MacOS/BloodFall ]] || { echo "Missing $app" >&2; exit 1; }
 
 phase='Prepare simulator files'
-for path in "$EVENTS" "$CMDS" "$STATE" "$TRACE" "$VOICE"; do
+for path in "$EVENTS" "$CMDS" "$STATE" "$TRACE"; do
     (set -C; : > "$path")
     owned+=("$path")
 done
@@ -130,11 +131,11 @@ phase='Launch FixtureApp'
 launched=1
 env -i HOME="$HOME" PATH=/usr/bin:/bin open -n --stdin "$CMDS" --env "BLOODFALL_FIXTURE_STATE=$STATE" "$fixture"
 phase=''
-BLOODFALL_SIM_TOKEN=$TOKEN /usr/bin/python3 - "$app" "$EVENTS" "$CMDS" "$STATE" "$TRACE" "$VOICE" "$live_model" "$screenshot" <<'PY'
-import json, os, re, subprocess, sys, tempfile, time
+BLOODFALL_SIM_TOKEN=$TOKEN /usr/bin/python3 - "$app" "$EVENTS" "$CMDS" "$STATE" "$TRACE" "$no_speech" "$live_model" "$screenshot" <<'PY'
+import json, os, random, re, struct, subprocess, sys, tempfile, time, wave
 from pathlib import Path
 
-app, events, cmds, state, trace, voice, live, screenshot = sys.argv[1:]
+app, events, cmds, state, trace, no_speech, live, screenshot = sys.argv[1:]
 token = os.environ['BLOODFALL_SIM_TOKEN']
 
 def require(condition, message):
@@ -202,6 +203,11 @@ def focus():
 def task_end(start, deadline):
     task = event(start, 'task_begin', deadline)
     return event(start, 'task_end', deadline, task_id=task['task_id'])
+
+def listen(identifier, path):
+    start, deadline = send_cmd(identifier, 'audio', str(path), 6)
+    session = event(start, 'listen_start', deadline, source='file')['session']
+    return start, event(start, 'listen_end', deadline, session=session)
 
 def tap(identifier):
     focus()
@@ -277,21 +283,51 @@ try:
     require(len(process_ids('BloodFall')) == 1, 'Missing test BloodFall process')
     passed(scenario)
 
-    scenario = 'Synthetic speech'
-    if preflight['speech'] is False:
-        skip(scenario, 'grant Speech Recognition')
+    scenario = 'Silence and room-noise hallucination guard'
+    models = Path.home() / '.config/blood-fall/models'
+    whisper = Path('/opt/homebrew/opt/whisper.cpp/lib/libwhisper.dylib').is_file() and any(
+        (models / name).is_file() for name in ('ggml-large-v3-turbo-q5_0.bin', 'ggml-base.en.bin'))
+    if no_speech == '1' or not (preflight['speech'] or whisper):
+        reason = '--no-speech' if no_speech == '1' else 'grant Speech Recognition or install Whisper'
+        skip(scenario, reason)
+        skip('Synthetic speech', reason)
     else:
-        subprocess.run(['say', '-o', voice, 'tap me'], check=True)
-        focus()
-        start, deadline = send_cmd('voice', 'audio', voice, 6)
-        session = event(start, 'listen_start', deadline, source='file')['session']
-        end = event(start, 'listen_end', deadline, session=session)
-        if end['reason'] == 'submitted':
-            task_end(start, time.monotonic() + 15)
-        time.sleep(0.6)
-        require(sum(row['kind'] == 'listen_start' for row in rows()[start:]) <= 2, 'Speech restart loop')
-        require(len(process_ids('BloodFall')) == 1, 'BloodFall exited during speech')
-        passed(scenario)
+        with tempfile.TemporaryDirectory(prefix='bf-sim-audio-') as tmp:
+            focus()
+            rng = random.Random(42)
+            for name in ('silence', 'noise'):
+                path = Path(tmp, name + '.wav')
+                samples = [0] * 16000 if name == 'silence' else [
+                    round(rng.uniform(-0.014, 0.014) * 32767) for _ in range(16000)]
+                with wave.open(str(path), 'wb') as wav:
+                    wav.setparams((1, 2, 16000, 0, 'NONE', 'not compressed'))
+                    wav.writeframes(struct.pack('<16000h', *samples))
+                start, end = listen(name, path)
+                require(end['reason'] != 'submitted', name + ' submitted a command')
+                time.sleep(0.6)
+                require(not any(row['kind'] == 'task_begin' for row in rows()[start:]),
+                        name + ' started a task')
+            passed(scenario)
+
+            scenario = 'Synthetic speech'
+            voice = Path(tmp, 'voice.wav')
+            subprocess.run(['say', '-o', str(voice), '--file-format=WAVE', '--data-format=LEI16@16000',
+                            'click Tap Me'], check=True)
+            focus()
+            before = fixture_state()['tapCount']
+            start, end = listen('voice', voice)
+            if whisper:
+                require(end['reason'] == 'submitted', 'Whisper dropped click Tap Me: ' + end['reason'])
+            if end['reason'] == 'submitted':
+                deadline = time.monotonic() + 15
+                task = task_end(start, deadline)
+                if whisper:
+                    require(task['ok'] is True, 'Spoken click Tap Me task failed')
+                    wait_for('Spoken Tap Me increment', lambda: fixture_state()['tapCount'] > before, deadline)
+            time.sleep(0.6)
+            require(sum(row['kind'] == 'listen_start' for row in rows()[start:]) <= 2, 'Speech restart loop')
+            require(len(process_ids('BloodFall')) == 1, 'BloodFall exited during speech')
+            passed(scenario)
 
     scenario = 'Instant reflex and Blood Mouse'
     tap('tap')

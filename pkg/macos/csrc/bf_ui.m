@@ -1685,6 +1685,59 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
     return [engine startAndReturnError:nil];
 }
 
+- (void)replayFileWithWhisper:(NSURL *)wavURL session:(uint64_t)session {
+    [g_speech_queue addOperationWithBlock:^{
+        @autoreleasepool {
+            NSError *err = nil;
+            AVAudioFile *file = [[AVAudioFile alloc] initForReading:wavURL error:&err];
+            if (!file || err) {
+                onMain(^{ if (session == self.listenSession) [self endListening:@"error" detail:@"audio_read_failed"]; });
+                return;
+            }
+            AVAudioFormat *srcFmt = file.processingFormat;
+            AVAudioFormat *dstFmt = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatFloat32
+                sampleRate:16000 channels:1 interleaved:NO];
+            AVAudioConverter *conv = [[AVAudioConverter alloc] initFromFormat:srcFmt toFormat:dstFmt];
+            AVAudioPCMBuffer *inBuf = [[AVAudioPCMBuffer alloc] initWithPCMFormat:srcFmt frameCapacity:(AVAudioFrameCount)file.length];
+            if (!conv || !inBuf || ![file readIntoBuffer:inBuf error:&err] || err || !inBuf.frameLength) {
+                onMain(^{ if (session == self.listenSession) [self endListening:@"error" detail:@"audio_read_failed"]; });
+                return;
+            }
+            AVAudioFrameCount outCap = (AVAudioFrameCount)ceil((double)inBuf.frameLength * (16000.0 / srcFmt.sampleRate)) + 16;
+            AVAudioPCMBuffer *outBuf = [[AVAudioPCMBuffer alloc] initWithPCMFormat:dstFmt frameCapacity:outCap];
+            __block BOOL fed = NO;
+            [conv convertToBuffer:outBuf error:&err withInputFromBlock:^AVAudioBuffer *(AVAudioPacketCount n, AVAudioConverterInputStatus *st) {
+                if (fed) { *st = AVAudioConverterInputStatus_EndOfStream; return nil; }
+                fed = YES;
+                *st = AVAudioConverterInputStatus_HaveData;
+                return inBuf;
+            }];
+            if (err || !outBuf.frameLength) {
+                onMain(^{ if (session == self.listenSession) [self endListening:@"error" detail:@"audio_convert_failed"]; });
+                return;
+            }
+            const float *samples = outBuf.floatChannelData[0];
+            size_t count = outBuf.frameLength;
+            float maxAbs = 0;
+            for (size_t i = 0; i < count; ++i) maxAbs = fmaxf(maxAbs, fabsf(samples[i]));
+            int peakMilli = (int)fmin(1000.0, (double)maxAbs * 1000.0);
+            NSString *spoken = bf_stt_transcribe_16k(samples, count, nil);
+            if (!spoken.length || isNoiseTranscript(spoken, peakMilli, YES)) {
+                onMain(^{ if (session == self.listenSession) [self endListening:@"silence" detail:@""]; });
+                return;
+            }
+            isAddressedToAgent(spoken, ^(BOOL allowed) {
+                onMain(^{
+                    if (session != self.listenSession) return;
+                    if (!allowed) { [self endListening:@"ignored" detail:@""]; return; }
+                    self.utterancePeakMilli = peakMilli;
+                    [self submitSpoken:spoken];
+                });
+            });
+        }
+    }];
+}
+
 - (void)startRecognitionWithFile:(NSURL *)wavURL {
     if ((!wavURL && _warming) || _micState == BFMicListening || _taskState == BFTaskPending || quitting ||
         (!wavURL && (simMode || !_voiceSessionWanted || !_panel.isVisible))) return;
@@ -1693,8 +1746,9 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
     if (wavURL) _voiceSessionWanted = NO;
     uint64_t session = ++_listenSession;
     NSBundle *bundle = NSBundle.mainBundle;
-    BOOL captureMic = !wavURL && usesVoiceCapture();
-    SFSpeechRecognizerAuthorizationStatus speech = captureMic ? SFSpeechRecognizerAuthorizationStatusAuthorized : SFSpeechRecognizer.authorizationStatus;
+    BOOL useWhisper = usesVoiceCapture();
+    BOOL captureMic = !wavURL && useWhisper;
+    SFSpeechRecognizerAuthorizationStatus speech = useWhisper ? SFSpeechRecognizerAuthorizationStatusAuthorized : SFSpeechRecognizer.authorizationStatus;
     if (!wavURL && speech == SFSpeechRecognizerAuthorizationStatusNotDetermined &&
         [bundle objectForInfoDictionaryKey:@"NSSpeechRecognitionUsageDescription"]) {
         [SFSpeechRecognizer requestAuthorization:^(SFSpeechRecognizerAuthorizationStatus status) {
@@ -1737,6 +1791,10 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
     [_panel displayIfNeeded];
     if (captureMic) {
         [self startMicrophone:nil];
+        return;
+    }
+    if (useWhisper && wavURL) {
+        [self replayFileWithWhisper:wavURL session:session];
         return;
     }
     _recognizer = [SFSpeechRecognizer new];
