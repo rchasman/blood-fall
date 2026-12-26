@@ -3,7 +3,9 @@
 #import <ImageIO/ImageIO.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <Vision/Vision.h>
 #import <os/lock.h>
+#include <dlfcn.h>
 #include <stdatomic.h>
 #include <unistd.h>
 
@@ -397,6 +399,109 @@ static BFFrame *screenshot(CGDirectDisplayID display, CGRect crop, uint32_t maxW
         }
     }
     return nil;
+}
+
+static SCWindow *frontWindow(SCShareableContent *content, pid_t pid) {
+    NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+    for (NSDictionary *info in windows) {
+        if ([info[(id)kCGWindowOwnerPID] intValue] != pid || [info[(id)kCGWindowLayer] intValue] != 0) continue;
+        CGWindowID windowID = [info[(id)kCGWindowNumber] unsignedIntValue];
+        for (SCWindow *window in content.windows) {
+            if (window.windowID == windowID && window.owningApplication.processID == pid &&
+                window.onScreen && !CGRectIsEmpty(window.frame)) return window;
+        }
+    }
+    return nil;
+}
+
+static NSData *recognizeText(CGImageRef image, CGRect bounds) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ dlopen("/System/Library/Frameworks/Vision.framework/Vision", RTLD_LAZY | RTLD_LOCAL); });
+    VNRecognizeTextRequest *request = [NSClassFromString(@"VNRecognizeTextRequest") new];
+    if (!request) return nil;
+    request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+    request.usesLanguageCorrection = NO;
+    VNImageRequestHandler *handler = [[NSClassFromString(@"VNImageRequestHandler") alloc] initWithCGImage:image options:@{}];
+    if (![handler performRequests:@[request] error:nil]) return nil;
+    NSMutableArray *lines = [NSMutableArray array];
+    for (VNRecognizedTextObservation *observation in request.results) {
+        NSString *text = [[observation topCandidates:1].firstObject.string
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (text.length <= 1 || text.length > 60) continue;
+        CGRect box = observation.boundingBox;
+        [lines addObject:@{@"text": text,
+            @"x": @(bounds.origin.x + CGRectGetMinX(box) * bounds.size.width),
+            @"y": @(bounds.origin.y + (1 - CGRectGetMaxY(box)) * bounds.size.height),
+            @"w": @(box.size.width * bounds.size.width), @"h": @(box.size.height * bounds.size.height)}];
+        if (lines.count == 64) break;
+    }
+    return [NSJSONSerialization dataWithJSONObject:lines options:0 error:nil];
+}
+
+static NSData *ocrWindow(dispatch_time_t deadline) {
+    if (!CGPreflightScreenCaptureAccess()) return nil;
+    NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+    if (front.processIdentifier == getpid() || [front.bundleIdentifier.lowercaseString containsString:@"protonpass"] ||
+        bf_is_password_manager_bundle(front.bundleIdentifier.UTF8String)) return nil;
+    SCShareableContent *content = fetchContent(deadline);
+    if (!content) return nil;
+    SCWindow *window = frontWindow(content, front.processIdentifier);
+    SCContentFilter *filter;
+    CGRect bounds;
+    if (window) {
+        filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:window];
+        bounds = window.frame;
+    } else {
+        CGDirectDisplayID main = CGMainDisplayID();
+        filter = prepare(content, main, 2400, 1).filter;
+        bounds = CGDisplayBounds(main);
+    }
+    if (!filter || CGRectIsEmpty(bounds)) return nil;
+    SCStreamConfiguration *config = [SCStreamConfiguration new];
+    double scale = MIN(filter.pointPixelScale, 2400.0 / MAX(bounds.size.width, bounds.size.height));
+    config.width = MAX(1L, lround(bounds.size.width * scale));
+    config.height = MAX(1L, lround(bounds.size.height * scale));
+    config.showsCursor = NO;
+    config.ignoreShadowsSingleWindow = YES;
+    dispatch_semaphore_t ready = dispatch_semaphore_create(0);
+    __block id retainedImage;
+    [SCScreenshotManager captureImageWithFilter:filter configuration:config completionHandler:^(CGImageRef image, NSError *error) {
+        if (image && !error) retainedImage = (__bridge id)image;
+        dispatch_semaphore_signal(ready);
+    }];
+    if (dispatch_semaphore_wait(ready, deadline) || !retainedImage) return nil;
+    return recognizeText((__bridge CGImageRef)retainedImage, bounds);
+}
+
+int32_t bf_capture_ocr_text(uint64_t limit_ms, uint8_t *out, size_t cap, size_t *out_len) {
+    if (!out_len || !out) return BF_ERR;
+    *out_len = 2;
+    if (cap < 2) return BF_TOO_SMALL;
+    memcpy(out, "[]", 2);
+    static _Atomic bool busy;
+    if (atomic_exchange(&busy, true)) return BF_OK;
+    @autoreleasepool {
+        uint64_t ms = MIN(limit_ms ?: 350, INT64_MAX / NSEC_PER_MSEC);
+        dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, ms * NSEC_PER_MSEC);
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        __block NSData *data;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                @try { data = ocrWindow(deadline); }
+                @catch (NSException *ex) { data = nil; }
+                @finally {
+                    atomic_store(&busy, false);
+                    dispatch_semaphore_signal(done);
+                }
+            }
+        });
+        if (dispatch_semaphore_wait(done, deadline) || !data) return BF_OK;
+        *out_len = data.length;
+        if (data.length > cap) return BF_TOO_SMALL;
+        memcpy(out, data.bytes, data.length);
+        return BF_OK;
+    }
 }
 
 static int64_t copyFrame(BFFrame *frame, bf_frame_meta *meta, uint8_t *out, size_t cap) {

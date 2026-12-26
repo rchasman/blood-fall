@@ -22,7 +22,8 @@ static int64_t onAX(int64_t (^work)(void)) {
     return result;
 }
 
-static _Atomic uint64_t g_ax_revision = 1;
+static _Atomic uint64_t g_ax_change_count, g_ax_last_change_ms;
+static uint64_t cacheRevision;
 static os_unfair_lock cacheLock = OS_UNFAIR_LOCK_INIT;
 static NSData *cachedJson;
 static uint64_t cachedMax, cachedRev, cachedMs;
@@ -32,13 +33,19 @@ static uint64_t observerRequest;
 
 void bf_ax_invalidate_cache(void) {
     os_unfair_lock_lock(&cacheLock);
-    atomic_fetch_add(&g_ax_revision, 1);
+    cacheRevision++;
     cachedJson = nil;
     os_unfair_lock_unlock(&cacheLock);
 }
 
 static void axObserverCallback(AXObserverRef observer, AXUIElementRef el, CFStringRef notification, void *context) {
-    atomic_fetch_add(&g_ax_revision, 1);
+    os_unfair_lock_lock(&cacheLock);
+    if (observerRequest == (uintptr_t)context) {
+        atomic_store(&g_ax_last_change_ms, bf_now_ms());
+        atomic_fetch_add(&g_ax_change_count, 1);
+        cachedJson = nil;
+    }
+    os_unfair_lock_unlock(&cacheLock);
 }
 
 @interface BFAXObserver : NSObject
@@ -62,14 +69,17 @@ static void axObserverCallback(AXObserverRef observer, AXUIElementRef el, CFStri
         }
         if (!pid) return;
         BOOL active = NO;
-        AXUIElementRef app = AXUIElementCreateApplication(pid);
+        AXUIElementRef app = AXIsProcessTrusted() ? AXUIElementCreateApplication(pid) : NULL;
         if (app && AXObserverCreate(pid, axObserverCallback, &observer) == kAXErrorSuccess) {
             AXUIElementSetMessagingTimeout(app, 0.25f);
             CFStringRef notifications[] = { kAXFocusedUIElementChangedNotification, kAXFocusedWindowChangedNotification,
-                kAXWindowCreatedNotification, kAXTitleChangedNotification, kAXValueChangedNotification,
-                kAXLayoutChangedNotification, kAXUIElementDestroyedNotification };
+                kAXMainWindowChangedNotification, kAXWindowCreatedNotification, kAXWindowMovedNotification,
+                kAXWindowResizedNotification, kAXSheetCreatedNotification, kAXMenuOpenedNotification,
+                kAXMenuClosedNotification, kAXValueChangedNotification, kAXTitleChangedNotification,
+                kAXLayoutChangedNotification, kAXRowCountChangedNotification, kAXSelectedRowsChangedNotification,
+                kAXSelectedChildrenChangedNotification, CFSTR("AXLoadComplete"), kAXUIElementDestroyedNotification };
             for (size_t i = 0; i < sizeof(notifications) / sizeof(*notifications); ++i) {
-                if (AXObserverAddNotification(observer, app, notifications[i], NULL) == kAXErrorSuccess) active = YES;
+                if (AXObserverAddNotification(observer, app, notifications[i], (void *)(uintptr_t)ticket) == kAXErrorSuccess) active = YES;
             }
             if (active) CFRunLoopAddSource(loop, AXObserverGetRunLoopSource(observer), kCFRunLoopDefaultMode);
             else { CFRelease(observer); observer = NULL; }
@@ -92,6 +102,7 @@ static void observeFront(pid_t pid) {
         return;
     }
     uint64_t ticket = ++observerRequest;
+    cacheRevision++;
     observedPid = pid;
     observerActive = NO;
     cachedJson = nil;
@@ -149,33 +160,109 @@ static NSString *stringValue(id value) {
     return @"";
 }
 
+static BOOL protectedBundle(NSString *bundle) {
+    return [bundle.lowercaseString containsString:@"protonpass"] || bf_is_password_manager_bundle(bundle.UTF8String);
+}
+
 static BOOL protectedApp(NSRunningApplication *app) {
-    return !app || bf_is_password_manager_bundle(app.bundleIdentifier.UTF8String);
+    return !app || protectedBundle(app.bundleIdentifier);
+}
+
+static void observeApplication(NSRunningApplication *app) {
+    observeFront(!protectedApp(app) && AXIsProcessTrusted() ? app.processIdentifier : 0);
+}
+
+static void trackFront(NSRunningApplication *front) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceDidActivateApplicationNotification
+            object:nil queue:nil usingBlock:^(NSNotification *note) {
+                observeApplication(NSWorkspace.sharedWorkspace.frontmostApplication);
+            }];
+    });
+    observeApplication(front);
+}
+
+uint64_t bf_ax_change_count(void) {
+    @autoreleasepool {
+        trackFront(NSWorkspace.sharedWorkspace.frontmostApplication);
+        return atomic_load(&g_ax_change_count);
+    }
+}
+
+int32_t bf_ax_wait_quiet(uint64_t after_count, uint64_t quiet_ms, uint64_t max_ms) {
+    uint64_t start = bf_now_ms();
+    while (bf_now_ms() - start < max_ms) {
+        uint64_t count = bf_ax_change_count();
+        uint64_t last = atomic_load(&g_ax_last_change_ms);
+        uint64_t now = bf_now_ms();
+        if (now - start >= max_ms) break;
+        if (count > after_count && now - last >= quiet_ms && count == atomic_load(&g_ax_change_count)) return 1;
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, MIN(0.01, (max_ms - (now - start)) / 1000.0), true);
+    }
+    return 0;
+}
+
+static void addName(NSMutableSet<NSString *> *names, NSString *identifier, NSString *rawName) {
+    NSString *bundle = identifier.lowercaseString;
+    if (!bundle.length || [bundle isEqualToString:@"com.bloodfall.agent"] || protectedBundle(bundle)) return;
+    NSString *name = [rawName stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!name.length || [name caseInsensitiveCompare:@"BloodFall"] == NSOrderedSame ||
+        [name rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location != NSNotFound) return;
+    [names addObject:name];
+}
+
+static NSData *appNames(BOOL installed) {
+    NSMutableSet<NSString *> *names = [NSMutableSet set];
+    for (NSRunningApplication *app in NSWorkspace.sharedWorkspace.runningApplications) {
+        if (app.activationPolicy == NSApplicationActivationPolicyRegular && !app.terminated)
+            addName(names, app.bundleIdentifier, app.localizedName);
+    }
+    if (installed) {
+        for (NSString *path in @[@"/Applications", @"/System/Applications", @"/System/Applications/Utilities", @"~/Applications"]) {
+            NSURL *root = [NSURL fileURLWithPath:path.stringByExpandingTildeInPath];
+            NSDirectoryEnumerator<NSURL *> *entries = [NSFileManager.defaultManager enumeratorAtURL:root
+                includingPropertiesForKeys:nil options:NSDirectoryEnumerationSkipsHiddenFiles | NSDirectoryEnumerationSkipsPackageDescendants
+                errorHandler:nil];
+            for (NSURL *url in entries) {
+                if (entries.level >= 3) [entries skipDescendants];
+                if (![url.pathExtension.lowercaseString isEqualToString:@"app"]) continue;
+                NSBundle *app = [NSBundle bundleWithURL:url];
+                NSString *name = [app objectForInfoDictionaryKey:@"CFBundleDisplayName"] ?: url.URLByDeletingPathExtension.lastPathComponent;
+                addName(names, app.bundleIdentifier, name);
+            }
+        }
+    }
+    NSArray<NSString *> *sorted = [names.allObjects sortedArrayUsingSelector:@selector(compare:)];
+    if (!installed && sorted.count > 24) sorted = [sorted subarrayWithRange:NSMakeRange(0, 24)];
+    return [[sorted componentsJoinedByString:@", "] dataUsingEncoding:NSUTF8StringEncoding];
+}
+
+static int32_t copyBytes(NSData *data, uint8_t *out, size_t cap, size_t *out_len) {
+    if (!out_len) return BF_ERR;
+    *out_len = data.length;
+    if (!data || !out) return BF_ERR;
+    if (data.length > cap) return BF_TOO_SMALL;
+    if (data.length) memcpy(out, data.bytes, data.length);
+    return BF_OK;
 }
 
 int32_t bf_ax_running_apps(uint8_t *out, size_t cap, size_t *out_len) {
-    if (!out_len) return BF_ERR;
-    *out_len = 0;
-    if (!out) return BF_ERR;
+    @autoreleasepool { @try { return copyBytes(appNames(NO), out, cap, out_len); }
+        @catch (NSException *ex) { return BF_ERR; } }
+}
+
+int32_t bf_ax_installed_apps(uint8_t *out, size_t cap, size_t *out_len) {
     @autoreleasepool { @try {
-        NSMutableSet<NSString *> *names = [NSMutableSet set];
-        for (NSRunningApplication *app in NSWorkspace.sharedWorkspace.runningApplications) {
-            if (app.activationPolicy != NSApplicationActivationPolicyRegular || app.terminated) continue;
-            NSString *bundle = app.bundleIdentifier.lowercaseString;
-            if (!bundle.length || [bundle isEqualToString:@"com.bloodfall.agent"] ||
-                [bundle containsString:@"protonpass"] || protectedApp(app)) continue;
-            NSString *name = [app.localizedName stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-            if (!name.length || [name rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location != NSNotFound) continue;
-            [names addObject:name];
+        static NSData *index;
+        static uint64_t refreshed;
+        @synchronized (NSWorkspace.sharedWorkspace) {
+            if (!index || bf_now_ms() - refreshed >= 60000) {
+                index = appNames(YES);
+                refreshed = bf_now_ms();
+            }
+            return copyBytes(index, out, cap, out_len);
         }
-        NSArray<NSString *> *sorted = [names.allObjects sortedArrayUsingSelector:@selector(compare:)];
-        if (sorted.count > 24) sorted = [sorted subarrayWithRange:NSMakeRange(0, 24)];
-        NSData *data = [[sorted componentsJoinedByString:@", "] dataUsingEncoding:NSUTF8StringEncoding];
-        if (!data) return BF_ERR;
-        *out_len = data.length;
-        if (data.length > cap) return BF_TOO_SMALL;
-        if (data.length) memcpy(out, data.bytes, data.length);
-        return BF_OK;
     } @catch (NSException *ex) { return BF_ERR; } }
 }
 
@@ -198,11 +285,18 @@ static int64_t json(NSDictionary *object, uint8_t *out, size_t cap) {
 }
 
 static void readGeometry(id value, AXValueType type, void *output) {
-    if (CFGetTypeID((__bridge CFTypeRef)value) == AXValueGetTypeID())
+    if (value && CFGetTypeID((__bridge CFTypeRef)value) == AXValueGetTypeID())
         AXValueGetValue((__bridge AXValueRef)value, type, output);
 }
 
-static NSDictionary *describe(AXUIElementRef el, uint64_t snapshot, uint64_t index, NSMutableArray *pending) {
+static CGRect frameOf(id position, id size) {
+    CGRect frame = CGRectZero;
+    readGeometry(position, kAXValueCGPointType, &frame.origin);
+    readGeometry(size, kAXValueCGSizeType, &frame.size);
+    return frame;
+}
+
+static NSDictionary *describe(AXUIElementRef el, uint64_t snapshot, uint64_t index, NSMutableArray *pending, CGRect viewport) {
     if (!readable(el)) return nil;
     // Determine the subrole before requesting any value. AX error placeholders are not strings.
     NSArray *keys = @[@"AXRole", @"AXSubrole", @"AXTitle", @"AXPlaceholderValue", @"AXPosition",
@@ -215,6 +309,8 @@ static NSDictionary *describe(AXUIElementRef el, uint64_t snapshot, uint64_t ind
     if (pending && [values[8] isKindOfClass:NSArray.class]) [pending addObjectsFromArray:values[8]];
     NSString *role = stringValue(values[0]);
     if (!role.length) return nil;
+    CGRect frame = frameOf(values[4], values[5]);
+    if (pending && (!(frame.size.width > 0 && frame.size.height > 0) || !CGRectIntersectsRect(viewport, frame))) return nil;
     NSString *subrole = stringValue(values[1]);
     BOOL focused = [values[7] isEqual:@YES];
     CFArrayRef names = NULL;
@@ -223,10 +319,8 @@ static NSDictionary *describe(AXUIElementRef el, uint64_t snapshot, uint64_t ind
     BOOL press = [actions containsObject:(__bridge NSString *)kAXPressAction];
     if (pending && !focused && !press && [@[@"AXGroup", @"AXSplitGroup", @"AXScrollArea", @"AXLayoutArea",
         @"AXToolbar", @"AXSplitter", @"AXWebArea", @"AXList", @"AXOutline"] containsObject:role]) return nil;
-    CGPoint position = CGPointZero;
-    CGSize size = CGSizeZero;
-    readGeometry(values[4], kAXValueCGPointType, &position);
-    readGeometry(values[5], kAXValueCGSizeType, &size);
+    CGPoint position = frame.origin;
+    CGSize size = frame.size;
     NSString *value = @"";
     BOOL wantsValue = ([role isEqualToString:@"AXTextField"] || [role isEqualToString:@"AXTextArea"] ||
                        [role isEqualToString:@"AXSearchField"] || [role isEqualToString:@"AXComboBox"] ||
@@ -255,7 +349,7 @@ static NSArray *children(AXUIElementRef el) {
 static BOOL chromium(NSRunningApplication *app) {
     NSString *bundle = app.bundleIdentifier.lowercaseString;
     for (NSString *part in @[@"chrome", @"chromium", @"brave", @"edgemac", @"electron", @"vivaldi",
-                             @"company.thebrowser.browser", @"cursor", @"todesktop.230313mzl4w4u92", @"vscode",
+                             @"company.thebrowser.browser", @"cursor", @"todesktop.", @"vscode",
                              @"slack", @"linear", @"notion", @"discord", @"figma", @"obsidian", @"spotify"]) {
         if ([bundle containsString:part]) return YES;
     }
@@ -264,7 +358,7 @@ static BOOL chromium(NSRunningApplication *app) {
 }
 
 static void configureApplication(AXUIElementRef app, NSRunningApplication *front) {
-    static NSMutableOrderedSet<NSNumber *> *enabledManualPids;
+    static NSMutableSet<NSNumber *> *enabledManualPids;
     NSNumber *pid = @(front.processIdentifier);
     BOOL enabled = [enabledManualPids containsObject:pid];
     if (!enabled && !chromium(front)) {
@@ -274,9 +368,7 @@ static void configureApplication(AXUIElementRef app, NSRunningApplication *front
     AXUIElementSetMessagingTimeout(app, 0.25f);
     if (enabled) return;
     AXUIElementSetAttributeValue(app, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
-    AXUIElementSetAttributeValue(app, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
-    if (!enabledManualPids) enabledManualPids = [NSMutableOrderedSet orderedSet];
-    if (enabledManualPids.count == 32) [enabledManualPids removeObjectAtIndex:0];
+    if (!enabledManualPids) enabledManualPids = [NSMutableSet set];
     [enabledManualPids addObject:pid];
 }
 
@@ -297,13 +389,15 @@ static NSDictionary *capture(NSRunningApplication *front, BOOL context, uint64_t
         if (readable(element(window))) title = stringValue(attribute(element(window), kAXTitleAttribute));
         if (context) {
             __attribute__((objc_precise_lifetime)) id focused = attribute(app, kAXFocusedUIElementAttribute);
-            NSDictionary *item = describe(element(focused), 0, 0, nil);
+            NSDictionary *item = describe(element(focused), 0, 0, nil, CGRectInfinite);
             if (item) [items addObject:item];
         } else {
+            CGRect bounds = frameOf(attribute(element(window), kAXPositionAttribute), attribute(element(window), kAXSizeAttribute));
+            CGRect viewport = CGRectIsEmpty(bounds) ? CGRectInfinite : CGRectInset(bounds, -4, -4);
             NSMutableArray *pending = [NSMutableArray arrayWithObject:window ?: owner];
             NSMutableSet *seen = [NSMutableSet set];
             for (NSUInteger i = 0; i < pending.count; i++) {
-                if (items.count >= MIN(limit, elementMask) || bf_now_ms() - start >= budget) {
+                if (bf_now_ms() - start >= budget) {
                     truncated = YES;
                     break;
                 }
@@ -311,11 +405,22 @@ static NSDictionary *capture(NSRunningApplication *front, BOOL context, uint64_t
                 if ([seen containsObject:node]) continue;
                 [seen addObject:node];
                 AXUIElementRef el = element(node);
-                NSDictionary *item = describe(el, snapshot, items.count + 1, pending);
-                if (item) {
-                    CFArrayAppendValue(tables[snapshot % 4], el);
-                    [items addObject:item];
+                NSDictionary *item = describe(el, snapshot, items.count + 1, pending, viewport);
+                if (!item) continue;
+                if (items.count >= MIN(limit, elementMask)) {
+                    truncated = YES;
+                    break;
                 }
+                CFArrayAppendValue(tables[snapshot % 4], el);
+                [items addObject:item];
+            }
+            static NSMutableSet<NSNumber *> *enhancedPids;
+            NSNumber *pid = @(front.processIdentifier);
+            if (items.count < 5 && ![enhancedPids containsObject:pid] && chromium(front)) {
+                if (!enhancedPids) enhancedPids = [NSMutableSet set];
+                [enhancedPids addObject:pid];
+                AXUIElementSetAttributeValue(app, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
+                bf_ax_invalidate_cache();
             }
         }
     }
@@ -329,16 +434,28 @@ int64_t bf_ax_capture_snapshot(uint64_t max_elements, uint64_t time_budget_ms, u
         return onAX(^int64_t{
             NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
             pid_t pid = front.processIdentifier;
-            observeFront(protectedApp(front) ? 0 : pid);
+            trackFront(front);
             uint64_t start = bf_now_ms();
             os_unfair_lock_lock(&cacheLock);
-            uint64_t revision = atomic_load(&g_ax_revision);
+            uint64_t revision = cacheRevision, changes = atomic_load(&g_ax_change_count);
+            uint64_t last = atomic_load(&g_ax_last_change_ms);
+            uint64_t ttl = last && start - last < 1000 ? 10000 : 2000;
             BOOL watching = observerActive && observedPid == pid;
             NSData *data = nil;
-            if (watching && cachedPid == pid && cachedMax == max_elements && cachedRev == revision &&
-                start - cachedMs < 450 && cachedJson.length) data = cachedJson;
+            if (watching && cachedPid == pid && max_elements <= cachedMax && cachedRev == changes &&
+                start - cachedMs < ttl) data = cachedJson;
             else cachedJson = nil;
+            BOOL smaller = max_elements < cachedMax;
             os_unfair_lock_unlock(&cacheLock);
+            if (data && smaller) {
+                NSMutableDictionary *snapshot = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:nil];
+                NSArray *items = snapshot[@"elements"];
+                if (items.count > max_elements) {
+                    snapshot[@"elements"] = [items subarrayWithRange:NSMakeRange(0, max_elements)];
+                    snapshot[@"truncated"] = @YES;
+                    return json(snapshot, out, cap);
+                }
+            }
             if (data) return copyJson(data, out, cap);
 
             NSDictionary *snapshot = capture(front, NO, max_elements, time_budget_ms);
@@ -346,10 +463,11 @@ int64_t bf_ax_capture_snapshot(uint64_t max_elements, uint64_t time_budget_ms, u
             data = [NSJSONSerialization dataWithJSONObject:snapshot options:0 error:nil];
             os_unfair_lock_lock(&cacheLock);
             // Never publish a walk that overlapped a mutation or started before registration.
-            if (watching && revision == atomic_load(&g_ax_revision)) {
+            if (watching && revision == cacheRevision && observedPid == pid && observerActive &&
+                changes == atomic_load(&g_ax_change_count)) {
                 cachedPid = pid;
                 cachedMax = max_elements;
-                cachedRev = revision;
+                cachedRev = changes;
                 cachedMs = start;
                 cachedJson = data;
             }
@@ -369,19 +487,25 @@ int64_t bf_ax_revalidate(uint64_t snapshot_id, uint64_t element_id, uint8_t *out
     @autoreleasepool { @try {
         return onAX(^{
             AXUIElementRef el = lookup(snapshot_id, element_id);
-            return json(describe(el, snapshot_id, element_id, nil), out, cap);
+            return json(describe(el, snapshot_id, element_id, nil, CGRectInfinite), out, cap);
         });
     } @catch (NSException *ex) { return BF_ERR; } }
+}
+
+static id hitAt(double x, double y) {
+    if (!AXIsProcessTrusted() || protectedApp(NSWorkspace.sharedWorkspace.frontmostApplication)) return nil;
+    AXUIElementRef system = AXUIElementCreateSystemWide();
+    if (!system) return nil;
+    AXUIElementRef raw = NULL;
+    AXError status = AXUIElementCopyElementAtPosition(system, x, y, &raw);
+    CFRelease(system);
+    return status == kAXErrorSuccess ? CFBridgingRelease(raw) : nil;
 }
 
 int64_t bf_ax_hit_test(double x, double y, uint8_t *out, size_t cap) {
     @autoreleasepool { @try {
         return onAX(^int64_t{
-            if (protectedApp(NSWorkspace.sharedWorkspace.frontmostApplication)) return BF_AX_UNAVAILABLE;
-            __attribute__((objc_precise_lifetime)) id system = CFBridgingRelease(AXUIElementCreateSystemWide());
-            AXUIElementRef raw = NULL;
-            if (AXUIElementCopyElementAtPosition(element(system), x, y, &raw) != kAXErrorSuccess) return BF_AX_UNAVAILABLE;
-            __attribute__((objc_precise_lifetime)) id hit = CFBridgingRelease(raw);
+            __attribute__((objc_precise_lifetime)) id hit = hitAt(x, y);
             if (!readable(element(hit))) return BF_AX_UNAVAILABLE;
             // Approval compares the handle before and after the prompt. Reuse the same
             // generation and index for repeated hits without evicting the indexed tree.
@@ -394,19 +518,74 @@ int64_t bf_ax_hit_test(double x, double y, uint8_t *out, size_t cap) {
                 CFArrayAppendValue(table, element(hit));
                 index = count;
             }
-            return json(describe(element(hit), snapshot, index + 1, nil), out, cap);
+            return json(describe(element(hit), snapshot, index + 1, nil, CGRectInfinite), out, cap);
         });
     } @catch (NSException *ex) { return BF_ERR; } }
 }
 
+static BOOL cursorPosition(CGPoint *cursor) {
+    CGEventRef event = CGEventCreate(NULL);
+    if (!event) return NO;
+    *cursor = CGEventGetLocation(event);
+    CFRelease(event);
+    return YES;
+}
+
 int64_t bf_ax_cursor_element(uint8_t *out, size_t cap) {
-    @autoreleasepool { @try {
-        CGEventRef event = CGEventCreate(NULL);
-        if (!event) return BF_ERR;
-        CGPoint cursor = CGEventGetLocation(event);
-        CFRelease(event);
-        return bf_ax_hit_test(cursor.x, cursor.y, out, cap);
-    } @catch (NSException *ex) { return BF_ERR; } }
+    CGPoint cursor;
+    if (!cursorPosition(&cursor)) return BF_ERR;
+    return bf_ax_hit_test(cursor.x, cursor.y, out, cap);
+}
+
+static BOOL cursorWindowReadable(CGPoint cursor) {
+    NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+    for (NSDictionary *info in windows) {
+        CGRect frame;
+        if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)info[(id)kCGWindowBounds], &frame) ||
+            !CGRectContainsPoint(frame, cursor)) continue;
+        pid_t pid = [info[(id)kCGWindowOwnerPID] intValue];
+        return pid != getpid() && !protectedApp([NSRunningApplication runningApplicationWithProcessIdentifier:pid]);
+    }
+    return NO;
+}
+
+int32_t bf_ax_pointed_control(uint8_t *out, size_t cap, size_t *out_len) {
+    if (!out_len) return BF_ERR;
+    *out_len = 0;
+    return (int32_t)onAX(^int64_t{
+        CGPoint cursor;
+        if (!cursorPosition(&cursor)) return BF_ERR;
+        NSArray *roles = @[@"AXButton", @"AXLink", @"AXMenuItem", @"AXCheckBox", @"AXSwitch", @"AXRadioButton",
+            @"AXPopUpButton", @"AXTab", @"AXTextField", @"AXTextArea", @"AXSlider", @"AXRow", @"AXDockItem"];
+        __attribute__((objc_precise_lifetime)) id node = hitAt(cursor.x, cursor.y);
+        if (!node && !cursorWindowReadable(cursor)) return BF_AX_UNAVAILABLE;
+        for (int depth = 0; node && depth <= 5; depth++) {
+            AXUIElementRef el = element(node);
+            pid_t pid = 0;
+            if (!el || AXUIElementGetPid(el, &pid) != kAXErrorSuccess || pid == getpid()) return BF_AX_UNAVAILABLE;
+            NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+            if (protectedApp(app)) return BF_AX_UNAVAILABLE;
+            NSDictionary *item = describe(el, 0, 0, nil, CGRectInfinite);
+            double w = [item[@"w"] doubleValue], h = [item[@"h"] doubleValue];
+            if (w > 0 && h > 0 && ([roles containsObject:item[@"role"]] ||
+                ([item[@"has_press"] boolValue] && w < 640 && h < 240))) {
+                NSString *label = item[@"title"];
+                if (!label.length) label = item[@"placeholder"];
+                NSString *help = stringValue(attribute(el, kAXHelpAttribute));
+                NSDictionary *result = @{@"app_name": app.localizedName ?: @"", @"role": item[@"role"], @"label": label,
+                    @"help": help.length > 256 ? [help substringToIndex:256] : help, @"enabled": item[@"enabled"],
+                    @"x": item[@"x"], @"y": item[@"y"], @"w": item[@"w"], @"h": item[@"h"]};
+                return copyBytes([NSJSONSerialization dataWithJSONObject:result options:0 error:nil], out, cap, out_len);
+            }
+            if (depth < 5) node = attribute(el, kAXParentAttribute);
+        }
+        NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+        if (protectedApp(front) || front.processIdentifier == getpid()) return BF_AX_UNAVAILABLE;
+        NSDictionary *result = @{@"app_name": front.localizedName ?: @"", @"role": @"", @"label": @"", @"help": @"",
+            @"enabled": @YES, @"x": @(cursor.x), @"y": @(cursor.y), @"w": @0, @"h": @0};
+        return copyBytes([NSJSONSerialization dataWithJSONObject:result options:0 error:nil], out, cap, out_len);
+    });
 }
 
 static int32_t pressElement(AXUIElementRef el, uint64_t epoch) {
@@ -446,6 +625,12 @@ int32_t bf_ax_set_value(uint64_t handle, const uint8_t *text, size_t text_len, u
     } @catch (NSException *ex) { return BF_ERR; } }
 }
 
+static NSString *menuTitle(NSString *title) {
+    if ([title hasSuffix:@"…"]) return [title substringToIndex:title.length - 1];
+    if ([title hasSuffix:@"..."]) return [title substringToIndex:title.length - 3];
+    return title;
+}
+
 static id menuItem(AXUIElementRef root, NSString *title, int depth, uint64_t epoch) {
     if (depth < 0 || !readable(root)) return nil;
     for (id child in children(root)) {
@@ -453,7 +638,7 @@ static id menuItem(AXUIElementRef root, NSString *title, int depth, uint64_t epo
         AXUIElementRef el = element(child);
         if (!readable(el)) continue;
         BOOL menu = [stringValue(attribute(el, kAXRoleAttribute)) isEqualToString:@"AXMenu"];
-        if (!menu && [stringValue(attribute(el, kAXTitleAttribute)) caseInsensitiveCompare:title] == NSOrderedSame) return child;
+        if (!menu && [menuTitle(stringValue(attribute(el, kAXTitleAttribute))) caseInsensitiveCompare:title] == NSOrderedSame) return child;
         id found = menuItem(el, title, depth - 1, epoch);
         if (found) return found;
     }
@@ -463,8 +648,8 @@ static id menuItem(AXUIElementRef root, NSString *title, int depth, uint64_t epo
 int32_t bf_ax_invoke_menu(const uint8_t *name, size_t name_len, uint64_t expected_epoch) {
     @autoreleasepool { @try {
         if (!name || !name_len) return BF_ERR;
-        NSString *title = [[NSString alloc] initWithBytes:name length:name_len encoding:NSUTF8StringEncoding];
-        if (!title) return BF_ERR;
+        NSString *title = menuTitle([[NSString alloc] initWithBytes:name length:name_len encoding:NSUTF8StringEncoding]);
+        if (!title.length) return BF_ERR;
         return (int32_t)onAX(^int64_t{
             if (bf_input_epoch() != expected_epoch) return BF_EPOCH_STALE;
             NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;

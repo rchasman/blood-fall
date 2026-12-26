@@ -61,7 +61,11 @@ void bf_get_permissions(bf_perms *out);
 int32_t bf_is_app_bundle(void);
 int64_t bf_read_app_notes(const uint8_t *bundle_id, size_t len, uint8_t *out, size_t cap);
 
+uint64_t bf_ax_change_count(void);
+int32_t bf_ax_wait_quiet(uint64_t after_count, uint64_t quiet_ms, uint64_t max_ms);
 int32_t bf_ax_running_apps(uint8_t *out, size_t cap, size_t *out_len);
+int32_t bf_ax_installed_apps(uint8_t *out, size_t cap, size_t *out_len);
+int32_t bf_ax_pointed_control(uint8_t *out, size_t cap, size_t *out_len);
 
 /* Accessibility indexer & AX execution (bf_ax.m)
  * Returns JSON UTF-8 bytes into caller-owned buffer, or negative required size / BF_ERR.
@@ -77,6 +81,7 @@ int32_t bf_ax_invoke_menu(const uint8_t *name, size_t name_len, uint64_t expecte
 void bf_ax_invalidate_cache(void);
 
 /* ScreenCaptureKit capture (bf_capture.m) */
+int32_t bf_capture_ocr_text(uint64_t limit_ms, uint8_t *out, size_t cap, size_t *out_len);
 int32_t bf_capture_start_stream(uint32_t max_width, double jpeg_quality);
 void bf_capture_stop_stream(void);
 int64_t bf_capture_frame(uint32_t max_width, double jpeg_quality, bf_frame_meta *meta,
