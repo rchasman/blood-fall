@@ -58,7 +58,7 @@ pub extern service InputCgApi {
     @indirect fn tap(f: u64, location: u32, place: u32, options: u32, mask: u64, cb: u64, ctx: u64) -> u64
     @indirect fn source(f: u64, alloc: u64, port: u64, order: i64) -> u64
     @indirect fn add(f: u64, run_loop: u64, source: u64, mode: u64)
-    @indirect fn run_loop(f: u64)
+    @indirect fn run_loop(f: u64, mode: u64, seconds: f64, once: u8) -> i32
     @indirect fn enable(f: u64, port: u64, on: u8)
     @indirect fn enabled(f: u64, port: u64) -> u8
     @indirect fn field(f: u64, ev: u64, field_id: u32) -> i64
@@ -81,11 +81,6 @@ pub extern service InputCgApi {
 pub extern service InputHooks {
     @c_symbol("bf_input_tap_cb") fn callback() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>
     @c_symbol("bf_input_tap_thread") fn thread() -> std.ffi.CFn<fn(u64) -> u64>
-    fn cursor(x: f64, y: f64) = "bf_ui_cursor"
-    fn ripple(x: f64, y: f64, button: i32) = "bf_ui_ripple"
-    fn badge(label: [u8], dx: f64, dy: f64) = "bf_ui_key_badge"
-    fn abort_ui() = "bf_ui_note_input_abort"
-    fn pump() = "bf_ui_pump"
 }
 
 priv const SYNTHETIC_TAG: i64 = 0x424C4F4F44464C4C
@@ -113,7 +108,7 @@ priv struct InputPrompt {
     swallow_tab: u64, swallow_escape: u64,
 }
 
-priv struct InputContext {
+struct InputContext {
     addr: u64, api: InputFns, events: InputEvents, state: std.ffi.MutPtr<InputState>,
     prompt: std.ffi.MutPtr<InputPrompt>, held_keys: std.ffi.MutPtr<u64>,
 }
@@ -188,12 +183,12 @@ priv fn input_sync_exit(owner: u64) needs { LibDl } {
     let _ = LibDl.call_ptr_i32(input_symbol("objc_sync_exit"), owner)
 }
 
-priv fn InputContext.lock(ctx: InputContext) -> InputState needs { LibDl, std.Unsafe } {
+fn InputContext.lock(ctx: InputContext) -> InputState needs { LibDl, std.Unsafe } {
     LibDl.call_ptr_void(ctx.api.lock, ctx.addr)
     std.ffi.MutPtr.read(ctx.state)
 }
 
-priv fn InputContext.unlock(ctx: InputContext, state: InputState) needs { LibDl, std.Unsafe } {
+fn InputContext.unlock(ctx: InputContext, state: InputState) needs { LibDl, std.Unsafe } {
     std.ffi.MutPtr.write(ctx.state, state)
     LibDl.call_ptr_void(ctx.api.unlock, ctx.addr)
 }
@@ -210,23 +205,13 @@ priv fn InputContext.sleep(ctx: InputContext, ms: u64) needs { LibDl } {
     let _ = LibDl.sleep_us(ctx.api.sleep, (ms * 1000).to_u32())
 }
 
-priv fn InputContext.release(ctx: InputContext, ev: u64) needs { LibDl } {
+fn InputContext.release(ctx: InputContext, ev: u64) needs { LibDl } {
     if ev != 0 { LibDl.call_ptr_void(ctx.events.release, ev) }
 }
 
 pub fn input_epoch() -> u64 needs { InputSystem, std.Unsafe } { input_shared().snapshot().epoch }
 
 pub fn input_last_human_key_ms() -> u64 needs { InputSystem, std.Unsafe } { input_shared().snapshot().last_human_key_ms }
-
-@export("bf_input_abort_all")
-pub fn bf_input_abort_all() {
-    provide { std.Unsafe } { provide { InputSystem } { input_abort_all() } }
-}
-
-@export("bf_input_last_human_key_ms")
-pub fn bf_input_last_human_key_ms() -> u64 {
-    provide { std.Unsafe } { provide { InputSystem } { input_last_human_key_ms() } }
-}
 
 pub fn input_set_drive_active(active: bool) needs { InputSystem, std.Unsafe } {
     let ctx = input_shared()
@@ -240,7 +225,8 @@ priv fn InputContext.send(ctx: InputContext, ev: u64) needs { InputCgApi } {
     InputCgApi.post(ctx.events.post, 0, ev)
 }
 
-priv fn InputContext.abort_locked(ctx: InputContext, mut state: InputState) needs { LibDl, InputCgApi, InputHooks, std.Unsafe } {
+// The tap holds the input lock here. Defer UI epoch invalidation until the next queue access.
+priv fn InputContext.abort_locked(ctx: InputContext, mut state: InputState) needs { LibDl, InputCgApi, std.Unsafe } {
     state.epoch += 1
     state.driving = 0
     for key in 0..NO_KEY {
@@ -251,19 +237,53 @@ priv fn InputContext.abort_locked(ctx: InputContext, mut state: InputState) need
             std.ffi.MutPtr.write_at(ctx.held_keys, key, 0)
         }
     }
-    InputHooks.abort_ui()
 }
 
-pub fn input_abort_all() needs { InputSystem, std.Unsafe } {
+pub fn input_abort_all() -> u64 needs { InputSystem, std.Unsafe } {
     let ctx = input_shared()
     let state = ctx.lock()
     ctx.abort_locked(mut state)
     ctx.unlock(state)
+    state.epoch
 }
 
-priv fn InputContext.handle(ctx: InputContext, kind: u32, ev: u64) -> u64 needs { LibDl, InputCgApi, InputHooks, std.Unsafe } {
+priv fn InputContext.clear_swallowed_keys(ctx: InputContext) needs { std.Unsafe } {
+    let prompt = std.ffi.MutPtr.read(ctx.prompt)
+    prompt.swallow_tab = 0
+    prompt.swallow_escape = 0
+    std.ffi.MutPtr.write(ctx.prompt, prompt)
+}
+
+priv fn InputState.mouse_abort(state: InputState, now: u64, dx: f64, dy: f64) -> bool {
+    state.driving != 0 && state.last_injected != 0 && now - state.last_injected < 1500 && dx * dx + dy * dy > 7225.0
+}
+
+priv fn input_key_decision(mut state: InputState, mut prompt: InputPrompt, now: u64, kind: u32, key: i64, repeated: bool, flags: u64) -> (bool, bool) {
+    if kind == 10 { state.last_human_key_ms = now }
+    if (key == 48 && prompt.swallow_tab != 0) || (key == 53 && prompt.swallow_escape != 0) {
+        if kind == 11 {
+            if key == 48 { prompt.swallow_tab = 0 } else { prompt.swallow_escape = 0 }
+        }
+        return (true, false)
+    }
+    if kind != 10 || repeated { return (false, false) }
+    let abort = key == 53 && state.last_escape != 0 && now - state.last_escape <= 600
+    if key == 53 { state.last_escape = if abort { 0 } else { now } }
+    let accept = key == 48 && (flags & (KEY_CMD | KEY_CTRL | KEY_ALT)) == 0
+    if prompt.waiting == 0 || prompt.decided != 0 || (key != 53 && !accept) { return (false, abort) }
+    if accept { prompt.swallow_tab = 1 } else { prompt.swallow_escape = 1 }
+    let elapsed = now - prompt.armed
+    if (key == 53 || elapsed >= 500) && elapsed < prompt.duration {
+        prompt.approved = if accept { 1 } else { 0 }
+        prompt.decided = now
+    }
+    (true, abort)
+}
+
+fn InputContext.handle(ctx: InputContext, kind: u32, ev: u64) -> u64 needs { LibDl, InputCgApi, std.Unsafe } {
     if kind == 0xFFFFFFFE || kind == 0xFFFFFFFF {
         let state = ctx.lock()
+        ctx.clear_swallowed_keys()
         if state.tap != 0 { InputCgApi.enable(ctx.events.enable, state.tap, 1) }
         ctx.unlock(state)
         return ev
@@ -272,40 +292,18 @@ priv fn InputContext.handle(ctx: InputContext, kind: u32, ev: u64) -> u64 needs 
     if ev == 0 || InputCgApi.field(get, ev, 42) == SYNTHETIC_TAG || InputCgApi.field(get, ev, 41) != 0 { return ev }
     let state = ctx.lock()
     let now = ctx.now()
-    let consume = false
-    let abort = false
-    if kind == 5 || kind == 6 || kind == 7 {
-        if state.driving != 0 && state.last_injected != 0 && now - state.last_injected < 1500 {
-            let dx = InputCgApi.field(get, ev, 4).to_f64()
-            let dy = InputCgApi.field(get, ev, 5).to_f64()
-            abort = dx * dx + dy * dy > 7225.0
-        }
+    let (consume, abort) = if kind == 5 || kind == 6 || kind == 7 {
+        let dx = InputCgApi.field(get, ev, 4).to_f64()
+        let dy = InputCgApi.field(get, ev, 5).to_f64()
+        (false, state.mouse_abort(now, dx, dy))
     } else {
-        if kind == 10 { state.last_human_key_ms = now }
         let prompt = std.ffi.MutPtr.read(ctx.prompt)
         let key = InputCgApi.field(get, ev, 9)
-        if (key == 48 && prompt.swallow_tab != 0) || (key == 53 && prompt.swallow_escape != 0) {
-            consume = true
-            if kind == 11 {
-                if key == 48 { prompt.swallow_tab = 0 } else { prompt.swallow_escape = 0 }
-            }
-        } else if kind == 10 && InputCgApi.field(get, ev, 8) == 0 {
-            if key == 53 {
-                abort = state.last_escape != 0 && now - state.last_escape <= 600
-                state.last_escape = if abort { 0 } else { now }
-            }
-            let accept = key == 48 && (LibDl.call_ptr_ptr(ctx.events.flags, ev) & (KEY_CMD | KEY_CTRL | KEY_ALT)) == 0
-            if prompt.waiting != 0 && prompt.decided == 0 && (key == 53 || accept) {
-                consume = true
-                if accept { prompt.swallow_tab = 1 } else { prompt.swallow_escape = 1 }
-                let elapsed = now - prompt.armed
-                if (key == 53 || elapsed >= 500) && elapsed < prompt.duration {
-                    prompt.approved = if accept { 1 } else { 0 }
-                    prompt.decided = now
-                }
-            }
-        }
+        let repeated = InputCgApi.field(get, ev, 8) != 0
+        let flags = if key == 48 { LibDl.call_ptr_ptr(ctx.events.flags, ev) } else { 0u64 }
+        let decision = input_key_decision(mut state, mut prompt, now, kind, key, repeated, flags)
         std.ffi.MutPtr.write(ctx.prompt, prompt)
+        decision
     }
     if abort { ctx.abort_locked(mut state) }
     ctx.unlock(state)
@@ -315,7 +313,7 @@ priv fn InputContext.handle(ctx: InputContext, kind: u32, ev: u64) -> u64 needs 
 @c_fn("bf_input_tap_cb")
 pub fn bf_input_tap_cb(_proxy: u64, event_type: u32, event: u64, context: u64) -> u64 {
     provide { std.Unsafe } {
-        provide { LibDl, InputCgApi, InputHooks } { input_context(context).handle(event_type, event) }
+        provide { LibDl, InputCgApi } { input_context(context).handle(event_type, event) }
     }
 }
 
@@ -341,10 +339,9 @@ priv fn input_loop(ctx: InputContext) needs { LibDl, InputCgApi, InputHooks, std
     }
     ctx.unlock(state)
     if start {
-        InputCgApi.run_loop(input_symbol("CFRunLoopRun"))
-        let ended = ctx.lock()
-        if ended.tap == port { ended.tap = 0; ended.tap_loop = 0 }
-        ctx.unlock(ended)
+        let run = input_symbol("CFRunLoopRunInMode")
+        let mode = core_constant("kCFRunLoopDefaultMode")
+        while ctx.snapshot().tap == port { let _ = InputCgApi.run_loop(run, mode, 0.25, 0) }
     }
     if port != 0 { LibDl.call_ptr_void(input_symbol("CFMachPortInvalidate"), port) }
 }
@@ -408,10 +405,7 @@ pub fn input_stop_tap() needs { InputSystem, std.Unsafe } {
     state.tap = 0
     state.tap_loop = 0
     state.last_escape = 0
-    let prompt = std.ffi.MutPtr.read(ctx.prompt)
-    prompt.swallow_tab = 0
-    prompt.swallow_escape = 0
-    std.ffi.MutPtr.write(ctx.prompt, prompt)
+    ctx.clear_swallowed_keys()
     ctx.unlock(state)
 }
 
@@ -461,9 +455,9 @@ priv fn InputContext.finish(ctx: InputContext, key: u64, epoch: u64) -> i32 need
     0
 }
 
-pub fn input_move(x: f64, y: f64, expected_epoch: u64) -> i32 needs { InputSystem, std.Unsafe } {
+pub fn input_move(x: f64, y: f64, expected_epoch: u64) -> i32 needs { InputSystem, InputFeedback, std.Unsafe } {
     if input_epoch() != expected_epoch { return -3 }
-    InputHooks.cursor(x, y)
+    InputFeedback.cursor(x, y)
     0
 }
 
@@ -492,29 +486,29 @@ priv fn InputContext.press(ctx: InputContext, pt: CgPoint, button: u32, count: i
     ctx.post(down, 256 + button.to_u64(), up, epoch)
 }
 
-pub fn input_click(x: f64, y: f64, button: i32, clicks: i32, expected_epoch: u64) -> i32 needs { InputSystem, std.Unsafe } {
+pub fn input_click(x: f64, y: f64, button: i32, clicks: i32, expected_epoch: u64) -> i32 needs { InputSystem, InputFeedback, std.Unsafe } {
     if button < 0 || button > 1 || clicks < 1 || clicks > 3 { return -1 }
     let ctx = input_shared()
     if ctx.snapshot().epoch != expected_epoch { return -3 }
     let saved = ctx.cursor()
     defer restore_input_cursor(saved)
-    InputHooks.cursor(x, y)
+    InputFeedback.cursor(x, y)
     for i in 0..clicks.to_u64() {
         let down = ctx.press(CgPoint { x, y }, button.to_u32(), i.to_i64() + 1, expected_epoch)
         if down != 0 { return down }
         let up = ctx.finish(256 + button.to_u64(), expected_epoch)
         if up != 0 { return up }
     }
-    InputHooks.ripple(x, y, button)
+    InputFeedback.ripple(x, y, button)
     0
 }
 
-pub fn input_drag(x1: f64, y1: f64, x2: f64, y2: f64, expected_epoch: u64) -> i32 needs { InputSystem, std.Unsafe } {
+pub fn input_drag(x1: f64, y1: f64, x2: f64, y2: f64, expected_epoch: u64) -> i32 needs { InputSystem, InputFeedback, std.Unsafe } {
     let ctx = input_shared()
     if ctx.snapshot().epoch != expected_epoch { return -3 }
     let saved = ctx.cursor()
     defer restore_input_cursor(saved)
-    InputHooks.cursor(x1, y1)
+    InputFeedback.cursor(x1, y1)
     let down = ctx.press(CgPoint { x: x1, y: y1 }, 0, 0, expected_epoch)
     if down != 0 { return down }
     let mouse = input_symbol("CGEventCreateMouseEvent")
@@ -532,12 +526,12 @@ pub fn input_drag(x1: f64, y1: f64, x2: f64, y2: f64, expected_epoch: u64) -> i3
         state.last_injected = ctx.now()
         ctx.unlock(state)
         ctx.release(ev)
-        InputHooks.cursor(pt.x, pt.y)
+        InputFeedback.cursor(pt.x, pt.y)
         ax_invalidate_cache()
     }
     ctx.sleep(12)
     let status = ctx.finish(256, expected_epoch)
-    if status == 0 { InputHooks.ripple(x2, y2, 0) }
+    if status == 0 { InputFeedback.ripple(x2, y2, 0) }
     status
 }
 
@@ -568,10 +562,14 @@ priv fn InputContext.stroke(ctx: InputContext, code: u16, flags: u64, chars: [u1
     }
     let status = ctx.post(down, code.to_u64(), up, epoch)
     if status != 0 { return status }
+    ctx.release_after_hold(code, hold_ms, epoch)
+}
+
+fn InputContext.release_after_hold(ctx: InputContext, code: u16, hold_ms: u64, epoch: u64) -> i32 needs { InputSystem, std.Unsafe } {
     if hold_ms != 0 {
         let deadline = ctx.now() + hold_ms
         loop {
-            if ctx.snapshot().epoch != epoch { input_abort_all(); return -3 }
+            if ctx.snapshot().epoch != epoch { return -3 }
             let now = ctx.now()
             if now >= deadline { break }
             ctx.sleep(std.num.min(20, deadline - now))
@@ -580,7 +578,7 @@ priv fn InputContext.stroke(ctx: InputContext, code: u16, flags: u64, chars: [u1
     ctx.finish(code.to_u64(), epoch)
 }
 
-pub fn input_type(text: str, expected_epoch: u64) -> i32 needs { InputSystem, std.Unsafe } {
+pub fn input_type(text: str, expected_epoch: u64) -> i32 needs { InputSystem, InputFeedback, std.Unsafe } {
     let ctx = input_shared()
     if ctx.snapshot().epoch != expected_epoch { return -3 }
     let rt = ObjcRt.open()
@@ -602,11 +600,11 @@ pub fn input_type(text: str, expected_epoch: u64) -> i32 needs { InputSystem, st
         if status != 0 { return status }
         i += count
     }
-    InputHooks.badge(std.bytes.of_str("typing"), 0.0, 0.0)
+    InputFeedback.badge("typing", 0.0, 0.0)
     0
 }
 
-priv fn input_badge(spec: str, code: u16, flags: u64) needs { InputHooks } {
+priv fn input_badge(spec: str, code: u16, flags: u64) needs { InputFeedback } {
     let label = ""
     if (flags & KEY_FN) != 0 { label.push("fn ") }
     if (flags & KEY_CTRL) != 0 { label.push("⌃") }
@@ -625,10 +623,10 @@ priv fn input_badge(spec: str, code: u16, flags: u64) needs { InputHooks } {
     label.push(symbol)
     let dx = match code { 123 => -1.0, 124 => 1.0, _ => 0.0 }
     let dy = match code { 125 => 1.0, 126 => -1.0, _ => 0.0 }
-    InputHooks.badge(std.bytes.of_str(label), dx, dy)
+    InputFeedback.badge(label, dx, dy)
 }
 
-priv fn input_combo(spec: str, ms: u64, epoch: u64) -> i32 needs { InputSystem, std.Unsafe } {
+priv fn input_combo(spec: str, ms: u64, epoch: u64) -> i32 needs { InputSystem, InputFeedback, std.Unsafe } {
     let (code, flags) = parse_key_spec(spec) ?? return -1
     let empty: Vec<u16> = []
     let status = input_shared().stroke(code, flags, empty, ms, epoch)
@@ -636,15 +634,15 @@ priv fn input_combo(spec: str, ms: u64, epoch: u64) -> i32 needs { InputSystem, 
     status
 }
 
-pub fn input_key(spec: str, expected_epoch: u64) -> i32 needs { InputSystem, std.Unsafe } {
+pub fn input_key(spec: str, expected_epoch: u64) -> i32 needs { InputSystem, InputFeedback, std.Unsafe } {
     input_combo(spec, 0, expected_epoch)
 }
 
-pub fn input_hold_key(spec: str, hold_ms: u64, expected_epoch: u64) -> i32 needs { InputSystem, std.Unsafe } {
+pub fn input_hold_key(spec: str, hold_ms: u64, expected_epoch: u64) -> i32 needs { InputSystem, InputFeedback, std.Unsafe } {
     input_combo(spec, std.num.clamp(hold_ms, 50, 5000), expected_epoch)
 }
 
-pub fn input_hotkey(name: str, expected_epoch: u64) -> i32 needs { InputSystem, std.Unsafe } {
+pub fn input_hotkey(name: str, expected_epoch: u64) -> i32 needs { InputSystem, InputFeedback, std.Unsafe } {
     let spec = match std.text.lower(name.trim()) {
         "copy" => "cmd+c", "cut" => "cmd+x", "paste" => "cmd+v", "save" => "cmd+s",
         "undo" => "cmd+z", "redo" => "cmd+shift+z", "select all" => "cmd+a", "find" => "cmd+f",
@@ -753,34 +751,11 @@ pub fn input_open_app(name: str, expected_epoch: u64) -> i32 needs { InputSystem
     input_open_target(rt, workspace, input_app_url(rt, workspace, resolved), expected_epoch)
 }
 
-priv fn input_prompt(rt: ObjcRt, req: fall.core.ConfirmationRequest) -> u64 needs { ObjcApi, InputCgApi } {
-    let dict = rt.msg0(rt.cls("NSMutableDictionary"), rt.sel("dictionary"))
-    let set = rt.sel("setObject:forKey:")
-    let number = rt.cls("NSNumber")
-    let double = rt.sel("numberWithDouble:")
-    rt.msg2_void(dict, set, rt.msg1(number, rt.sel("numberWithUnsignedLongLong:"), req.nonce), rt.ns_string("nonce"))
-    rt.msg2_void(dict, set, rt.ns_string(req.action_desc), rt.ns_string("title"))
-    rt.msg2_void(dict, set, rt.ns_string(req.reason), rt.ns_string("reason"))
-    rt.msg2_void(dict, set, InputCgApi.number(rt.msg_send, number, double, req.x), rt.ns_string("x"))
-    rt.msg2_void(dict, set, InputCgApi.number(rt.msg_send, number, double, req.y), rt.ns_string("y"))
-    let point = rt.msg1_u8(number, rt.sel("numberWithBool:"), if req.has_point { 1 } else { 0 })
-    rt.msg2_void(dict, set, point, rt.ns_string("point"))
-    dict
-}
-
-pub fn input_confirm_wait(req: fall.core.ConfirmationRequest, expected_epoch: u64, mut decided_ms: u64) -> i32 needs { InputSystem, std.Unsafe } {
+pub fn input_confirm_wait(req: fall.core.ConfirmationRequest, expected_epoch: u64, mut decided_ms: u64) -> i32 needs { InputSystem, InputFeedback, std.Unsafe } {
     decided_ms = 0
     let ctx = input_shared()
     if req.timeout_ms == 0 || ctx.snapshot().epoch != expected_epoch { return 0 }
     if !input_tap_operational() { return -5 }
-    let rt = ObjcRt.open()
-    let pool = LibDl.call_void_ptr(rt.pool_push)
-    defer LibDl.call_ptr_void(rt.pool_pop, pool)
-    let center = rt.msg0(rt.cls("NSNotificationCenter"), rt.sel("defaultCenter"))
-    let notify = rt.sel("postNotificationName:object:")
-    let name = rt.ns_string("BFConfirmation")
-    let object = input_prompt(rt, req)
-    let main = rt.msg0_u8(rt.cls("NSThread"), rt.sel("isMainThread")) != 0
     let state = ctx.lock()
     let prompt = std.ffi.MutPtr.read(ctx.prompt)
     if prompt.waiting != 0 || state.epoch != expected_epoch { ctx.unlock(state); return 0 }
@@ -791,7 +766,6 @@ pub fn input_confirm_wait(req: fall.core.ConfirmationRequest, expected_epoch: u6
     prompt.decided = 0
     std.ffi.MutPtr.write(ctx.prompt, prompt)
     ctx.unlock(state)
-    rt.msg2_void(center, notify, name, object)
     loop {
         let live = ctx.lock()
         let answer = std.ffi.MutPtr.read(ctx.prompt)
@@ -799,17 +773,13 @@ pub fn input_confirm_wait(req: fall.core.ConfirmationRequest, expected_epoch: u6
         if answer.decided != 0 || live.epoch != expected_epoch || elapsed >= answer.duration || live.tap == 0 {
             decided_ms = answer.decided
             let accepted = answer.approved != 0 && live.epoch == expected_epoch
+            answer.waiting = 0
+            std.ffi.MutPtr.write(ctx.prompt, answer)
             ctx.unlock(live)
-            rt.msg2_void(center, notify, name, 0)
-            let done = ctx.lock()
-            let cleared = std.ffi.MutPtr.read(ctx.prompt)
-            cleared.waiting = 0
-            std.ffi.MutPtr.write(ctx.prompt, cleared)
-            ctx.unlock(done)
             return if accepted { 1 } else { 0 }
         }
         ctx.unlock(live)
-        if main { InputHooks.pump() }
+        InputFeedback.pump()
         ctx.sleep(std.num.min(12, answer.duration - elapsed))
     }
 }

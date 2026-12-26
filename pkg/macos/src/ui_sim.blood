@@ -1,0 +1,123 @@
+namespace fall.macos
+
+struct UiSim {
+    control: str, token: str, events: str, offset: u64 = 0, session: u64 = 0, asr: Option<ParakeetAsr> = .None, last_read: u64 = 0, oversized: bool = false
+}
+
+fn UiSim.open() -> UiSim needs { std.sys.Env } {
+    let token = std.sys.Env.var("BLOODFALL_SIM_TOKEN") ?? ""
+    let path = std.sys.Env.var("BLOODFALL_SIM_CONTROL") ?? ""
+    if path.is_empty() && !token.is_empty() && std.sys.Env.var("BLOODFALL_SIM") == .Some("1") {
+        path = std.sys.Env.var("BLOODFALL_SIM_CMD") ?? ""
+    }
+    UiSim { control: path, token, events: std.sys.Env.var("BLOODFALL_SIM_EVENTS") ?? "" }
+}
+
+fn UiSim.log(sim: UiSim, kind: str, fields: str) needs { UiSystem, std.Unsafe, std.sys.Fs } {
+    if sim.control.is_empty() || sim.events.is_empty() { return }
+    let fd = std.sys.Fs.open(sim.events, .Append) ?? return
+    defer std.sys.Fs.close(move fd) ?? ()
+    let _ = std.sys.Fs.write_all(fd, "{\"kind\":\"$kind\",\"ms\":${sys_now_ms()}$fields}\n") ?? ()
+}
+
+priv fn ui_sim_answer(accept: bool) -> bool needs { UiSystem, std.Unsafe } {
+    let ctx = input_shared()
+    LibDl.call_ptr_void(ctx.api.lock, ctx.addr)
+    defer LibDl.call_ptr_void(ctx.api.unlock, ctx.addr)
+    let prompt = std.ffi.MutPtr.read(ctx.prompt)
+    let now = sys_now_ms()
+    if prompt.waiting == 0 || prompt.decided != 0 { return false }
+    if accept && !ui_confirm_allowed(prompt.armed, prompt.duration, now, true) { return false }
+    prompt.decided = now
+    prompt.approved = if accept { 1 } else { 0 }
+    std.ffi.MutPtr.write(ctx.prompt, prompt)
+    true
+}
+
+priv fn UiState.replay(mut s: UiState, path: str) -> bool needs { UiSystem, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    let samples = audio_read_wav_16k(path) ?? return false
+    s.sim.session += 1
+    let session = s.sim.session
+    s.sim.log("listen_start", ",\"source\":\"file\",\"session\":$session")
+    let peak = 0.0
+    for sample in samples { peak = std.f64.max(peak, std.f64.abs(sample.to_f64())) }
+    let reason = "silence"
+    if peak > 0.02 {
+        if s.sim.asr.is_none() { s.sim.asr = ui_asr_open() }
+        let spoken = if s.sim.asr is .Some(asr) { asr.transcribe(samples.view_of()) ?? "" } else { "" }
+        if !spoken.trim().is_empty() {
+            let action = fall.core.classify_transcript(spoken, fall.core.TranscriptContext { peak_milli: (peak * 1000.0).to_i32(),
+                task_active: s.queues.task != 0, is_live_mic: false, sim_mode: true, human_typing: false })
+            let text = spoken.clone()
+            if action == .Stop || action == .StopAndRun {
+                let _ = input_abort_all()
+                text = fall.core.split_stop_remainder(spoken) ?? ""
+                reason = "stopped"
+            }
+            if action != .Ignore && s.submit(text, .Drive, true) { reason = "submitted" }
+        }
+    }
+    s.sim.log("listen_end", ",\"session\":$session,\"reason\":\"$reason\"")
+    true
+}
+
+fn UiSim.safe_field(sim: UiSim, value: str) -> str {
+    if value.len() > 128 || (!sim.token.is_empty() && value.contains(sim.token)) { return "[redacted]" }
+    fall.core.session_safe(value) ?? "[redacted]"
+}
+
+priv fn UiState.command(mut s: UiState, line: str) needs { UiSystem, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    let json = std.json.Cursor.new(line)
+    let token = (json.field("token") ?? std.json.Cursor.new("null")).as_str() ?? ""
+    if token != s.sim.token { return }
+    let cmd = (json.field("cmd") ?? std.json.Cursor.new("null")).as_str() ?? return
+    let id = (json.field("id") ?? std.json.Cursor.new("null")).as_str() ?? ""
+    let arg = (json.field("arg") ?? std.json.Cursor.new("null")).as_str() ?? ""
+    let safe = s.sim.safe_field(id)
+    let safe_cmd = s.sim.safe_field(cmd)
+    let fields = ",\"id\":${std.json.encode(safe)},\"cmd\":${std.json.encode(safe_cmd)}"
+    s.sim.log("cmd_received", fields)
+    let ok = match cmd {
+        "show" => { s.event(.ShowHud); true },
+        "hide" => { s.event(.HideHud); true },
+        "stop" => { s.event(.ManualStop); true },
+        "quit" => { s.finish(); true },
+        "submit" | "type" => s.submit(arg, .Drive, false),
+        "guide" => s.submit(arg, .Guide, false),
+        "audio" | "speech_wav" => s.replay(arg),
+        "confirm_accept" => ui_sim_answer(true),
+        "confirm_reject" => ui_sim_answer(false),
+        _ => false,
+    }
+    s.sim.log("cmd_applied", "$fields,\"ok\":$ok")
+}
+
+fn UiState.read_commands(mut s: UiState) needs { UiSystem, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    if s.sim.control.is_empty() || s.quit { return }
+    let now = sys_now_ms()
+    if now - s.sim.last_read < 20 { return }
+    s.sim.last_read = now
+    let data = {
+        let fd = std.sys.Fs.open(s.sim.control, .ReadNonBlockNoFollow) ?? return
+        defer std.sys.Fs.close(move fd) ?? ()
+        let info = std.sys.Fs.stat_fd(fd) ?? return
+        if info.kind != .File || info.len <= s.sim.offset { return }
+        let count = std.num.min(1048576, info.len - s.sim.offset)
+        std.sys.Fs.read_exact_at(fd, s.sim.offset, count) ?? return
+    }
+    let start: u64 = 0
+    for i in 0..data.len() {
+        if data[i] != 10 { continue }
+        s.sim.offset += i + 1 - start
+        if !s.sim.oversized {
+            s.command(std.text.from_utf8_slice(data[start..i]) ?? "")
+        }
+        s.sim.oversized = false
+        start = i + 1
+        if s.quit { return }
+    }
+    if start == 0 && data.len() == 1048576 {
+        s.sim.offset += data.len()
+        s.sim.oversized = true
+    }
+}

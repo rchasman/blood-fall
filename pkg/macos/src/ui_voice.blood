@@ -1,0 +1,213 @@
+namespace fall.macos
+
+@derive(Copy)
+priv enum VoiceRoute { Command(bool), Aside }
+
+priv struct VoiceMailbox {
+    task_active: bool = false, stop: bool = false, started: bool = false, failed: bool = false, level: i32 = 0,
+    commands: std.VecDeque<(u64, str, VoiceRoute)>
+}
+
+@inline
+priv fn voice_mailbox(id: u64, f: (mut VoiceMailbox) -> ()) {
+    loop {
+        match std.hot.try_box_claim<VoiceMailbox>(id) {
+            .Claimed(mail) => { defer std.hot.box_put(id, move mail); f(mut mail); return },
+            .Busy => {},
+            .Invalid => return,
+        }
+    }
+}
+
+priv fn ui_dispatch(entry: u64, id: u64) needs { LibDl } {
+    let queue = LibDl.dispatch_queue(dl_sym(DL_RTLD_DEFAULT, "dispatch_get_global_queue"), 0, 0)
+    LibDl.dispatch_async(dl_sym(DL_RTLD_DEFAULT, "dispatch_async_f"), queue, id, entry)
+}
+
+@c_fn("bf_hud_warm")
+pub fn bf_hud_warm(_id: u64) {
+    provide { std.Unsafe } { provide { LibDl, std.sys.SystemFs, std.sys.SystemEnv, ObjcApi, InputCgApi, SoundApi } {
+        sound_cues_warmup()
+        ane_shared_warmup()
+    } }
+}
+
+@c_fn("bf_hud_prefetch")
+pub fn bf_hud_prefetch(_id: u64) {
+    provide { std.Unsafe } { provide { AxSystem, std.sys.SystemFs, std.sys.SystemEnv } {
+        let rt = ObjcRt.open()
+        rt.with_pool() {
+            let workspace = rt.msg0(rt.cls("NSWorkspace"), rt.sel("sharedWorkspace"))
+            let app = rt.msg0(workspace, rt.sel("frontmostApplication"))
+            if ax_allowed(rt, app) { let _ = ax_capture_snapshot(160, 100) }
+        }
+    } }
+}
+
+struct VoiceSession {
+    mail: u64, epoch: u64 = 0, stopped_gen: u64 = 0, stopped: bool = false,
+    cached_gen: u64 = 0, cached_seq: u64 = 0, cached_text: str = "", verdict: i32 = -1
+}
+
+priv fn ui_human_typing() -> bool needs { UiSystem, std.Unsafe } {
+    let key = input_last_human_key_ms()
+    let now = sys_now_ms()
+    key != 0 && now >= key && now - key < 700
+}
+
+priv fn VoiceSession.gate(mut v: VoiceSession, prompt: str, slice: fall.core.VoiceCommit, spec: bool) -> i32 needs { UiSystem, std.Unsafe } {
+    if spec || v.cached_gen != slice.gen || v.cached_seq != slice.spec_seq || v.cached_text != prompt {
+        v.verdict = ane_shared_is_command(prompt)
+        v.cached_gen = slice.gen
+        v.cached_seq = slice.spec_seq
+        v.cached_text = prompt.clone()
+    }
+    v.verdict
+}
+
+priv fn VoiceSession.route(mut v: VoiceSession, asr: ParakeetAsr, slice: fall.core.VoiceCommit, spec: bool) needs { UiSystem, std.Unsafe } {
+    if v.epoch != input_epoch() { return }
+    let text = asr.transcribe(slice.samples.view_of()) ?? return
+    v.route_text(text, slice, spec)
+}
+
+fn VoiceSession.route_text(mut v: VoiceSession, text: str, slice: fall.core.VoiceCommit, spec: bool) needs { UiSystem, std.Unsafe } {
+    if text.is_empty() || v.epoch != input_epoch() { return }
+    let stopped = true
+    let task_active = false
+    voice_mailbox(v.mail) { mut m => stopped = m.stop; task_active = m.task_active }
+    if stopped { return }
+    let action = fall.core.classify_transcript(text, fall.core.TranscriptContext { peak_milli: slice.peak_milli,
+        task_active, is_live_mic: true, sim_mode: false, human_typing: ui_human_typing() })
+    if action == .Ignore { return }
+    let stop = action == .Stop || action == .StopAndRun
+    if stop && (!v.stopped || v.stopped_gen != slice.gen) {
+        let next: u64 = 0
+        voice_mailbox(v.mail) { mut m =>
+            if !m.stop && v.epoch == input_epoch() { next = input_abort_all() }
+        }
+        if next == 0 { return }
+        v.epoch = next
+        v.stopped_gen = slice.gen
+        v.stopped = true
+    }
+    if action == .Stop || (spec && stop) { return }
+    let prompt = if stop { fall.core.split_stop_remainder(text) ?? return } else { text.clone() }
+    if prompt.is_empty() { return }
+    let verdict = if action == .NeedsGate { v.gate(prompt, slice, spec) } else { 1 }
+    if verdict < 0 && !fall.core.has_explicit_voice_action(fall.core.normalize_voice_words(prompt)) { return }
+    if spec || v.epoch != input_epoch() || (!stop && ui_human_typing()) { return }
+    let route = if verdict == 0 { VoiceRoute.Aside }
+        else { VoiceRoute.Command(stop || (v.stopped && v.stopped_gen == slice.gen)) }
+    voice_mailbox(v.mail) { mut m => if !m.stop { m.commands.push_back((v.epoch, prompt.clone(), route)) } }
+}
+
+priv fn ui_live_voice(id: u64) needs { UiSystem, AudioApi, AudioCallbacks, std.sys.Env, std.sys.Fs, std.Unsafe } {
+    let asr = ui_asr_open() ?? return
+    defer asr.close()
+    let detector: Option<SileroVad> = if (std.sys.Env.var("BLOODFALL_SILERO") ?? "") == "0" { .None }
+        else { SileroVad.open("${dl_models_root()}/voice/silero_vad_v5.onnx", 0.5f32) }
+    defer { if std.mem.replace(mut detector, .None) is .Some(vad) { vad.destroy() } }
+    let framer = fall.core.AudioFramer.new()
+    let pipeline = fall.core.VoicePipeline.new()
+    let level: i32 = 0
+    let stop = true
+    voice_mailbox(id) { mut m => stop = m.stop }
+    if stop { return }
+    let capture = audio_capture_open(true) ?? return
+    defer audio_capture_close(capture)
+    voice_mailbox(id) { mut m => m.started = true }
+    let v = VoiceSession { mail: id, epoch: input_epoch() }
+    let out: Vec<f32> = []
+    let sleep = dl_sym(DL_RTLD_DEFAULT, "usleep")
+    loop {
+        voice_mailbox(id) { mut m => stop = m.stop; m.level = level }
+        if stop { return }
+        let _ = LibDl.sleep_us(sleep, 15000)
+        out.clear()
+        if audio_capture_drain_16k(capture, mut out) == 0 { continue }
+        for window in framer.push(out.view_of()) {
+            let (rms, milli) = fall.core.window_rms_milli(window.view_of())
+            let in_speech = pipeline.vad.in_speech
+            let speech = if detector is .Some(vad) {
+                vad.accept(window.view_of())
+                fall.core.vad_onset_gate(fall.core.OnsetWindow { in_speech, silero_speech: vad.detected(), rms })
+            } else if in_speech { rms >= 0.0035 } else { rms > 0.005 }
+            let event = pipeline.push_window(window.view_of(), speech)
+            level = if pipeline.vad.in_speech { milli } else { 0 }
+            if !in_speech && pipeline.vad.in_speech {
+                v.epoch = input_epoch()
+                ui_dispatch(std.ffi.CFn.raw(UiApi.prefetch()), 0)
+            }
+            match event {
+                .ResetDetector => { if detector is .Some(vad) { vad.reset() } },
+                .Speculate(slice) => v.route(asr, slice, true),
+                .Commit(slice) => v.route(asr, slice, false),
+                _ => {},
+            }
+        }
+    }
+}
+
+@c_fn("bf_hud_voice")
+pub fn bf_hud_voice(id: u64) {
+    provide { std.Unsafe } { provide { UiSystem, AudioApi, AudioCallbacks, std.sys.SystemEnv, std.sys.SystemFs } { ui_live_voice(id) } }
+    let stopped = false
+    voice_mailbox(id) { mut m => stopped = m.stop; m.failed = true }
+    if stopped { let _ = std.hot.try_box_into_inner<VoiceMailbox>(id) }
+}
+
+fn UiState.start_voice(mut s: UiState) needs { UiSystem } {
+    s.stop_voice()
+    match std.hot.try_box_new_shared(VoiceMailbox { task_active: s.queues.task != 0, commands: std.VecDeque.new() }) {
+        .Ok(id) => { s.voice = id; ui_dispatch(std.ffi.CFn.raw(UiApi.voice()), id) },
+        .Err(_) => { let _ = s.hud.step(.CaptureFailed(s.hud.capture_epoch)); s.status_text("Mic unavailable") },
+    }
+}
+
+fn UiState.stop_voice(mut s: UiState) {
+    if s.voice == 0 { return }
+    let failed = false
+    voice_mailbox(s.voice) { mut m => failed = m.failed; m.stop = true }
+    if failed { let _ = std.hot.try_box_into_inner<VoiceMailbox>(s.voice) }
+    s.voice = 0
+    s.level = 0
+}
+
+fn UiState.poll_voice(mut s: UiState) needs { UiSystem, std.Unsafe } {
+    if s.voice == 0 { return }
+    let failed = false
+    let started = false
+    let commands: std.VecDeque<(u64, str, VoiceRoute)> = std.VecDeque.new()
+    voice_mailbox(s.voice) { mut m =>
+        failed = m.failed
+        started = m.started
+        m.started = false
+        s.level = m.level
+        commands = std.mem.replace(mut m.commands, std.VecDeque.new())
+    }
+    if failed {
+        s.stop_voice()
+        s.event(.CaptureFailed(s.hud.capture_epoch))
+        s.status_text("Mic unavailable")
+        return
+    }
+    if started { s.event(.CaptureStarted(s.hud.capture_epoch)) }
+    loop {
+        let (epoch, text, route) = commands.pop_front() ?? break
+        if epoch != input_epoch() { continue }
+        match route {
+            .Command(replace) => { let _ = s.submit(text, .Drive, !replace) },
+            .Aside => {
+                s.sync_epoch(epoch, sys_now_ms())
+                if s.queues.asides.len() >= fall.core.ASIDE_MAX { let _ = s.queues.asides.pop_front() }
+                s.queues.asides.push_back(move text)
+            },
+        }
+    }
+}
+
+priv fn ui_asr_open() -> Option<ParakeetAsr> needs { LibDl, std.sys.Fs, std.sys.Env } {
+    if (std.sys.Env.var("BLOODFALL_PARAKEET") ?? "") == "0" { return .None }
+    ParakeetAsr.open(parakeet_dir())
+}
