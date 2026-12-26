@@ -97,6 +97,7 @@ int32_t bf_input_drag(double x1, double y1, double x2, double y2, uint64_t expec
 int32_t bf_input_scroll(int32_t dx, int32_t dy, double x, double y, int32_t has_point, uint64_t expected_epoch);
 int32_t bf_input_type(const uint8_t *text, size_t len, uint64_t expected_epoch);
 int32_t bf_input_key(const uint8_t *spec, size_t len, uint64_t expected_epoch);
+int32_t bf_input_hold_key(const uint8_t *spec, size_t len, uint64_t duration_ms, uint64_t expected_epoch);
 int32_t bf_input_hotkey(const uint8_t *name, size_t len, uint64_t expected_epoch);
 int32_t bf_input_open_app(const uint8_t *name, size_t len, uint64_t expected_epoch);
 int32_t bf_input_open_url(const uint8_t *url, size_t len, uint64_t expected_epoch);

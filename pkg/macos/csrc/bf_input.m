@@ -299,18 +299,32 @@ int32_t bf_input_scroll(int32_t dx, int32_t dy, double x, double y, int32_t has_
     } @catch (NSException *ex) { return BF_ERR; } }
 }
 
-static int32_t keystroke(CGKeyCode key, CGEventFlags flags, const UniChar *chars, size_t count, uint64_t epoch) {
+static int32_t keystroke(CGKeyCode key, CGEventFlags flags, const UniChar *chars, size_t count, uint64_t holdMs, uint64_t epoch) {
     if (bf_input_epoch() != epoch) return BF_EPOCH_STALE;
     if (IsSecureEventInputEnabled()) return BF_SECURE_INPUT;
-    for (int down = 1; down >= 0; down--) {
-        CGEventRef ev = CGEventCreateKeyboardEvent(NULL, key, down);
-        if (!ev) { bf_input_abort_all(); return BF_ERR; }
-        CGEventSetFlags(ev, flags);
-        if (count) CGEventKeyboardSetUnicodeString(ev, count, chars);
-        int32_t status = post(ev, epoch);
-        if (status != BF_OK) return status;
+    CGEventRef downEv = CGEventCreateKeyboardEvent(NULL, key, true);
+    if (!downEv) { bf_input_abort_all(); return BF_ERR; }
+    CGEventSetFlags(downEv, flags);
+    if (count) CGEventKeyboardSetUnicodeString(downEv, count, chars);
+    int32_t status = post(downEv, epoch);
+    if (status != BF_OK) return status;
+    if (holdMs > 0) {
+        uint64_t capped = holdMs > 5000 ? 5000 : holdMs;
+        uint64_t deadline = bf_now_ms() + capped;
+        while (bf_now_ms() < deadline) {
+            if (bf_input_epoch() != epoch) {
+                bf_input_abort_all();
+                return BF_EPOCH_STALE;
+            }
+            uint64_t rem = deadline - bf_now_ms();
+            bf_sleep_ms(rem > 20 ? 20 : rem);
+        }
     }
-    return BF_OK;
+    CGEventRef upEv = CGEventCreateKeyboardEvent(NULL, key, false);
+    if (!upEv) { bf_input_abort_all(); return BF_ERR; }
+    CGEventSetFlags(upEv, flags);
+    if (count) CGEventKeyboardSetUnicodeString(upEv, count, chars);
+    return post(upEv, epoch);
 }
 
 int32_t bf_input_type(const uint8_t *text, size_t len, uint64_t expected_epoch) {
@@ -325,7 +339,7 @@ int32_t bf_input_type(const uint8_t *text, size_t len, uint64_t expected_epoch) 
             [string getCharacters:chars range:NSMakeRange(i, count)];
             if (CFStringIsSurrogateHighCharacter(chars[count - 1])) count--;
             if (!count) return BF_ERR;
-            int32_t status = keystroke(0, 0, chars, count, expected_epoch);
+            int32_t status = keystroke(0, 0, chars, count, 0, expected_epoch);
             if (status != BF_OK) return status;
             i += count;
         }
@@ -342,7 +356,7 @@ static NSString *normalizeKeyToken(NSString *raw) {
     return s;
 }
 
-static int32_t combo(NSString *spec, uint64_t epoch) {
+static int32_t combo(NSString *spec, uint64_t holdMs, uint64_t epoch) {
     if (!spec.length) return BF_ERR;
     NSString *trimmed = [spec stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (!trimmed.length) return BF_ERR;
@@ -386,7 +400,7 @@ static int32_t combo(NSString *spec, uint64_t epoch) {
     NSNumber *key = codes[keyToken];
     if (!key) return BF_ERR;
     CGKeyCode code = key.unsignedShortValue;
-    int32_t status = keystroke(code, flags, NULL, 0, epoch);
+    int32_t status = keystroke(code, flags, NULL, 0, holdMs, epoch);
     if (status != BF_OK) return status;
 
     NSDictionary *symbols = @{
@@ -409,7 +423,14 @@ static int32_t combo(NSString *spec, uint64_t epoch) {
 
 int32_t bf_input_key(const uint8_t *spec, size_t len, uint64_t expected_epoch) {
     @autoreleasepool { @try {
-        return combo(utf8(spec, len), expected_epoch);
+        return combo(utf8(spec, len), 0, expected_epoch);
+    } @catch (NSException *ex) { return BF_ERR; } }
+}
+
+int32_t bf_input_hold_key(const uint8_t *spec, size_t len, uint64_t duration_ms, uint64_t expected_epoch) {
+    @autoreleasepool { @try {
+        uint64_t clamped = duration_ms < 50 ? 50 : (duration_ms > 5000 ? 5000 : duration_ms);
+        return combo(utf8(spec, len), clamped, expected_epoch);
     } @catch (NSException *ex) { return BF_ERR; } }
 }
 
@@ -421,7 +442,7 @@ int32_t bf_input_hotkey(const uint8_t *name, size_t len, uint64_t expected_epoch
             @"undo":@"cmd+z", @"redo":@"cmd+shift+z", @"select all":@"cmd+a", @"find":@"cmd+f", @"new tab":@"cmd+t",
             @"close tab":@"cmd+w", @"refresh":@"cmd+r", @"reload":@"cmd+r", @"zoom in":@"cmd+=", @"zoom out":@"cmd+-",
             @"spotlight":@"cmd+space", @"screenshot":@"cmd+shift+3", @"app switcher":@"cmd+tab"};
-        return combo(shortcuts[key] ?: key, expected_epoch);
+        return combo(shortcuts[key] ?: key, 0, expected_epoch);
     } @catch (NSException *ex) { return BF_ERR; } }
 }
 
