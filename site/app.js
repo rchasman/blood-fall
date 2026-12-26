@@ -77,14 +77,22 @@
     }
   });
 
-  document.getElementById("bench-list").innerHTML = ["10 ms", "100 ms", "Random"].map((chunk) => `
+  const benchmarks = [
+    { name: "Reflex match", ns: 33.8 },
+    { name: "SIMD diff, 256 tiles (16.4 GB/s)", ns: 62.3 },
+    { name: "SSE parse (554 MB/s)", ns: 88.5 },
+    { name: "DSL parse (399 MB/s)", ns: 92.7 },
+    { name: "Policy check", ns: 161.1 },
+  ];
+  const maxNs = Math.max(...benchmarks.map(({ ns }) => ns));
+  document.getElementById("bench-list").innerHTML = benchmarks.map(({ name, ns }) => `
     <div class="bf-bench-row">
       <div class="bf-bench-head">
-        <span class="bf-bench-name">${chunk} chunks</span>
-        <span class="bf-bench-ratio">12/12 passed</span>
+        <span class="bf-bench-name">${name}</span>
+        <span class="bf-bench-ratio">${ns} ns</span>
       </div>
       <div class="bf-bar-track" aria-hidden="true">
-        <div class="bf-bar-fill-wrap"><div class="bf-bar-fill is-bf" style="width:100%"></div></div>
+        <div class="bf-bar-fill-wrap"><div class="bf-bar-fill is-bf" style="width:${100 * ns / maxNs}%"></div></div>
       </div>
     </div>
   `).join("");
