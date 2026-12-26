@@ -234,6 +234,8 @@ static void onMain(dispatch_block_t block) {
 @property NSMutableArray<NSDictionary *> *marks;
 @property NSMutableArray<NSDictionary *> *keyBadges;
 @property NSString *calloutText;
+@property NSUInteger calloutRevealed;
+@property uint64_t calloutLastStepMs;
 @property uint64_t calloutStartMs;
 @property uint64_t calloutTimeMs;
 @property NSPoint calloutAnchor;
@@ -452,15 +454,26 @@ static NSColor *obsidian(void) {
     return [NSColor colorWithSRGBRed:14 / 255.0 green:12 / 255.0 blue:13 / 255.0 alpha:0.92];
 }
 
-static void drawCallout(NSString *text, CGFloat revealAge, CGFloat idleAge, NSRect screen, NSPoint anchor, NSColor *crimson) {
-    NSDictionary *style = @{NSFontAttributeName: [NSFont systemFontOfSize:14 weight:NSFontWeightMedium],
-                            NSForegroundColorAttributeName: NSColor.whiteColor};
+static void drawCallout(NSString *text, BOOL writing, CGFloat revealAge, CGFloat idleAge, NSRect screen, NSPoint anchor, NSColor *crimson) {
+    NSMutableParagraphStyle *para = [NSMutableParagraphStyle new];
+    para.lineHeightMultiple = 1.24;
+    NSFont *font = [NSFont systemFontOfSize:18 weight:NSFontWeightMedium];
+    NSDictionary *style = @{NSFontAttributeName: font,
+                            NSForegroundColorAttributeName: NSColor.whiteColor,
+                            NSParagraphStyleAttributeName: para};
+    NSMutableAttributedString *rendered = [[NSMutableAttributedString alloc] initWithString:text attributes:style];
+    if (writing) {
+        NSDictionary *caretStyle = @{NSFontAttributeName: font,
+                                     NSForegroundColorAttributeName: crimson,
+                                     NSParagraphStyleAttributeName: para};
+        [rendered appendAttributedString:[[NSAttributedString alloc] initWithString:@"▎" attributes:caretStyle]];
+    }
     NSStringDrawingOptions options = NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading;
-    NSSize limit = NSMakeSize(MIN(346, NSWidth(screen) - 82), NSHeight(screen) - 198);
+    NSSize limit = NSMakeSize(MIN(480, NSWidth(screen) - 82), NSHeight(screen) - 198);
     if (limit.width <= 0 || limit.height <= 0) return;
-    NSRect bounds = [text boundingRectWithSize:limit options:options attributes:style];
+    NSRect bounds = [rendered boundingRectWithSize:limit options:options];
     CGFloat width = MIN(limit.width, ceil(NSWidth(bounds))), height = MIN(limit.height, ceil(NSHeight(bounds)));
-    NSRect card = NSMakeRect(anchor.x, anchor.y - height - 24, width + 34, height + 24);
+    NSRect card = NSMakeRect(anchor.x, anchor.y - height - 32, width + 44, height + 32);
     card.origin.x = MAX(NSMinX(screen) + 24, MIN(card.origin.x, NSMaxX(screen) - 24 - NSWidth(card)));
     card.origin.y = MAX(NSMinY(screen) + 24, MIN(card.origin.y, NSMaxY(screen) - 150 - NSHeight(card)));
     [NSGraphicsContext saveGraphicsState];
@@ -468,22 +481,21 @@ static void drawCallout(NSString *text, CGFloat revealAge, CGFloat idleAge, NSRe
     CGFloat alpha = easeOutCubic(reveal) * unit((8600 - idleAge) / 600);
     CGContextSetAlpha(NSGraphicsContext.currentContext.CGContext, alpha);
     NSShadow *drop = [NSShadow new];
-    drop.shadowColor = [NSColor colorWithSRGBRed:0 green:0 blue:0 alpha:0.45];
-    drop.shadowBlurRadius = 16;
-    drop.shadowOffset = NSMakeSize(0, -4);
+    drop.shadowColor = [NSColor colorWithSRGBRed:0 green:0 blue:0 alpha:0.48];
+    drop.shadowBlurRadius = 20;
+    drop.shadowOffset = NSMakeSize(0, -5);
     [drop set];
-    NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:card xRadius:12 yRadius:12];
+    NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:card xRadius:14 yRadius:14];
     [obsidian() setFill];
     [bg fill];
-    [[NSColor colorWithSRGBRed:1 green:1 blue:1 alpha:0.13] setStroke];
+    [[NSColor colorWithSRGBRed:1 green:1 blue:1 alpha:0.15] setStroke];
     bg.lineWidth = 1.0;
     [bg stroke];
     [NSGraphicsContext restoreGraphicsState];
     [NSGraphicsContext saveGraphicsState];
     CGContextSetAlpha(NSGraphicsContext.currentContext.CGContext, alpha);
-    [text drawWithRect:NSInsetRect(card, 17, 12) options:options attributes:style];
+    [rendered drawWithRect:NSInsetRect(card, 22, 16) options:options];
     [NSGraphicsContext restoreGraphicsState];
-    (void)crimson;
 }
 
 @implementation BFOverlay
@@ -528,12 +540,18 @@ static void drawCallout(NSString *text, CGFloat revealAge, CGFloat idleAge, NSRe
 - (void)pinCallout:(NSString *)message {
     if (!message.length) {
         _calloutText = nil;
+        _calloutRevealed = 0;
         return;
     }
     uint64_t now = bf_now_ms();
+    BOOL extends = _calloutText.length > 0 && [message hasPrefix:_calloutText];
     BOOL streaming = _calloutText.length > 0 && (now - _calloutTimeMs) < 8600
-        && ([message hasPrefix:_calloutText] || atomic_load(&g_active_task_id) != 0);
+        && (extends || atomic_load(&g_active_task_id) != 0);
     if (streaming) {
+        if (!extends) {
+            _calloutRevealed = 0;
+            _calloutLastStepMs = now;
+        }
         _calloutText = message;
         _calloutTimeMs = now;
         return;
@@ -546,15 +564,17 @@ static void drawCallout(NSString *text, CGFloat revealAge, CGFloat idleAge, NSRe
         subject = _cursor;
     } else {
         /* Place cleanly in a clear upper-right margin of the focused window. */
-        subject = NSMakePoint(NSMaxX(focus) - 320, NSMaxY(focus) - 64);
+        subject = NSMakePoint(NSMaxX(focus) - 420, NSMaxY(focus) - 64);
     }
     NSRect screen = [self screenForPoint:subject];
-    BOOL roomRight = (NSMaxX(screen) - subject.x) >= 340;
-    CGFloat ax = roomRight ? (subject.x + 36) : MAX(NSMinX(screen) + 24, subject.x - 320);
+    BOOL roomRight = (NSMaxX(screen) - subject.x) >= 480;
+    CGFloat ax = roomRight ? (subject.x + 36) : MAX(NSMinX(screen) + 24, subject.x - 460);
     CGFloat ay = (_marks.count || _hasCursor) ? (subject.y - 16) : subject.y;
     _calloutAnchor = NSMakePoint(ax, ay);
     _calloutScreen = screen;
     _calloutText = message;
+    _calloutRevealed = 0;
+    _calloutLastStepMs = now;
     _calloutStartMs = now;
     _calloutTimeMs = now;
 }
@@ -667,12 +687,28 @@ static void drawCallout(NSString *text, CGFloat revealAge, CGFloat idleAge, NSRe
     [NSGraphicsContext restoreGraphicsState];
 
     if (_calloutText.length) {
+        if (_calloutRevealed < _calloutText.length) {
+            uint64_t dt = now > _calloutLastStepMs ? (now - _calloutLastStepMs) : 0;
+            NSUInteger step = MAX((NSUInteger)1, (NSUInteger)(dt / 8));
+            NSUInteger next = MIN(_calloutText.length, _calloutRevealed + step);
+            if (next < _calloutText.length) {
+                NSRange seq = [_calloutText rangeOfComposedCharacterSequenceAtIndex:next - 1];
+                next = NSMaxRange(seq);
+            }
+            _calloutRevealed = MIN(_calloutText.length, next);
+            _calloutLastStepMs = now;
+            _calloutTimeMs = now;
+        }
+        BOOL writing = _calloutRevealed < _calloutText.length || atomic_load(&g_active_task_id) != 0;
         CGFloat idleAge = now - _calloutTimeMs;
-        if (idleAge >= 8600) _calloutText = nil;
-        else {
+        if (idleAge >= 8600) {
+            _calloutText = nil;
+            _calloutRevealed = 0;
+        } else {
+            NSString *visible = [_calloutText substringToIndex:MIN(_calloutRevealed, _calloutText.length)];
             CGFloat revealAge = now - _calloutStartMs;
             NSRect screen = NSIsEmptyRect(_calloutScreen) ? NSIntersectionRect(self.bounds, self.mainScreenRect) : _calloutScreen;
-            drawCallout(_calloutText, revealAge, idleAge, screen, _calloutAnchor, brightRed);
+            drawCallout(visible, writing, revealAge, idleAge, screen, _calloutAnchor, brightRed);
         }
     }
     [self drawBadgesAt:now color:brightRed];
