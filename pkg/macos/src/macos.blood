@@ -512,7 +512,7 @@ priv fn poll_jev(mut race: JevRace, id: u64) -> fall.core.JevPoll needs { std.sy
             race.body.push_bytes(result.data)
             continue
         }
-        if result.code != 0 || result.status != 200 { return .Failed("Jev request failed (HTTP ${result.status})") }
+        if result.code != 0 || result.status != 200 { return .Failed("Jev request failed (${net_stream_error(id)})") }
         let body = race.body.to_str() ?? return .Failed("Invalid Jev response encoding")
         let elapsed = (fall.core.Clock.now_ms() - race.started_ms).to_f64()
         let .Some(result) = parse_jev_response(body, elapsed) else { return .Failed("Invalid Jev response") }
@@ -525,6 +525,7 @@ priv struct StreamState {
     priv protocol: str
     priv model: str
     priv started_ms: u64
+    priv last_activity_ms: u64
     priv first_token_ms: f64
     priv has_first: bool
     priv full_text: str
@@ -535,7 +536,7 @@ priv struct StreamState {
 
 priv fn new_stream(protocol: str, model: str, started_ms: u64) -> StreamState {
     StreamState { parser: fall.core.SseParser.new(), protocol: protocol.clone(), model: model.clone(), started_ms,
-        first_token_ms: 0.0, has_first: false, full_text: "", finished_normal: false, finished: false, polling: false }
+        last_activity_ms: started_ms, first_token_ms: 0.0, has_first: false, full_text: "", finished_normal: false, finished: false, polling: false }
 }
 
 priv fn feed_stream(mut s: StreamState, chunk: [u8], eof: bool, now: u64) -> str {
@@ -575,11 +576,12 @@ priv struct Streams {
     priv next_ane_id: u64
 }
 
-priv fn release_streams(move state: std.sync.Shared<std.sync.Mutex<Streams>>) {
-    std.sync.Shared.with_mutex(state) { mut streams =>
-        for id in streams.races.keys_view() { net_stream_cancel(id) }
-        for id in streams.active.keys_view() { net_stream_cancel(id) }
+priv fn release_streams(move state: std.sync.Shared<std.sync.Mutex<Streams>>) needs { std.sys.Clock } {
+    let (races, active) = std.sync.Shared.with_mutex(state) { mut streams =>
+        (std.mem.replace(mut streams.races, Map.new<u64, JevRace>()), std.mem.replace(mut streams.active, Map.new<u64, StreamState>()))
     }
+    for id in races.keys_view() { net_stream_cancel(id) }
+    for id in active.keys_view() { net_stream_cancel(id) }
     std.sync.Shared.release_mutex(move state)
 }
 
@@ -610,11 +612,19 @@ priv fn begin_poll(mut streams: Streams, id: u64, now: u64) -> Option<fall.core.
     .None
 }
 
-priv fn process_chunk(mut streams: Streams, id: u64, chunk: [u8], eof: bool, now: u64) -> Option<fall.core.StreamPoll> {
+priv fn poll_remaining_ms(start: u64, now: u64, racing: bool) -> u64 {
+    let budget: u64 = if racing { 8 } else { 25 }
+    budget - std.num.min(budget, now - start)
+}
+
+priv fn process_chunk(mut streams: Streams, id: u64, read: NetReadResult, now: u64, yield_now: bool) -> Option<fall.core.StreamPoll> {
     let .Some(s) = streams.active.remove(id) else { return .Some(.Failed("Stream cancelled")) }
-    let text = feed_stream(mut s, chunk, eof, now)
+    if read.code == -1 { return .Some(.Failed("Model stream failed (${net_stream_error(id)})")) }
+    if now - s.last_activity_ms >= 20_000 { return .Some(.Failed("Model stream timed out")) }
+    if !read.data.is_empty() { s.last_activity_ms = now }
+    let text = if read.code == -2 || read.status >= 300 { "" } else { feed_stream(mut s, read.data, read.code == 0, now) }
     if s.finished && text.is_empty() { return .Some(complete_stream(move s, now)) }
-    let keep_polling = text.is_empty() && streams.races.len() == 0
+    let keep_polling = !yield_now && read.code != -2 && text.is_empty() && streams.races.len() == 0
     s.polling = keep_polling
     streams.active.insert(id, move s)
     if keep_polling { return .None }
@@ -631,9 +641,8 @@ priv fn open_streams() -> std.sync.Shared<std.sync.Mutex<Streams>> {
 }
 
 priv fn release_ane_streams(move state: std.sync.Shared<std.sync.Mutex<Map<u64, u64>>>) needs { LibDl } {
-    std.sync.Shared.with_mutex(state) { mut active =>
-        for id in active.keys_view() { ane_stream_cancel(active.get(id) ?? continue) }
-    }
+    let handles = std.sync.Shared.with_mutex(state) { mut active => std.mem.replace(mut active, Map.new<u64, u64>()) }
+    for id in handles.keys_view() { ane_stream_cancel(handles.get(id) ?? continue) }
     std.sync.Shared.release_mutex(move state)
 }
 
@@ -662,20 +671,23 @@ pub layer Model.Live: fall.core.Model needs { UiSystem, fall.core.Clock, std.sys
         id
     }
     fn poll_jev_race(race_id: u64) -> fall.core.JevPoll {
-        std.sync.Shared.with_mutex<Streams, fall.core.JevPoll>(state) { mut streams =>
-            if streams.ane_results.remove(race_id) is .Some(done) { return .Done(done) }
-            let .Some(race) = streams.races.remove(race_id) else { return .Failed("Inactive Jev race") }
-            let result = poll_jev(mut race, race_id)
-            if result is .Pending { streams.races.insert(race_id, move race) }
-            else { net_stream_cancel(race_id) }
-            result
+        let (result, retire) = std.sync.Shared.with_mutex<Streams, (fall.core.JevPoll, bool)>(state) { mut streams =>
+            if streams.ane_results.remove(race_id) is .Some(done) { return (.Done(done), false) }
+            let .Some(race) = streams.races.remove(race_id) else { return (.Failed("Inactive Jev race"), false) }
+            let poll = poll_jev(mut race, race_id)
+            let pending = poll is .Pending
+            if pending { streams.races.insert(race_id, move race) }
+            (move poll, !pending)
         }
+        if retire { net_stream_cancel(race_id) }
+        result
     }
     fn cancel_jev_race(race_id: u64) {
-        std.sync.Shared.with_mutex(state) { mut streams =>
+        let retire = std.sync.Shared.with_mutex(state) { mut streams =>
             let _ = streams.ane_results.remove(race_id)
-            if streams.races.remove(race_id).is_some() { net_stream_cancel(race_id) }
+            streams.races.remove(race_id).is_some()
         }
+        if retire { net_stream_cancel(race_id) }
     }
     fn start_stream(config: fall.core.AgentConfig, messages: Vec<fall.core.ModelMessage>, use_planner: bool) -> u64 fails { fall.core.ModelError } {
         if (std.sys.Env.var("BLOODFALL_LOCAL_ANE") ?? "") == "1" || (config.local_base_url.is_empty() && config.api_key.is_empty()) {
@@ -716,38 +728,18 @@ pub layer Model.Live: fall.core.Model needs { UiSystem, fall.core.Clock, std.sys
         }
         // Yield frequently so agent_stream can check cancellation, barge-in, and Jev races immediately.
         let racing = std.sync.Shared.with_mutex(state) { mut streams => streams.races.len() > 0 }
-        let timeout_ms: u64 = if racing { 8 } else { 25 }
         loop {
             ui_pump()
-            let read = net_stream_read(stream_id, timeout_ms)
-            if read.code == -1 {
-                std.sync.Shared.with_mutex(state) { mut streams => let _ = streams.active.remove(stream_id) }
-                return .Failed("Model stream failed (HTTP ${read.status})")
-            }
-            if read.code == -2 {
-                let timed_out = std.sync.Shared.with_mutex<Streams, bool>(state) { mut streams =>
-                    let .Some(s) = streams.active.remove(stream_id) else { return false }
-                    let expired = fall.core.Clock.now_ms() - s.started_ms >= 20_000
-                    if !expired {
-                        s.polling = false
-                        streams.active.insert(stream_id, move s)
-                    }
-                    expired
-                }
-                if timed_out {
-                    net_stream_cancel(stream_id)
-                    return .Failed("Model stream timed out")
-                }
-                return .Delta("")
-            }
+            let read = net_stream_read(stream_id, poll_remaining_ms(now, fall.core.Clock.now_ms(), racing))
             let received = fall.core.Clock.now_ms()
-            let next = std.sync.Shared.with_mutex(state) { mut streams =>
-                process_chunk(mut streams, stream_id, read.data, read.code == 0, received)
+            let yield_now = poll_remaining_ms(now, received, racing) == 0
+            let (next, retire) = std.sync.Shared.with_mutex(state) { mut streams =>
+                let owned = streams.active.get_view(stream_id).is_some()
+                let poll = process_chunk(mut streams, stream_id, read, received, yield_now)
+                (move poll, owned && streams.active.get_view(stream_id).is_none())
             }
-            if next is .Some(result) {
-                if result is .Done(_) { net_stream_cancel(stream_id) }
-                return result
-            }
+            if retire { net_stream_cancel(stream_id) }
+            if next is .Some(result) { return result }
         }
     }
     fn cancel_stream(stream_id: u64) {
@@ -756,8 +748,8 @@ pub layer Model.Live: fall.core.Model needs { UiSystem, fall.core.Clock, std.sys
             ane_stream_cancel(handle)
             return
         }
-        net_stream_cancel(stream_id)
-        std.sync.Shared.with_mutex(state) { mut streams => let _ = streams.active.remove(stream_id) }
+        let retire = std.sync.Shared.with_mutex(state) { mut streams => streams.active.remove(stream_id).is_some() }
+        if retire { net_stream_cancel(stream_id) }
     }
 }
 
