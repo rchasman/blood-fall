@@ -29,7 +29,9 @@ int32_t bf_ws_stt_enabled(void);
 - (void)endUtterance:(void (^)(NSString *))final onError:(dispatch_block_t)error;
 @end
 
-static BOOL usesVoiceCapture(void) { return bf_stt_available() || bf_ws_stt_enabled(); }
+static _Atomic uint64_t g_parakeet_handle;
+static os_unfair_lock g_parakeet_lock = OS_UNFAIR_LOCK_INIT;
+static BOOL usesVoiceCapture(void) { return atomic_load(&g_parakeet_handle) || bf_stt_available() || bf_ws_stt_enabled(); }
 
 static _Atomic bool initialized, quitting;
 static _Atomic int g_audio_level_milli;
@@ -736,6 +738,12 @@ __attribute__((weak)) uint64_t bf_hud_open(int32_t sim) { return 0; }
 __attribute__((weak)) uint32_t bf_hud_event(uint64_t id, int32_t code, uint64_t arg) { return 0; }
 __attribute__((weak)) uint64_t bf_hud_view(uint64_t id) { return 0; }
 __attribute__((weak)) void bf_hud_close(uint64_t id) {}
+__attribute__((weak)) uint64_t bf_parakeet_open(void) { return 0; }
+__attribute__((weak)) int64_t bf_parakeet_transcribe(uint64_t id, const float *pcm, size_t n, uint64_t dst, uint64_t cap) { return -1; }
+__attribute__((weak)) void bf_parakeet_close(uint64_t id) {}
+__attribute__((used)) static __typeof__(&bf_parakeet_open) parakeetOpen = bf_parakeet_open;
+__attribute__((used)) static __typeof__(&bf_parakeet_transcribe) parakeetTranscribe = bf_parakeet_transcribe;
+__attribute__((used)) static __typeof__(&bf_parakeet_close) parakeetClose = bf_parakeet_close;
 BF_KEEP(bf_voice_open);
 BF_KEEP(bf_voice_feed);
 BF_KEEP(bf_voice_level);
@@ -750,6 +758,20 @@ BF_KEEP(bf_hud_event);
 BF_KEEP(bf_hud_view);
 BF_KEEP(bf_hud_close);
 #undef BF_KEEP
+
+static NSString *transcribeLocal16k(const float *samples, size_t count, BOOL partial) {
+    os_unfair_lock_lock(&g_parakeet_lock);
+    uint64_t handle = atomic_load(&g_parakeet_handle);
+    if (!handle) {
+        os_unfair_lock_unlock(&g_parakeet_lock);
+        return bf_stt_transcribe_16k(samples, count, nil);
+    }
+    uint8_t buf[65536];
+    int64_t n = partial ? -1 : parakeetTranscribe(handle, samples, count, (uint64_t)buf, sizeof(buf));
+    os_unfair_lock_unlock(&g_parakeet_lock);
+    if (n < 0 || (uint64_t)n > sizeof(buf)) return nil;
+    return [[NSString alloc] initWithBytes:buf length:(NSUInteger)n encoding:NSUTF8StringEncoding];
+}
 
 enum {
     HUD_EV_SHOW = 1, HUD_EV_HIDE, HUD_EV_SCREEN_LOCK, HUD_EV_SCREEN_UNLOCK, HUD_EV_IDLE_TIMEOUT,
@@ -1392,6 +1414,10 @@ static void routeSpeech(int32_t action, NSString *spoken, void (^complete)(BOOL)
 - (void)finishQuit {
     if (_hotKeyRef) { UnregisterEventHotKey(_hotKeyRef); _hotKeyRef = NULL; }
     quitting = true;
+    os_unfair_lock_lock(&g_parakeet_lock);
+    uint64_t handle = atomic_exchange(&g_parakeet_handle, 0);
+    os_unfair_lock_unlock(&g_parakeet_lock);
+    if (handle) parakeetClose(handle);
     bf_hud_close(_hudHandle);
     _hudHandle = 0;
     if (_commandTimer) dispatch_source_cancel(_commandTimer);
@@ -1573,7 +1599,7 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
                 [g_speech_queue addOperationWithBlock:^{
                     BFVoiceCapture *source = weakCapture;
                     if (!source || self.capture != source || epoch != bf_ui_cancel_epoch()) return;
-                    NSString *spoken = streamed ?: bf_stt_transcribe_16k(pcm.bytes, pcm.length / sizeof(float), nil);
+                    NSString *spoken = streamed ?: transcribeLocal16k(pcm.bytes, pcm.length / sizeof(float), NO);
                     if (!spoken.length) {
                         if (bf_ws_stt_enabled()) onMain(^{
                             if (self.capture == source && epoch == bf_ui_cancel_epoch()) [self showMissionError:@"Transcription unavailable. Please repeat."];
@@ -1662,7 +1688,7 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
             float maxAbs = 0;
             for (size_t i = 0; i < count; ++i) maxAbs = fmaxf(maxAbs, fabsf(samples[i]));
             int peakMilli = (int)fmin(1000.0, (double)maxAbs * 1000.0);
-            NSString *spoken = bf_stt_transcribe_16k(samples, count, nil);
+            NSString *spoken = transcribeLocal16k(samples, count, NO);
             int32_t action = classifySpeech(spoken, peakMilli, NO);
             if (!spoken.length || action == BFIgnore) {
                 onMain(^{ if (session == self.listenSession) [self endListening:@"silence" detail:@""]; });
@@ -1685,9 +1711,9 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
     _resumeAfterMs = 0;
     uint64_t session = ++_listenSession;
     NSBundle *bundle = NSBundle.mainBundle;
-    BOOL useWhisper = usesVoiceCapture();
-    BOOL captureMic = !wavURL && useWhisper;
-    SFSpeechRecognizerAuthorizationStatus speech = useWhisper ? SFSpeechRecognizerAuthorizationStatusAuthorized : SFSpeechRecognizer.authorizationStatus;
+    BOOL useVoiceCapture = usesVoiceCapture();
+    BOOL captureMic = !wavURL && useVoiceCapture;
+    SFSpeechRecognizerAuthorizationStatus speech = useVoiceCapture ? SFSpeechRecognizerAuthorizationStatusAuthorized : SFSpeechRecognizer.authorizationStatus;
     if (!wavURL && speech == SFSpeechRecognizerAuthorizationStatusNotDetermined &&
         [bundle objectForInfoDictionaryKey:@"NSSpeechRecognitionUsageDescription"]) {
         [SFSpeechRecognizer requestAuthorization:^(SFSpeechRecognizerAuthorizationStatus status) {
@@ -1729,7 +1755,7 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
         [self startMicrophone:nil];
         return;
     }
-    if (useWhisper && wavURL) {
+    if (useVoiceCapture && wavURL) {
         [self replayFileWithWhisper:wavURL session:session];
         return;
     }
@@ -1957,11 +1983,23 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
     simCommandPath = environment("BLOODFALL_SIM_CMD");
     simMode = [environment("BLOODFALL_SIM") isEqualToString:@"1"] && simToken.length && simCommandPath.length;
     _hudHandle = bf_hud_open(simMode);
+    dispatch_group_t warmup = dispatch_group_create();
+    dispatch_group_async(warmup, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if ([environment("BLOODFALL_STT") isEqualToString:@"apple"]) return;
+        uint64_t handle = parakeetOpen();
+        os_unfair_lock_lock(&g_parakeet_lock);
+        BOOL discard = quitting;
+        if (!discard) atomic_store(&g_parakeet_handle, handle);
+        os_unfair_lock_unlock(&g_parakeet_lock);
+        if (discard && handle) parakeetClose(handle);
+    });
     bf_stt_warmup();
+    dispatch_group_enter(warmup);
+    bf_stt_after_warmup(^{ dispatch_group_leave(warmup); });
     if (!simMode) {
         startAne();
         _warming = YES;
-        bf_stt_after_warmup(^{
+        dispatch_group_notify(warmup, dispatch_get_main_queue(), ^{
             self.warming = NO;
             if (self.micState == BFMicResuming) [self startRecognitionWithFile:nil];
         });
@@ -2177,7 +2215,9 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
     simEvent(@"preflight", @{@"ax": @((BOOL)(p.accessibility != 0)), @"screen": @((BOOL)(p.screen_recording != 0)),
         @"mic": @((BOOL)(p.microphone != 0)), @"speech": @((BOOL)(p.speech_recognition != 0)), @"sim": @(simMode)});
     if (_micState != BFMicListening) simEvent(@"state", @{@"state": _simState ?: @"Ready"});
-    if (simMode) [self watchCommands];
+    if (simMode) dispatch_group_notify(warmup, dispatch_get_main_queue(), ^{
+        if (!quitting) [self watchCommands];
+    });
 }
 @end
 

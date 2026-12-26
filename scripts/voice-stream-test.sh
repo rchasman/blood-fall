@@ -29,7 +29,8 @@ if ((guard)); then
     exports=$(nm -gU "$binary" | awk '$2 == "T" {print $3}')
     weak=$(nm -gmU "$binary" | awk '/weak/ {print $NF}')
     for symbol in bf_voice_{open,feed,level,commit_len,take_commit,close,classify} \
-                  bf_hud_{open,event,view,close} bf_ane_{warmup,is_command,stream_cb}; do
+                  bf_hud_{open,event,view,close} bf_ane_{warmup,is_command,stream_cb} \
+                  bf_parakeet_{open,transcribe,close}; do
         if ! grep -Fxq "_$symbol" <<<"$exports" || grep -Fxq "_$symbol" <<<"$weak"; then
             echo "Missing strong text symbol $symbol in $binary" >&2
             exit 1
@@ -79,7 +80,7 @@ save('concat', pad + left + pad + arcane + pad + opening + pad)
 PY
 
 blood --db "$db" run fall.macos.voice_stream_probe 2>&1 | tee "$BLOODFALL_STREAM_DIR/probe.log"
-if ! grep -Eq 'whisper_backend_init_gpu: using MTL[0-9]+ backend' "$BLOODFALL_STREAM_DIR/probe.log"; then
-    echo 'Whisper did not use Metal' >&2
+if ! grep -Eq '^(stt=parakeet|whisper_backend_init_gpu: using MTL[0-9]+ backend)' "$BLOODFALL_STREAM_DIR/probe.log"; then
+    echo 'Expected local Parakeet or Metal Whisper backend' >&2
     exit 1
 fi
