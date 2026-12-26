@@ -477,6 +477,15 @@ int32_t bf_input_open_app(const uint8_t *name, size_t len, uint64_t expected_epo
         };
         NSString *resolved = aliases[lower] ?: app;
         NSWorkspace *workspace = NSWorkspace.sharedWorkspace;
+        NSString *resolvedLower = resolved.lowercaseString;
+        for (NSRunningApplication *running in workspace.runningApplications) {
+            if (running.activationPolicy != NSApplicationActivationPolicyRegular) continue;
+            NSString *loc = running.localizedName.lowercaseString ?: @"";
+            NSString *bid = running.bundleIdentifier.lowercaseString ?: @"";
+            if ([loc isEqualToString:resolvedLower] || [loc isEqualToString:lower] || [bid isEqualToString:resolvedLower]) {
+                if ([running activateWithOptions:0]) return BF_OK;
+            }
+        }
         NSURL *url = [workspace URLForApplicationWithBundleIdentifier:resolved];
         if (!url) {
             NSString *file = [resolved.pathExtension.lowercaseString isEqual:@"app"] ? resolved : [resolved stringByAppendingPathExtension:@"app"];
