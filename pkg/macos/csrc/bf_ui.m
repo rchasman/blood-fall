@@ -725,6 +725,7 @@ static BOOL isClosedReflexCommand(NSString *text);
 static NSString *voiceWords(NSString *spoken);
 
 @interface BFVoiceCapture : NSObject {
+    AVAudioFormat *_monoSource;
     AVAudioConverter *_converter;
     float _preRoll[BFPreRoll], _window[BFWindow], _samples[BFMaxSamples];
     size_t _head, _filled, _windowCount, _count, _duration, _quiet;
@@ -747,11 +748,12 @@ static NSString *voiceWords(NSString *spoken);
 @implementation BFVoiceCapture
 - (instancetype)initWithFormat:(AVAudioFormat *)format {
     if (!(self = [super init])) return nil;
+    _monoSource = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatFloat32
+        sampleRate:format.sampleRate channels:1 interleaved:NO];
     AVAudioFormat *mono = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:16000 channels:1];
-    _converter = [[AVAudioConverter alloc] initFromFormat:format toFormat:mono];
-    if (!_converter) return nil;
-    _converter.downmix = YES;
-    _noiseFloor = 0.008;
+    _converter = [[AVAudioConverter alloc] initFromFormat:_monoSource toFormat:mono];
+    if (!_monoSource || !_converter) return nil;
+    _noiseFloor = 0.004;
     return self;
 }
 
@@ -785,13 +787,13 @@ static NSString *voiceWords(NSString *spoken);
     double sum = 0;
     for (size_t i = 0; i < BFWindow; ++i) sum += (double)_window[i] * (double)_window[i];
     double rms = sqrt(sum / BFWindow);
-    /* Conservative adaptive noise floor: tracks room hum without rising onto speech */
-    double startThresh = fmax(0.011, _noiseFloor * 1.55);
-    double endThresh = fmax(0.008, _noiseFloor * 1.22);
+    /* Conservative adaptive noise floor: tracks room hum (both raw ~0.010 and AEC ~0.0003) */
+    double startThresh = fmax(0.005, _noiseFloor * 1.65);
+    double endThresh = fmax(0.0035, _noiseFloor * 1.25);
     if (!_count) {
         if (rms <= startThresh) {
             double alpha = rms < _noiseFloor ? 0.15 : 0.015;
-            _noiseFloor = fmin(0.018, fmax(0.002, _noiseFloor + (rms - _noiseFloor) * alpha));
+            _noiseFloor = fmin(0.018, fmax(0.0004, _noiseFloor + (rms - _noiseFloor) * alpha));
             atomic_store(&g_audio_level_milli, 0);
             memcpy(_preRoll + _head, _window, sizeof(_window));
             _head = (_head + BFWindow) % BFPreRoll;
@@ -847,7 +849,17 @@ static NSString *voiceWords(NSString *spoken);
 }
 
 - (BOOL)receive:(AVAudioPCMBuffer *)buffer {
-    AVAudioFrameCount capacity = ceil(buffer.frameLength * 16000.0 / buffer.format.sampleRate) + BFWindow;
+    if (!buffer || !buffer.frameLength || !buffer.floatChannelData) return YES;
+    AVAudioPCMBuffer *input = buffer;
+    if (buffer.format.channelCount != 1 || buffer.format.interleaved ||
+        buffer.format.commonFormat != AVAudioPCMFormatFloat32) {
+        AVAudioPCMBuffer *mono = [[AVAudioPCMBuffer alloc] initWithPCMFormat:_monoSource frameCapacity:buffer.frameLength];
+        if (!mono) return NO;
+        mono.frameLength = buffer.frameLength;
+        memcpy(mono.floatChannelData[0], buffer.floatChannelData[0], buffer.frameLength * sizeof(float));
+        input = mono;
+    }
+    AVAudioFrameCount capacity = ceil(input.frameLength * 16000.0 / input.format.sampleRate) + BFWindow;
     AVAudioPCMBuffer *pcm = [[AVAudioPCMBuffer alloc] initWithPCMFormat:_converter.outputFormat frameCapacity:capacity];
     if (!pcm) return NO;
     __block BOOL supplied = NO;
@@ -859,7 +871,7 @@ static NSString *voiceWords(NSString *spoken);
             }
             supplied = YES;
             *outStatus = AVAudioConverterInputStatus_HaveData;
-            return buffer;
+            return input;
         }];
     if (status == AVAudioConverterOutputStatus_Error) return NO;
     for (size_t i = 0; i < pcm.frameLength;) {
@@ -906,6 +918,7 @@ typedef struct { uint64_t ms; NSPoint point; } BFCursorSample;
 @property BFMicState micState;
 @property BOOL audioEnded;
 @property uint64_t listenSession;
+@property BOOL pausedForSleep;
 @property BOOL voiceStopped;
 @property int utterancePeakMilli;
 @property uint64_t resumeAfterMs;
@@ -1150,7 +1163,20 @@ static BOOL isNoiseTranscript(NSString *spoken, int peakMilli, BOOL isLiveMic) {
 
 - (void)pauseForSleep {
     onMain(^{
-        if (self.taskState != BFTaskIdle || self.micState != BFMicOff) [self stop];
+        if (self.taskState != BFTaskIdle || self.micState != BFMicOff) {
+            self.pausedForSleep = self.voiceSessionWanted;
+            [self stop];
+        }
+    });
+}
+
+- (void)resumeFromUnlock {
+    onMain(^{
+        if (!self.pausedForSleep || quitting || simMode || !self.panel.isVisible) return;
+        self.pausedForSleep = NO;
+        self.voiceStopped = NO;
+        self.voiceSessionWanted = YES;
+        [self startRecognitionWithFile:nil];
     });
 }
 
@@ -1725,26 +1751,37 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
                 return;
             }
             AVAudioFormat *srcFmt = file.processingFormat;
-            AVAudioFormat *dstFmt = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatFloat32
-                sampleRate:16000 channels:1 interleaved:NO];
-            AVAudioConverter *conv = [[AVAudioConverter alloc] initFromFormat:srcFmt toFormat:dstFmt];
             AVAudioPCMBuffer *inBuf = [[AVAudioPCMBuffer alloc] initWithPCMFormat:srcFmt frameCapacity:(AVAudioFrameCount)file.length];
-            if (!conv || !inBuf || ![file readIntoBuffer:inBuf error:&err] || err || !inBuf.frameLength) {
+            if (!inBuf || ![file readIntoBuffer:inBuf error:&err] || err || !inBuf.frameLength) {
                 onMain(^{ if (session == self.listenSession) [self endListening:@"error" detail:@"audio_read_failed"]; });
                 return;
             }
-            AVAudioFrameCount outCap = (AVAudioFrameCount)ceil((double)inBuf.frameLength * (16000.0 / srcFmt.sampleRate)) + 16;
-            AVAudioPCMBuffer *outBuf = [[AVAudioPCMBuffer alloc] initWithPCMFormat:dstFmt frameCapacity:outCap];
-            __block BOOL fed = NO;
-            [conv convertToBuffer:outBuf error:&err withInputFromBlock:^AVAudioBuffer *(AVAudioPacketCount n, AVAudioConverterInputStatus *st) {
-                if (fed) { *st = AVAudioConverterInputStatus_EndOfStream; return nil; }
-                fed = YES;
-                *st = AVAudioConverterInputStatus_HaveData;
-                return inBuf;
-            }];
-            if (err || !outBuf.frameLength) {
-                onMain(^{ if (session == self.listenSession) [self endListening:@"error" detail:@"audio_convert_failed"]; });
-                return;
+            AVAudioPCMBuffer *outBuf = inBuf;
+            if (srcFmt.sampleRate != 16000.0 || srcFmt.channelCount != 1 || srcFmt.commonFormat != AVAudioPCMFormatFloat32 || srcFmt.interleaved) {
+                AVAudioFormat *monoSrc = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatFloat32
+                    sampleRate:srcFmt.sampleRate channels:1 interleaved:NO];
+                AVAudioPCMBuffer *monoIn = inBuf;
+                if (srcFmt.channelCount != 1 || srcFmt.interleaved || srcFmt.commonFormat != AVAudioPCMFormatFloat32) {
+                    monoIn = [[AVAudioPCMBuffer alloc] initWithPCMFormat:monoSrc frameCapacity:inBuf.frameLength];
+                    monoIn.frameLength = inBuf.frameLength;
+                    memcpy(monoIn.floatChannelData[0], inBuf.floatChannelData[0], inBuf.frameLength * sizeof(float));
+                }
+                AVAudioFormat *dstFmt = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatFloat32
+                    sampleRate:16000 channels:1 interleaved:NO];
+                AVAudioConverter *conv = [[AVAudioConverter alloc] initFromFormat:monoSrc toFormat:dstFmt];
+                AVAudioFrameCount outCap = (AVAudioFrameCount)ceil((double)monoIn.frameLength * (16000.0 / srcFmt.sampleRate)) + 16;
+                outBuf = [[AVAudioPCMBuffer alloc] initWithPCMFormat:dstFmt frameCapacity:outCap];
+                __block BOOL fed = NO;
+                [conv convertToBuffer:outBuf error:&err withInputFromBlock:^AVAudioBuffer *(AVAudioPacketCount n, AVAudioConverterInputStatus *st) {
+                    if (fed) { *st = AVAudioConverterInputStatus_EndOfStream; return nil; }
+                    fed = YES;
+                    *st = AVAudioConverterInputStatus_HaveData;
+                    return monoIn;
+                }];
+                if (err || !outBuf.frameLength) {
+                    onMain(^{ if (session == self.listenSession) [self endListening:@"error" detail:@"audio_convert_failed"]; });
+                    return;
+                }
             }
             const float *samples = outBuf.floatChannelData[0];
             size_t count = outBuf.frameLength;
@@ -2068,9 +2105,9 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
     simToken = environment("BLOODFALL_SIM_TOKEN");
     simCommandPath = environment("BLOODFALL_SIM_CMD");
     simMode = [environment("BLOODFALL_SIM") isEqualToString:@"1"] && simToken.length && simCommandPath.length;
+    bf_stt_warmup();
     if (!simMode) {
         _warming = YES;
-        bf_stt_warmup();
         bf_stt_after_warmup(^{
             self.warming = NO;
             if (usesVoiceCapture() && self.panel.isVisible && !self.voiceStopped && !self.typingMode && self.taskState == BFTaskIdle &&
@@ -2272,8 +2309,12 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(confirmation:) name:@"BFConfirmation" object:nil];
     [NSDistributedNotificationCenter.defaultCenter addObserver:self selector:@selector(pauseForSleep)
         name:@"com.apple.screenIsLocked" object:nil];
+    [NSDistributedNotificationCenter.defaultCenter addObserver:self selector:@selector(resumeFromUnlock)
+        name:@"com.apple.screenIsUnlocked" object:nil];
     [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(pauseForSleep)
         name:NSWorkspaceScreensDidSleepNotification object:nil];
+    [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(resumeFromUnlock)
+        name:NSWorkspaceScreensDidWakeNotification object:nil];
     [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(pauseForSleep)
         name:NSWorkspaceWillSleepNotification object:nil];
     EventTypeSpec type = {kEventClassKeyboard, kEventHotKeyPressed};
