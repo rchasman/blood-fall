@@ -35,24 +35,6 @@ typedef struct {
 
 _Static_assert(sizeof(bf_perms) == 16, "bf_perms ABI must stay 16 bytes");
 
-typedef struct {
-    uint32_t display_id;
-    uint32_t image_width;
-    uint32_t image_height;
-    uint32_t dirty_count;
-    double bounds_x;
-    double bounds_y;
-    double bounds_w;
-    double bounds_h;
-    double scale;
-    double primary_height;
-    double capture_ms;
-    uint64_t frame_id;
-    uint64_t captured_ms;
-} bf_frame_meta;
-
-_Static_assert(sizeof(bf_frame_meta) == 88, "bf_frame_meta ABI must stay 88 bytes");
-
 /* Blood clock, permissions and password-manager guard */
 uint64_t bf_now_ms(void);
 void bf_sleep_ms(uint64_t ms);
@@ -61,16 +43,6 @@ void bf_get_permissions(bf_perms *out);
 
 /* HUD snapshot prefetch (out = NULL, cap = 0). */
 int64_t bf_ax_capture_snapshot(uint64_t max_elements, uint64_t time_budget_ms, uint8_t *out, size_t cap);
-
-/* ScreenCaptureKit capture (bf_capture.m) */
-int32_t bf_capture_ocr_text(uint64_t limit_ms, uint8_t *out, size_t cap, size_t *out_len);
-int32_t bf_capture_start_stream(uint32_t max_width, double jpeg_quality);
-void bf_capture_stop_stream(void);
-int64_t bf_capture_frame(uint32_t max_width, double jpeg_quality, bf_frame_meta *meta,
-                         uint8_t *jpeg_out, size_t jpeg_cap, uint8_t *tiles_out, size_t tiles_cap);
-int64_t bf_capture_crop(double x, double y, double w, double h, uint32_t max_width, double jpeg_quality,
-                        bf_frame_meta *meta, uint8_t *jpeg_out, size_t jpeg_cap);
-void bf_capture_set_marker(double x, double y, int32_t active);
 
 uint64_t bf_input_last_human_key_ms(void);
 void bf_input_abort_all(void);
