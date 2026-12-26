@@ -235,6 +235,7 @@ static void onMain(dispatch_block_t block) {
 @property NSMutableArray<NSDictionary *> *marks;
 @property NSMutableArray<NSDictionary *> *keyBadges;
 @property NSString *calloutText;
+@property uint64_t calloutStartMs;
 @property uint64_t calloutTimeMs;
 @property NSPoint calloutAnchor;
 @property NSRect calloutScreen;
@@ -452,7 +453,7 @@ static NSColor *obsidian(void) {
     return [NSColor colorWithSRGBRed:14 / 255.0 green:12 / 255.0 blue:13 / 255.0 alpha:0.92];
 }
 
-static void drawCallout(NSString *text, CGFloat age, NSRect screen, NSPoint anchor, NSColor *crimson) {
+static void drawCallout(NSString *text, CGFloat revealAge, CGFloat idleAge, NSRect screen, NSPoint anchor, NSColor *crimson) {
     NSDictionary *style = @{NSFontAttributeName: [NSFont systemFontOfSize:14 weight:NSFontWeightMedium],
                             NSForegroundColorAttributeName: NSColor.whiteColor};
     NSStringDrawingOptions options = NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading;
@@ -464,8 +465,9 @@ static void drawCallout(NSString *text, CGFloat age, NSRect screen, NSPoint anch
     card.origin.x = MAX(NSMinX(screen) + 24, MIN(card.origin.x, NSMaxX(screen) - 24 - NSWidth(card)));
     card.origin.y = MAX(NSMinY(screen) + 24, MIN(card.origin.y, NSMaxY(screen) - 150 - NSHeight(card)));
     [NSGraphicsContext saveGraphicsState];
-    CGFloat reveal = unit(age / 140);
-    CGContextSetAlpha(NSGraphicsContext.currentContext.CGContext, easeOutCubic(reveal) * unit((6100 - age) / 600));
+    CGFloat reveal = unit(revealAge / 140);
+    CGFloat alpha = easeOutCubic(reveal) * unit((8600 - idleAge) / 600);
+    CGContextSetAlpha(NSGraphicsContext.currentContext.CGContext, alpha);
     NSShadow *drop = [NSShadow new];
     drop.shadowColor = [NSColor colorWithSRGBRed:0 green:0 blue:0 alpha:0.45];
     drop.shadowBlurRadius = 16;
@@ -479,7 +481,7 @@ static void drawCallout(NSString *text, CGFloat age, NSRect screen, NSPoint anch
     [bg stroke];
     [NSGraphicsContext restoreGraphicsState];
     [NSGraphicsContext saveGraphicsState];
-    CGContextSetAlpha(NSGraphicsContext.currentContext.CGContext, easeOutCubic(reveal) * unit((6100 - age) / 600));
+    CGContextSetAlpha(NSGraphicsContext.currentContext.CGContext, alpha);
     [text drawWithRect:NSInsetRect(card, 17, 12) options:options attributes:style];
     [NSGraphicsContext restoreGraphicsState];
     (void)crimson;
@@ -525,6 +527,18 @@ static void drawCallout(NSString *text, CGFloat age, NSRect screen, NSPoint anch
     return NSIntersectionRect(self.bounds, self.mainScreenRect);
 }
 - (void)pinCallout:(NSString *)message {
+    if (!message.length) {
+        _calloutText = nil;
+        return;
+    }
+    uint64_t now = bf_now_ms();
+    BOOL streaming = _calloutText.length > 0 && (now - _calloutTimeMs) < 8600
+        && ([message hasPrefix:_calloutText] || atomic_load(&g_active_task_id) != 0);
+    if (streaming) {
+        _calloutText = message;
+        _calloutTimeMs = now;
+        return;
+    }
     NSRect focus = self.focusedContentRect;
     NSPoint subject;
     if (_marks.count) {
@@ -542,7 +556,8 @@ static void drawCallout(NSString *text, CGFloat age, NSRect screen, NSPoint anch
     _calloutAnchor = NSMakePoint(ax, ay);
     _calloutScreen = screen;
     _calloutText = message;
-    _calloutTimeMs = bf_now_ms();
+    _calloutStartMs = now;
+    _calloutTimeMs = now;
 }
 - (void)drawBadgesAt:(uint64_t)now color:(NSColor *)ink {
     for (NSDictionary *badge in _keyBadges.copy) {
@@ -653,11 +668,12 @@ static void drawCallout(NSString *text, CGFloat age, NSRect screen, NSPoint anch
     [NSGraphicsContext restoreGraphicsState];
 
     if (_calloutText.length) {
-        CGFloat age = now - _calloutTimeMs;
-        if (age >= 6100) _calloutText = nil;
+        CGFloat idleAge = now - _calloutTimeMs;
+        if (idleAge >= 8600) _calloutText = nil;
         else {
+            CGFloat revealAge = now - _calloutStartMs;
             NSRect screen = NSIsEmptyRect(_calloutScreen) ? NSIntersectionRect(self.bounds, self.mainScreenRect) : _calloutScreen;
-            drawCallout(_calloutText, age, screen, _calloutAnchor, brightRed);
+            drawCallout(_calloutText, revealAge, idleAge, screen, _calloutAnchor, brightRed);
         }
     }
     [self drawBadgesAt:now color:brightRed];
@@ -1172,7 +1188,7 @@ static BOOL isVoiceStop(NSString *spoken) {
 
 static BOOL humanTyping(void) {
     uint64_t key = bf_input_last_human_key_ms();
-    return key && bf_now_ms() < key + 2500;
+    return key && bf_now_ms() < key + 450;
 }
 
 static BOOL acceptsIntent(NSData *data) {
@@ -2569,7 +2585,7 @@ void bf_ui_say(const uint8_t *text, size_t len, int32_t speak) {
         if (!message) return;
         onMain(^{
             [ui.overlay pinCallout:message];
-            simEvent(@"callout_shown", @{@"text": safeEventText(message)});
+            if (message.length) simEvent(@"callout_shown", @{@"text": safeEventText(message)});
             ui.overlay.needsDisplay = YES;
             bf_ui_pump();
         });
@@ -2613,19 +2629,6 @@ void bf_ui_key_badge(const uint8_t *label, size_t len, double dx, double dy) {
                                         @"time": @(bf_now_ms()), @"seed": @(arc4random())}];
             simEvent(@"key_badge", @{@"label": safeEventText(text), @"dx": @(dx), @"dy": @(dy)});
             if (view.keyBadges.count > 4) [view.keyBadges removeObjectAtIndex:0];
-            if (dx || dy) {
-                NSRect screen = view.mainScreenRect;
-                NSPoint start = view.hasCursor ? view.cursor : NSMakePoint(NSMidX(screen), NSMidY(screen));
-                NSPoint end = NSMakePoint(start.x + 28 * dx, start.y - 28 * dy);
-                if (!NSPointInRect(end, NSInsetRect(screen, 20, 26))) {
-                    start = NSMakePoint(NSMidX(screen), NSMidY(screen));
-                    end = NSMakePoint(start.x + 28 * dx, start.y - 28 * dy);
-                }
-                view.swipeStart = start;
-                view.cursor = start;
-                [view moveBloodCursorTo:end];
-                view.swiping = YES;
-            }
             view.needsDisplay = YES;
             bf_ui_pump();
         });
