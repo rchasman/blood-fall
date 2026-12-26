@@ -93,7 +93,7 @@ trap 'exit 143' TERM
 
 fixture=$PWD/dist/FixtureApp.app
 mkdir -p "$fixture/Contents/MacOS"
-swiftc -O -swift-version 5 -framework Cocoa tests/sim/FixtureApp.swift -o "$fixture/Contents/MacOS/FixtureApp"
+(cd tests/sim/fixture && blood build --opt 2 fixture_app.main -o "$fixture/Contents/MacOS/FixtureApp")
 cat > "$fixture/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
