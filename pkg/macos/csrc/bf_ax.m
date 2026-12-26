@@ -153,6 +153,32 @@ static BOOL protectedApp(NSRunningApplication *app) {
     return !app || bf_is_password_manager_bundle(app.bundleIdentifier.UTF8String);
 }
 
+int32_t bf_ax_running_apps(uint8_t *out, size_t cap, size_t *out_len) {
+    if (!out_len) return BF_ERR;
+    *out_len = 0;
+    if (!out) return BF_ERR;
+    @autoreleasepool { @try {
+        NSMutableSet<NSString *> *names = [NSMutableSet set];
+        for (NSRunningApplication *app in NSWorkspace.sharedWorkspace.runningApplications) {
+            if (app.activationPolicy != NSApplicationActivationPolicyRegular || app.terminated) continue;
+            NSString *bundle = app.bundleIdentifier.lowercaseString;
+            if (!bundle.length || [bundle isEqualToString:@"com.bloodfall.agent"] ||
+                [bundle containsString:@"protonpass"] || protectedApp(app)) continue;
+            NSString *name = [app.localizedName stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            if (!name.length || [name rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location != NSNotFound) continue;
+            [names addObject:name];
+        }
+        NSArray<NSString *> *sorted = [names.allObjects sortedArrayUsingSelector:@selector(compare:)];
+        if (sorted.count > 24) sorted = [sorted subarrayWithRange:NSMakeRange(0, 24)];
+        NSData *data = [[sorted componentsJoinedByString:@", "] dataUsingEncoding:NSUTF8StringEncoding];
+        if (!data) return BF_ERR;
+        *out_len = data.length;
+        if (data.length > cap) return BF_TOO_SMALL;
+        if (data.length) memcpy(out, data.bytes, data.length);
+        return BF_OK;
+    } @catch (NSException *ex) { return BF_ERR; } }
+}
+
 static BOOL readable(AXUIElementRef el) {
     pid_t pid = 0;
     return el && AXUIElementGetPid(el, &pid) == kAXErrorSuccess &&

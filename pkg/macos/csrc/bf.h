@@ -61,6 +61,8 @@ void bf_get_permissions(bf_perms *out);
 int32_t bf_is_app_bundle(void);
 int64_t bf_read_app_notes(const uint8_t *bundle_id, size_t len, uint8_t *out, size_t cap);
 
+int32_t bf_ax_running_apps(uint8_t *out, size_t cap, size_t *out_len);
+
 /* Accessibility indexer & AX execution (bf_ax.m)
  * Returns JSON UTF-8 bytes into caller-owned buffer, or negative required size / BF_ERR.
  */
