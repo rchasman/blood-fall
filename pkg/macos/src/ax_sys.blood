@@ -6,9 +6,7 @@ priv fn ax_menu_title(title: str) -> str {
 }
 
 priv fn ax_excluded_bundle(identifier: str) -> bool {
-    let context = fall.core.Snapshot.empty()
-    context.bundle_id = identifier.clone()
-    std.text.lower(identifier) == "com.bloodfall.agent" || fall.core.is_password_manager_context(.Some(move context))
+    std.text.lower(identifier) == "com.bloodfall.agent" || fall.core.is_password_manager_bundle(identifier)
 }
 
 pub fn parse_window_layout(raw: str) -> Option<str> {
@@ -54,6 +52,7 @@ pub extern service AxApi {
     @indirect fn actions(f: u64, el: u64, mut out: u64) -> i32
     @indirect fn set(f: u64, el: u64, key: u64, value: u64) -> i32
     @indirect fn geometry(f: u64, value: u64, kind: u32, mut out: CgPoint) -> u8
+    @indirect fn error_value(f: u64, value: u64, kind: u32, mut out: i32) -> u8
     @indirect fn cursor(f: u64, event: u64) -> CgPoint
     @indirect fn windows(f: u64, options: u32, window: u32) -> u64
     @indirect fn bounds(f: u64, dict: u64, mut out: CgRect) -> u8
@@ -84,6 +83,7 @@ priv struct AxEvents {
 
 priv struct AxState {
     events: u64
+    timeout_set: bool = false
     blocked: Vec<str> = []
     pid: i32 = 0
     observer: u64 = 0
@@ -115,7 +115,7 @@ priv fn ax_unlock(owner: u64) needs { LibDl } {
     let _ = LibDl.call_ptr_i32(ax_sym("objc_sync_exit"), owner)
 }
 
-priv fn ax_with<R>(work: (ObjcRt, mut AxState) -> R) -> R needs { LibDl, ObjcApi, InputCgApi } {
+priv fn ax_with_state<R>(work: (ObjcRt, mut AxState) -> R) -> R needs { LibDl, ObjcApi, InputCgApi } {
     let rt = ObjcRt.open()
     let pool = LibDl.call_void_ptr(rt.pool_push)
     defer LibDl.call_ptr_void(rt.pool_pop, pool)
@@ -128,10 +128,26 @@ priv fn ax_with<R>(work: (ObjcRt, mut AxState) -> R) -> R needs { LibDl, ObjcApi
     work(rt, mut state)
 }
 
+priv fn ax_with<R>(work: (ObjcRt, mut AxState) -> R) -> R needs { LibDl, ObjcApi, InputCgApi, AxApi } {
+    ax_with_state() { rt, mut state =>
+        if !state.timeout_set {
+            let system = LibDl.call_void_ptr(ax_sym("AXUIElementCreateSystemWide"))
+            assert system != 0
+            defer rt.cf_release_safe(system)
+            let status = AxApi.timeout(ax_sym("AXUIElementSetMessagingTimeout"), system, 0.25f32)
+            assert status == 0
+            state.timeout_set = true
+        }
+        work(rt, mut state)
+    }
+}
+
 pub fn set_blocked_entries(entries: Vec<str>) needs { LibDl, ObjcApi, InputCgApi } {
-    ax_with() { _rt, mut state =>
-        state.blocked = entries.clone()
-        state.cache = .None
+    ax_with_state() { rt, mut state =>
+        if state.blocked != entries {
+            state.blocked = entries.clone()
+            ax_new_table(rt, mut state)
+        }
     }
 }
 
@@ -282,7 +298,9 @@ priv fn ax_track(rt: ObjcRt, mut state: AxState, front: u64) needs { AxSystem, s
     ] {
         let key = rt.cf_string(name)
         defer rt.cf_release_safe(key)
-        if AxApi.subscribe(ax_sym("AXObserverAddNotification"), observer, app, key, state.events) == 0 { active = true }
+        let status = AxApi.subscribe(ax_sym("AXObserverAddNotification"), observer, app, key, state.events)
+        if status == AX_CANNOT_COMPLETE { break }
+        if status == 0 { active = true }
     }
     if !active { rt.cf_release_safe(observer); return }
     state.observer = observer
@@ -341,13 +359,32 @@ priv fn ax_autorelease(value: u64) -> u64 needs { LibDl } {
     LibDl.call_ptr_ptr(ax_sym("CFAutorelease"), value)
 }
 
-priv fn ax_attr(rt: ObjcRt, el: u64, name: str) -> u64 needs { AxSystem } {
-    if el == 0 || !ax_trusted() { return 0 }
+priv const AX_CANNOT_COMPLETE: i32 = -25204
+
+@derive(Copy)
+priv struct AxTimeout {}
+
+priv fn ax_check_timeout(status: i32) fails { AxTimeout } {
+    if status == AX_CANNOT_COMPLETE { fail AxTimeout {} }
+}
+
+priv fn ax_read(rt: ObjcRt, el: u64, name: str) -> (i32, u64) needs { AxSystem } fails { AxTimeout } {
+    if el == 0 || !ax_trusted() { return (-25202, 0) }
     let key = rt.cf_string(name)
     defer rt.cf_release_safe(key)
     let value = 0u64
-    if AxApi.attr(ax_sym("AXUIElementCopyAttributeValue"), el, key, mut value) != 0 { return 0 }
-    ax_autorelease(value)
+    let status = AxApi.attr(ax_sym("AXUIElementCopyAttributeValue"), el, key, mut value)
+    ax_check_timeout(status)?
+    (status, if status == 0 { ax_autorelease(value) } else { 0u64 })
+}
+
+priv fn ax_checked_attr(rt: ObjcRt, el: u64, name: str) -> u64 needs { AxSystem } fails { AxTimeout } {
+    let (_, value) = ax_read(rt, el, name)?
+    value
+}
+
+priv fn ax_attr(rt: ObjcRt, el: u64, name: str) -> u64 needs { AxSystem } {
+    ax_checked_attr(rt, el, name) ?? 0
 }
 
 priv fn ax_string(rt: ObjcRt, value: u64) -> str needs { ObjcApi, LibDl, std.Unsafe } {
@@ -401,9 +438,12 @@ priv fn ax_keys(rt: ObjcRt, walk: bool) -> u64 needs { ObjcApi, LibDl } {
     keys
 }
 
-priv fn ax_has_press(rt: ObjcRt, el: u64) -> bool needs { AxSystem } {
+priv fn ax_has_press(rt: ObjcRt, el: u64) -> bool needs { AxSystem } fails { AxTimeout } {
     let names = 0u64
-    if !ax_trusted() || AxApi.actions(ax_sym("AXUIElementCopyActionNames"), el, mut names) != 0 { return false }
+    if !ax_trusted() { return false }
+    let status = AxApi.actions(ax_sym("AXUIElementCopyActionNames"), el, mut names)
+    ax_check_timeout(status)?
+    if status != 0 { return false }
     defer rt.cf_release_safe(names)
     if !ax_is(names, "CFArrayGetTypeID") { return false }
     let press = rt.cf_string("AXPress")
@@ -413,12 +453,33 @@ priv fn ax_has_press(rt: ObjcRt, el: u64) -> bool needs { AxSystem } {
 
 priv const AX_MASK: u64 = 1048575
 
-priv fn ax_describe(rt: ObjcRt, el: u64, generation: u64, index: u64, keys: u64, pending: u64, viewport: fall.core.Rect) -> Option<fall.core.Element> needs { AxSystem, std.Unsafe } {
+pub fn ax_subrole_allows_value(role: str, subrole_err: i32, subrole_text: str) -> bool {
+    if role == "AXSecureTextField" || subrole_text == "AXSecureTextField" { return false }
+    subrole_err == 0 || subrole_err == -25212 || subrole_err == -25205
+}
+
+// A successful batch can still contain an AXValue of type kAXValueTypeAXError.
+priv fn ax_check_batch(rt: ObjcRt, values: u64) needs { AxSystem } fails { AxTimeout } {
+    let type_id = ax_sym("CFGetTypeID")
+    let value_type = LibDl.call_void_ptr(ax_sym("AXValueGetTypeID"))
+    let get = ax_sym("AXValueGetValue")
+    for i in 0..rt.msg0(values, rt.sel("count")) {
+        let value = ax_at(rt, values, i)
+        if LibDl.call_ptr_ptr(type_id, value) != value_type { continue }
+        let status = 0i32
+        if AxApi.error_value(get, value, 5, mut status) != 0 { ax_check_timeout(status)? }
+    }
+}
+
+priv fn ax_describe(rt: ObjcRt, el: u64, generation: u64, index: u64, keys: u64, pending: u64, viewport: fall.core.Rect) -> Option<fall.core.Element> needs { AxSystem, std.Unsafe } fails { AxTimeout } {
     if ax_owner(rt, el) == 0 { return .None }
     let values = 0u64
-    if AxApi.attrs(ax_sym("AXUIElementCopyMultipleAttributeValues"), el, keys, 0, mut values) != 0 { return .None }
+    let status = AxApi.attrs(ax_sym("AXUIElementCopyMultipleAttributeValues"), el, keys, 0, mut values)
+    ax_check_timeout(status)?
+    if status != 0 { return .None }
     defer rt.cf_release_safe(values)
     if !ax_is(values, "CFArrayGetTypeID") || rt.msg0(values, rt.sel("count")) != rt.msg0(keys, rt.sel("count")) { return .None }
+    ax_check_batch(rt, values)?
     if pending != 0 {
         let children = ax_at(rt, values, 8)
         if ax_is(children, "CFArrayGetTypeID") { rt.msg1_void(pending, rt.sel("addObjectsFromArray:"), children) }
@@ -429,18 +490,27 @@ priv fn ax_describe(rt: ObjcRt, el: u64, generation: u64, index: u64, keys: u64,
     let enabled = ax_at(rt, values, 6)
     let focus = ax_at(rt, values, 7)
     let focused = ax_is(focus, "CFBooleanGetTypeID") && rt.msg0_u8(focus, rt.sel("boolValue")) != 0
-    let press = ax_has_press(rt, el)
+    let press = ax_has_press(rt, el)?
     let groups: Vec<str> = ["AXGroup", "AXSplitGroup", "AXScrollArea", "AXLayoutArea", "AXToolbar", "AXSplitter", "AXWebArea", "AXList", "AXOutline"]
     if pending != 0 && !focused && !press && groups.contains(role) { return .None }
     let sub = ax_at(rt, values, 1)
     let subrole = ax_string(rt, sub)
     let inputs: Vec<str> = ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "AXCheckBox", "AXSlider"]
     let value = ""
-    if inputs.contains(role) && subrole != "AXSecureTextField" && (role != "AXTextField" || ax_is(sub, "CFStringGetTypeID")) {
-        value = ax_clip(ax_string(rt, ax_attr(rt, el, "AXValue")), 96)
+    if inputs.contains(role) {
+        let subrole_err = 0i32
+        if !ax_is(sub, "CFStringGetTypeID") {
+            let (err, raw) = ax_read(rt, el, "AXSubrole")?
+            if err == 0 && !ax_is(raw, "CFStringGetTypeID") { return .None }
+            subrole_err = err
+            subrole = ax_string(rt, raw)
+        }
+        if ax_subrole_allows_value(role, subrole_err, subrole) {
+            value = ax_clip(ax_string(rt, ax_checked_attr(rt, el, "AXValue")?), 96)
+        }
     }
     let title = ax_string(rt, ax_at(rt, values, 2))
-    if title.is_empty() { title = ax_string(rt, ax_attr(rt, el, "AXDescription")) }
+    if title.is_empty() { title = ax_string(rt, ax_checked_attr(rt, el, "AXDescription")?) }
     .Some(fall.core.Element {
         id: index, handle: (generation << 20) | index, role, subrole, title: ax_clip(title, 96), value,
         placeholder: ax_clip(ax_string(rt, ax_at(rt, values, 3)), 96), frame,
@@ -450,7 +520,7 @@ priv fn ax_describe(rt: ObjcRt, el: u64, generation: u64, index: u64, keys: u64,
 }
 
 priv fn ax_single(rt: ObjcRt, el: u64, generation: u64, index: u64) -> Option<fall.core.Element> needs { AxSystem, std.Unsafe } {
-    ax_describe(rt, el, generation, index, ax_keys(rt, false), 0, fall.core.Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 })
+    ax_describe(rt, el, generation, index, ax_keys(rt, false), 0, fall.core.Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }) ?? .None
 }
 
 priv fn ax_new_table(rt: ObjcRt, mut state: AxState) needs { ObjcApi, LibDl } {
@@ -465,19 +535,21 @@ priv fn ax_lookup(rt: ObjcRt, state: AxState, generation: u64, index: u64) -> u6
     ax_at(rt, state.handles, index - 1)
 }
 
-priv fn ax_blocked_element(rt: ObjcRt, el: u64, blocked: Vec<str>) -> bool needs { AxSystem, std.Unsafe } {
+priv fn ax_blocked_element(rt: ObjcRt, el: u64, blocked: Vec<str>) -> bool needs { AxSystem, std.Unsafe } fails { AxTimeout } {
     if blocked.is_empty() { return false }
     let owner = ax_owner(rt, el)
     if owner == 0 { return true }
-    let window = ax_attr(rt, el, "AXWindow")
-    let title = ax_string(rt, ax_attr(rt, window, "AXTitle"))
-    fall.core.is_user_blocked(ax_text(rt, owner, "bundleIdentifier"), title, blocked)
+    let bundle = ax_text(rt, owner, "bundleIdentifier")
+    if fall.core.is_user_blocked(bundle, "", blocked) { return true }
+    let window = ax_checked_attr(rt, el, "AXWindow")?
+    let title = ax_string(rt, ax_checked_attr(rt, window, "AXTitle")?)
+    fall.core.is_user_blocked(bundle, title, blocked)
 }
 
 pub fn ax_revalidate(snapshot_id: u64, element_id: u64) -> Option<fall.core.Element> needs { AxSystem, std.Unsafe } {
     ax_with() { rt, mut state =>
         let el = ax_lookup(rt, state, snapshot_id, element_id)
-        if ax_blocked_element(rt, el, state.blocked) { return .None }
+        if (ax_blocked_element(rt, el, state.blocked) ?? true) { return .None }
         ax_single(rt, el, snapshot_id, element_id)
     }
 }
@@ -492,7 +564,7 @@ priv fn ax_chromium(rt: ObjcRt, front: u64, identifier: str) -> bool needs { Obj
 }
 
 priv fn ax_set(rt: ObjcRt, el: u64, name: str, value: u64) -> i32 needs { AxSystem } {
-    if el == 0 || value == 0 || !ax_trusted() { return -6 }
+    if el == 0 || value == 0 || !ax_trusted() { return -25202 }
     let key = rt.cf_string(name)
     defer rt.cf_release_safe(key)
     AxApi.set(ax_sym("AXUIElementSetAttributeValue"), el, key, value)
@@ -507,12 +579,12 @@ priv fn ax_context(rt: ObjcRt, front: u64) -> fall.core.Snapshot needs { AxSyste
     snap
 }
 
-priv fn ax_window(rt: ObjcRt, app: u64, mut snap: fall.core.Snapshot) -> u64 needs { AxSystem, std.Unsafe } {
-    let window = ax_attr(rt, app, "AXFocusedWindow")
-    if window == 0 { window = ax_attr(rt, app, "AXMainWindow") }
+priv fn ax_window(rt: ObjcRt, app: u64, mut snap: fall.core.Snapshot) -> u64 needs { AxSystem, std.Unsafe } fails { AxTimeout } {
+    let window = ax_checked_attr(rt, app, "AXFocusedWindow")?
+    if window == 0 { window = ax_checked_attr(rt, app, "AXMainWindow")? }
     let owner = ax_owner(rt, window)
     if owner == 0 || rt.msg0_i32(owner, rt.sel("processIdentifier")) != snap.pid { return 0 }
-    snap.window_title = ax_string(rt, ax_attr(rt, window, "AXTitle"))
+    snap.window_title = ax_string(rt, ax_checked_attr(rt, window, "AXTitle")?)
     window
 }
 
@@ -525,7 +597,7 @@ pub fn ax_focused_context() -> Option<fall.core.Snapshot> needs { AxSystem, std.
         if app == 0 && fall.core.is_user_blocked(snap.bundle_id, "", state.blocked) { return .None }
         if app != 0 {
             defer rt.cf_release_safe(app)
-            let _ = ax_window(rt, app, mut snap)
+            let _ = ax_window(rt, app, mut snap) ?? return .None
             if fall.core.is_user_blocked(snap.bundle_id, snap.window_title, state.blocked) { return .None }
             if ax_single(rt, ax_attr(rt, app, "AXFocusedUIElement"), 0, 0) is .Some(item) { snap.elements.push(move item) }
         }
@@ -603,7 +675,7 @@ pub fn ax_arrange_window(layout: str) -> Result<str, str> needs { AxSystem, Inpu
         if app == 0 { return .Err("No accessible frontmost app") }
         defer rt.cf_release_safe(app)
         let snap = ax_context(rt, front)
-        let window = ax_window(rt, app, mut snap)
+        let window = ax_window(rt, app, mut snap) ?? return .Err("Window request timed out")
         if window == 0 || snap.pid <= 0 || ax_string(rt, ax_attr(rt, window, "AXRole")) != "AXWindow" { return .Err("No focused or main window") }
         if fall.core.is_user_blocked(snap.bundle_id, snap.window_title, state.blocked) { return .Err("Private window is protected") }
         state.cache = .None
@@ -624,8 +696,8 @@ pub fn ax_arrange_window(layout: str) -> Result<str, str> needs { AxSystem, Inpu
     }
 }
 
-priv fn ax_walk(rt: ObjcRt, root: u64, handles: u64, limit: u64, budget: u64, mut snap: fall.core.Snapshot) needs { AxSystem, std.Unsafe } {
-    let viewport = ax_frame(ax_attr(rt, root, "AXPosition"), ax_attr(rt, root, "AXSize"))
+priv fn ax_walk(rt: ObjcRt, root: u64, handles: u64, limit: u64, budget: u64, mut snap: fall.core.Snapshot) needs { AxSystem, std.Unsafe } fails { AxTimeout } {
+    let viewport = ax_frame(ax_checked_attr(rt, root, "AXPosition")?, ax_checked_attr(rt, root, "AXSize")?)
     let pending = ax_array(rt)
     rt.msg1_void(pending, rt.sel("addObject:"), root)
     let seen = rt.msg0(rt.cls("NSMutableSet"), rt.sel("set"))
@@ -638,7 +710,7 @@ priv fn ax_walk(rt: ObjcRt, root: u64, handles: u64, limit: u64, budget: u64, mu
         if rt.msg1(seen, rt.sel("containsObject:"), el) != 0 { continue }
         rt.msg1_void(seen, rt.sel("addObject:"), el)
         let index = snap.elements.len() + 1
-        if ax_describe(rt, el, snap.id, index, keys, pending, viewport) is .Some(item) {
+        if ax_describe(rt, el, snap.id, index, keys, pending, viewport)? is .Some(item) {
             if index > limit || index > AX_MASK { snap.truncated = true; break }
             rt.msg1_void(handles, rt.sel("addObject:"), el)
             snap.elements.push(move item)
@@ -661,7 +733,7 @@ priv fn ax_cached(state: AxState, count: u64, last: u64, limit: u64) -> Option<f
 }
 
 priv fn ax_invalidate_cache() needs { LibDl, ObjcApi, InputCgApi } {
-    ax_with() { _rt, mut state => state.cache = .None }
+    ax_with_state() { _rt, mut state => state.cache = .None }
 }
 
 pub fn ax_capture_snapshot(max_elements: u64, time_budget_ms: u64) -> Option<fall.core.Snapshot> needs { AxSystem, std.Unsafe, std.sys.Fs } {
@@ -687,9 +759,15 @@ pub fn ax_capture_snapshot(max_elements: u64, time_budget_ms: u64) -> Option<fal
             state.manual.push(snap.pid)
             let _ = ax_set(rt, app, "AXManualAccessibility", core_constant("kCFBooleanTrue"))
         }
-        let window = ax_window(rt, app, mut snap)
+        let window = ax_window(rt, app, mut snap) ?? return .None
         if fall.core.is_user_blocked(snap.bundle_id, snap.window_title, state.blocked) { return .None }
-        ax_walk(rt, if window == 0 { app } else { window }, state.handles, max_elements, time_budget_ms, mut snap)
+        ax_walk(rt, if window == 0 { app } else { window }, state.handles, max_elements, time_budget_ms, mut snap) catch {
+            AxTimeout { .. } => {
+                snap.truncated = true
+                snap.capture_ms = (sys_now_ms() - snap.captured_ms).to_f64()
+                return .Some(move snap)
+            },
+        }
         snap.capture_ms = (sys_now_ms() - snap.captured_ms).to_f64()
         let (current, _) = ax_revision(state)
         if chromium && snap.elements.len() < 5 && !state.enhanced.contains(snap.pid) {
@@ -725,7 +803,7 @@ priv fn ax_hit(rt: ObjcRt, pt: fall.core.Point) -> u64 needs { AxSystem, std.Uns
 pub fn ax_hit_test(pt: fall.core.Point) -> Option<fall.core.Element> needs { AxSystem, std.Unsafe } {
     ax_with() { rt, mut state =>
         let el = ax_hit(rt, pt)
-        if ax_owner(rt, el) == 0 || ax_blocked_element(rt, el, state.blocked) { return .None }
+        if ax_owner(rt, el) == 0 || (ax_blocked_element(rt, el, state.blocked) ?? true) { return .None }
         if state.handles == 0 { ax_new_table(rt, mut state) }
         let n = rt.msg0(state.handles, rt.sel("count"))
         let index = rt.msg1(state.handles, rt.sel("indexOfObject:"), el)
@@ -765,7 +843,7 @@ pub fn ax_pointed_control() -> Option<fall.core.PointedInfo> needs { AxSystem, s
         let front = ax_front(rt)
         if !ax_allowed(rt, front) { return .None }
         let node = ax_hit(rt, point)
-        if ax_blocked_element(rt, node, state.blocked) { return .None }
+        if (ax_blocked_element(rt, node, state.blocked) ?? true) { return .None }
         if node == 0 && !ax_cursor_window(rt, point) { return .None }
         let roles: Vec<str> = ["AXButton", "AXLink", "AXMenuItem", "AXCheckBox", "AXSwitch", "AXRadioButton", "AXPopUpButton", "AXTab", "AXTextField", "AXTextArea", "AXSlider", "AXRow", "AXDockItem"]
         for depth in 0..6 {
@@ -790,20 +868,37 @@ pub fn ax_pointed_control() -> Option<fall.core.PointedInfo> needs { AxSystem, s
     }
 }
 
+priv fn ax_restore_timeout(timeout: u64, el: u64) needs { AxApi } {
+    let _ = AxApi.timeout(timeout, el, 0.0f32)
+}
+
+priv fn ax_action_status(status: i32) -> i32 {
+    if status == 0 { return 0 }
+    if status == AX_CANNOT_COMPLETE { return -4 }
+    if status == -25205 || status == -25206 || status == -25208 { return -6 }
+    -2
+}
+
 priv fn ax_press_element(rt: ObjcRt, mut state: AxState, el: u64, epoch: u64) -> i32 needs { AxSystem, std.Unsafe } {
     if input_epoch() != epoch { return -3 }
-    if ax_owner(rt, el) == 0 { return -6 }
+    if ax_owner(rt, el) == 0 { return -2 }
+    let timeout = ax_sym("AXUIElementSetMessagingTimeout")
+    let status = AxApi.timeout(timeout, el, 1.2f32)
+    if status != 0 { return ax_action_status(status) }
+    defer ax_restore_timeout(timeout, el)
     let press = rt.cf_string("AXPress")
     defer rt.cf_release_safe(press)
     if input_epoch() != epoch { return -3 }
     state.cache = .None
     let result = LibDl.call_2ptr_i32(ax_sym("AXUIElementPerformAction"), el, press)
-    if result == 0 || result == -25204 { 0 } else { -6 }
+    ax_action_status(result)
 }
 
 pub fn ax_press(handle: u64, expected_epoch: u64) -> i32 needs { AxSystem, std.Unsafe } {
     ax_with() { rt, mut state =>
+        if input_epoch() != expected_epoch { return -3 }
         let el = ax_lookup(rt, state, handle >> 20, handle & AX_MASK)
+        if (ax_blocked_element(rt, el, state.blocked) ?? return -4) { return -2 }
         ax_press_element(rt, mut state, el, expected_epoch)
     }
 }
@@ -812,32 +907,34 @@ pub fn ax_set_value(handle: u64, text: str, expected_epoch: u64) -> i32 needs { 
     ax_with() { rt, mut state =>
         if input_epoch() != expected_epoch { return -3 }
         let el = ax_lookup(rt, state, handle >> 20, handle & AX_MASK)
-        if ax_owner(rt, el) == 0 { return -6 }
+        if ax_owner(rt, el) == 0 { return -2 }
+        if (ax_blocked_element(rt, el, state.blocked) ?? return -4) { return -2 }
         let value = rt.cf_string(text)
         defer rt.cf_release_safe(value)
         if value == 0 { return -1 }
         if input_epoch() != expected_epoch { return -3 }
         state.cache = .None
-        let _ = ax_set(rt, el, "AXFocused", core_constant("kCFBooleanTrue"))
+        let focused = ax_action_status(ax_set(rt, el, "AXFocused", core_constant("kCFBooleanTrue")))
+        if focused != 0 && focused != -6 { return focused }
         if input_epoch() != expected_epoch { return -3 }
-        if ax_set(rt, el, "AXValue", value) == 0 { 0 } else { -6 }
+        ax_action_status(ax_set(rt, el, "AXValue", value))
     }
 }
 
-priv fn ax_menu_item(rt: ObjcRt, root: u64, title: str, depth: u64, epoch: u64) -> u64 needs { AxSystem, std.Unsafe } {
+priv fn ax_menu_item(rt: ObjcRt, root: u64, title: str, depth: u64, epoch: u64) -> u64 needs { AxSystem, std.Unsafe } fails { AxTimeout } {
     if ax_owner(rt, root) == 0 { return 0 }
-    let children = ax_attr(rt, root, "AXChildren")
+    let children = ax_checked_attr(rt, root, "AXChildren")?
     if !ax_is(children, "CFArrayGetTypeID") { return 0 }
     for i in 0..rt.msg0(children, rt.sel("count")) {
         if input_epoch() != epoch { break }
         let el = ax_at(rt, children, i)
         if ax_owner(rt, el) == 0 { continue }
-        if ax_string(rt, ax_attr(rt, el, "AXRole")) != "AXMenu" {
-            let label = ax_menu_title(ax_string(rt, ax_attr(rt, el, "AXTitle")))
+        if ax_string(rt, ax_checked_attr(rt, el, "AXRole")?) != "AXMenu" {
+            let label = ax_menu_title(ax_string(rt, ax_checked_attr(rt, el, "AXTitle")?))
             if std.text.lower(label) == title { return el }
         }
         if depth > 0 {
-            let found = ax_menu_item(rt, el, title, depth - 1, epoch)
+            let found = ax_menu_item(rt, el, title, depth - 1, epoch)?
             if found != 0 { return found }
         }
     }
@@ -849,11 +946,19 @@ pub fn ax_invoke_menu(title: str, expected_epoch: u64) -> i32 needs { AxSystem, 
     if name.is_empty() { return -1 }
     ax_with() { rt, mut state =>
         if input_epoch() != expected_epoch { return -3 }
-        let app = ax_app(rt, ax_front(rt), 0.25)
-        if app == 0 { return -6 }
+        let front = ax_front(rt)
+        let app = ax_app(rt, front, 0.25)
+        if app == 0 { return -2 }
         defer rt.cf_release_safe(app)
-        let bar = ax_attr(rt, app, "AXMenuBar")
-        let item = ax_menu_item(rt, bar, name, 4, expected_epoch)
+        if !state.blocked.is_empty() {
+            let snap = ax_context(rt, front)
+            if fall.core.is_user_blocked(snap.bundle_id, "", state.blocked) { return -2 }
+            let _ = ax_window(rt, app, mut snap) ?? return -4
+            if fall.core.is_user_blocked(snap.bundle_id, snap.window_title, state.blocked) { return -2 }
+        }
+        let bar = ax_checked_attr(rt, app, "AXMenuBar") ?? return -4
+        let item = ax_menu_item(rt, bar, name, 4, expected_epoch) ?? return -4
+        if (ax_blocked_element(rt, item, state.blocked) ?? return -4) { return -2 }
         ax_press_element(rt, mut state, item, expected_epoch)
     }
 }
