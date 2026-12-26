@@ -52,12 +52,12 @@
   }
 
   // 2. Install command switcher + copy
+  const installCode = document.getElementById("install-code");
   const installCommands = {
-    terminal: "git clone https://github.com/rchasman/blood-fall && cd blood-fall && ./scripts/install.sh && open ~/Applications/BloodFall.app",
-    agent: "Clone https://github.com/rchasman/blood-fall, run ./scripts/install.sh, and verify with blood-fall bench --live.",
+    terminal: installCode.textContent,
+    agent: "Clone https://github.com/rchasman/blood-fall, use Blood 0.0.23, run ./scripts/fetch-local-models.sh vad parakeet dylib and ./scripts/install.sh, then verify with blood-fall status.",
     mcp: '{"mcpServers":{"blood-fall":{"command":"blood-fall","args":["mcp"]}}}',
   };
-  const installCode = document.getElementById("install-code");
   const copyBtn = document.getElementById("install-copy");
   const copyLabel = document.getElementById("copy-label");
   document.querySelectorAll("[data-install]").forEach((btn) => {
@@ -77,83 +77,23 @@
     }
   });
 
-  const benchmarks = {
-    desktop: {
-      caption: 'Apple M5 Max, macOS 27.3. <span>Low and high times for each operation.</span>',
-      cite: "For a 768 px image, local vision took 302 ms to the first token and 451 ms for the full turn. A new window required 230 ms of ANE prefill. Warm Gemma load: 5.88 s.",
-      labels: ["low", "high"],
-      unit: "ms",
-      rows: [
-        { name: "Key delivery to macOS", ratio: "no model", values: [5, 19] },
-        { name: "Gemma 4 E2B: warm AX scoring", ratio: "local", values: [41, 53] },
-        { name: "Whisper Large v3 Turbo: warm transcription", ratio: "local", values: [130, 162] },
-        { name: "oMLX text: first token", ratio: "local", values: [79, 174] },
-        { name: "oMLX text: full turn", ratio: "local", values: [127, 234] },
-        { name: "GPT-6 Luna Fast: full warm turn", ratio: "cloud", values: [500, 730] },
-      ],
-    },
-    size: {
-      caption: 'Apple Silicon build with <code>--opt 3 --lto thin</code>. <span>Model weights and oMLX are separate.</span>',
-      cite: "The full app includes four signed libraries in Contents/Frameworks: LiteRT LM, Apple CoreAI dispatch, ONNX Runtime and the sherpa-onnx C API.",
-      labels: ["CLI", "base app", "full app"],
-      unit: "MB",
-      rows: [
-        { name: "Standalone CLI and BloodFall.app builds", ratio: "on disk", values: [1.7, 2, 70], prefixes: ["", "~", ""] },
-      ],
-    },
-    core: {
-      caption: 'Blood 0.0.23, <code>blood bench</code> at -O3 on Apple M5 Max. <span>Median and 95th percentile.</span>',
-      cite: "Resident memory: 1.9 MiB for the tile difference and Micro-DSL benchmarks, 1.8 MiB for the other three.",
-      labels: ["median", "p95"],
-      unit: "ns",
-      rows: [
-        { name: "16x9 NEON tile difference (0 heap allocations)", ratio: "9,836.7 MB/s", values: [104.1, 111.6] },
-        { name: "Micro-DSL line parser", ratio: "323.6 MB/s", values: [114.3, 126.3] },
-        { name: "SSE parser with split UTF-8", ratio: "363.3 MB/s", values: [134.9, 153.8] },
-        { name: "Safety policy classification", ratio: "1.8 MiB RSS", values: [200.4, 227.5] },
-        { name: "Reflex command match", ratio: "1.8 MiB RSS", values: [274.3, 290.3] },
-      ],
-    },
-  };
-  const benchList = document.getElementById("bench-list");
-  const benchCaption = document.getElementById("bench-caption");
-  const benchCite = document.getElementById("bench-cite");
-  const renderBench = (key) => {
-    const group = benchmarks[key];
-    benchCaption.innerHTML = group.caption;
-    benchCite.textContent = group.cite;
-    const max = Math.max(...group.rows.flatMap((row) => row.values));
-    benchList.innerHTML = group.rows.map((r) => `
-      <div class="bf-bench-row">
-        <div class="bf-bench-head">
-          <span class="bf-bench-name">${r.name}</span>
-          <span class="bf-bench-ratio">${r.ratio}</span>
-        </div>
-        <div class="bf-bar-track">
-          ${r.values.map((value, i) => `
-            <div class="bf-bar-line">
-              <span class="bf-bar-label">${group.labels[i]}</span>
-              <div class="bf-bar-fill-wrap"><div class="bf-bar-fill ${i ? "is-other" : "is-bf"}" style="width:${100 * value / max}%"></div></div>
-              <span class="bf-bar-val ${i ? "is-other" : ""}">${r.prefixes?.[i] ?? ""}${value} ${group.unit}</span>
-            </div>
-          `).join("")}
-        </div>
+  document.getElementById("bench-list").innerHTML = ["10 ms", "100 ms", "Random"].map((chunk) => `
+    <div class="bf-bench-row">
+      <div class="bf-bench-head">
+        <span class="bf-bench-name">${chunk} chunks</span>
+        <span class="bf-bench-ratio">12/12 passed</span>
       </div>
-    `).join("");
-  };
-  renderBench("desktop");
-  document.querySelectorAll("[data-bench]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      document.querySelectorAll("[data-bench]").forEach((b) => b.setAttribute("aria-selected", String(b === btn)));
-      renderBench(btn.dataset.bench);
-    });
-  });
+      <div class="bf-bar-track" aria-hidden="true">
+        <div class="bf-bar-fill-wrap"><div class="bf-bar-fill is-bf" style="width:100%"></div></div>
+      </div>
+    </div>
+  `).join("");
 
-  // 4. Interactive single-pill UX + Micro-DSL demo
+  // Interactive HUD and Micro-DSL demo
   const scenarios = {
     menu: {
       prompt: "export as pdf",
-      ms: "Tier 0",
+      ms: "Drive",
       url: "https://blood-lang.org",
       cursor: { x: 52, y: 64 },
       hitBtn: null,
@@ -161,13 +101,13 @@
       callout: "",
       status: "File > Export as PDF. Choose where to save the file.",
       lines: [
-        { cmd: 'menu "Export as PDF"', tag: "local menu match" },
-        { cmd: "done", tag: "no model call" },
+        { cmd: 'menu "Export as PDF"', tag: "File menu" },
+        { cmd: "done", tag: "save dialog open" },
       ],
     },
     this: {
       prompt: "click this",
-      ms: "Tier 0",
+      ms: "Drive",
       url: "https://blood-lang.org",
       cursor: { x: 70, y: 44 },
       hitBtn: "btn-share",
@@ -181,7 +121,7 @@
     },
     share: {
       prompt: "send this to someone",
-      ms: "Tier 1",
+      ms: "Drive",
       url: "https://blood-lang.org",
       cursor: { x: 70, y: 44 },
       hitBtn: "btn-share",
@@ -189,7 +129,7 @@
       callout: "",
       status: "Choose a recipient in the share sheet. Nothing has been sent.",
       lines: [
-        { cmd: "click #6", tag: "Gemma AX match: Share" },
+        { cmd: "click #6", tag: "Share control" },
         { cmd: "done", tag: "share sheet open" },
       ],
     },
@@ -209,7 +149,7 @@
     },
     game: {
       prompt: "Open 2048",
-      ms: "Tier 2",
+      ms: "Drive",
       url: "https://play2048.co/",
       cursor: { x: 52, y: 64 },
       hitBtn: null,
@@ -217,8 +157,8 @@
       callout: "",
       status: "Use the arrow keys to play 2048.",
       lines: [
-        { cmd: 'url "https://play2048.co/"', tag: "oMLX text response" },
-        { cmd: "done", tag: "234 ms full model turn" },
+        { cmd: 'url "https://play2048.co/"', tag: "open in browser" },
+        { cmd: "done", tag: "page open" },
       ],
     },
   };
@@ -275,7 +215,7 @@
     },
     valid: {
       status: "Physical Tab at 650 ms. Target and input epoch match.",
-      badge: "Return permitted",
+      badge: "Send permitted",
       ok: true,
       highlight: "ok",
     },
