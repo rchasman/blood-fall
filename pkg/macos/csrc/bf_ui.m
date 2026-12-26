@@ -925,7 +925,9 @@ static NSString *voiceWords(NSString *spoken);
     _peak = MAX(_peak, MAX(displayMilli, (int)fmin(1000.0, rms * 8500.0)));
     _quiet = voiced ? 0 : _quiet + BFWindow;
     size_t speech = _duration - _quiet;
-    size_t endSilence = speech < 700 * 16 ? 90 * 16 : 210 * 16;
+    size_t endSilence = _sileroHandle
+        ? (speech < 650 * 16 ? 10 * 16 : 110 * 16)
+        : (speech < 700 * 16 ? 90 * 16 : 210 * 16);
     BOOL final = _quiet >= endSilence || _count == BFMaxSamples;
     if (!final) {
         if (_stream || !atomic_load(&g_active_task_id) || _duration < _nextPartial || g_speech_queue.operationCount) return;
@@ -2676,7 +2678,7 @@ int64_t bf_ui_poll_prompt(uint64_t timeout_ms, int32_t *mode_out, uint8_t *out, 
             }
             uint64_t elapsed = bf_now_ms() - start;
             uint64_t remaining = timeout_ms > elapsed ? timeout_ms - elapsed : 0;
-            NSDate *until = [NSDate dateWithTimeIntervalSinceNow:MIN(remaining, 16) / 1000.0];
+            NSDate *until = [NSDate dateWithTimeIntervalSinceNow:MIN(remaining, 4) / 1000.0];
             NSEvent *event = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until inMode:NSDefaultRunLoopMode dequeue:YES];
             if (event) [NSApp sendEvent:event];
             [NSApp updateWindows];
