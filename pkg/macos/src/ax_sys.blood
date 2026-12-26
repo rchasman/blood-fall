@@ -42,7 +42,9 @@ pub fn arrange_target_frame(layout: str, visible: CgRect) -> Option<CgRect> {
 
 pub extern service AxApi {
     @indirect fn create_value(f: u64, kind: u32, mut point: CgPoint) -> u64
+    @indirect fn equal(f: u64, a: u64, b: u64) -> u8
     @indirect fn process(f: u64) -> i32
+    @indirect fn signal(f: u64, pid: i32, sig: i32) -> i32
     @indirect fn application(f: u64, pid: i32) -> u64
     @indirect fn pid(f: u64, el: u64, mut out: i32) -> i32
     @indirect fn timeout(f: u64, el: u64, seconds: f32) -> i32
@@ -86,12 +88,15 @@ priv struct AxState {
     timeout_set: bool = false
     blocked: Vec<str> = []
     pid: i32 = 0
+    retry_pid: i32 = 0
+    retry_at_ms: u64 = 0
     observer: u64 = 0
     generation: u64 = 0
     handles: u64 = 0
     cache: Option<fall.core.Snapshot> = .None
     revision: u64 = 0
     limit: u64 = 0
+    setup_expires: u64 = 0
     manual: Vec<i32> = []
     enhanced: Vec<i32> = []
     installed: str = ""
@@ -221,7 +226,7 @@ priv fn ax_scan(rt: ObjcRt, path: str, depth: u64, mut names: Vec<str>) needs { 
         if std.text.lower(entry.name).ends_with(".app") {
             let app = rt.msg1(rt.cls("NSBundle"), rt.sel("bundleWithPath:"), rt.ns_string(full))
             let display = rt.msg1(app, rt.sel("objectForInfoDictionaryKey:"), rt.ns_string("CFBundleDisplayName"))
-            let name = if display != 0 && rt.msg1(display, rt.sel("isKindOfClass:"), rt.cls("NSString")) != 0 { rt.from_ns_string(display) } else { entry.name[0..entry.name.len() - 4].clone() }
+            let name = if display != 0 && rt.msg1_u8(display, rt.sel("isKindOfClass:"), rt.cls("NSString")) != 0 { rt.from_ns_string(display) } else { entry.name[0..entry.name.len() - 4].clone() }
             ax_add_name(mut names, ax_text(rt, app, "bundleIdentifier"), name)
         } else if entry.kind == .Dir && depth > 0 {
             ax_scan(rt, full, depth - 1, mut names)
@@ -272,6 +277,10 @@ priv fn ax_source(observer: u64, operation: str) needs { AxSystem, std.Unsafe } 
     AxApi.source(ax_sym(operation), LibDl.call_void_ptr(ax_sym("CFRunLoopGetMain")), source, core_constant("kCFRunLoopDefaultMode"))
 }
 
+pub fn ax_observer_should_skip(retry_pid: i32, retry_at_ms: u64, pid: i32, now: u64) -> bool {
+    retry_pid == pid && now < retry_at_ms
+}
+
 priv fn ax_track(rt: ObjcRt, mut state: AxState, front: u64) needs { AxSystem, std.Unsafe } {
     let pid = if ax_allowed(rt, front) && ax_trusted() { rt.msg0_i32(front, rt.sel("processIdentifier")) } else { 0i32 }
     if state.pid == pid && (pid == 0 || state.observer != 0) { return }
@@ -283,7 +292,7 @@ priv fn ax_track(rt: ObjcRt, mut state: AxState, front: u64) needs { AxSystem, s
         state.observer = 0
     }
     state.pid = pid
-    if pid == 0 { return }
+    if pid == 0 || ax_observer_should_skip(state.retry_pid, state.retry_at_ms, pid, sys_now_ms()) { return }
     let app = ax_app(rt, front, 0.25)
     if app == 0 { return }
     defer rt.cf_release_safe(app)
@@ -299,7 +308,12 @@ priv fn ax_track(rt: ObjcRt, mut state: AxState, front: u64) needs { AxSystem, s
         let key = rt.cf_string(name)
         defer rt.cf_release_safe(key)
         let status = AxApi.subscribe(ax_sym("AXObserverAddNotification"), observer, app, key, state.events)
-        if status == AX_CANNOT_COMPLETE { break }
+        if status == AX_CANNOT_COMPLETE {
+            state.retry_pid = pid
+            state.retry_at_ms = sys_now_ms() + 1000
+            rt.cf_release_safe(observer)
+            return
+        }
         if status == 0 { active = true }
     }
     if !active { rt.cf_release_safe(observer); return }
@@ -309,7 +323,12 @@ priv fn ax_track(rt: ObjcRt, mut state: AxState, front: u64) needs { AxSystem, s
 }
 
 priv fn ax_pump(ms: u64) needs { AxSystem, std.Unsafe } {
-    let _ = AxApi.pump(ax_sym("CFRunLoopRunInMode"), core_constant("kCFRunLoopDefaultMode"), ms.to_f64() / 1000.0, 0)
+    ax_pump_mode(core_constant("kCFRunLoopDefaultMode"), ms)
+}
+
+priv fn ax_pump_mode(mode: u64, ms: u64) needs { AxSystem } {
+    let result = AxApi.pump(ax_sym("CFRunLoopRunInMode"), mode, ms.to_f64() / 1000.0, 0)
+    if result == 1 && ms > 0 { sys_sleep_ms(ms) }
 }
 
 priv fn ax_revision(state: AxState) -> (u64, u64) {
@@ -448,7 +467,7 @@ priv fn ax_has_press(rt: ObjcRt, el: u64) -> bool needs { AxSystem } fails { AxT
     if !ax_is(names, "CFArrayGetTypeID") { return false }
     let press = rt.cf_string("AXPress")
     defer rt.cf_release_safe(press)
-    rt.msg1(names, rt.sel("containsObject:"), press) != 0
+    rt.msg1_u8(names, rt.sel("containsObject:"), press) != 0
 }
 
 priv const AX_MASK: u64 = 1048575
@@ -514,7 +533,7 @@ priv fn ax_describe(rt: ObjcRt, el: u64, generation: u64, index: u64, keys: u64,
     .Some(fall.core.Element {
         id: index, handle: (generation << 20) | index, role, subrole, title: ax_clip(title, 96), value,
         placeholder: ax_clip(ax_string(rt, ax_at(rt, values, 3)), 96), frame,
-        enabled: !ax_is(enabled, "CFBooleanGetTypeID") || rt.msg0_u8(enabled, rt.sel("boolValue")) != 0,
+        enabled: ax_enabled(rt, enabled),
         focused, has_press: press,
     })
 }
@@ -634,16 +653,29 @@ priv fn ax_visible_screen(rt: ObjcRt, frame: CgRect) -> Option<CgRect> needs { O
     .Some(area)
 }
 
-priv fn ax_leave_fullscreen(rt: ObjcRt, window: u64) -> bool needs { AxSystem, InputFeedback, std.Unsafe } {
-    if ax_attr(rt, window, "AXFullScreen") != core_constant("kCFBooleanTrue") { return true }
-    let off = core_constant("kCFBooleanFalse")
-    if ax_set(rt, window, "AXFullScreen", off) != 0 { return false }
+priv fn ax_current_window(rt: ObjcRt, state: AxState, app: u64, expected: u64) -> Result<u64, str> needs { AxSystem, std.Unsafe } {
+    let snap = ax_context(rt, ax_front(rt))
+    let window = ax_window(rt, app, mut snap) ?? return .Err("Window request timed out")
+    if window == 0 || snap.pid <= 0 || ax_string(rt, ax_attr(rt, window, "AXRole")) != "AXWindow" { return .Err("No focused or main window") }
+    if expected != 0 && AxApi.equal(ax_sym("CFEqual"), window, expected) == 0 { return .Err("Focused window changed") }
+    if fall.core.is_user_blocked(snap.bundle_id, snap.window_title, state.blocked) { return .Err("Private window is protected") }
+    .Ok(window)
+}
+
+priv fn ax_leave_fullscreen(app: u64, window: u64) -> bool needs { AxSystem, InputFeedback, std.Unsafe } {
     let deadline = sys_now_ms() + 2000
     for _ in 0..20 {
         let now = sys_now_ms()
         if now >= deadline { break }
         ui_sleep_ms(std.num.min(100, deadline - now))
-        if ax_attr(rt, window, "AXFullScreen") == off { return true }
+        let result: Option<bool> = ax_with() { rt, mut state =>
+            if ax_current_window(rt, state, app, window) is .Err(_) { return .None }
+            let value = ax_attr(rt, window, "AXFullScreen")
+            if !ax_is(value, "CFBooleanGetTypeID") { return .None }
+            .Some(value == core_constant("kCFBooleanFalse"))
+        }
+        if result.is_none() { return false }
+        if result == .Some(true) { return true }
     }
     false
 }
@@ -667,25 +699,44 @@ priv fn ax_apply_frame(rt: ObjcRt, app: u64, window: u64, target: CgRect, chromi
     !enhanced || ax_set(rt, app, "AXEnhancedUserInterface", core_constant("kCFBooleanTrue")) == 0
 }
 
+priv fn ax_prepare_window(rt: ObjcRt, mut state: AxState, app: u64) -> Result<(u64, bool), str> needs { AxSystem, std.Unsafe } {
+    let window = ax_current_window(rt, state, app, 0)?
+    let fullscreen = ax_checked_attr(rt, window, "AXFullScreen") ?? return .Err("Window request timed out")
+    let leaving = fullscreen == core_constant("kCFBooleanTrue")
+    state.cache = .None
+    if leaving && ax_set(rt, window, "AXFullScreen", core_constant("kCFBooleanFalse")) != 0 { return .Err("Could not exit fullscreen") }
+    .Ok((LibDl.call_ptr_ptr(ax_sym("CFRetain"), window), leaving))
+}
+
+priv fn ax_resize_window(rt: ObjcRt, mut state: AxState, app: u64, window: u64, name: str) -> Result<CgRect, str> needs { AxSystem, std.Unsafe, std.sys.Fs } {
+    let _ = ax_current_window(rt, state, app, window)?
+    let frame = ax_window_frame(rt, window) ?? return .Err("Cannot read window frame")
+    let visible = ax_visible_screen(rt, frame) ?? return .Err("Cannot locate window display")
+    let target = arrange_target_frame(name, visible) ?? return .Err("Invalid display area")
+    let front = ax_front(rt)
+    let owner = ax_owner(rt, window)
+    if owner == 0 || rt.msg0_i32(front, rt.sel("processIdentifier")) != rt.msg0_i32(owner, rt.sel("processIdentifier")) { return .Err("Frontmost app changed") }
+    state.cache = .None
+    if !ax_apply_frame(rt, app, window, target, ax_chromium(rt, front, ax_text(rt, front, "bundleIdentifier"))) { return .Err("Cannot apply window settings") }
+    .Ok(target)
+}
+
 pub fn ax_arrange_window(layout: str) -> Result<str, str> needs { AxSystem, InputFeedback, std.Unsafe, std.sys.Fs } {
     let name = parse_window_layout(layout) ?? return .Err("Unknown window layout")
+    let owner = ObjcRt.open()
+    let app = ax_with() { rt, mut _state => ax_app(rt, ax_front(rt), 0.25) }
+    if app == 0 { return .Err("No accessible frontmost app") }
+    defer owner.cf_release_safe(app)
+    let prepared = ax_with() { rt, mut state => ax_prepare_window(rt, mut state, app) }
+    let (window, leaving) = prepared?
+    defer owner.cf_release_safe(window)
+    if leaving && !ax_leave_fullscreen(app, window) { return .Err("Could not exit fullscreen") }
+    let resized = ax_with() { rt, mut state => ax_resize_window(rt, mut state, app, window, name) }
+    let target = resized?
+    ui_sleep_ms(80)
     ax_with() { rt, mut state =>
-        let front = ax_front(rt)
-        let app = ax_app(rt, front, 0.25)
-        if app == 0 { return .Err("No accessible frontmost app") }
-        defer rt.cf_release_safe(app)
-        let snap = ax_context(rt, front)
-        let window = ax_window(rt, app, mut snap) ?? return .Err("Window request timed out")
-        if window == 0 || snap.pid <= 0 || ax_string(rt, ax_attr(rt, window, "AXRole")) != "AXWindow" { return .Err("No focused or main window") }
-        if fall.core.is_user_blocked(snap.bundle_id, snap.window_title, state.blocked) { return .Err("Private window is protected") }
+        let _ = ax_current_window(rt, state, app, window)?
         state.cache = .None
-        if !ax_leave_fullscreen(rt, window) { return .Err("Could not exit fullscreen") }
-        let frame = ax_window_frame(rt, window) ?? return .Err("Cannot read window frame")
-        let visible = ax_visible_screen(rt, frame) ?? return .Err("Cannot locate window display")
-        let target = arrange_target_frame(name, visible) ?? return .Err("Invalid display area")
-        if rt.msg0_i32(ax_front(rt), rt.sel("processIdentifier")) != snap.pid { return .Err("Frontmost app changed") }
-        if !ax_apply_frame(rt, app, window, target, ax_chromium(rt, front, snap.bundle_id)) { return .Err("Cannot apply window settings") }
-        ui_sleep_ms(80)
         let actual = ax_window_frame(rt, window) ?? return .Err("Cannot verify window frame")
         let aligned = (actual.x - target.x).abs() <= 24.0 && (actual.y - target.y).abs() <= 24.0
         let fits = aligned && (actual.w - target.w).abs() <= 24.0 && (actual.h - target.h).abs() <= 24.0
@@ -707,7 +758,7 @@ priv fn ax_walk(rt: ObjcRt, root: u64, handles: u64, limit: u64, budget: u64, mu
         if sys_now_ms() - snap.captured_ms >= budget { snap.truncated = true; break }
         let el = ax_at(rt, pending, i)
         i += 1
-        if rt.msg1(seen, rt.sel("containsObject:"), el) != 0 { continue }
+        if rt.msg1_u8(seen, rt.sel("containsObject:"), el) != 0 { continue }
         rt.msg1_void(seen, rt.sel("addObject:"), el)
         let index = snap.elements.len() + 1
         if ax_describe(rt, el, snap.id, index, keys, pending, viewport)? is .Some(item) {
@@ -736,6 +787,17 @@ priv fn ax_invalidate_cache() needs { LibDl, ObjcApi, InputCgApi } {
     ax_with_state() { _rt, mut state => state.cache = .None }
 }
 
+priv fn ax_prune_setup(mut pids: Vec<i32>) needs { AxApi, LibDl } {
+    let kill = ax_sym("kill")
+    pids.retain(|pid| AxApi.signal(kill, pid, 0) == 0)
+}
+
+priv fn ax_record_setup(mut pids: Vec<i32>, pid: i32, status: i32) {
+    if status != 0 { return }
+    if pids.len() >= 64 { pids = pids.slice(pids.len() - 63, pids.len()) }
+    pids.push(pid)
+}
+
 pub fn ax_capture_snapshot(max_elements: u64, time_budget_ms: u64) -> Option<fall.core.Snapshot> needs { AxSystem, std.Unsafe, std.sys.Fs } {
     ax_pump(0)
     ax_with() { rt, mut state =>
@@ -755,9 +817,17 @@ pub fn ax_capture_snapshot(max_elements: u64, time_budget_ms: u64) -> Option<fal
         let app = ax_app(rt, front, if chromium { 0.25f32 } else { 0.08f32 })
         if app == 0 { return .None }
         defer rt.cf_release_safe(app)
+        if snap.captured_ms >= state.setup_expires {
+            // A PID can be reused between liveness checks.
+            state.manual = []
+            state.enhanced = []
+            state.setup_expires = snap.captured_ms + 60000
+        }
+        ax_prune_setup(mut state.manual)
+        ax_prune_setup(mut state.enhanced)
         if chromium && !state.manual.contains(snap.pid) {
-            state.manual.push(snap.pid)
-            let _ = ax_set(rt, app, "AXManualAccessibility", core_constant("kCFBooleanTrue"))
+            let status = ax_set(rt, app, "AXManualAccessibility", core_constant("kCFBooleanTrue"))
+            ax_record_setup(mut state.manual, snap.pid, status)
         }
         let window = ax_window(rt, app, mut snap) ?? return .None
         if fall.core.is_user_blocked(snap.bundle_id, snap.window_title, state.blocked) { return .None }
@@ -771,9 +841,9 @@ pub fn ax_capture_snapshot(max_elements: u64, time_budget_ms: u64) -> Option<fal
         snap.capture_ms = (sys_now_ms() - snap.captured_ms).to_f64()
         let (current, _) = ax_revision(state)
         if chromium && snap.elements.len() < 5 && !state.enhanced.contains(snap.pid) {
-            state.enhanced.push(snap.pid)
-            let _ = ax_set(rt, app, "AXEnhancedUserInterface", core_constant("kCFBooleanTrue"))
-        } else if state.blocked.is_empty() && state.observer != 0 && count == current && snap.pid == rt.msg0_i32(ax_front(rt), rt.sel("processIdentifier")) {
+            let status = ax_set(rt, app, "AXEnhancedUserInterface", core_constant("kCFBooleanTrue"))
+            ax_record_setup(mut state.enhanced, snap.pid, status)
+        } else if (!chromium || state.manual.contains(snap.pid)) && state.blocked.is_empty() && state.observer != 0 && count == current && snap.pid == rt.msg0_i32(ax_front(rt), rt.sel("processIdentifier")) {
             state.cache = .Some(snap.clone())
             state.revision = current
             state.limit = max_elements
@@ -820,6 +890,12 @@ pub fn ax_cursor_element() -> Option<fall.core.Element> needs { AxSystem, std.Un
     ax_hit_test(ax_cursor()?)
 }
 
+priv fn ax_cursor_owner(rt: ObjcRt, pid: i32) -> Option<bool> needs { AxSystem, std.Unsafe } {
+    if pid == AxApi.process(ax_sym("getpid")) { return .None }
+    let app = rt.msg1_i32(rt.cls("NSRunningApplication"), rt.sel("runningApplicationWithProcessIdentifier:"), pid)
+    .Some(ax_allowed(rt, app))
+}
+
 priv fn ax_cursor_window(rt: ObjcRt, point: fall.core.Point) -> bool needs { AxSystem, std.Unsafe } {
     let windows = AxApi.windows(ax_sym("CGWindowListCopyWindowInfo"), 17, 0)
     defer rt.cf_release_safe(windows)
@@ -832,7 +908,7 @@ priv fn ax_cursor_window(rt: ObjcRt, point: fall.core.Point) -> bool needs { AxS
         if point.x < frame.x || point.y < frame.y || point.x >= frame.x + frame.w || point.y >= frame.y + frame.h { continue }
         let owner = rt.msg1(info, rt.sel("objectForKey:"), core_constant("kCGWindowOwnerPID"))
         let pid = rt.msg0_i32(owner, rt.sel("intValue"))
-        return ax_allowed(rt, rt.msg1_i32(rt.cls("NSRunningApplication"), rt.sel("runningApplicationWithProcessIdentifier:"), pid))
+        if ax_cursor_owner(rt, pid) is .Some(allowed) { return allowed }
     }
     false
 }
@@ -921,20 +997,41 @@ pub fn ax_set_value(handle: u64, text: str, expected_epoch: u64) -> i32 needs { 
     }
 }
 
-priv fn ax_menu_item(rt: ObjcRt, root: u64, title: str, depth: u64, epoch: u64) -> u64 needs { AxSystem, std.Unsafe } fails { AxTimeout } {
+priv fn ax_enabled(rt: ObjcRt, enabled: u64) -> bool needs { LibDl, ObjcApi } {
+    !ax_is(enabled, "CFBooleanGetTypeID") || rt.msg0_u8(enabled, rt.sel("boolValue")) != 0
+}
+
+priv fn ax_menu_attr(rt: ObjcRt, el: u64, name: str, deadline: u64) -> u64 needs { AxSystem } fails { AxTimeout } {
+    let now = sys_now_ms()
+    if now >= deadline { fail AxTimeout {} }
+    let remaining = std.num.min(250, deadline - now)
+    let timeout = ax_sym("AXUIElementSetMessagingTimeout")
+    if AxApi.timeout(timeout, el, remaining.to_f32() / 1000.0f32) != 0 { fail AxTimeout {} }
+    defer ax_restore_timeout(timeout, el)
+    let value = ax_checked_attr(rt, el, name)?
+    if sys_now_ms() >= deadline { fail AxTimeout {} }
+    value
+}
+
+priv fn ax_menu_item(rt: ObjcRt, root: u64, title: str, depth: u64, epoch: u64, deadline: u64) -> u64 needs { AxSystem, std.Unsafe } fails { AxTimeout } {
+    if sys_now_ms() >= deadline { fail AxTimeout {} }
     if ax_owner(rt, root) == 0 { return 0 }
-    let children = ax_checked_attr(rt, root, "AXChildren")?
+    let children = ax_menu_attr(rt, root, "AXChildren", deadline)?
     if !ax_is(children, "CFArrayGetTypeID") { return 0 }
     for i in 0..rt.msg0(children, rt.sel("count")) {
+        if sys_now_ms() >= deadline { fail AxTimeout {} }
         if input_epoch() != epoch { break }
         let el = ax_at(rt, children, i)
         if ax_owner(rt, el) == 0 { continue }
-        if ax_string(rt, ax_checked_attr(rt, el, "AXRole")?) != "AXMenu" {
-            let label = ax_menu_title(ax_string(rt, ax_checked_attr(rt, el, "AXTitle")?))
-            if std.text.lower(label) == title { return el }
+        if ax_string(rt, ax_menu_attr(rt, el, "AXRole", deadline)?) != "AXMenu" {
+            let label = ax_menu_title(ax_string(rt, ax_menu_attr(rt, el, "AXTitle", deadline)?))
+            if std.text.lower(label) == title {
+                if ax_enabled(rt, ax_menu_attr(rt, el, "AXEnabled", deadline)?) { return el }
+                continue
+            }
         }
         if depth > 0 {
-            let found = ax_menu_item(rt, el, title, depth - 1, epoch)?
+            let found = ax_menu_item(rt, el, title, depth - 1, epoch, deadline)?
             if found != 0 { return found }
         }
     }
@@ -956,8 +1053,9 @@ pub fn ax_invoke_menu(title: str, expected_epoch: u64) -> i32 needs { AxSystem, 
             let _ = ax_window(rt, app, mut snap) ?? return -4
             if fall.core.is_user_blocked(snap.bundle_id, snap.window_title, state.blocked) { return -2 }
         }
-        let bar = ax_checked_attr(rt, app, "AXMenuBar") ?? return -4
-        let item = ax_menu_item(rt, bar, name, 4, expected_epoch) ?? return -4
+        let deadline = sys_now_ms() + 300
+        let bar = ax_menu_attr(rt, app, "AXMenuBar", deadline) ?? return -4
+        let item = ax_menu_item(rt, bar, name, 4, expected_epoch, deadline) ?? return -4
         if (ax_blocked_element(rt, item, state.blocked) ?? return -4) { return -2 }
         ax_press_element(rt, mut state, item, expected_epoch)
     }
