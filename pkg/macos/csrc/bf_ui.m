@@ -3,7 +3,6 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
 #import <AVFoundation/AVFoundation.h>
-#import <Speech/Speech.h>
 #import <os/lock.h>
 #include <dlfcn.h>
 #include <stdatomic.h>
@@ -15,23 +14,8 @@
 #error "bf_ui.m requires ARC"
 #endif
 
-void bf_stt_warmup(void);
-void bf_stt_after_warmup(dispatch_block_t completion);
-int32_t bf_stt_available(void);
-NSString *bf_stt_transcribe_16k(const float *samples, size_t count, NSString *biasPrompt);
-
-NSString *gatewayKey(void);
-int32_t bf_ws_stt_enabled(void);
-
-@interface BFWsSttSession : NSObject
-- (void)startWithApiKey:(NSString *)key onPartial:(void (^)(NSString *))partial;
-- (void)sendFloat16k:(const float *)samples count:(size_t)count;
-- (void)endUtterance:(void (^)(NSString *))final onError:(dispatch_block_t)error;
-@end
-
 static _Atomic uint64_t g_parakeet_handle;
 static os_unfair_lock g_parakeet_lock = OS_UNFAIR_LOCK_INIT;
-static BOOL usesVoiceCapture(void) { return atomic_load(&g_parakeet_handle) || bf_stt_available() || bf_ws_stt_enabled(); }
 
 static _Atomic bool initialized, quitting;
 static _Atomic int g_audio_level_milli;
@@ -770,17 +754,6 @@ static const BFHotkeyPreset kHotkeyPresets[] = {
 };
 static const NSInteger kHotkeyPresetCount = (NSInteger)(sizeof(kHotkeyPresets) / sizeof(kHotkeyPresets[0]));
 
-static double audioRMS(const float *samples, size_t count, size_t stride) {
-    double sum = 0;
-    for (size_t i = 0; i < count; ++i) {
-        double sample = samples[i * stride];
-        sum += sample * sample;
-    }
-    double rms = sqrt(sum / count);
-    atomic_store(&g_audio_level_milli, (int)fmin(1000, rms * 8500));
-    return rms;
-}
-
 // Retain Mach-O relocations to the strong Blood exports in thin-LTO builds.
 #define BF_KEEP(name) __attribute__((used)) static __typeof__(&name) keep_##name = name
 __attribute__((weak)) uint64_t bf_voice_open(float threshold) { return 0; }
@@ -799,7 +772,6 @@ __attribute__((weak)) int64_t bf_voice_carry_verb(const uint8_t *prev, size_t m,
 __attribute__((weak)) void bf_voice_close(uint64_t id) {}
 __attribute__((weak)) int32_t bf_voice_classify(const uint8_t *text, size_t n, int32_t peak, uint32_t flags) { return 0; }
 __attribute__((weak)) int32_t bf_voice_has_explicit_action(const uint8_t *text, size_t n) { return 0; }
-__attribute__((weak)) int32_t bf_voice_is_closed_reflex(const uint8_t *text, size_t n) { return 0; }
 __attribute__((weak)) uint64_t bf_hud_open(int32_t sim) { return 0; }
 __attribute__((weak)) uint32_t bf_hud_event(uint64_t id, int32_t code, uint64_t arg) { return 0; }
 __attribute__((weak)) uint64_t bf_hud_view(uint64_t id) { return 0; }
@@ -826,7 +798,6 @@ BF_KEEP(bf_voice_carry_verb);
 BF_KEEP(bf_voice_close);
 BF_KEEP(bf_voice_classify);
 BF_KEEP(bf_voice_has_explicit_action);
-BF_KEEP(bf_voice_is_closed_reflex);
 BF_KEEP(bf_hud_open);
 BF_KEEP(bf_hud_event);
 BF_KEEP(bf_hud_view);
@@ -838,7 +809,7 @@ static NSString *transcribeLocal16k(const float *samples, size_t count) {
     uint64_t handle = atomic_load(&g_parakeet_handle);
     if (!handle) {
         os_unfair_lock_unlock(&g_parakeet_lock);
-        return bf_stt_transcribe_16k(samples, count, nil);
+        return nil;
     }
     uint8_t buf[65536];
     int64_t n = parakeetTranscribe(handle, samples, count, (uint64_t)buf, sizeof(buf));
@@ -851,7 +822,7 @@ enum {
     HUD_EV_SHOW = 1, HUD_EV_HIDE, HUD_EV_SCREEN_LOCK, HUD_EV_SCREEN_UNLOCK, HUD_EV_IDLE_TIMEOUT,
     HUD_EV_MANUAL_STOP, HUD_EV_MANUAL_MIC_ON, HUD_EV_TYPING_OPEN, HUD_EV_TYPING_CLOSE,
     HUD_EV_SUBMIT_PROMPT, HUD_EV_TASK_BEGIN, HUD_EV_TASK_END, HUD_EV_CAPTURE_STARTED,
-    HUD_EV_CAPTURE_FAILED, HUD_EV_PERMISSION_DENIED, HUD_EV_DEVICE_CHANGED
+    HUD_EV_CAPTURE_FAILED, HUD_EV_PERMISSION_DENIED
 };
 enum {
     HUD_FX_START_CAPTURE = 1, HUD_FX_STOP_CAPTURE = 2, HUD_FX_ABORT_INPUT = 4, HUD_FX_CLEAR_PROMPTS = 8,
@@ -975,7 +946,7 @@ static void prefetchVoiceSnapshot(void) {
     dispatch_async(g_ax_prefetch_queue, ^{
         @try {
             NSString *bundle = NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier.lowercaseString;
-            if (!bundle.length || [bundle isEqualToString:@"com.blizzard.worldofwarcraft"] ||
+            if (!bundle.length ||
                 bf_is_password_manager_bundle(bundle.UTF8String) || [bundle containsString:@"protonpass"]) return;
             // The observer cache is populated before the size-only copy.
             bf_ax_capture_snapshot(120, 60, NULL, 0);
@@ -1024,7 +995,7 @@ typedef struct { uint64_t ms; NSPoint point; } BFCursorSample;
 @property NSStatusItem *item;
 @property NSMenuItem *statusMenuItem, *toggleMenuItem;
 @property NSMenu *hotkeyMenu, *permsMenu;
-@property NSMenuItem *permAxItem, *permScreenItem, *permMicItem, *permSpeechItem;
+@property NSMenuItem *permAxItem, *permScreenItem, *permMicItem;
 @property EventHotKeyRef hotKeyRef;
 @property NSInteger hotkeyIndex;
 
@@ -1043,17 +1014,10 @@ typedef struct { uint64_t ms; NSPoint point; } BFCursorSample;
 @property BOOL typingMode;
 @property BFTaskState taskState;
 @property BFMicState micState;
-@property BOOL audioEnded;
 @property uint64_t listenSession;
-@property int utterancePeakMilli;
-@property uint64_t resumeAfterMs;
 @property dispatch_source_t commandTimer;
-@property BOOL triedNonOnDeviceSpeech;
 @property uint64_t missionHideAtMs;
-@property uint64_t lastSpeechMs;
 @property uint64_t listenStartedMs;
-@property NSString *pendingSpoken;
-@property BOOL checkingSpeech;
 
 /* Permissions setup card */
 @property BFPanel *permPanel;
@@ -1070,9 +1034,6 @@ typedef struct { uint64_t ms; NSPoint point; } BFCursorSample;
 @property BOOL warming;
 @property NSString *currentMission;
 @property NSString *simState;
-@property SFSpeechRecognizer *recognizer;
-@property SFSpeechAudioBufferRecognitionRequest *request;
-@property SFSpeechRecognitionTask *task;
 - (void)setup;
 - (void)show;
 - (void)toggle;
@@ -1170,6 +1131,28 @@ static BOOL localOmlxEnabled(void) {
     return [NSFileManager.defaultManager fileExistsAtPath:[@"~/.omlx/settings.json" stringByExpandingTildeInPath]];
 }
 
+static NSString *setting(NSString *name) {
+    NSString *value = NSProcessInfo.processInfo.environment[name];
+    if (value.length) return [value stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSString *path = [@"~/.config/blood-fall/env" stringByExpandingTildeInPath];
+    NSString *file = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    NSString *prefix = [name stringByAppendingString:@"="];
+    for (NSString *rawLine in [file componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+        NSString *line = [rawLine stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        if ([line hasPrefix:@"export "]) line = [[line substringFromIndex:7] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        if ([line hasPrefix:prefix]) return [[line substringFromIndex:prefix.length] stringByTrimmingCharactersInSet:
+                                            [NSCharacterSet characterSetWithCharactersInString:@" \t\"'"]];
+    }
+    return nil;
+}
+
+static NSString *gatewayKey(void) {
+    static NSString *key;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ key = setting(@"AI_GATEWAY_API_KEY"); });
+    return key;
+}
+
 static void checkIntentFallback(NSString *spoken, void (^complete)(BOOL)) {
     if (localOmlxEnabled() || [environment("BLOODFALL_DISABLE_JEV") isEqualToString:@"1"] || !gatewayKey().length) {
         complete(YES);
@@ -1262,10 +1245,7 @@ static void gateSpeech(NSString *spoken, NSString *prompt, BFVoiceCapture *sourc
     _taskState = (BFTaskState)((view >> 10) & 3);
     _typingMode = (view & HUD_TYPING) != 0;
     _panel.allowsKey = _typingMode;
-    if (fx & HUD_FX_ABORT_INPUT) {
-        _resumeAfterMs = 0;
-        bf_input_abort_all();
-    }
+    if (fx & HUD_FX_ABORT_INPUT) bf_input_abort_all();
     if (fx & HUD_FX_CLEAR_PROMPTS) {
         [_prompts removeAllObjects];
         _lastSubmittedPrompt = nil;
@@ -1394,7 +1374,6 @@ static void gateSpeech(NSString *spoken, NSString *prompt, BFVoiceCapture *sourc
     _permAxItem.title = [NSString stringWithFormat:@"%@ Accessibility (click & type)", p.accessibility ? @"✓" : @"✗"];
     _permScreenItem.title = [NSString stringWithFormat:@"%@ Screen Recording (see screen)", p.screen_recording ? @"✓" : @"✗"];
     _permMicItem.title = [NSString stringWithFormat:@"%@ Microphone (voice)", p.microphone ? @"✓" : @"✗"];
-    _permSpeechItem.title = [NSString stringWithFormat:@"%@ Speech Recognition", p.speech_recognition ? @"✓" : @"✗"];
 
     NSColor *okColor = [NSColor colorWithSRGBRed:0.30 green:0.82 blue:0.48 alpha:1];
     _cardAxBtn.hidden = p.accessibility != 0;
@@ -1405,9 +1384,8 @@ static void gateSpeech(NSString *spoken, NSString *prompt, BFVoiceCapture *sourc
     _cardScreenState.hidden = p.screen_recording == 0;
     _cardScreenState.textColor = okColor;
 
-    BOOL voiceOk = p.microphone && (usesVoiceCapture() || p.speech_recognition);
-    _cardVoiceBtn.hidden = voiceOk;
-    _cardVoiceState.hidden = !voiceOk;
+    _cardVoiceBtn.hidden = p.microphone != 0;
+    _cardVoiceState.hidden = p.microphone == 0;
     _cardVoiceState.textColor = okColor;
 
     if (p.accessibility && p.screen_recording && _permPanel.isVisible) {
@@ -1442,28 +1420,11 @@ static void gateSpeech(NSString *spoken, NSString *prompt, BFVoiceCapture *sourc
     CGRequestScreenCaptureAccess();
     [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"]];
 }
-- (void)openPermVoice {
-    [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
-        if (usesVoiceCapture()) {
-            onMain(^{ [self refreshPermissions]; });
-            return;
-        }
-        [SFSpeechRecognizer requestAuthorization:^(SFSpeechRecognizerAuthorizationStatus status) {
-            onMain(^{ [self refreshPermissions]; });
-        }];
-    }];
-}
 - (void)openPermMic {
     [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
         onMain(^{ [self refreshPermissions]; });
     }];
     [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"]];
-}
-- (void)openPermSpeech {
-    [SFSpeechRecognizer requestAuthorization:^(SFSpeechRecognizerAuthorizationStatus status) {
-        onMain(^{ [self refreshPermissions]; });
-    }];
-    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_SpeechRecognition"]];
 }
 
 - (void)selectHotkey:(NSMenuItem *)sender { [self applyHotkeyIndex:sender.tag]; }
@@ -1508,30 +1469,17 @@ static void gateSpeech(NSString *spoken, NSString *prompt, BFVoiceCapture *sourc
 }
 
 - (void)endListening:(NSString *)reason detail:(NSString *)detail {
-    _resumeAfterMs = 0;
     if (!_listenStartedMs) return;
     _listenStartedMs = 0;
     simEvent(@"listen_end", @{@"session": @(_listenSession), @"reason": reason, @"detail": detail});
     [self.capture close];
     self.capture = nil;
     atomic_store(&g_audio_level_milli, 0);
-    _pendingSpoken = nil;
-    _checkingSpeech = NO;
-    _lastSpeechMs = 0;
     if (_engine) {
         [_engine stop];
         [_engine.inputNode removeTapOnBus:0];
         _engine = nil;
     }
-    SFSpeechAudioBufferRecognitionRequest *request = self.request;
-    @synchronized (request) {
-        self.request = nil;
-        if (!_audioEnded) [request endAudio];
-    }
-    self.utterancePeakMilli = 0;
-    _audioEnded = NO;
-    [_task cancel];
-    _task = nil;
     if (simMode) {
         _micState = BFMicOff;
         if (_taskState == BFTaskIdle && ![reason isEqualToString:@"submitted"]) [self updateRunningState:@"Ready"];
@@ -1591,13 +1539,6 @@ static void gateSpeech(NSString *spoken, NSString *prompt, BFVoiceCapture *sourc
     return [self submitText:_field.stringValue];
 }
 
-- (void)finishAppleRequest:(NSString *)reason detail:(NSString *)detail delay:(uint64_t)delay {
-    [self endListening:reason detail:detail];
-    if (simMode) return;
-    [self applyHudEvent:HUD_EV_CAPTURE_FAILED arg:_captureEpoch];
-    _resumeAfterMs = bf_now_ms() + delay;
-}
-
 - (void)finishTask:(uint64_t)taskId ok:(BOOL)ok {
     setActiveTask(0);
     _currentMission = nil;
@@ -1647,8 +1588,7 @@ static void gateSpeech(NSString *spoken, NSString *prompt, BFVoiceCapture *sourc
         _lastSubmittedPrompt = spoken;
         _lastSubmittedMs = bf_now_ms();
     }
-    if (self.request) [self finishAppleRequest:@"submitted" detail:@"" delay:100];
-    else if (simMode) [self endListening:@"submitted" detail:@""];
+    if (simMode) [self endListening:@"submitted" detail:@""];
 }
 
 - (void)routeSpeech:(NSString *)spoken action:(int32_t)action source:(BFVoiceCapture *)source slice:(BFVoiceSlice)slice {
@@ -1660,82 +1600,24 @@ static void gateSpeech(NSString *spoken, NSString *prompt, BFVoiceCapture *sourc
     }
     if (action == BFStop) [self stopTask];
     if (action == BFStop || action == BFIgnore) {
-        if (self.request) [self finishAppleRequest:@"silence_timeout" detail:@"" delay:100];
-        else if (simMode) [self endListening:action == BFStop ? @"stopped" : @"ignored" detail:@""];
+        if (simMode) [self endListening:action == BFStop ? @"stopped" : @"ignored" detail:@""];
         return;
     }
     NSString *prompt = [self voicePrompt:spoken];
     if (!prompt.length) { [self showMissionError:@"Please repeat the command."]; return; }
     if (action == BFInstant || action == BFSubmit) { [self submitSpoken:prompt]; return; }
     if (action != BFNeedsGate) return;
-    SFSpeechAudioBufferRecognitionRequest *request = self.request;
-    if (request) _checkingSpeech = YES;
     uint64_t epoch = bf_ui_cancel_epoch(), session = _listenSession;
     gateSpeech(spoken, prompt, source, slice, epoch, ^(BOOL allowed) {
         onMain(^{
-            if (self.listenSession != session || self.capture != source || self.request != request) return;
-            if (request) {
-                self.checkingSpeech = NO;
-                if (![self.pendingSpoken isEqualToString:spoken]) return;
-            }
+            if (self.listenSession != session || self.capture != source) return;
             if (allowed && epoch == bf_ui_cancel_epoch() && !humanTyping()) [self submitSpoken:prompt];
-            else if (request) [self finishAppleRequest:@"silence_timeout" detail:@"" delay:100];
             else if (simMode) [self endListening:@"ignored" detail:@""];
         });
     });
 }
 
-- (void)checkAppleTranscript:(NSString *)spoken {
-    if (_checkingSpeech || !self.request) return;
-    int32_t action = classifySpeech(spoken, self.utterancePeakMilli, _engine != nil);
-    [self routeSpeech:spoken action:action source:nil slice:(BFVoiceSlice){0}];
-}
-
-static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMBuffer *buffer) {
-    int level = 0;
-    if (buffer.floatChannelData && buffer.frameLength) {
-        audioRMS(buffer.floatChannelData[0], buffer.frameLength, buffer.stride);
-        level = atomic_load(&g_audio_level_milli);
-    }
-    [request appendAudioPCMBuffer:buffer];
-    return level;
-}
-
-- (BOOL)feedFile:(NSURL *)url request:(SFSpeechAudioBufferRecognitionRequest *)request {
-    AVAudioFile *file = [[AVAudioFile alloc] initForReading:url error:nil];
-    AVAudioFormat *format = file.processingFormat;
-    if (!format.channelCount || !(format.sampleRate > 0)) return NO;
-    AVAudioFramePosition silence = llround(1.2 * format.sampleRate);
-    AVAudioFramePosition remaining = file.length;
-    if (remaining <= 0) return NO;
-    while (self.request == request && (remaining || silence)) {
-        @autoreleasepool {
-            AVAudioPCMBuffer *buffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:4096];
-            if (!buffer) return NO;
-            if (remaining) {
-                AVAudioFrameCount count = (AVAudioFrameCount)MIN(remaining, 4096);
-                if (![file readIntoBuffer:buffer frameCount:count error:nil] || !buffer.frameLength) return NO;
-                remaining -= buffer.frameLength;
-            } else {
-                buffer.frameLength = (AVAudioFrameCount)MIN(silence, 4096);
-                silence -= buffer.frameLength;
-                AudioBufferList *list = buffer.mutableAudioBufferList;
-                for (UInt32 i = 0; i < list->mNumberBuffers; i++) {
-                    AudioBuffer channel = list->mBuffers[i];
-                    memset(channel.mData, 0, channel.mDataByteSize);
-                }
-            }
-            @synchronized (request) {
-                if (self.request != request) return YES;
-                appendPCM(request, buffer);
-            }
-            [NSThread sleepForTimeInterval:buffer.frameLength / format.sampleRate];
-        }
-    }
-    return YES;
-}
-
-- (void)startMicrophone:(SFSpeechAudioBufferRecognitionRequest *)request {
+- (void)startMicrophone {
     uint64_t epoch = _captureEpoch;
     const char *aec = getenv("BLOODFALL_AEC");
     if (!aec || strcmp(aec, "0") != 0) {
@@ -1758,7 +1640,7 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
             enabled = NO;
         }
         if (enabled) {
-            if ([self installMicrophoneTap:request engine:engine]) {
+            if ([self installMicrophoneTap:engine]) {
                 [self applyHudEvent:HUD_EV_CAPTURE_STARTED arg:epoch];
                 return;
             }
@@ -1771,7 +1653,7 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
             self.capture = nil;
         }
     }
-    if ([self installMicrophoneTap:request engine:[AVAudioEngine new]]) {
+    if ([self installMicrophoneTap:[AVAudioEngine new]]) {
         [self applyHudEvent:HUD_EV_CAPTURE_STARTED arg:epoch];
     } else {
         [self endListening:@"error" detail:@"mic_start_failed"];
@@ -1780,97 +1662,72 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
     }
 }
 
-- (BOOL)installMicrophoneTap:(SFSpeechAudioBufferRecognitionRequest *)request engine:(AVAudioEngine *)engine {
+- (BOOL)installMicrophoneTap:(AVAudioEngine *)engine {
     AVAudioInputNode *input = engine.inputNode;
     AVAudioFormat *format = [input outputFormatForBus:0];
     if (!format.channelCount || !format.sampleRate) return NO;
-    BFVoiceCapture *capture = nil;
-    if (!request) {
-        capture = [[BFVoiceCapture alloc] initWithFormat:format];
-        if (!capture) return NO;
-        self.capture = capture;
-        __weak BFVoiceCapture *weakCapture = capture;
-        capture.speculate = ^(NSData *pcm, BFVoiceSlice slice) {
-            uint64_t epoch = bf_ui_cancel_epoch(), taskId = atomic_load(&g_active_task_id);
-            [g_speech_queue addOperationWithBlock:^{
-                BFVoiceCapture *source = weakCapture;
-                if (!source || epoch != bf_ui_cancel_epoch() || atomic_load(&source->_committedGeneration) >= slice.utteranceEpoch) return;
-                NSString *spoken = transcribeLocal16k(pcm.bytes, pcm.length / sizeof(float));
-                if (!spoken.length || epoch != bf_ui_cancel_epoch()) return;
-                if (bf_voice_is_incomplete((const uint8_t *)spoken.UTF8String, [spoken lengthOfBytesUsingEncoding:NSUTF8StringEncoding])) {
-                    dispatch_async(source->_voiceQueue, ^{
-                        if (source->_voiceHandle && epoch == bf_ui_cancel_epoch())
-                            bf_voice_enable_hold(source->_voiceHandle, slice.utteranceEpoch, slice.specSeq);
-                    });
-                    return;
-                }
-                int32_t action = classifySpeech(spoken, slice.peak, YES);
-                onMain(^{
-                    if (self.capture != source || epoch != bf_ui_cancel_epoch() ||
-                        atomic_load(&source->_committedGeneration) >= slice.utteranceEpoch) return;
-                    if (action == BFStop && taskId && taskId == atomic_load(&g_active_task_id))
-                        [self stopEarly:source generation:slice.utteranceEpoch];
-                    if (action == BFNeedsGate) {
-                        NSString *prompt = [self voicePrompt:spoken];
-                        if (prompt.length) gateSpeech(spoken, prompt, source, slice, epoch, nil);
-                    }
+    BFVoiceCapture *capture = [[BFVoiceCapture alloc] initWithFormat:format];
+    if (!capture) return NO;
+    self.capture = capture;
+    __weak BFVoiceCapture *weakCapture = capture;
+    capture.speculate = ^(NSData *pcm, BFVoiceSlice slice) {
+        uint64_t epoch = bf_ui_cancel_epoch(), taskId = atomic_load(&g_active_task_id);
+        [g_speech_queue addOperationWithBlock:^{
+            BFVoiceCapture *source = weakCapture;
+            if (!source || epoch != bf_ui_cancel_epoch() || atomic_load(&source->_committedGeneration) >= slice.utteranceEpoch) return;
+            NSString *spoken = transcribeLocal16k(pcm.bytes, pcm.length / sizeof(float));
+            if (!spoken.length || epoch != bf_ui_cancel_epoch()) return;
+            if (bf_voice_is_incomplete((const uint8_t *)spoken.UTF8String, [spoken lengthOfBytesUsingEncoding:NSUTF8StringEncoding])) {
+                dispatch_async(source->_voiceQueue, ^{
+                    if (source->_voiceHandle && epoch == bf_ui_cancel_epoch())
+                        bf_voice_enable_hold(source->_voiceHandle, slice.utteranceEpoch, slice.specSeq);
                 });
-            }];
-        };
-        capture.utterance = ^(NSData *pcm, BFVoiceSlice slice) {
-            uint64_t epoch = bf_ui_cancel_epoch();
-            void (^decodeSpeech)(NSString *) = ^(NSString *streamed) {
-                [g_speech_queue addOperationWithBlock:^{
-                    BFVoiceCapture *source = weakCapture;
-                    if (!source || self.capture != source) return;
-                    NSString *spoken = streamed ?: transcribeLocal16k(pcm.bytes, pcm.length / sizeof(float));
-                    onMain(^{
-                        if (self.capture != source) return;
-                        BOOL stopped = source->_stoppedGeneration == slice.utteranceEpoch;
-                        if ((stopped ? source->_stoppedEpoch : epoch) != bf_ui_cancel_epoch()) return;
-                        if (!spoken.length) {
-                            if (bf_ws_stt_enabled()) [self showMissionError:@"Transcription unavailable. Please repeat."];
-                            return;
-                        }
-                        int32_t action = classifySpeech(spoken, slice.peak, YES);
-                        if (action == BFIgnore || (stopped && action == BFStop)) return;
-                        traceDecode(slice, bf_now_ms() - slice.speechEndMs);
-                        [self routeSpeech:spoken action:action source:source slice:slice];
-                    });
-                }];
-            };
-            if (!bf_ws_stt_enabled()) { decodeSpeech(nil); return; }
-            BFWsSttSession *stream = [BFWsSttSession new];
-            [stream startWithApiKey:gatewayKey() onPartial:^(NSString *text) {
-                if (classifySpeech(text, slice.peak, YES) != BFStop) return;
-                onMain(^{
-                    BFVoiceCapture *source = weakCapture;
-                    if (!source || self.capture != source || epoch != bf_ui_cancel_epoch() || !atomic_load(&g_active_task_id)) return;
+                return;
+            }
+            int32_t action = classifySpeech(spoken, slice.peak, YES);
+            onMain(^{
+                if (self.capture != source || epoch != bf_ui_cancel_epoch() ||
+                    atomic_load(&source->_committedGeneration) >= slice.utteranceEpoch) return;
+                if (action == BFStop && taskId && taskId == atomic_load(&g_active_task_id))
                     [self stopEarly:source generation:slice.utteranceEpoch];
-                });
-            }];
-            [stream sendFloat16k:pcm.bytes count:pcm.length / sizeof(float)];
-            [stream endUtterance:decodeSpeech onError:^{ decodeSpeech(nil); }];
-        };
-    }
-    AVAudioNodeTapBlock receive = ^(AVAudioPCMBuffer *buffer, AVAudioTime *time) {
-        if (capture) {
-            dispatch_async(capture->_voiceQueue, ^{
-                if (!BFAudioReceive(capture, buffer)) onMain(^{
-                    if (self.capture != capture) return;
-                    [self endListening:@"error" detail:@"audio_conversion_failed"];
-                    [self applyHudEvent:HUD_EV_CAPTURE_FAILED arg:self->_captureEpoch];
-                    [self showMissionError:@"Microphone conversion failed"];
-                });
+                if (action == BFNeedsGate) {
+                    NSString *prompt = [self voicePrompt:spoken];
+                    if (prompt.length) gateSpeech(spoken, prompt, source, slice, epoch, nil);
+                }
             });
-            return;
-        }
-        int level = appendPCM(request, buffer);
-        if (level > self.utterancePeakMilli && self.request == request) self.utterancePeakMilli = level;
+        }];
+    };
+    capture.utterance = ^(NSData *pcm, BFVoiceSlice slice) {
+        uint64_t epoch = bf_ui_cancel_epoch();
+        [g_speech_queue addOperationWithBlock:^{
+            BFVoiceCapture *source = weakCapture;
+            if (!source || self.capture != source) return;
+            NSString *spoken = transcribeLocal16k(pcm.bytes, pcm.length / sizeof(float));
+            onMain(^{
+                if (self.capture != source) return;
+                BOOL stopped = source->_stoppedGeneration == slice.utteranceEpoch;
+                if ((stopped ? source->_stoppedEpoch : epoch) != bf_ui_cancel_epoch()) return;
+                if (!spoken.length) return;
+                int32_t action = classifySpeech(spoken, slice.peak, YES);
+                if (action == BFIgnore || (stopped && action == BFStop)) return;
+                traceDecode(slice, bf_now_ms() - slice.speechEndMs);
+                [self routeSpeech:spoken action:action source:source slice:slice];
+            });
+        }];
+    };
+    AVAudioNodeTapBlock receive = ^(AVAudioPCMBuffer *buffer, AVAudioTime *time) {
+        dispatch_async(capture->_voiceQueue, ^{
+            if (!BFAudioReceive(capture, buffer)) onMain(^{
+                if (self.capture != capture) return;
+                [self endListening:@"error" detail:@"audio_conversion_failed"];
+                [self applyHudEvent:HUD_EV_CAPTURE_FAILED arg:self->_captureEpoch];
+                [self showMissionError:@"Microphone conversion failed"];
+            });
+        });
     };
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
     if (@available(macOS 27.0, *)) {
-        if (![input installTapOnBus:0 bufferSize:request ? 4096 : 1024 format:format error:nil block:receive]) return NO;
+        if (![input installTapOnBus:0 bufferSize:1024 format:format error:nil block:receive]) return NO;
     }
 #if __MAC_OS_X_VERSION_MIN_REQUIRED < 270000
     else
@@ -1878,14 +1735,14 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
 #endif
 #if __MAC_OS_X_VERSION_MIN_REQUIRED < 270000
     {
-        [input installTapOnBus:0 bufferSize:request ? 4096 : 1024 format:format block:receive];
+        [input installTapOnBus:0 bufferSize:1024 format:format block:receive];
     }
 #endif
     _engine = engine;
     return [engine startAndReturnError:nil];
 }
 
-- (void)replayFileWithWhisper:(NSURL *)wavURL session:(uint64_t)session {
+- (void)replayFileWithParakeet:(NSURL *)wavURL session:(uint64_t)session {
     [g_speech_queue addOperationWithBlock:^{
         @autoreleasepool {
             NSError *err = nil;
@@ -1929,24 +1786,13 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
 
 - (void)startRecognitionWithFile:(NSURL *)wavURL {
     if (quitting || _listenStartedMs || (!wavURL && (_warming || _micState != BFMicResuming))) return;
-    _resumeAfterMs = 0;
     uint64_t session = ++_listenSession;
     NSBundle *bundle = NSBundle.mainBundle;
-    BOOL useVoiceCapture = usesVoiceCapture();
-    BOOL captureMic = !wavURL && useVoiceCapture;
-    SFSpeechRecognizerAuthorizationStatus speech = useVoiceCapture ? SFSpeechRecognizerAuthorizationStatusAuthorized : SFSpeechRecognizer.authorizationStatus;
-    if (!wavURL && speech == SFSpeechRecognizerAuthorizationStatusNotDetermined &&
-        [bundle objectForInfoDictionaryKey:@"NSSpeechRecognitionUsageDescription"]) {
-        [SFSpeechRecognizer requestAuthorization:^(SFSpeechRecognizerAuthorizationStatus status) {
-            onMain(^{ if (session == self.listenSession && self.micState == BFMicResuming) [self startRecognitionWithFile:nil]; });
-        }];
-        return;
-    }
-    if (speech != SFSpeechRecognizerAuthorizationStatusAuthorized) {
-        if (!wavURL) [self applyHudEvent:HUD_EV_PERMISSION_DENIED arg:0];
+    if (!atomic_load(&g_parakeet_handle)) {
+        if (!wavURL) [self applyHudEvent:HUD_EV_CAPTURE_FAILED arg:_captureEpoch];
         simEvent(@"listen_end", @{@"session": @(session), @"reason": @"speech_denied", @"detail": @""});
         if (wavURL) [self updateRunningState:@"Ready"];
-        else [self showPermissionsCard];
+        else [self showMissionError:@"Parakeet unavailable"];
         return;
     }
     if (!wavURL) {
@@ -1965,79 +1811,14 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
         }
     }
     if (wavURL) _micState = BFMicListening;
-    self.utterancePeakMilli = 0;
     _listenStartedMs = bf_now_ms();
     simEvent(@"listen_start", @{@"session": @(session), @"source": wavURL ? @"file" : @"mic"});
     if (wavURL && _taskState == BFTaskIdle) [self updateRunningState:@"Listening"];
     bf_ui_pump();
     if (!_listenStartedMs || session != _listenSession) return;
     [_panel displayIfNeeded];
-    if (captureMic) {
-        [self startMicrophone:nil];
-        return;
-    }
-    if (useVoiceCapture && wavURL) {
-        [self replayFileWithWhisper:wavURL session:session];
-        return;
-    }
-    _recognizer = [SFSpeechRecognizer new];
-    _recognizer.queue = g_speech_queue;
-    if (!_recognizer.available) {
-        [self endListening:@"error" detail:@"recognizer_unavailable"];
-        if (!wavURL) [self applyHudEvent:HUD_EV_CAPTURE_FAILED arg:_captureEpoch];
-        return;
-    }
-    SFSpeechAudioBufferRecognitionRequest *request = [SFSpeechAudioBufferRecognitionRequest new];
-    request.requiresOnDeviceRecognition = _recognizer.supportsOnDeviceRecognition && !_triedNonOnDeviceSpeech;
-    request.shouldReportPartialResults = YES;
-    request.contextualStrings = @[
-        @"2048", @"DevTools", @"Inspect Element", @"BloodFall", @"GitHub", @"Chrome", @"Safari",
-        @"Ghostty", @"Linear", @"Slack", @"Cursor", @"Figma", @"left", @"right", @"up", @"down",
-        @"scroll up", @"scroll down", @"click this", @"new tab", @"close tab", @"stop"
-    ];
-    self.request = request;
-    _task = [_recognizer recognitionTaskWithRequest:request resultHandler:^(SFSpeechRecognitionResult *result, NSError *error) {
-        NSString *spoken = [result.bestTranscription.formattedString
-            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        onMain(^{
-            if (self.request != request) return;
-            if (!result.isFinal && atomic_load(&g_active_task_id) && spoken.length &&
-                classifySpeech(spoken, self.utterancePeakMilli, !wavURL) == BFStop) [self stopTask];
-            if (spoken.length && ![spoken isEqualToString:self.pendingSpoken]) {
-                self.pendingSpoken = spoken;
-                self.lastSpeechMs = bf_now_ms();
-            }
-            if (!result.isFinal && !error) return;
-            if (self.pendingSpoken.length) {
-                [self checkAppleTranscript:self.pendingSpoken];
-                return;
-            }
-            BOOL timeout = result.isFinal || bf_now_ms() - self.listenStartedMs >= 2500;
-            if (!wavURL && !timeout && request.requiresOnDeviceRecognition) self.triedNonOnDeviceSpeech = YES;
-            [self finishAppleRequest:timeout ? @"silence_timeout" : @"error" detail:error ? @(error.code).stringValue : @"" delay:timeout ? 100 : 1000];
-            if (!wavURL && !timeout) [self showMissionError:error.localizedDescription ?: @"Retrying speech recognition"];
-        });
-    }];
-    if (wavURL) {
-        dispatch_async(dispatch_queue_create("bloodfall.voice.file", DISPATCH_QUEUE_SERIAL), ^{
-            @autoreleasepool {
-                BOOL ok = NO;
-                @try { ok = [self feedFile:wavURL request:request]; }
-                @catch (NSException *exception) { ok = NO; }
-                onMain(^{
-                    if (self.request != request) return;
-                    if (ok) {
-                        self.audioEnded = YES;
-                        [request endAudio];
-                    } else {
-                        [self endListening:@"error" detail:@"audio_read_failed"];
-                    }
-                });
-            }
-        });
-    } else {
-        [self startMicrophone:request];
-    }
+    if (wavURL) [self replayFileWithParakeet:wavURL session:session];
+    else [self startMicrophone];
 }
 
 - (void)confirmation:(NSNotification *)note {
@@ -2097,7 +1878,7 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
     struct { NSString *name; NSString *desc; CGFloat y; SEL sel; } rows[3] = {
         { @"Accessibility", @"Click, type, and Esc stop", 118, @selector(openPermAccessibility) },
         { @"Screen Recording", @"Read screen pixels when needed", 70, @selector(openPermScreen) },
-        { @"Microphone & Speech", @"On-device voice control", 22, @selector(openPermVoice) },
+        { @"Microphone", @"On-device voice control", 22, @selector(openPermMic) },
     };
 
     for (int i = 0; i < 3; i++) {
@@ -2207,7 +1988,6 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
     _hudHandle = bf_hud_open(simMode);
     dispatch_group_t warmup = dispatch_group_create();
     dispatch_group_async(warmup, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        if ([environment("BLOODFALL_STT") isEqualToString:@"apple"]) return;
         uint64_t handle = parakeetOpen();
         os_unfair_lock_lock(&g_parakeet_lock);
         BOOL discard = quitting;
@@ -2215,9 +1995,6 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
         os_unfair_lock_unlock(&g_parakeet_lock);
         if (discard && handle) parakeetClose(handle);
     });
-    bf_stt_warmup();
-    dispatch_group_enter(warmup);
-    bf_stt_after_warmup(^{ dispatch_group_leave(warmup); });
     if (!simMode) {
         startAne();
         _warming = YES;
@@ -2266,8 +2043,6 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
     _permScreenItem.target = self;
     _permMicItem = [_permsMenu addItemWithTitle:@"Microphone" action:@selector(openPermMic) keyEquivalent:@""];
     _permMicItem.target = self;
-    _permSpeechItem = [_permsMenu addItemWithTitle:@"Speech Recognition" action:@selector(openPermSpeech) keyEquivalent:@""];
-    _permSpeechItem.target = self;
     permsParent.submenu = _permsMenu;
     [menu addItem:permsParent];
     menu.delegate = self;
@@ -2390,15 +2165,6 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
         self->_cursorHistory[self->_cursorHead] = (BFCursorSample){now, NSEvent.mouseLocation};
         self->_cursorHead = (self->_cursorHead + 1) % 60;
         [ui refreshCapsule];
-        NSString *spoken = ui.pendingSpoken;
-        if (ui.micState == BFMicListening && spoken.length && ui.lastSpeechMs) {
-            uint64_t silenceMs = bf_voice_is_closed_reflex((const uint8_t *)spoken.UTF8String, [spoken lengthOfBytesUsingEncoding:NSUTF8StringEncoding]) ? 160 : 420;
-            if (now - ui.lastSpeechMs >= silenceMs) [ui checkAppleTranscript:spoken];
-        }
-        if (ui.resumeAfterMs && now >= ui.resumeAfterMs) {
-            ui.resumeAfterMs = 0;
-            [ui applyHudEvent:HUD_EV_DEVICE_CHANGED arg:0];
-        }
         if (ui.missionHideAtMs && now >= ui.missionHideAtMs) {
             ui.missionHideAtMs = 0;
             if (!ui.typingMode) ui.missionPill.hidden = YES;

@@ -83,7 +83,7 @@ save('concat', pad + left + pad + arcane + pad + opening + pad)
 PY
 
 blood --db "$db" run fall.macos.voice_stream_probe 2>&1 | tee "$BLOODFALL_STREAM_DIR/probe.log"
-if ! grep -Eq '^(stt=parakeet|whisper_backend_init_gpu: using MTL[0-9]+ backend)' "$BLOODFALL_STREAM_DIR/probe.log"; then
-    echo 'Expected local Parakeet or Metal Whisper backend' >&2
+if ! grep -q '^stt=parakeet$' "$BLOODFALL_STREAM_DIR/probe.log"; then
+    echo 'Expected local Parakeet backend' >&2
     exit 1
 fi
