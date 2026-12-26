@@ -468,33 +468,55 @@ static void drawCallout(NSString *text, BOOL writing, CGFloat revealAge, CGFloat
                                      NSParagraphStyleAttributeName: para};
         [rendered appendAttributedString:[[NSAttributedString alloc] initWithString:@"▎" attributes:caretStyle]];
     }
-    NSStringDrawingOptions options = NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading;
     NSSize limit = NSMakeSize(MIN(480, NSWidth(screen) - 82), NSHeight(screen) - 198);
-    if (limit.width <= 0 || limit.height <= 0) return;
-    NSRect bounds = [rendered boundingRectWithSize:limit options:options];
-    CGFloat width = MIN(limit.width, ceil(NSWidth(bounds))), height = MIN(limit.height, ceil(NSHeight(bounds)));
-    NSRect card = NSMakeRect(anchor.x, anchor.y - height - 32, width + 44, height + 32);
-    card.origin.x = MAX(NSMinX(screen) + 24, MIN(card.origin.x, NSMaxX(screen) - 24 - NSWidth(card)));
-    card.origin.y = MAX(NSMinY(screen) + 24, MIN(card.origin.y, NSMaxY(screen) - 150 - NSHeight(card)));
-    [NSGraphicsContext saveGraphicsState];
+    if (limit.width <= 0 || limit.height <= 0 || !rendered.length) return;
+    NSTextStorage *storage = [[NSTextStorage alloc] initWithAttributedString:rendered];
+    NSLayoutManager *layout = [NSLayoutManager new];
+    NSTextContainer *container = [[NSTextContainer alloc] initWithSize:limit];
+    container.lineFragmentPadding = 0;
+    [layout addTextContainer:container];
+    [storage addLayoutManager:layout];
+    [layout ensureLayoutForTextContainer:container];
+    NSRect used = [layout usedRectForTextContainer:container];
+    CGFloat width = MIN(limit.width, ceil(NSWidth(used))), height = MIN(limit.height, ceil(NSHeight(used)));
+    CGFloat padX = 12, padY = 5;
+    NSRect box = NSMakeRect(anchor.x, anchor.y - height - padY * 2, width + padX * 2, height + padY * 2);
+    box.origin.x = MAX(NSMinX(screen) + 24, MIN(box.origin.x, NSMaxX(screen) - 24 - NSWidth(box)));
+    box.origin.y = MAX(NSMinY(screen) + 24, MIN(box.origin.y, NSMaxY(screen) - 150 - NSHeight(box)));
     CGFloat reveal = unit(revealAge / 140);
     CGFloat alpha = easeOutCubic(reveal) * unit((8600 - idleAge) / 600);
-    CGContextSetAlpha(NSGraphicsContext.currentContext.CGContext, alpha);
-    NSShadow *drop = [NSShadow new];
-    drop.shadowColor = [NSColor colorWithSRGBRed:0 green:0 blue:0 alpha:0.48];
-    drop.shadowBlurRadius = 20;
-    drop.shadowOffset = NSMakeSize(0, -5);
-    [drop set];
-    NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:card xRadius:14 yRadius:14];
-    [obsidian() setFill];
-    [bg fill];
-    [[NSColor colorWithSRGBRed:1 green:1 blue:1 alpha:0.15] setStroke];
-    bg.lineWidth = 1.0;
-    [bg stroke];
-    [NSGraphicsContext restoreGraphicsState];
+    NSPoint origin = NSMakePoint(box.origin.x + padX, NSMaxY(box) - padY);
+    NSRange allGlyphs = [layout glyphRangeForTextContainer:container];
     [NSGraphicsContext saveGraphicsState];
     CGContextSetAlpha(NSGraphicsContext.currentContext.CGContext, alpha);
-    [rendered drawWithRect:NSInsetRect(card, 22, 16) options:options];
+    NSColor *lineBg = [NSColor colorWithSRGBRed:12 / 255.0 green:10 / 255.0 blue:12 / 255.0 alpha:0.56];
+    [layout enumerateLineFragmentsForGlyphRange:allGlyphs usingBlock:^(NSRect rect, NSRect usedRect, NSTextContainer *tc, NSRange glyphRange, BOOL *stop) {
+        (void)rect; (void)tc; (void)glyphRange; (void)stop;
+        if (NSWidth(usedRect) <= 0 || NSHeight(usedRect) <= 0) return;
+        NSRect pill = NSMakeRect(origin.x + usedRect.origin.x - padX,
+                                 origin.y - NSMaxY(usedRect) - 2,
+                                 ceil(NSWidth(usedRect)) + padX * 2,
+                                 ceil(NSHeight(usedRect)) + 4);
+        NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:pill xRadius:7 yRadius:7];
+        [lineBg setFill];
+        [bg fill];
+    }];
+    NSShadow *textShadow = [NSShadow new];
+    textShadow.shadowColor = [NSColor colorWithSRGBRed:0 green:0 blue:0 alpha:0.65];
+    textShadow.shadowBlurRadius = 4;
+    textShadow.shadowOffset = NSMakeSize(0, -1);
+    [textShadow set];
+    [layout enumerateLineFragmentsForGlyphRange:allGlyphs usingBlock:^(NSRect rect, NSRect usedRect, NSTextContainer *tc, NSRange glyphRange, BOOL *stop) {
+        (void)rect; (void)tc; (void)stop;
+        NSRange charRange = [layout characterRangeForGlyphRange:glyphRange actualGlyphRange:NULL];
+        if (!charRange.length) return;
+        NSAttributedString *lineStr = [rendered attributedSubstringFromRange:charRange];
+        NSRect lineRect = NSMakeRect(origin.x + usedRect.origin.x,
+                                     origin.y - NSMaxY(usedRect),
+                                     ceil(NSWidth(usedRect)) + 4,
+                                     ceil(NSHeight(usedRect)) + 2);
+        [lineStr drawWithRect:lineRect options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading];
+    }];
     [NSGraphicsContext restoreGraphicsState];
 }
 
