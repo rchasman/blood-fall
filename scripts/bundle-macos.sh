@@ -10,8 +10,6 @@ trap 'rm -rf "$stage"' EXIT
 app="$stage/BloodFall.app"
 contents="$app/Contents"
 mkdir -p "$contents/MacOS" "$contents/Resources"
-cp dist/blood-fall "$contents/MacOS/BloodFall"
-chmod +x "$contents/MacOS/BloodFall"
 
 plist="$contents/Info.plist"
 cat > "$plist" <<'PLIST'
@@ -72,7 +70,7 @@ if [[ -z $identity ]]; then
     local_pass="$HOME/.config/blood-fall/signing.pass"
     if [[ -f $local_kc && -f $local_pass ]]; then
         security unlock-keychain -p "$(cat "$local_pass")" "$local_kc" >/dev/null 2>&1 || true
-        if security find-identity -p codesigning "$local_kc" 2>/dev/null | /usr/bin/grep -qF '"BloodFall Local Dev"'; then
+        if security find-identity -p codesigning "$local_kc" 2>/dev/null | /usr/bin/grep -F '"BloodFall Local Dev"' >/dev/null; then
             identity='BloodFall Local Dev'
             sign_keychain="$local_kc"
         fi
@@ -82,15 +80,28 @@ if [[ -z $identity ]]; then
     identity=-
     echo 'Using an ad-hoc signature. Run scripts/make-signing-cert.sh for a stable identity.' >&2
 fi
+sign_args=(--force --sign "$identity")
 if [[ -n $sign_keychain ]]; then
-    codesign --force --keychain "$sign_keychain" --sign "$identity" dist/blood-fall
-    cp dist/blood-fall "$contents/MacOS/BloodFall"
-    codesign --force --deep --keychain "$sign_keychain" --sign "$identity" "$app"
-else
-    codesign --force --sign "$identity" dist/blood-fall
-    cp dist/blood-fall "$contents/MacOS/BloodFall"
-    codesign --force --deep --sign "$identity" "$app"
+    sign_args+=(--keychain "$sign_keychain")
 fi
+codesign "${sign_args[@]}" dist/blood-fall
+cp dist/blood-fall "$contents/MacOS/BloodFall"
+
+frameworks="$contents/Frameworks"
+for name in libsherpa-onnx-c-api.dylib libonnxruntime.dylib liblitert-lm.dylib libLiteRtDispatch_AppleCoreAI.dylib; do
+    [[ -f build/vendor/$name ]] || continue
+    mkdir -p "$frameworks"
+    lib="$frameworks/$name"
+    cp "build/vendor/$name" "$lib"
+    install_name_tool -id "@rpath/$name" "$lib"
+    if [[ $name == libsherpa-onnx-c-api.dylib || $name == liblitert-lm.dylib ]]; then
+        if ! otool -l "$lib" | awk '$1 == "path" && $2 == "@loader_path" { found=1 } END { exit !found }'; then
+            install_name_tool -add_rpath @loader_path "$lib"
+        fi
+    fi
+    codesign "${sign_args[@]}" "$lib"
+done
+codesign "${sign_args[@]}" "$app"
 codesign --verify --deep --strict "$app"
 
 if [[ -e dist/BloodFall.app ]]; then
