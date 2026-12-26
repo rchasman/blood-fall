@@ -1580,15 +1580,45 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
 }
 
 - (void)startMicrophone:(SFSpeechAudioBufferRecognitionRequest *)request {
-    if (![self installMicrophoneTap:request]) {
+    const char *aec = getenv("BLOODFALL_AEC");
+    if (!aec || strcmp(aec, "0") != 0) {
+        AVAudioEngine *engine = [AVAudioEngine new];
+        AVAudioInputNode *input = engine.inputNode;
+        BOOL enabled = NO;
+        @try {
+            NSError *vpErr = nil;
+            enabled = [input setVoiceProcessingEnabled:YES error:&vpErr];
+            if (enabled) {
+                if (@available(macOS 14.0, *)) {
+                    AVAudioVoiceProcessingOtherAudioDuckingConfiguration duck = {
+                        .enableAdvancedDucking = NO,
+                        .duckingLevel = AVAudioVoiceProcessingOtherAudioDuckingLevelMin
+                    };
+                    input.voiceProcessingOtherAudioDuckingConfiguration = duck;
+                }
+            }
+        } @catch (NSException *exception) {
+            enabled = NO;
+        }
+        if (enabled) {
+            if ([self installMicrophoneTap:request engine:engine]) return;
+            if (_engine == engine) {
+                [engine stop];
+                [input removeTapOnBus:0];
+                _engine = nil;
+            }
+            BFVoiceCapture *capture = self.capture;
+            @synchronized (capture) { [capture close]; self.capture = nil; }
+        }
+    }
+    if (![self installMicrophoneTap:request engine:[AVAudioEngine new]]) {
         _voiceSessionWanted = NO;
         [self endListening:@"error" detail:@"mic_start_failed"];
         [self showMissionError:@"Microphone unavailable"];
     }
 }
 
-- (BOOL)installMicrophoneTap:(SFSpeechAudioBufferRecognitionRequest *)request {
-    AVAudioEngine *engine = [AVAudioEngine new];
+- (BOOL)installMicrophoneTap:(SFSpeechAudioBufferRecognitionRequest *)request engine:(AVAudioEngine *)engine {
     AVAudioInputNode *input = engine.inputNode;
     AVAudioFormat *format = [input outputFormatForBus:0];
     if (!format.channelCount || !format.sampleRate) return NO;
