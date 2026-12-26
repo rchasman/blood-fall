@@ -17,12 +17,10 @@ while (($#)); do
 done
 
 if ((guard)); then
-    forbidden='_sileroSpeech|endSilence|isNoiseTranscript|isInstantVoiceCommand|isClosedReflexCommand|isStopWord|isVoiceStop|voiceWords|hasExplicitVoiceAction|pausedForSleep|voiceSessionWanted|voiceStopped'
-    if grep -nE "$forbidden" pkg/macos/csrc/*.{m,h}; then
-        echo 'Found obsolete Objective-C voice logic' >&2
+    sources=$(find pkg app tests -type f \( -name '*.m' -o -name '*.mm' -o -name '*.c' -o -name '*.h' -o -name '*.swift' \))
+    if [[ -n $sources ]]; then
+        printf 'Found non-Blood sources:\n%s\n' "$sources" >&2
         exit 1
-    else
-        [[ $? == 1 ]] || exit 1
     fi
     binary=dist/BloodFall.app/Contents/MacOS/BloodFall
     if ((installed)) || [[ ! -x $binary ]]; then binary=$HOME/Applications/BloodFall.app/Contents/MacOS/BloodFall; fi
