@@ -53,13 +53,11 @@ typedef struct {
 
 _Static_assert(sizeof(bf_frame_meta) == 88, "bf_frame_meta ABI must stay 88 bytes");
 
-/* Core clock & password-manager guard (bf_core.m) */
+/* Blood clock, permissions and password-manager guard */
 uint64_t bf_now_ms(void);
 void bf_sleep_ms(uint64_t ms);
 int32_t bf_is_password_manager_bundle(const char *bundle_id);
 void bf_get_permissions(bf_perms *out);
-int32_t bf_is_app_bundle(void);
-int64_t bf_read_app_notes(const uint8_t *bundle_id, size_t len, uint8_t *out, size_t cap);
 
 uint64_t bf_ax_change_count(void);
 int32_t bf_ax_wait_quiet(uint64_t after_count, uint64_t quiet_ms, uint64_t max_ms);
@@ -113,18 +111,6 @@ int32_t bf_confirm_wait(uint64_t nonce, uint64_t expected_epoch, uint64_t timeou
                         const uint8_t *reason, size_t reason_len,
                         double x, double y, int32_t has_point,
                         uint64_t *decided_ms_out);
-
-/* Native Apple NSURLSession HTTP/2 SSE streaming (bf_net.m)
- * Returns request_id (>0) or 0 on error.
- * Poll returns: 1 = data chunk written to out, 2 = EOF normal stop, 3 = HTTP/network error, 0 = wait/retry.
- */
-uint64_t bf_http_stream_start(const uint8_t *url, size_t url_len,
-                              const uint8_t *headers_json, size_t headers_len,
-                              const uint8_t *body, size_t body_len);
-int64_t bf_http_stream_poll(uint64_t request_id, uint64_t timeout_ms,
-                            int32_t *state_out, int32_t *http_status_out,
-                            uint8_t *out, size_t cap);
-void bf_http_stream_cancel(uint64_t request_id);
 
 /* Native macOS HUD, click-through overlay, menu bar & on-device voice (bf_ui.m) */
 void bf_ui_init_app(void);

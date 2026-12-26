@@ -27,6 +27,15 @@ priv fn net_request(url: str, headers_blob: str, body: str) -> Option<http.Clien
     let .Ok(_) = try http.parse_url(url) else { return .None }
     let req = if body.is_empty() { http.ClientRequest.get(url) } else { http.ClientRequest.post(url).with_json_body(body) }
     req.timeout = http.ClientTimeout { headers_ms: 15000, idle_ms: 15000, total_ms: 25000 }
+    if headers_blob.trim().starts_with("{") {
+        let headers = std.json.Value.parse(headers_blob) ?? return .None
+        let .Object { keys, values } = move headers else { return .None }
+        for i in 0..keys.len() {
+            let value = values[i].as_str() ?? return .None
+            let .Ok(_) = try req.headers.set(keys[i].clone(), value) else { return .None }
+        }
+        return .Some(move req)
+    }
     for line in move headers_blob.split("\n") {
         if line.is_empty() { continue }
         let colon = line.find(":") ?? return .None
@@ -160,5 +169,70 @@ pub fn net_stream_read(id: u64, timeout_ms: u64) -> NetReadResult needs { std.sy
         if result.code == 0 || result.code == -1 { net_stream_cancel(id) }
         if result.code != -2 || (std.sys.Clock.now() - start) / 1000000 >= timeout_ms { return result }
         std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+pub service NetWorker {
+    fn start(url: str, headers: str, body: str) -> u64
+}
+
+// Spawn only from the network layer. Model.Live also uses main-thread UI and ANE bindings.
+priv struct NetLaunch {
+    url: str
+    headers: str
+    body: str
+    reply: std.sync.Sink<u64>
+}
+
+priv struct NetLauncher {
+    send: std.sync.Sink<NetLaunch>
+    thread: Option<std.sys.Thread<()>>
+}
+
+priv fn open_launcher() -> NetLauncher needs { std.sys.Threads, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let jobs = std.sync.Channel.new<NetLaunch>(0)
+    let send = jobs.sink()
+    let thread: Option<std.sys.Thread<()>> = match std.sys.Thread.spawn(move jobs, { move requests =>
+        loop {
+            let job = requests.recv() ?? break
+            let id = net_stream_start(job.url, job.headers, job.body)
+            if job.reply.send(id) is .Err(_) { net_stream_cancel(id) }
+            std.sync.Sink.release(move job.reply)
+        }
+        std.sync.Channel.close_drain(move requests) { move job => std.sync.Sink.release(move job.reply) }
+    }) {
+        .Ok(worker) => .Some(move worker),
+        .Err(err) => {
+            std.sync.Channel.close_drain(move err.arg) { move job => std.sync.Sink.release(move job.reply) }
+            .None
+        },
+    }
+    NetLauncher { send, thread }
+}
+
+priv fn close_launcher(move launcher: NetLauncher) {
+    std.sync.Sink.release(move launcher.send)
+    if move launcher.thread is .Some(worker) { std.sys.Thread.join(move worker) }
+}
+
+pub layer NetWorker.Live: NetWorker needs { std.sys.Threads, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let launcher: NetLauncher = open_launcher()
+    defer close_launcher(move launcher)
+    fn start(url: str, headers: str, body: str) -> u64 {
+        let reply = std.sync.Channel.new<u64>(1)
+        defer std.sync.Channel.release(move reply)
+        let job = NetLaunch { url: url.clone(), headers: headers.clone(), body: body.clone(), reply: reply.sink() }
+        let sent = launcher.send.send(move job)
+        match move sent {
+            .Ok(_) => reply.recv() ?? 0,
+            .Err(error) => {
+                let unused = match move error {
+                    .Closed { item } => move item,
+                    .Full { item } => move item,
+                }
+                std.sync.Sink.release(move unused.reply)
+                0
+            },
+        }
     }
 }
