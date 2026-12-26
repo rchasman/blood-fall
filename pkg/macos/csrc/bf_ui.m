@@ -724,7 +724,7 @@ static double audioRMS(const float *samples, size_t count, size_t stride) {
     return rms;
 }
 
-enum { BFPreRoll = 4800, BFMaxSamples = 240000, BFWindow = 160, BFPartialStart = 5120, BFPartialStep = 1920,
+enum { BFPreRoll = 8000, BFMaxSamples = 240000, BFWindow = 160, BFPartialStart = 5120, BFPartialStep = 1920,
        BFSileroWindow = 512, BFSileroIdleSamples = 16000 };
 
 // Mach-O dead-strips exports referenced only by dlsym. Retain relocations to
@@ -741,11 +741,14 @@ __attribute__((used)) static void (*sileroClose)(uint64_t) = bf_silero_close;
 
 typedef void (*BFAneWarmupFn)(void);
 typedef int32_t (*BFAneIsCommandFn)(const uint8_t *, size_t);
+typedef void (*BFAneStreamCbFn)(uint64_t, uint64_t);
 
 extern void bf_ane_warmup(void) __attribute__((weak_import));
 extern int32_t bf_ane_is_command(const uint8_t *, size_t) __attribute__((weak_import));
+__attribute__((weak)) void bf_ane_stream_cb(uint64_t user_data, uint64_t chunk) {}
 __attribute__((used)) static BFAneWarmupFn g_ane_warmup = bf_ane_warmup;
 __attribute__((used)) static BFAneIsCommandFn g_ane_is_command = bf_ane_is_command;
+__attribute__((used)) static BFAneStreamCbFn g_ane_stream_cb = bf_ane_stream_cb;
 static dispatch_queue_t g_ane_queue;
 static _Atomic bool g_ane_warming;
 
@@ -897,7 +900,9 @@ static NSString *voiceWords(NSString *spoken);
     }
     BOOL voiced = _count ? rms >= endThresh : rms > startThresh;
     if (_sileroHandle) {
-        voiced = _sileroSpeech && rms > 0.002;
+        /* Keep Silero utterances alive across brief consonant closures (c/p/t/k);
+           only gate initial speech start on RMS so quiet room noise stays off. */
+        voiced = _count ? _sileroSpeech : (_sileroSpeech && rms > 0.0012);
         _sileroIdle = !_count && !voiced ? _sileroIdle + BFWindow : 0;
         if (_sileroIdle >= BFSileroIdleSamples) {
             sileroReset(_sileroHandle);
@@ -942,8 +947,8 @@ static NSString *voiceWords(NSString *spoken);
     _quiet = voiced ? 0 : _quiet + BFWindow;
     size_t speech = _duration - _quiet;
     size_t endSilence = _sileroHandle
-        ? (speech < 650 * 16 ? 10 * 16 : 110 * 16)
-        : (speech < 700 * 16 ? 90 * 16 : 210 * 16);
+        ? (speech < 500 * 16 ? 50 * 16 : 220 * 16)
+        : (speech < 700 * 16 ? 110 * 16 : 260 * 16);
     BOOL final = _quiet >= endSilence || _count == BFMaxSamples;
     if (!final) {
         if (_stream || !atomic_load(&g_active_task_id) || _duration < _nextPartial || g_speech_queue.operationCount) return;
