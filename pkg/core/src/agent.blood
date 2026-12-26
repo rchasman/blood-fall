@@ -93,6 +93,7 @@ priv struct RunState {
     priv last_ui: str
     priv last_tiles: Vec<u8>
     priv last_actions: Vec<Action>
+    priv loops: LoopRing
 }
 
 priv service AgentExecutor {
@@ -251,6 +252,38 @@ priv fn agent_remember(mut history: Vec<ModelMessage>, turn: u64, snap: Snapshot
     history.push(agent_text_message("assistant", std.text.join(descriptions, "\n")))
 }
 
+priv fn agent_loop_target(snap: Snapshot, target: Target) -> str {
+    let .Element(id) = target else { return target.describe() }
+    let .Some(el) = snap.find_element(id) else { return "unknown element" }
+    "${el.short_role()}:${el.searchable_label()}"
+}
+
+priv fn agent_loop_action(snap: Snapshot, action: Action) -> str {
+    match action {
+        .Click(t) => "click:${agent_loop_target(snap, t)}",
+        .DoubleClick(t) => "dclick:${agent_loop_target(snap, t)}",
+        .RightClick(t) => "rclick:${agent_loop_target(snap, t)}",
+        .Drag { from, to } => "drag:${agent_loop_target(snap, from)} -> ${agent_loop_target(snap, to)}",
+        .Scroll { at: .Some(t), .. } => "${action.describe()}:${agent_loop_target(snap, t)}",
+        .Set { element_id, text } => "set:${agent_loop_target(snap, .Element(element_id))} (${text.len()} chars)",
+        _ => action.describe(),
+    }
+}
+
+priv fn agent_check_loop(mut run: RunState, step: Step) -> StepOutcome {
+    let parts: Vec<str> = []
+    for action in step.actions {
+        if action.causes_ui_change() { parts.push(agent_loop_action(step.snap, action)) }
+    }
+    if parts.is_empty() { return .Continue }
+    let key = "${step.snap.bundle_id}\n${step.snap.window_title}\n${std.text.join(parts, "\n")}"
+    match run.loops.observe(key, run.last_tiles.clone()) {
+        .Clear => .Continue,
+        .Warn(p) => .Retry("You repeated a $p-step loop without changing the screen. Try a completely different approach or explain what is blocking you."),
+        .Halt(p) => .Failed("I stopped after repeating a $p-step loop without progress. What should I try instead?"),
+    }
+}
+
 priv fn agent_navigation(plan: ReflexPlan) -> bool {
     let keys: Vec<str> = ["left", "right", "up", "down", "space", "return"]
     for action in plan.actions {
@@ -311,7 +344,7 @@ priv fn agent_start(prompt: str, mode: Mode, thread: AgentThread, start: u64, ep
         thread_history: thread.history_messages(THREAD_HISTORY), mode, epochs, started_ms: start,
         last_turn_ms: start, nonce: start, phase: if agent_live_prompt(prompt) { .Live } else { .Task }, tier: .Fast,
         retries: 0, trouble: "", answering: false, receipt: "", steering: [], history: [], crop_jpeg: [],
-        crop_label: "", last_ui: "", last_tiles: [], last_actions: [] }
+        crop_label: "", last_ui: "", last_tiles: [], last_actions: [], loops: LoopRing.new() }
 }
 
 /// The only writer of `phase`, `tier` and `retries`. Returns whether the run continues.
@@ -371,6 +404,17 @@ priv fn append_running_apps(mut text: str) needs { Desktop } {
     if !apps.is_empty() { text.push("\nRunning apps: $apps") }
 }
 
+pub fn agent_receipt_note(receipt: str, moved: bool, last_actions: Vec<Action>) -> str {
+    if !moved && !receipt.is_empty() && receipt.contains("-> OK") {
+        for action in last_actions {
+            if action.causes_ui_change() {
+                return "$receipt (no visible screen change yet; check if the click missed or needs a different approach)"
+            }
+        }
+    }
+    receipt.clone()
+}
+
 priv fn agent_messages(mut run: RunState, step: Step) -> Vec<ModelMessage> needs { Desktop, Clock } {
     let text = step.ui.clone()
     append_running_apps(mut text)
@@ -390,11 +434,14 @@ priv fn agent_messages(mut run: RunState, step: Step) -> Vec<ModelMessage> needs
         let heading = if run.phase == .Live { "Recent actions" } else { "Executed actions (do not replay)" }
         text.push("\n$heading: $recent")
     }
-    if !run.receipt.is_empty() { text.push("\n${run.receipt}") }
+    if !run.receipt.is_empty() { text.push("\n${agent_receipt_note(run.receipt, step.moved, run.last_actions)}") }
     if !run.trouble.is_empty() { text.push("\nPrevious turn: ${run.trouble}") }
     for note in run.steering { text.push("\n$note") }
     if !run.thread.is_empty() { text.push("\n\n${run.thread}") }
     text.push("\n\nCurrent request: ${run.prompt}")
+    if n == 0 {
+        text.push("\n[No action has succeeded for this request yet. Earlier exchanges are separate, closed requests. Carry out a repeated request again.]")
+    }
     let now = Clock.now_ms()
     let captured = if step.frame is .Some(f) { f.captured_ms } else { step.snap.captured_ms }
     let age = now - std.num.min(now, captured)
@@ -502,6 +549,7 @@ priv fn agent_reflex(mut run: RunState, plan: ReflexPlan) -> StepOutcome needs {
 priv fn agent_poll(mut run: RunState, mut step: Step) -> StepOutcome needs { AgentExecutor, Ui, Clock, Trace } {
     if agent_cancelled(run.epochs) { return .Interrupted }
     let .Some(utterance) = Ui.poll_barge_in() else { return .Continue }
+    run.loops.reset()
     Trace.line("steer ${redact_utterance(utterance)}")
     run.result.steered.push(utterance.clone())
     if match_reflex(utterance) is .Some(plan) {
@@ -594,8 +642,7 @@ priv fn agent_dispatch(mut run: RunState, mut step: Step, batch: Vec<Action>, co
 
 priv fn agent_act(mut run: RunState, mut step: Step, action: Action, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
     if action is .Done && step.actions.is_empty() && run.result.executed.is_empty() {
-        if run.tier == .Fast && !config.planner_model.is_empty() { return .Escalate }
-        return .Retry("Do not emit bare done before taking an action or answering with say")
+        return .Retry("Nothing has run for the current request. Act now, or use say if no action is needed.")
     }
     if action is .Ignore { return .Finished("Ignored") }
     if agent_note(mut run, mut step, action) { return .Continue }
@@ -743,6 +790,7 @@ priv fn agent_step(mut run: RunState, config: AgentConfig) -> StepOutcome needs 
     let failed = outcome is .Retry(_)
     let steered = outcome is .Steered
     if !failed && !steered && !step.actions.is_empty() { agent_remember(mut run.history, step.event.turn, step.snap, step.actions) }
+    if run.phase == .Task && outcome is .Continue { outcome = agent_check_loop(mut run, step) }
     run.last_actions = if steered { [] } else { step.actions.clone() }
     agent_record(mut run.result, move step.event)
     outcome
