@@ -1286,8 +1286,19 @@ static BOOL isNoiseTranscript(NSString *spoken, int peakMilli, BOOL isLiveMic) {
 - (void)pauseForSleep {
     onMain(^{
         if (self.taskState != BFTaskIdle || self.micState != BFMicOff) {
-            self.pausedForSleep = self.voiceSessionWanted;
-            [self stop];
+            BOOL wanted = self.voiceSessionWanted && !self.voiceStopped;
+            bf_input_abort_all();
+            atomic_fetch_add(&g_cancel_epoch, 1);
+            self.voiceSessionWanted = NO;
+            self.pausedForSleep = wanted;
+            self.voiceStopped = NO;
+            [self.prompts removeAllObjects];
+            [self endListening:@"stopped" detail:@""];
+            if (self.taskState == BFTaskPending) {
+                self.taskState = BFTaskIdle;
+                self.currentMission = nil;
+            }
+            if (self.taskState == BFTaskIdle) [self updateRunningState:@"Ready"];
         }
     });
 }
@@ -1530,6 +1541,7 @@ static BOOL isNoiseTranscript(NSString *spoken, int peakMilli, BOOL isLiveMic) {
 
 - (void)hidePanel {
     _voiceSessionWanted = NO;
+    _pausedForSleep = NO;
     _typingMode = NO;
     [self endListening:@"stopped" detail:@""];
     [_panel orderOut:nil];
@@ -1575,6 +1587,7 @@ static BOOL isNoiseTranscript(NSString *spoken, int peakMilli, BOOL isLiveMic) {
 
 - (void)finishStop {
     _voiceStopped = YES;
+    _pausedForSleep = NO;
     _voiceSessionWanted = NO;
     if (_taskState == BFTaskPending) {
         _taskState = BFTaskIdle;
@@ -1782,47 +1795,47 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
         if (!capture) return NO;
         self.capture = capture;
         __weak BFVoiceCapture *weakCapture = capture;
-        uint64_t taskId = atomic_load(&g_active_task_id);
-        uint64_t epoch = bf_ui_cancel_epoch();
         uint64_t session = _listenSession;
-        dispatch_block_t stopTask = ^{
+        void (^stopTask)(uint64_t, uint64_t) = ^(uint64_t activeTask, uint64_t utterEpoch) {
             BFVoiceCapture *source = weakCapture;
-            if (!source) return;
+            if (!source || !activeTask) return;
             @synchronized (source) {
-                if (self.capture != source || taskId != atomic_load(&g_active_task_id) || epoch != bf_ui_cancel_epoch()) return;
+                if (self.capture != source || activeTask != atomic_load(&g_active_task_id) || utterEpoch != bf_ui_cancel_epoch()) return;
                 bf_input_abort_all();
             }
             onMain(^{ if (self.listenSession == session) [self finishStop]; });
         };
         if (bf_ws_stt_enabled()) {
             capture.streamPartial = ^(NSString *text) {
-                if (taskId && isVoiceStop(text)) stopTask();
+                uint64_t activeTask = atomic_load(&g_active_task_id);
+                if (activeTask && isVoiceStop(text)) stopTask(activeTask, bf_ui_cancel_epoch());
             };
         }
         capture.utterance = ^(NSData *pcm, BFVoiceSlice slice, NSString *streamed) {
+            uint64_t utterEpoch = bf_ui_cancel_epoch();
             [g_speech_queue addOperationWithBlock:^{
                 BFVoiceCapture *source = weakCapture;
-                if (!source || self.capture != source || epoch != bf_ui_cancel_epoch()) return;
-                NSString *prompt = @"BloodFall macOS voice assistant: play 2048, open Google Chrome, move left, move right, move up, move down, delete the ads using inspect element, DevTools.";
+                if (!source || self.capture != source || utterEpoch != bf_ui_cancel_epoch()) return;
                 uint64_t start = bf_now_ms();
                 size_t count = pcm.length / sizeof(float);
                 NSString *spoken = streamed;
                 if (!spoken) {
-                    spoken = slice.partial ? bf_stt_transcribe_partial_16k(pcm.bytes, count, prompt)
-                                           : bf_stt_transcribe_16k(pcm.bytes, count, prompt);
+                    spoken = slice.partial ? bf_stt_transcribe_partial_16k(pcm.bytes, count, nil)
+                                           : bf_stt_transcribe_16k(pcm.bytes, count, nil);
                 }
                 if (!spoken && !slice.partial && bf_ws_stt_enabled()) {
                     onMain(^{
-                        if (self.capture == source && epoch == bf_ui_cancel_epoch()) [self showMissionError:@"Transcription unavailable. Please repeat."];
+                        if (self.capture == source && utterEpoch == bf_ui_cancel_epoch()) [self showMissionError:@"Transcription unavailable. Please repeat."];
                     });
                     return;
                 }
                 uint64_t elapsed = bf_now_ms() - (streamed ? slice.speechEndMs : start);
-                BOOL stop = taskId && isVoiceStop(spoken);
-                if (self.capture != source || epoch != bf_ui_cancel_epoch()) return;
+                uint64_t activeTask = atomic_load(&g_active_task_id);
+                BOOL stop = activeTask && isVoiceStop(spoken);
+                if (self.capture != source || utterEpoch != bf_ui_cancel_epoch()) return;
                 if (slice.partial && ![source commitPartial:spoken slice:slice stop:stop]) return;
                 if (stop) {
-                    stopTask();
+                    stopTask(activeTask, utterEpoch);
                     traceDecode(slice, elapsed, slice.partial ? @"spec_commit" : @"final_decode");
                     return;
                 }
@@ -1830,7 +1843,7 @@ static int appendPCM(SFSpeechAudioBufferRecognitionRequest *request, AVAudioPCMB
                 isAddressedToAgent(spoken, ^(BOOL allowed) {
                     if (!allowed) return;
                     onMain(^{
-                        if (self.capture != source || epoch != bf_ui_cancel_epoch() || (!isStopWord(voiceWords(spoken)) && humanTyping())) return;
+                        if (self.capture != source || utterEpoch != bf_ui_cancel_epoch() || (!isStopWord(voiceWords(spoken)) && humanTyping())) return;
                         traceDecode(slice, elapsed, slice.partial ? @"spec_commit" : @"final_decode");
                         self.utterancePeakMilli = slice.peak;
                         [self submitSpoken:spoken];
@@ -2493,7 +2506,8 @@ void bf_ui_task_begin(uint64_t task_id, const uint8_t *label, size_t label_len) 
         if (!initialized) return;
         NSString *message = decode(label, label_len);
         onMain(^{
-            [ui endListening:@"stopped" detail:@""];
+            BOOL keepMic = ui.voiceSessionWanted && !simMode && ui.panel.isVisible && ui.capture && ui.micState == BFMicListening;
+            if (!keepMic) [ui endListening:@"stopped" detail:@""];
             setActiveTask(task_id);
             if (message.length || ui.taskState != BFTaskPending) ui.currentMission = formatMissionPillLabel(message);
             ui.taskState = BFTaskRunning;
@@ -2512,12 +2526,15 @@ void bf_ui_task_end(uint64_t task_id, int32_t ok, const uint8_t *summary, size_t
         NSString *message = decode(summary, summary_len);
         onMain(^{
             if (atomic_load(&g_active_task_id) != task_id) return;
-            [ui endListening:@"stopped" detail:@""];
+            BOOL keepMic = ui.voiceSessionWanted && !simMode && ui.panel.isVisible && ui.capture && ui.micState == BFMicListening;
+            if (!keepMic) [ui endListening:@"stopped" detail:@""];
             setActiveTask(0);
             ui.taskState = BFTaskIdle;
             ui.currentMission = nil;
             simEvent(@"task_end", @{@"task_id": @(task_id), @"ok": @((BOOL)(ok != 0))});
-            if (ui.voiceSessionWanted && !simMode && ui.panel.isVisible) {
+            if (keepMic) {
+                [ui updateRunningState:@"Listening"];
+            } else if (ui.voiceSessionWanted && !simMode && ui.panel.isVisible) {
                 [ui resumeVoiceAfter:100];
             } else {
                 ui.voiceSessionWanted = NO;
