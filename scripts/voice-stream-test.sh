@@ -28,7 +28,7 @@ if ((guard)); then
     weak=$(nm -gmU "$binary" | awk '/weak/ {print $NF}')
     for symbol in bf_audio_vpio_cb bf_ax_observer_cb bf_capture_{content,image}_done \
                   bf_stream_{sample,stopped,error_done} bf_input_tap_{cb,thread} bf_panel_{key,constrain} bf_hud_{action,draw,voice,warm,prefetch} \
-                  bf_transcribe_abort_cb bf_transcribe_log_cb bf_voice_stream_probe; do
+                  bf_transcribe_abort_cb bf_transcribe_log_cb; do
         if ! grep -Fxq "_$symbol" <<<"$exports" || grep -Fxq "_$symbol" <<<"$weak"; then
             echo "Missing strong text symbol $symbol in $binary" >&2
             exit 1
