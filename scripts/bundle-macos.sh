@@ -92,13 +92,13 @@ codesign "${sign_args[@]}" dist/blood-fall
 cp dist/blood-fall "$contents/MacOS/BloodFall"
 
 frameworks="$contents/Frameworks"
-for name in libsherpa-onnx-c-api.dylib libonnxruntime.dylib liblitert-lm.dylib libLiteRtDispatch_AppleCoreAI.dylib; do
+for name in libsherpa-onnx-c-api.dylib libonnxruntime.dylib; do
     [[ -f build/vendor/$name ]] || continue
     mkdir -p "$frameworks"
     lib="$frameworks/$name"
     cp "build/vendor/$name" "$lib"
     install_name_tool -id "@rpath/$name" "$lib"
-    if [[ $name == libsherpa-onnx-c-api.dylib || $name == liblitert-lm.dylib ]]; then
+    if [[ $name == libsherpa-onnx-c-api.dylib ]]; then
         if ! otool -l "$lib" | awk '$1 == "path" && $2 == "@loader_path" { found=1 } END { exit !found }'; then
             install_name_tool -add_rpath @loader_path "$lib"
         fi

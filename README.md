@@ -8,7 +8,7 @@ Use voice or text to control macOS apps. Press **Option+Shift+Space**, then say 
 
 Ask “Where is Export?” Then ask “What does it do?” Both turns appear in the same conversation. You can also use the CLI or connect an MCP client.
 
-- **Vision and local oMLX:** Each non-private model request includes a fresh screenshot and Accessibility (AX) controls (on Retina displays, use screenshot coordinates for `zoom`). `blood-fall` auto-detects nested `~/.omlx/models/<org>/<model>` directories (with `config.json`) and pre-forks its static system prompt in the background at HUD startup using two loopback-only `max_tokens=1` calls so Turn 1 hits the in-RAM prefix cache. Configure oMLX with Metal 4 `a8_prefill` and `DFlash2` adaptive drafting on the GPU to leave the Neural Engine available for voice processing. Stable app hints and conversation text precede the changing screen and clock lines for prefix reuse.
+- **Vision and local oMLX:** Each non-private model request includes a fresh screenshot and Accessibility (AX) controls (on Retina displays, use screenshot coordinates for `zoom`). `blood-fall` auto-detects nested `~/.omlx/models/<org>/<model>` directories (with `config.json`) and pre-forks its static system prompt in the background at HUD startup using two loopback-only `max_tokens=1` calls so Turn 1 hits the in-RAM prefix cache. Configure oMLX with Metal 4 `a8_prefill` and `DFlash2` adaptive drafting on the GPU. Stable app hints and conversation text precede the changing screen and clock lines for prefix reuse.
 - **HUD:** Drag the two-tier HUD to reposition it. It stays below the display notch. Click the 18 x 18 logo in the menu bar for **Show Last Reply**, **Copy Last Reply** or **Snap HUD to Top Center**.
 - **Callouts:** Each line has 18 pt text on a translucent background. `ReadingTime` sets the display time from 4.5 s to 45 s. Hover over a callout to pause the timer.
 - **Guide mode:** Ask for a circle, box, arrow or freehand drawing. With `draw`, strokes follow quadratic Bézier curves. Drawings with three or more strokes stay visible for 30 s. `DrawingsOnScreen` lists visible marks in the model context.
@@ -23,6 +23,8 @@ With the lid open, use the built-in microphone for input and AirPods for playbac
 Silero VAD v5 measures silence in 32 ms windows and resets after 1 s of idle silence. For local transcription, run `./scripts/local-stt.sh --install` once. This installs **Qwen3-ASR-1.7B-8bit** and its MLX dependencies on Apple Silicon. The app starts the local server when needed.
 
 With `AI_GATEWAY_API_KEY` set, audio can also go to `microsoft/mai-transcribe-2.5` through Vercel AI Gateway with zero data retention (ZDR). Set `BLOODFALL_CLOUD_STT=0` to keep transcription local.
+
+Explicit commands and follow-ups skip the speech check. When idle, Blood Fall can send the transcript, active app, redacted window title and a short excerpt of the last reply to Jev through AI Gateway with ZDR. Set `BLOODFALL_AMBIENT_GATE=0` to disable this check. Without a Gateway key or a confident answer, the HUD shows what it heard. Press **Type** to send it.
 
 The [voice suite](scripts/voice-stream-test.sh) covers 33 streaming scenarios. Say “stop” to interrupt an active task. Replies appear as text. Set `BLOODFALL_SOUNDS=0` to mute the glass cues.
 
@@ -112,8 +114,6 @@ cd blood-fall
 # For local voice, install uv first (brew install uv).
 ./scripts/fetch-local-models.sh vad dylib
 ./scripts/local-stt.sh --install
-# Optional on macOS 27+: install Gemma 4 E2B and LiteRT.
-./scripts/fetch-local-models.sh ane litert
 
 ./scripts/install.sh
 open ~/Applications/BloodFall.app

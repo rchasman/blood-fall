@@ -6,7 +6,7 @@ models=${BLOOD_FALL_MODELS:-"$HOME/Library/Application Support/blood-fall/models
 lock="$root/scripts/local-models.lock"
 
 usage() {
-    echo "Usage: $0 {vad|dylib|ane|litert} ..." >&2
+    echo "Usage: $0 {vad|dylib} ..." >&2
     exit 2
 }
 
@@ -20,8 +20,8 @@ trap 'if [[ -n $stage ]]; then rm -rf "$stage"; fi' EXIT
 fetch_group() {
     local wanted=$1 dir=$models group archive_sha output_sha url member dest target archive
     case $wanted in
-        dylib|litert) dir="$root/build/vendor" ;;
-        vad|ane) ;;
+        dylib) dir="$root/build/vendor" ;;
+        vad) ;;
         *) usage ;;
     esac
     mkdir -p "$dir"

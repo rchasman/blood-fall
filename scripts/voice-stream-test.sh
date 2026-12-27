@@ -26,7 +26,7 @@ if ((guard)); then
     if ((installed)) || [[ ! -x $binary ]]; then binary=$HOME/Applications/BloodFall.app/Contents/MacOS/BloodFall; fi
     exports=$(nm -gU "$binary" | awk '$2 == "T" {print $3}')
     weak=$(nm -gmU "$binary" | awk '/weak/ {print $NF}')
-    for symbol in bf_ane_stream_cb bf_audio_vpio_cb bf_ax_observer_cb bf_capture_{content,image}_done \
+    for symbol in bf_audio_vpio_cb bf_ax_observer_cb bf_capture_{content,image}_done \
                   bf_stream_{sample,stopped,error_done} bf_input_tap_{cb,thread} bf_panel_{key,constrain} bf_hud_{action,draw,voice,warm,prefetch}; do
         if ! grep -Fxq "_$symbol" <<<"$exports" || grep -Fxq "_$symbol" <<<"$weak"; then
             echo "Missing strong text symbol $symbol in $binary" >&2
