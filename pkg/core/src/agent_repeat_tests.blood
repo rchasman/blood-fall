@@ -66,7 +66,7 @@ test "model resilience stops during backoff before another request" {
 
 test "drawings appear only in the current user message and disappear after clear" {
     provide { Desktop.Fake, Clock.Fake, Ui.Fake } {
-        let run = agent_start("Explain", .Guide, AgentThread.new(), 0, Epochs { input: 0, ui: 0 })
+        let run = agent_start("Explain", .Guide, AgentThread.new(), 0, Epochs { input: 0, ui: 0, stop: 0 })
         run.history.push(agent_text_message("assistant", "Earlier"))
         let step = agent_step_new(agent_event(1, "ax", 0.0, false), agent_window("Browser"))
         let drawn = "[Your drawings on screen (excluded from screenshot): 1 shape (circle); annot clear removes them]"
@@ -412,5 +412,153 @@ test "private windows skip all ambient acquisition and private clipboards never 
         assert run_live("Read copied text", .Drive, agent_config(2), AgentThread.new()).completed
         assert Model.FakeControl.requests()[1].text.contains("Clipboard holds private/concealed content and cannot be read")
         assert !Desktop.FakeControl.ambient_calls().contains("clipboard_text 19")
+    }
+}
+
+test "runaway stream drops the batch and partial tail before retrying on planner" {
+    provide { Desktop.Fake, Model.Fake, Input.Fake, Confirm.Allow, Clock.Fake, Ui.Fake, Trace.Off } {
+        let blanks = std.text.join(["\n" for _ in 0..20], "")
+        Model.FakeControl.set_turns([["key left\n${blanks}key right", "done"], ["say \"Recovered\""]])
+        let result = run_live("Check the screen", .Drive, agent_config(2), AgentThread.new())
+        assert result.completed && result.reply == "Recovered" && result.turns[1].escalated
+        assert Model.FakeControl.cancelled_streams() == 1 && Input.FakeControl.performed_count() == 0
+        assert Model.FakeControl.requests()[1].text.contains("Model stream looped (consecutive blank lines); escalating.")
+    }
+}
+
+priv layer Model.StopBeforeInput: Model needs { Model, Input.FakeControl } {
+    fn poll_stream(stream_id: u64) -> StreamPoll {
+        Input.FakeControl.set_stop_epoch(42)
+        Model.poll_stream(stream_id)
+    }
+    ..
+}
+
+test "a hard stop alone cancels before dispatch without waiting for idle" {
+    provide { Desktop.Fake, Model.Fake, Model.StopBeforeInput, Input.Fake, Confirm.Allow, Clock.Fake, Ui.Fake, Trace.Off } {
+        Model.FakeControl.set_script(["key left\ndone\n"], true)
+        let result = run_live("Check the screen", .Drive, agent_config(2), AgentThread.new())
+        assert !result.completed && result.summary == "Stopped (interrupted)" && result.total_ms < 50.0
+        assert Input.FakeControl.performed_count() == 0 && Model.FakeControl.cancelled_streams() == 1
+    }
+}
+
+priv layer Model.YieldSecond: Model needs { Model, Input.FakeControl } {
+    fn poll_stream(stream_id: u64) -> StreamPoll {
+        if stream_id == 2 { Input.FakeControl.trigger_yield() }
+        Model.poll_stream(stream_id)
+    }
+    ..
+}
+
+test "mouse yield waits for idle and allows the same action on a new observation at the turn limit" {
+    provide { Desktop.Fake, Desktop.AgentTrace, Model.Fake, Model.YieldSecond, Input.Fake, Confirm.Allow, Clock.Fake, Ui.Fake, Trace.Off } {
+        Model.FakeControl.set_turns([["key left"], ["key right\n"], ["key left\ndone"]])
+        let result = run_live("Check the screen", .Drive, agent_config(2), AgentThread.new())
+        assert result.completed && result.turns.len() == 2 && !result.turns[1].escalated
+        assert result.total_ms >= 1560.0 && result.total_ms < 1800.0
+        assert Input.FakeControl.performed_actions() == [.Key("left"), .Key("left")]
+        assert Model.FakeControl.requests().len() == 3 && Model.FakeControl.cancelled_streams() == 1
+        assert [s.clone() for s in Ui.FakeControl.statuses() if s == "captured AX"].len() == 3
+    }
+}
+
+test "mouse yield times out with the button down" {
+    provide { Desktop.Fake, Model.Fake, Model.YieldSecond, Input.Fake, Confirm.Allow, Clock.Fake, Ui.Fake, Trace.Off } {
+        Input.FakeControl.set_human_state(HumanState { buttons_down: true })
+        Model.FakeControl.set_turns([["note \"waiting\""], ["key right\n"]])
+        let result = run_live("Check the screen", .Drive, agent_config(2), AgentThread.new())
+        assert !result.completed && result.summary == "Stopped (interrupted)" && result.total_ms >= 30000.0
+        assert Input.FakeControl.performed_count() == 0
+    }
+}
+
+priv layer Model.SteerAfterGrant: Model needs { Model, Ui.FakeControl } {
+    fn poll_stream(stream_id: u64) -> StreamPoll {
+        let poll = Model.poll_stream(stream_id)
+        if stream_id == 1 && poll is .Done(_) { Ui.FakeControl.queue_barge_in("Do the next one") }
+        poll
+    }
+    ..
+}
+
+test "steering revokes a standing grant before the next remove" {
+    provide { Desktop.Fake, Model.Fake, Model.SteerAfterGrant, Input.Fake, Confirm.Fake, Clock.Fake, Ui.Fake, Trace.Off } {
+        let snap = fake_window("Editor")
+        snap.bundle_id = "org.example.Editor"
+        snap.elements[0].title = "Delete"
+        Desktop.FakeControl.set_snapshot(snap)
+        Confirm.FakeControl.set_standing(true)
+        Model.FakeControl.set_turns([["click #1\nclick #1\n"], ["click #1\ndone"]])
+        let result = run_live("Clean the list", .Drive, agent_config(2), AgentThread.new())
+        assert result.completed && result.steered.len() == 1
+        assert Input.FakeControl.performed_count() == 3 && Confirm.FakeControl.requests().len() == 2
+    }
+}
+
+test "undo restores a checkbox and full text newest first and stops before a barrier" {
+    provide { Desktop.Fake, Model.Fake, Input.Fake, Input.EditFields, Confirm.Allow, Clock.Fake, Ui.Fake, Trace.Memory } {
+        Desktop.FakeControl.set_snapshot(editable_snapshot())
+        Desktop.FakeControl.set_focus_info(.Some(FocusInfo { pid: 88 }))
+        Desktop.FakeControl.set_full_element_value(1, "original private contents")
+        Model.FakeControl.set_turns([["set #1 \"first\"\nkey left\nset #1 \"second\"\nclick #2\nundo\ndone"]])
+        let result = run_live("Edit and reverse", .Drive, agent_config(1), AgentThread.new())
+        assert result.completed
+        assert Input.FakeControl.performed_actions() == [.Set { element_id: 1, text: "first" }, .Key("left"), .Set { element_id: 1, text: "second" },
+            .Click(.Element(2)), .Click(.Element(2)), .Set { element_id: 1, text: "first" }]
+        assert Ui.FakeControl.statuses().contains("Undid 2 of 3 steps (stopped: irreversible action)")
+        assert !std.text.join(Trace.FakeControl.lines(), " ").contains("original private contents")
+    }
+}
+
+priv layer Model.ExternalEdit: Model needs { Model, Desktop.FakeControl } {
+    fn poll_stream(stream_id: u64) -> StreamPoll {
+        if stream_id == 2 { Desktop.FakeControl.set_full_element_value(1, "other edit") }
+        Model.poll_stream(stream_id)
+    }
+    ..
+}
+
+test "undo stops before overwriting an external edit or restoring an earlier checkbox" {
+    provide { Desktop.Fake, Model.Fake, Model.ExternalEdit, Input.Fake, Input.EditFields, Confirm.Allow, Clock.Fake, Ui.Fake, Trace.Off } {
+        Desktop.FakeControl.set_snapshot(editable_snapshot())
+        Desktop.FakeControl.set_focus_info(.Some(FocusInfo { pid: 88 }))
+        Desktop.FakeControl.set_full_element_value(1, "original")
+        Model.FakeControl.set_turns([["click #2\nset #1 \"first\""], ["undo\ndone"]])
+        let result = run_live("Edit and reverse", .Drive, agent_config(2), AgentThread.new())
+        assert result.completed && Input.FakeControl.performed_count() == 2
+        assert Ui.FakeControl.statuses().contains("Undid 0 of 2 steps (stopped: target changed or unavailable)")
+        assert Desktop.full_element_value(1) == .Some("other edit")
+    }
+}
+
+priv fn tiled_editor(layout: str) -> WindowInfo {
+    let frame = agent_frame().display.bounds
+    if layout == "left" { frame.width = 800.0 }
+    WindowInfo { number: 7, pid: 88, bundle: "org.example.Editor", app: "Editor", title: "Draft", front: true, visible: true, frame }
+}
+
+priv layer Desktop.TileEditor: Desktop needs { Desktop, Desktop.FakeControl } {
+    fn arrange_target(window: WindowInfo, layout: str) -> Result<str, str> {
+        Desktop.FakeControl.set_window_list([tiled_editor(layout)])
+        Desktop.arrange_target(window, layout)
+    }
+    fn arrange_window(layout: str) -> Result<str, str> {
+        Desktop.FakeControl.set_window_list([tiled_editor(layout)])
+        Desktop.arrange_window(layout)
+    }
+    ..
+}
+
+test "undo verifies the moved window before restoring its exact named slot through the gate" {
+    for command in ["arrange left", "arrange w1 left"] {
+        provide { Desktop.Fake, Desktop.TileEditor, Model.Fake, Input.Fake, Confirm.Deny, Clock.Fake, Ui.Fake, Trace.Off } {
+            Desktop.FakeControl.set_frame(agent_frame())
+            Desktop.FakeControl.set_window_list([tiled_editor("full")])
+            Model.FakeControl.set_turns([["$command\nundo\ndone"]])
+            let result = run_live("Tile and restore", .Drive, agent_config(1), AgentThread.new())
+            assert result.completed && Desktop.FakeControl.arrangements() == ["left", "full"]
+            assert Desktop.window_list() == [tiled_editor("full")] && Ui.FakeControl.statuses().contains("Undid 1 of 1 steps")
+        }
     }
 }
