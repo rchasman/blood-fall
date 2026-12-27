@@ -8,6 +8,7 @@ priv struct DetectorClock {
     frames: u64 = 0
     seq: u64 = 0
     held: bool = false
+    fast: bool = false
     gen: u64 = 0
     elapsed: u64 = 0
     speech: u64 = 0
@@ -19,15 +20,22 @@ priv struct DetectorClock {
 }
 
 @derive(Copy, Eq)
-priv enum TimedInput { Speech, Silence, HoldSilence, LongOnset }
+priv enum TimedInput { Speech, Silence, HoldSilence, FastSilence, LongOnset }
 
 @derive(Copy)
 priv struct DetectorSpec {}
 
 impl verify.Named<TimedInput> for DetectorSpec {
     fn action_name(_m: Self, a: TimedInput) -> str {
-        match a { .Speech => "speech", .Silence => "silence", .HoldSilence => "hold and wait", .LongOnset => "14.8 s onset" }
+        match a { .Speech => "speech", .Silence => "silence", .HoldSilence => "hold and wait", .FastSilence => "release and wait", .LongOnset => "14.8 s onset" }
     }
+}
+
+// Visit both sides of each endpoint while keeping the cap and idle clocks on 100 ms ticks.
+priv fn detector_tick(a: TimedInput, elapsed: u64, quiet: u64) -> u64 {
+    if a == .LongOnset { return 14_800 }
+    if a == .Speech || elapsed >= 14_800 { return 100 }
+    match quiet { 100 => 155, 255 => 1, 256 => 383, 639 => 1, 640 => 63, 703 => 1, _ => 100 }
 }
 
 impl verify.Model<DetectorClock, TimedInput> for DetectorSpec {
@@ -36,12 +44,14 @@ impl verify.Model<DetectorClock, TimedInput> for DetectorSpec {
         if s.frames == 10 { return }
         if s.frames == 0 { out.push(.LongOnset) }
         if s.pending && !s.held { out.push(.HoldSilence) }
+        if s.pending && !s.fast { out.push(.FastSilence) }
         out.push(.Speech)
         out.push(.Silence)
     }
     fn step(_m: Self, s: DetectorClock, a: TimedInput) -> Option<DetectorClock> {
         if s.frames == 10 || (a == .LongOnset && s.frames != 0) { return .None }
         if a == .HoldSilence && (!s.pending || s.held) { return .None }
+        if a == .FastSilence && (!s.pending || s.fast) { return .None }
         let frames = s.frames + 1
         if !s.active && a == .Silence {
             let reset = s.idle == 900
@@ -52,10 +62,12 @@ impl verify.Model<DetectorClock, TimedInput> for DetectorSpec {
             let duration = if a == .LongOnset { 14_800u64 } else { 100u64 }
             return .Some(DetectorClock { frames, seq: s.seq, gen: s.gen + 1, elapsed: duration, speech: duration, active: true })
         }
-        let held = a == .HoldSilence || (s.held && a == .Silence)
-        let endpoint = if held { 704u64 } else { 256u64 }
-        let elapsed = s.elapsed + 100
-        let quiet = if a != .Speech { s.quiet + 100 } else { 0u64 }
+        let held = a == .HoldSilence || (s.held && a != .Speech)
+        let fast = a == .FastSilence || (s.fast && a != .Speech)
+        let endpoint = if fast { 256u64 } else if held { 704u64 } else { 640u64 }
+        let tick = detector_tick(a, s.elapsed, s.quiet)
+        let elapsed = s.elapsed + tick
+        let quiet = if a != .Speech { s.quiet + tick } else { 0u64 }
         let speech = if a != .Speech { s.speech } else { s.speech + 100 }
         let outcome: AudioOutcome = if elapsed == 15_000 { .Cap(s.gen) }
             else if quiet >= endpoint { .Endpoint(s.gen) }
@@ -64,7 +76,7 @@ impl verify.Model<DetectorClock, TimedInput> for DetectorSpec {
             else { .Idle }
         let active = elapsed < 15_000 && quiet < endpoint
         let seq = if outcome is .Decode(_) { s.seq + 1 } else { s.seq }
-        .Some(DetectorClock { frames, seq, held: active && held, gen: s.gen, elapsed, speech, quiet, active, pending: active && quiet > 0, outcome })
+        .Some(DetectorClock { frames, seq, held: active && held, fast: active && fast, gen: s.gen, elapsed, speech, quiet, active, pending: active && quiet > 0, outcome })
     }
 }
 
@@ -83,7 +95,11 @@ impl verify.Sut<DetectorClock, TimedInput> for DetectorRun {
     }
     fn apply(mut r: Self, a: TimedInput) fails { verify.Refused } {
         r.frames += 1
-        let duration = if a == .LongOnset { 14_800u64 } else { 100u64 }
+        let quiet = if r.d.in_speech { r.d.silence_ms } else { 0u64 }
+        let duration = detector_tick(a, r.d.utterance_ms, quiet)
+        let gen = r.d.generation
+        let seq = r.d.spec_seq
+        if a == .FastSilence && !r.d.use_short_endpoint(gen, seq) { fail verify.Refused {} }
         if a == .HoldSilence { r.d.enable_hold() }
         let speech = a == .Speech || a == .LongOnset
         let resume = speech && r.d.spec_fired
@@ -98,11 +114,15 @@ impl verify.Sut<DetectorClock, TimedInput> for DetectorRun {
             .DiscardSpeculative { generation } => .Discard(generation),
             .Commit { generation } => if r.d.capped() { .Cap(generation) } else { .Endpoint(generation) },
         }
+        if resume && r.d.use_short_endpoint(gen, seq) { fail verify.Refused {} }
+        if r.outcome is .Decode(_) {
+            if r.d.use_short_endpoint(gen, seq) || r.d.use_short_endpoint(gen - 1, seq + 1) { fail verify.Refused {} }
+        }
     }
     fn observe(r: Self) -> DetectorClock {
         let d = r.d
         let keep = d.in_speech || r.outcome is .Cap(_) || r.outcome is .Endpoint(_)
-        DetectorClock { frames: r.frames, seq: d.spec_seq, held: d.hold_active, gen: d.generation, active: d.in_speech, pending: d.spec_fired,
+        DetectorClock { frames: r.frames, seq: d.spec_seq, held: d.hold_active, fast: d.fast_release, gen: d.generation, active: d.in_speech, pending: d.spec_fired,
             elapsed: if keep { d.utterance_ms } else { 0u64 }, speech: if keep { d.speech_ms } else { 0u64 },
             quiet: if keep { d.silence_ms } else { 0u64 }, idle: d.idle_silence_ms, outcome: r.outcome }
     }
@@ -131,7 +151,7 @@ priv struct StreamTrace {
 }
 
 @derive(Copy)
-priv struct StreamSpec { ms: u64, endpoint: u64 }
+priv struct StreamSpec { ms: u64, endpoint: u64, prefix: u64 }
 
 // Reconstruct spans from the full speech mask, independent of the ring and accumulator.
 priv fn expected_stream(frames: u64, voiced: u64, m: StreamSpec) -> StreamTrace {
@@ -190,14 +210,15 @@ impl verify.Named<bool> for StreamSpec {
 
 impl verify.Model<StreamTrace, bool> for StreamSpec {
     fn init(_m: Self, mut out: Vec<StreamTrace>) { out.push(StreamTrace {}) }
-    fn actions(_m: Self, s: StreamTrace, mut out: Vec<bool>) {
-        if s.frames < 10 {
+    fn actions(m: Self, s: StreamTrace, mut out: Vec<bool>) {
+        if s.frames < 2 { out.push(m.prefix & (1u64 << s.frames) != 0) }
+        else if s.frames < 10 {
             out.push(false)
             out.push(true)
         }
     }
     fn step(m: Self, s: StreamTrace, speech: bool) -> Option<StreamTrace> {
-        if s.frames >= 10 { return .None }
+        if s.frames >= 10 || (s.frames < 2 && speech != (m.prefix & (1u64 << s.frames) != 0)) { return .None }
         let voiced = if speech { s.voiced | (1u64 << s.frames) } else { s.voiced }
         .Some(expected_stream(s.frames + 1, voiced, m))
     }
@@ -249,16 +270,22 @@ impl verify.Sut<StreamTrace, bool> for StreamRun {
     fn observe(r: Self) -> StreamTrace { r.trace.clone() }
 }
 
-test "pipeline matches every ten-window ramp partition at silence and cap boundaries" {
+priv fn verify_stream(prefix: u64) needs { std.test.Asserts } {
     for ms in [128u64, 176u64, 3750u64] {
-        let endpoint = if ms == 176 { 704u64 } else { 256u64 }
-        let sp = verify.spec<StreamSpec, StreamTrace, bool>(StreamSpec { ms, endpoint })
+        let endpoint = if ms == 176 { 704u64 } else { 640u64 }
+        let sp = verify.spec<StreamSpec, StreamTrace, bool>(StreamSpec { ms, endpoint, prefix })
         let graph = sp.explore(.{})
-        assert graph.states_len() == 2047 && graph.generated_edges() == 2046
+        assert graph.states_len() == 513 && graph.generated_edges() == 512
         let run = StreamRun { hold: ms == 176, p: VoicePipeline.with_sizes(4, ms, 8), trace: StreamTrace {} }
         sp.conform(graph, mut run, .{})
     }
 }
+
+// Partition by the first two windows to fit each proof in the VM allocation limit.
+test "ten-window ramp starting with silence then silence" { verify_stream(0) }
+test "ten-window ramp starting with speech then silence" { verify_stream(1) }
+test "ten-window ramp starting with silence then speech" { verify_stream(2) }
+test "ten-window ramp starting with speech then speech" { verify_stream(3) }
 
 priv fn framer_trial(mut tape: std.Tape) -> bool {
     let count = tape.uint_span(1, 12) * 512
