@@ -1,0 +1,90 @@
+namespace fall.macos
+
+pub struct DecideJobSpec {
+    pub route: fall.core.DeciderRoute
+    pub url: str
+    pub api_key: str
+    pub body: str
+    pub timeout_ms: u64 = 1500
+}
+
+pub enum DecideRawPoll {
+    Pending
+    Done { body: str, latency_ms: f64 }
+    Failed(str)
+}
+
+pub service DeciderNet {
+    fn start(spec: DecideJobSpec) -> u64
+    fn poll(id: u64) -> DecideRawPoll
+    fn cancel(id: u64)
+}
+
+priv const MAX_DECIDE_BODY: u64 = 262_144
+
+priv struct DecideJob {
+    started_ns: u64
+    timeout_ns: u64
+    body: std.bytes.Bytes
+}
+
+priv fn read_decision(mut job: DecideJob, id: u64) -> DecideRawPoll needs { std.sys.Clock } {
+    loop {
+        if std.sys.Clock.now() - job.started_ns >= job.timeout_ns { return .Failed("Decider timed out") }
+        let read = net_stream_read(id, 0)
+        if read.code == -2 { return .Pending }
+        if read.code == 1 {
+            if job.body.len() + read.data.len() > MAX_DECIDE_BODY { return .Failed("Decider response too large") }
+            job.body.push_bytes(read.data)
+            continue
+        }
+        if read.code != 0 || read.status != 200 { return .Failed("Decider request failed (HTTP ${read.status})") }
+        let body = job.body.to_str() ?? return .Failed("Invalid Decider response encoding")
+        let latency_ms = (std.sys.Clock.now() - job.started_ns).to_f64() / 1_000_000.0
+        return .Done { body, latency_ms }
+    }
+}
+
+priv fn release_decide_jobs(move state: std.sync.Shared<std.sync.Mutex<Map<u64, DecideJob>>>) {
+    let jobs = std.sync.Shared.with_mutex(state) { mut active => std.mem.replace(mut active, Map.new<u64, DecideJob>()) }
+    for id in jobs.keys_view() { net_stream_cancel(id) }
+    std.sync.Shared.release_mutex(move state)
+}
+
+pub layer DeciderNet.Live: DeciderNet needs { NetWorker, std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<Map<u64, DecideJob>>> = std.sync.Shared.new_mutex(Map.new<u64, DecideJob>())
+    defer release_decide_jobs(move state)
+
+    fn start(spec: DecideJobSpec) -> u64 {
+        if spec.route is .Off || spec.body.is_empty() { return 0 }
+        let local = url_is_loopback(spec.url)
+        if spec.route is .Loopback && !local { return 0 }
+        let headers: Vec<(str, str)> = []
+        if !local && !spec.api_key.is_empty() { headers.push(("Authorization", "Bearer ${spec.api_key}")) }
+        let timeout_ns = std.num.max(100, std.num.min(spec.timeout_ms, 15_000)) * 1_000_000
+        let started_ns = std.sys.Clock.now()
+        let id = NetWorker.start(spec.url, headers, spec.body)
+        if id == 0 { return 0 }
+        std.sync.Shared.with_mutex(state) { mut jobs =>
+            jobs.insert(id, DecideJob { started_ns, timeout_ns, body: std.bytes.Bytes.new() })
+        }
+        id
+    }
+
+    fn poll(id: u64) -> DecideRawPoll {
+        let (result, retire) = std.sync.Shared.with_mutex<Map<u64, DecideJob>, (DecideRawPoll, bool)>(state) { mut jobs =>
+            let .Some(job) = jobs.remove(id) else { return (.Failed("Inactive Decider request"), false) }
+            let poll = read_decision(mut job, id)
+            let pending = poll is .Pending
+            if pending { jobs.insert(id, move job) }
+            (move poll, !pending)
+        }
+        if retire { net_stream_cancel(id) }
+        result
+    }
+
+    fn cancel(id: u64) {
+        let retire = std.sync.Shared.with_mutex(state) { mut jobs => jobs.remove(id).is_some() }
+        if retire { net_stream_cancel(id) }
+    }
+}

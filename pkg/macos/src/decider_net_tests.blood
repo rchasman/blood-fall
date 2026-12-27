@@ -1,0 +1,106 @@
+namespace fall.macos
+
+priv fn await_decision(id: u64) -> DecideRawPoll needs { DeciderNet, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 2_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let result = DeciderNet.poll(id)
+        if !(result is .Pending) { return result }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    .Failed("Test deadline exceeded")
+}
+
+test "loopback decider posts the exact JSON without credentials and returns the full response" {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup, NetWorker.Live, DeciderNet.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close(move listener) ?? ()
+        let port = std.sys.Net.local_port(listener)?
+        let payload = "{\"question\":\"ready?\"}"
+        let id = DeciderNet.start(DecideJobSpec { route: .Loopback, url: "http://127.0.0.1:$port/decide", api_key: "secret", body: payload.clone() })
+        assert id != 0
+        assert DeciderNet.poll(id) is .Pending
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close(move peer) ?? ()
+        let wire = std.bytes.Bytes.new()
+        while !(wire.to_str() ?? "").contains("\r\n\r\n") {
+            assert std.sys.Net.recv_upto(peer, mut wire, 4096)? > 0
+        }
+        let headers = wire.to_str()?.split("\r\n\r\n")[0]
+        assert headers.starts_with("POST /decide HTTP/1.1\r\n")
+        assert !std.text.ascii_lower_str(headers).contains("authorization:")
+        while wire.len() < headers.len() + 4 + payload.len() {
+            assert std.sys.Net.recv_upto(peer, mut wire, 4096)? > 0
+        }
+        assert wire.to_str()?.ends_with("\r\n\r\n$payload")
+        let response = "{\"answer\":true}"
+        std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: ${response.len()}\r\n\r\n$response"))?
+        let .Done { body, latency_ms } = await_decision(id) else { fail NotFound {} }
+        assert body == response && latency_ms > 0.0
+    }
+}
+
+priv layer RejectDecideDispatch: NetWorker {
+    fn start(url: str, headers: Vec<(str, str)>, body: str) -> u64 { 1 }
+}
+
+test "loopback decider rejects a remote host before dispatch" {
+    provide { std.sys.Host, RejectDecideDispatch, DeciderNet.Live } {
+        assert DeciderNet.start(DecideJobSpec { route: .Loopback, url: "https://localhost.invalid/decide", api_key: "secret", body: "{}" }) == 0
+    }
+}
+
+test "decider rejects a response one byte above 256 KiB across reads" {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup, NetWorker.Live, DeciderNet.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close(move listener) ?? ()
+        let port = std.sys.Net.local_port(listener)?
+        let id = DeciderNet.start(DecideJobSpec { route: .Loopback, url: "http://127.0.0.1:$port/decide", api_key: "", body: "{}" })
+        assert id != 0
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close(move peer) ?? ()
+        let wire = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(peer, mut wire, 4096)? > 0
+        std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 262145\r\n\r\n"))?
+        std.sys.Net.send(peer, std.Vec.zeroed_u8(262_145))?
+        let .Failed(message) = await_decision(id) else { fail NotFound {} }
+        assert message == "Decider response too large"
+        assert net_stream_read(id, 0).code == -1
+    }
+}
+
+test "decider times out promptly while a connected server withholds its reply" {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup, NetWorker.Live, DeciderNet.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close(move listener) ?? ()
+        let port = std.sys.Net.local_port(listener)?
+        let start = std.sys.Clock.now()
+        let id = DeciderNet.start(DecideJobSpec { route: .Loopback, url: "http://127.0.0.1:$port/decide", api_key: "", body: "{}", timeout_ms: 1 })
+        assert id != 0
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close(move peer) ?? ()
+        let wire = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(peer, mut wire, 4096)? > 0
+        let .Failed(message) = await_decision(id) else { fail NotFound {} }
+        let elapsed = std.sys.Clock.now() - start
+        assert message == "Decider timed out"
+        assert elapsed >= 100_000_000 && elapsed < 500_000_000
+        assert net_stream_read(id, 0).code == -1
+    }
+}
+
+test "cancelling a pending decision retires the stream and removes the job" {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup, NetWorker.Live, DeciderNet.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close(move listener) ?? ()
+        let port = std.sys.Net.local_port(listener)?
+        let id = DeciderNet.start(DecideJobSpec { route: .Loopback, url: "http://127.0.0.1:$port/decide", api_key: "", body: "{}" })
+        assert id != 0
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close(move peer) ?? ()
+        assert DeciderNet.poll(id) is .Pending
+        DeciderNet.cancel(id)
+        assert net_stream_read(id, 0).code == -1
+        let .Failed(message) = DeciderNet.poll(id) else { fail NotFound {} }
+        assert message == "Inactive Decider request"
+    }
+}
