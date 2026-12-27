@@ -1,5 +1,6 @@
 namespace fall.core
 
+const MAX_MISSES: u64 = 6
 const MAX_RETRIES: u64 = 3
 const MAX_LIVE_TURNS: u64 = 60
 const SETTLE_MS: u64 = 180
@@ -48,6 +49,7 @@ priv enum StepOutcome {
     Steered
     Escalate
     Retry(str)
+    Missed(str)
     Finished(str)
     Failed(str)
     Interrupted
@@ -109,6 +111,7 @@ priv struct RunState {
     priv thread_history: Vec<ModelMessage>
     priv mode: Mode
     priv epochs: RunEpochs
+    priv trigger: Option<TriggerMachine> = .None
     priv grants: GrantStore = GrantStore.new()
     priv undo: UndoJournal = UndoJournal.new()
     priv request_id: u64 = 0
@@ -118,6 +121,8 @@ priv struct RunState {
     priv phase: Phase
     priv tier: Tier
     priv escalated_attempts: u64 = 0
+    priv attempts: AttemptLedger = AttemptLedger {}
+    priv misses: u64 = 0
     priv retries: u64
     priv trouble: str
     priv escalation_reason: str = ""
@@ -204,7 +209,7 @@ priv service AgentExecutor {
     fn confirmation_change() -> Option<FocusIssue>
     fn epoch() -> u64
     fn stop_epoch() -> u64
-    fn idle() -> bool
+    fn human_state() -> HumanState
     fn execute(action: Action, snapshot: Snapshot, frame: Option<Frame>, mode: Mode, origin: Origin, nonce: u64, expected: Option<WindowInfo>, epochs: RunEpochs, mut grants: GrantStore, run_id: u64, mut undo: UndoJournal, request_id: u64) -> ExecOutcome
 }
 
@@ -212,7 +217,7 @@ priv layer AgentExecutor.Readonly: AgentExecutor needs { Desktop, Clock, Ui } {
     fn confirmation_change() -> Option<FocusIssue> { .None }
     fn epoch() -> u64 { 0 }
     fn stop_epoch() -> u64 { 0 }
-    fn idle() -> bool { true }
+    fn human_state() -> HumanState { HumanState { idle_ms: 1200 } }
     fn execute(action: Action, snapshot: Snapshot, frame: Option<Frame>, mode: Mode, _origin: Origin, _nonce: u64, _expected: Option<WindowInfo>, _epochs: RunEpochs, mut _grants: GrantStore, _run_id: u64, mut _undo: UndoJournal, _request_id: u64) -> ExecOutcome {
         execute_readonly_action(action, snapshot, frame, mode)
     }
@@ -236,9 +241,9 @@ priv layer AgentExecutor.Live: AgentExecutor needs { Desktop, Input, Confirm, Co
     fn confirmation_change() -> Option<FocusIssue> { ConfirmationFocus.take_change() }
     fn epoch() -> u64 { Input.current_epoch() }
     fn stop_epoch() -> u64 { Input.stop_epoch() }
-    fn idle() -> bool {
-        let human = Input.human_state()
-        human.idle_ms >= 1200 && !human.buttons_down && Input.is_tap_operational()
+    fn human_state() -> HumanState {
+        if !Input.is_tap_operational() { return HumanState {} }
+        Input.human_state()
     }
     fn execute(action: Action, snapshot: Snapshot, frame: Option<Frame>, mode: Mode, origin: Origin, nonce: u64, expected: Option<WindowInfo>, epochs: RunEpochs, mut grants: GrantStore, run_id: u64, mut undo: UndoJournal, request_id: u64) -> ExecOutcome {
         provide { Confirm.AgentFocus(snapshot.clone()) } {
@@ -268,7 +273,8 @@ priv fn agent_resume(mut run: RunState) -> StepOutcome needs { AgentExecutor, Ui
     let start = Clock.now_ms()
     while !agent_stopped(run.epochs) && Clock.now_ms() - start < 30_000 {
         let epoch = AgentExecutor.epoch()
-        if AgentExecutor.idle() && AgentExecutor.epoch() == epoch && !agent_stopped(run.epochs) {
+        let human = AgentExecutor.human_state()
+        if human.idle_ms >= 1200 && !human.buttons_down && AgentExecutor.epoch() == epoch && !agent_stopped(run.epochs) {
             run.epochs.input_epoch = epoch
             run.last_actions = []
             run.closeup = .None
@@ -281,18 +287,26 @@ priv fn agent_resume(mut run: RunState) -> StepOutcome needs { AgentExecutor, Ui
     .Interrupted
 }
 
-priv fn agent_matches(snap: Snapshot, needle: str) -> bool {
-    if std.text.lower(snap.window_title).contains(needle) { return true }
+priv fn agent_match_count(snap: Snapshot, needle: str) -> u64 {
+    let count: u64 = if std.text.lower(snap.window_title).contains(needle) { 1 } else { 0 }
     for el in snap.elements {
-        if el.enabled && std.text.lower(el.searchable_label()).contains(needle) { return true }
+        if el.enabled && std.text.lower(el.searchable_label()).contains(needle) { count += 1 }
     }
-    false
+    count
 }
 
-priv fn agent_guard(mut out: ExecOutcome, action: Action, limit: u64, epochs: RunEpochs) -> bool needs { Desktop, Clock, AgentExecutor, Ui } {
-    let .Expect(expected) = action else { return false }
-    if !out.ok { return false }
+priv fn agent_matches(snap: Snapshot, needle: str) -> bool {
+    agent_match_count(snap, needle) > 0
+}
+
+@derive(Copy, Eq)
+priv enum GuardOutcome { Passed, Missed, Unclear }
+
+priv fn agent_guard(mut out: ExecOutcome, action: Action, before: Snapshot, limit: u64, epochs: RunEpochs) -> GuardOutcome needs { Desktop, Clock, AgentExecutor, Ui } {
+    let .Expect(expected) = action else { return .Passed }
+    if !out.ok { return .Passed }
     let needle = std.text.lower(expected)
+    let prior = if expect_was_already_present(before, expected) { agent_match_count(before, needle) } else { 0 }
     let start = Clock.now_ms()
     while !agent_cancelled(epochs) {
         let elapsed = Clock.now_ms() - start
@@ -302,9 +316,9 @@ priv fn agent_guard(mut out: ExecOutcome, action: Action, limit: u64, epochs: Ru
         let spent = Clock.now_ms() - start
         if spent > 600 { break }
         if snap is .Some(s) {
-            if agent_matches(s, needle) {
+            if agent_match_count(s, needle) > prior {
                 out.duration_ms += spent.to_f64()
-                return false
+                return .Passed
             }
         }
         let next_poll = std.num.min(elapsed + 50, 600)
@@ -312,9 +326,68 @@ priv fn agent_guard(mut out: ExecOutcome, action: Action, limit: u64, epochs: Ru
     }
     out.ok = false
     out.duration_ms += (Clock.now_ms() - start).to_f64()
-    let interrupted = agent_cancelled(epochs)
-    out.message = if interrupted { "Stopped (interrupted)" } else { "Expected '$expected' did not appear" }
-    !interrupted
+    if agent_cancelled(epochs) {
+        out.message = "Stopped (interrupted)"
+        return .Unclear
+    }
+    if prior > 0 {
+        out.message = "Expected '$expected' was already present"
+        return .Unclear
+    }
+    out.message = "Expected '$expected' did not appear"
+    .Missed
+}
+
+const VISUAL_MODEL: str = "typesafe-ai/jev-1.16.0"
+
+priv fn agent_decide(req: DecideRequest, epochs: RunEpochs, watching: bool) -> Option<DecideResponse> needs { AgentExecutor, Model, Clock, Ui } {
+    let start = Clock.now_ms()
+    let id = Model.start_decide(req)
+    if id == 0 { return .None }
+    defer Model.cancel_decide(id)
+    while !agent_stopped(epochs) && (watching || AgentExecutor.epoch() == epochs.input_epoch) {
+        let elapsed = Clock.now_ms() - start
+        if elapsed >= req.timeout_ms { break }
+        match Model.poll_decide(id) {
+            .Pending => Clock.sleep_ms(std.num.min(25, req.timeout_ms - elapsed)),
+            .Done(resp) => return .Some(resp),
+            .Failed(_) | .Unavailable => return .None,
+        }
+    }
+    .None
+}
+
+priv fn agent_clean_frame(config: AgentConfig) -> Option<Frame> needs { Desktop } {
+    let .Some(ctx) = Desktop.focused_context() else { return .None }
+    if context_place(ctx.bundle_id, ctx.app_name, ctx.window_title).is_none() { return .None }
+    let frame: Option<Frame> = try Desktop.capture_frame_clean(config.capture_max_width, config.jpeg_quality)
+    let .Some(f) = frame else { return .None }
+    if !f.privacy_complete || f.jpeg.is_empty() { return .None }
+    .Some(f)
+}
+
+priv fn agent_expect(mut out: ExecOutcome, action: Action, step: Step, config: AgentConfig, epochs: RunEpochs) -> GuardOutcome needs { AgentExecutor, Desktop, Model, Clock, Ui } {
+    let guard = agent_guard(mut out, action, step.snap, config.ax_max_elements, epochs)
+    if guard != .Missed { return guard }
+    let .Expect(expected) = action else { return guard }
+    let route = resolve_decider_route(config, "", config.jev_base_url)
+    if route == .Off { return guard }
+    let .Some(before) = step.frame else { return guard }
+    if !before.privacy_complete || before.jpeg.is_empty() { return guard }
+    let .Some(after) = agent_clean_frame(config) else { return guard }
+    if agent_cancelled(epochs) { return guard }
+    let req = build_visual_expect_request(VisualExpectInput {
+        route, endpoint: config.jev_base_url.clone(), api_key: config.jev_api_key.clone(), model: VISUAL_MODEL,
+        condition: expected.clone(), before: DecideImage { media_type: "image/jpeg", bytes: before.jpeg.clone() },
+        after: DecideImage { media_type: "image/jpeg", bytes: move after.jpeg },
+    })
+    let .Some(resp) = agent_decide(req, epochs, false) else { return guard }
+    if !agent_cancelled(epochs) && evaluate_visual_expect(resp, 0.85) == .Verified {
+        out.ok = true
+        out.message = action.describe()
+        return .Passed
+    }
+    guard
 }
 
 priv fn agent_dsl(lines: str, mode: Mode, origin: Origin) -> Vec<ExecOutcome> needs { Desktop, Clock, Ui, AgentExecutor } {
@@ -349,7 +422,7 @@ priv fn agent_dsl(lines: str, mode: Mode, origin: Origin) -> Vec<ExecOutcome> ne
             }
         }
         if out.ui_changed { agent_track_focus(mut focus, action) }
-        let _ = agent_guard(mut out, action, 200, epochs)
+        let _ = agent_guard(mut out, action, snapshot, 200, epochs)
         let stop = !out.ok || out.finished || out.needs_vision
         outcomes.push(move out)
         if stop { break }
@@ -421,6 +494,7 @@ priv fn agent_loop_action(snap: Snapshot, action: Action) -> str {
         .DoubleClick(t) => "dclick:${agent_loop_target(snap, t)}",
         .RightClick(t) => "rclick:${agent_loop_target(snap, t)}",
         .Drag { from, to } => "drag:${agent_loop_target(snap, from)} -> ${agent_loop_target(snap, to)}",
+        .Stroke { points, .. } => "stroke:${std.text.join(["${p.x},${p.y}" for p in points], ";")}",
         .Scroll { at: .Some(t), .. } => "${action.describe()}:${agent_loop_target(snap, t)}",
         .Set { element_id, text } => "set:${agent_loop_target(snap, .Element(element_id))} (${text.len()} chars)",
         _ => action.describe(),
@@ -457,7 +531,7 @@ priv fn agent_say_only(actions: Vec<Action>) -> bool {
     let answered = false
     for action in actions {
         match action {
-            .Say(_) | .AnnotateCircle { .. } | .AnnotateBox { .. } | .AnnotateArrow { .. } | .AnnotatePath { .. } | .AnnotateClear => answered = true,
+            .Say(_) | .AnnotateCircle { .. } | .AnnotateBox { .. } | .AnnotateArrow { .. } | .AnnotatePath { .. } | .AnnotateStyle { .. } | .AnnotateClear => answered = true,
             .Note(_) => {},
             _ => return false,
         }
@@ -524,23 +598,28 @@ priv fn agent_start(prompt: str, mode: Mode, thread: AgentThread, start: u64, ep
         last_ui: "", last_tiles: [], last_actions: [], loops: LoopRing.new(), click_stats: ClickStats.new() }
 }
 
-/// The only writer of `phase`, `tier` and `retries`. Returns whether the run continues.
+/// The only writer of `phase`, `tier`, `misses` and `retries`. Returns whether the run continues.
 priv fn agent_advance(mut run: RunState, outcome: StepOutcome) -> bool {
+    if outcome is .Yielded || outcome is .Steered { clear(mut run.attempts) }
     if outcome is .Yielded { return true }
+    if outcome is .Continue || outcome is .Steered || outcome is .Watch(_) {
+        run.misses = 0
+        run.retries = 0
+    }
     run.trouble = ""
     match outcome {
-        .Continue => {
-            run.answering = false
-            run.retries = 0
-        },
-        .Steered => {
-            run.answering = true
-            run.retries = 0
-        },
+        .Continue => run.answering = false,
+        .Steered => run.answering = true,
         .Watch(_) => {
             run.phase = .Live
             run.answering = false
+        },
+        .Missed(reason) => {
+            run.trouble = reason.clone()
+            run.tier = .Planner
             run.retries = 0
+            run.misses += 1
+            if run.misses >= MAX_MISSES { return agent_close(mut run, false, "I tried several approaches and could not confirm that any worked") }
         },
         .Look | .Yielded => {},
         .Escalate => run.tier = .Planner,
@@ -572,6 +651,7 @@ priv fn agent_outcome_label(outcome: StepOutcome) -> str {
         .Steered => "steered",
         .Escalate => "escalate",
         .Retry(_) => "retry",
+        .Missed(_) => "missed",
         .Finished(_) => "finished",
         .Failed(_) => "failed",
         .Interrupted => "interrupted",
@@ -671,6 +751,8 @@ priv fn agent_messages(mut run: RunState, step: Step) -> Vec<ModelMessage> needs
         let diff = if std.mem.replace(mut run.receipt_ax, .None) is .Some(before) { agent_ax_diff(before, step.snap) } else { "" }
         text.push("\n${agent_receipt_note(run.receipt, step.moved || !diff.is_empty(), run.last_actions)}$diff")
     }
+    let tried = format_block(run.attempts)
+    if !tried.is_empty() { text.push("\n$tried") }
     if !run.trouble.is_empty() { text.push("\nPrevious turn: ${run.trouble}") }
     for note in run.steering { text.push("\n$note") }
     if !text.is_empty() { text.push("\n\n") }
@@ -786,8 +868,18 @@ priv fn agent_execute(mut run: RunState, mut step: Step, action: Action, origin:
     }
     step.event.exec_ms += out.duration_ms
     step.event.action_count += 1
-    Trace.line("act ${action_log_label(action)} ok=${out.ok} ${out.duration_ms.to_i64()}ms")
+    let failure = if out.ok { "" } else { " category=${agent_failure_category(out)}" }
+    Trace.line("act ${action_log_label(action)} ok=${out.ok} ${out.duration_ms.to_i64()}ms$failure")
+    if out.ok && (action is .Scroll { .. } || action is .OpenApp(_) || action is .OpenUrl(_)) { relax_blocking(mut run.attempts) }
     out
+}
+
+priv fn agent_failure_category(out: ExecOutcome) -> str {
+    if out.denied { return "denied" }
+    let message = std.text.lower(out.message)
+    if message.contains("stale") || message.contains("changed") || message.contains("unavailable") { return "stale" }
+    if message.contains("timeout") || message.contains("timed out") { return "timeout" }
+    "exec_fail"
 }
 
 /// A refusal ends the run so that nothing retries it. Any other failure can be retried.
@@ -878,6 +970,94 @@ priv fn agent_watch_tick(mut run: RunState, mut step: Step, ms: u64, config: Age
     .Failed("Nothing changed for 10 minutes")
 }
 
+priv fn agent_arm_trigger(mut run: RunState, action: Action) -> bool needs { Ui } {
+    let .When { condition, repeat, then_action } = action else { return false }
+    run.grants.revoke_all()
+    run.trigger = .Some(TriggerMachine.new(TriggerSpec { condition: condition.clone(), repeat, then_action: then_action.clone(), mode: run.mode }))
+    Ui.status("Watching: $condition")
+    true
+}
+
+priv fn agent_trigger_check(frame: Frame, condition: str, config: AgentConfig, epochs: RunEpochs) -> f64 needs { AgentExecutor, Model, Clock, Ui } {
+    let req = DecideRequest {
+        route: resolve_decider_route(config, "", config.jev_base_url), endpoint: config.jev_base_url.clone(),
+        api_key: config.jev_api_key.clone(), model: VISUAL_MODEL, state: "Current screen",
+        images: [DecideImage { media_type: "image/jpeg", bytes: frame.jpeg.clone() }],
+        questions: [.Predicate { id: "trigger", instructions: "Is this condition true now? $condition" }],
+    }
+    let .Some(resp) = agent_decide(req, epochs, true) else { return -1.0 }
+    decide_answer_predicate(resp, "trigger") ?? -1.0
+}
+
+priv fn agent_trigger_execute(mut run: RunState, config: AgentConfig, command: str) -> StepOutcome needs { AgentExecutor, Desktop, Model, Ui, Clock, Trace } {
+    run.grants.revoke_all()
+    run.request_id += 1
+    run.last_actions = []
+    run.closeup = .None
+    run.windows = []
+    let step = agent_observe(mut run, config) catch { DesktopError { message, .. } => return .Failed(message.clone()) }
+    if agent_cancelled(run.epochs) { return .Interrupted }
+    let outcome = if parse_dsl_line(command) is .Some(action) {
+        if action is .When { .. } { return .Failed("Nested triggers are unavailable") }
+        agent_dispatch(mut run, mut step, [action.clone()], config)
+    } else {
+        let fresh = agent_start(command, run.mode, AgentThread.new(), Clock.now_ms(), agent_epochs())
+        agent_prepare_model(mut run, mut step, config)
+        let messages = agent_messages(mut fresh, step)
+        run.windows = move fresh.windows
+        agent_stream_messages(mut run, mut step, config, messages)
+    }
+    agent_record(mut run.result, move step.event)
+    match outcome {
+        .Continue | .Finished(_) => .Continue,
+        .Retry(reason) | .Missed(reason) => .Failed(reason.clone()),
+        .Interrupted | .Failed(_) => outcome,
+        _ => .Failed("Could not complete the trigger action"),
+    }
+}
+
+priv fn agent_trigger_wait(mut run: RunState, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Model, Ui, Clock, Trace } {
+    let .Some(trigger) = std.mem.replace(mut run.trigger, .None) else { return .Failed("Missing trigger") }
+    if resolve_decider_route(config, "", config.jev_base_url) == .Off { return .Failed("Visual checks are unavailable") }
+    let start = Clock.now_ms()
+    let luma: Vec<u8> = []
+    let chroma: Vec<u8> = []
+    while Clock.now_ms() - start < WATCH_IDLE_MS {
+        if agent_stopped(run.epochs) { return .Interrupted }
+        if agent_clean_frame(config) is .Some(frame) {
+            let changed = has_frame_change(luma, frame.tiles, frame.dirty_count, TILE_CHANGE_LEVEL, 1)
+                || has_frame_change(chroma, frame.chroma_tiles, 0, TILE_CHANGE_LEVEL, 1)
+            if agent_stopped(run.epochs) { return .Interrupted }
+            if trigger.on_frame(changed, Clock.now_ms()) is .StartCheck {
+                let prob = agent_trigger_check(frame, trigger.spec.condition, config, run.epochs)
+                trigger.on_verdict(prob, Clock.now_ms())
+            }
+            luma = move frame.tiles
+            chroma = move frame.chroma_tiles
+            if agent_stopped(run.epochs) { return .Interrupted }
+            let epoch = AgentExecutor.epoch()
+            let human = AgentExecutor.human_state()
+            if AgentExecutor.epoch() != epoch { continue }
+            match trigger.on_human_state(human, Clock.now_ms()) {
+                .ShowMatch(condition) => {
+                    Ui.say("Condition matched: $condition")
+                    return .Finished("Condition matched: $condition")
+                },
+                .Execute(command) => {
+                    run.epochs.input_epoch = epoch
+                    let outcome = agent_trigger_execute(mut run, config, command)
+                    if !(outcome is .Continue) { return outcome }
+                    if trigger.phase == .Done { return .Finished("Done") }
+                },
+                .Finished => return .Finished("Done"),
+                _ => {},
+            }
+        }
+        Clock.sleep_ms(WATCH_SLICE_MS)
+    }
+    .Failed("Stopped watching after 10 minutes")
+}
+
 priv fn agent_is_repeat(run: RunState, step: Step, action: Action) -> bool {
     !step.moved && !step.ui_changed && action.causes_ui_change() && run.last_actions.contains(action)
 }
@@ -910,7 +1090,7 @@ priv fn agent_track_focus(mut focus: Focus, action: Action) {
     }
 }
 
-priv fn agent_dispatch(mut run: RunState, mut step: Step, batch: Vec<Action>, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
+priv fn agent_dispatch(mut run: RunState, mut step: Step, batch: Vec<Action>, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Model, Ui, Clock, Trace } {
     for action in batch {
         let polled = agent_poll(mut run, mut step)
         if !(polled is .Continue) { return polled }
@@ -924,6 +1104,13 @@ priv fn agent_dispatch(mut run: RunState, mut step: Step, batch: Vec<Action>, co
             }
         }
         step.failed_action = action.describe()
+        if attempt_point(action, step.snap, step.frame) is .Some(pt) {
+            if is_blocked_click(run.attempts, step.snap.bundle_id, step.snap.window_title, pt) is .Some(reason) {
+                Trace.line("act ${action_log_label(action)} ok=false category=dud_blocked")
+                step.actions.push(action.clone())
+                return .Missed(reason.clone())
+            }
+        }
         if agent_is_repeat(run, step, action) { return .Retry("Blocked repeat of ${action.describe()}: the screen has not changed") }
         if agent_focus_jumped(mut step.focus, step.snap, action, step.frame, mut step.event.focus_basis, mut run.blocker) { return .Look }
         let acted = agent_act(mut run, mut step, action, config)
@@ -933,10 +1120,11 @@ priv fn agent_dispatch(mut run: RunState, mut step: Step, batch: Vec<Action>, co
     .Continue
 }
 
-priv fn agent_act(mut run: RunState, mut step: Step, action: Action, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
+priv fn agent_act(mut run: RunState, mut step: Step, action: Action, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Model, Ui, Clock, Trace } {
     if action is .Done && step.actions.is_empty() && run.result.executed.is_empty() {
         return .Retry("Nothing has run for the current request. Act now, or use say if no action is needed.")
     }
+    if agent_arm_trigger(mut run, action) { return .Look }
     if action is .Ignore { return .Finished("Ignored") }
     if agent_note(mut run, mut step, action) { return .Continue }
     if action is .Clipboard && Desktop.clipboard_info().kind == .Private {
@@ -944,10 +1132,11 @@ priv fn agent_act(mut run: RunState, mut step: Step, action: Action, config: Age
     }
     if action is .ArrangeWindow { window_id, .. } && find_window_by_id(run.windows, window_id).is_none() { return .Retry("Window unavailable") }
     let out = agent_execute(mut run, mut step, action, .Agent)
+    let pre_ms = out.duration_ms
+    let guard = agent_expect(mut out, action, step, config, run.epochs)
     if action is .Expect(_) {
-        let pre_ms = out.duration_ms
-        step.event.guard_timeout = agent_guard(mut out, action, config.ax_max_elements, run.epochs)
         step.event.guard_ms += out.duration_ms - pre_ms
+        step.event.guard_timeout = guard == .Missed
     }
     if !out.ok {
         if AgentExecutor.confirmation_change() is .Some(issue) {
@@ -955,7 +1144,18 @@ priv fn agent_act(mut run: RunState, mut step: Step, action: Action, config: Age
             return .Look
         }
         run.receipt_ax = .None
-        run.receipt = "Last action: ${agent_failed_action(action, step.actions).describe()} -> FAIL (${out.message})"
+        if out.denied || agent_cancelled(run.epochs) { return agent_fault(run, out) }
+        if guard == .Unclear {
+            run.receipt = out.message.clone()
+            return .Look
+        }
+        let failed = agent_failed_action(action, step.actions)
+        run.receipt = "Last action: ${failed.describe()} -> FAIL (${out.message})"
+        if guard == .Missed {
+            Trace.line("act expect ok=false category=expect_miss")
+            record_attempt(mut run.attempts, step.event.turn, step.snap, failed, attempt_point(failed, step.snap, step.frame), out.message)
+            return .Missed(out.message.clone())
+        }
         return agent_fault(run, out)
     }
     if out.ui_changed {
@@ -1034,7 +1234,8 @@ pub fn agent_single_click_prompt(prompt: str) -> bool {
     let words = agent_words(std.text.lower(prompt))
     let verb: u64 = if !words.is_empty() && words[0] == "please" { 1 } else { 0 }
     if words.len() < verb + 2 || (words[verb] != "click" && words[verb] != "tap") { return false }
-    let blocked: Vec<str> = ["and", "then", "type", "enter", "scroll", "drag", "right", "double", "twice", "after", "when", "until"]
+    let blocked: Vec<str> = ["and", "then", "type", "enter", "scroll", "drag", "right", "double", "twice", "after", "when", "until",
+        "once", "whenever", "if", "unless", "before", "every", "each", "all", "times", "not"]
     for word in words { if blocked.contains(word) { return false } }
     true
 }
@@ -1078,6 +1279,10 @@ priv fn agent_backoff(epochs: RunEpochs, delay: u64) needs { AgentExecutor, Cloc
 priv fn agent_stream(mut run: RunState, mut step: Step, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Model, Clock, Ui, Trace } {
     if agent_cancelled(run.epochs) { return .Interrupted }
     let messages = agent_messages(mut run, step)
+    agent_stream_messages(mut run, mut step, config, messages)
+}
+
+priv fn agent_stream_messages(mut run: RunState, mut step: Step, config: AgentConfig, messages: Vec<ModelMessage>) -> StepOutcome needs { AgentExecutor, Desktop, Model, Clock, Ui, Trace } {
     let attempt: u64 = 0
     while !agent_cancelled(run.epochs) {
         return agent_stream_attempt(mut run, mut step, config, messages) catch {
@@ -1157,7 +1362,7 @@ priv fn agent_mark_answered(mut run: RunState) {
     run.steering.push("[Already answered] $note")
 }
 
-priv fn agent_drain(mut run: RunState, mut step: Step, res: ModelStreamResult, tail: Vec<Action>, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
+priv fn agent_drain(mut run: RunState, mut step: Step, res: ModelStreamResult, tail: Vec<Action>, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Model, Ui, Clock, Trace } {
     step.event.model = res.model.clone()
     for sample in mut run.pending_clicks { sample.model = res.model.clone() }
     step.event.ttft_ms = res.ttft_ms
@@ -1202,6 +1407,9 @@ priv fn agent_step(mut run: RunState, config: AgentConfig) -> StepOutcome needs 
             return .Failed(message.clone())
         },
     }
+    if run.result.turns.is_empty() && run.prompt.trim().starts_with("when") && parse_dsl_line(run.prompt) is .Some(action) {
+        if agent_arm_trigger(mut run, action) { return agent_trigger_wait(mut run, config) }
+    }
     agent_prepare_model(mut run, mut step, config)
     let started = Clock.now_ms()
     let streamed = agent_stream(mut run, mut step, config)
@@ -1213,15 +1421,24 @@ priv fn agent_step(mut run: RunState, config: AgentConfig) -> StepOutcome needs 
         return streamed
     }
     if step.event.model_ms == 0.0 { step.event.model_ms = (Clock.now_ms() - started).to_f64() }
+    if run.trigger.is_some() {
+        agent_record(mut run.result, move step.event)
+        return agent_trigger_wait(mut run, config)
+    }
     let paced = agent_pace(mut run, mut step, move streamed, config)
     let outcome = if agent_cancelled(run.epochs) { agent_resume(mut run) } else { paced }
     if outcome is .Yielded { return outcome }
-    let failed = outcome is .Retry(_)
+    let failed = outcome is .Retry(_) || outcome is .Missed(_)
     let steered = outcome is .Steered
     if !failed && !steered && !step.actions.is_empty() { agent_remember(mut run.history, step.event.turn, step.snap, step.actions) }
-    if run.phase == .Task && outcome is .Continue { outcome = agent_check_loop(mut run, step) }
+    if run.phase == .Task && (outcome is .Continue || outcome is .Missed(_)) {
+        let verdict = agent_check_loop(mut run, step)
+        if outcome is .Missed(reason) && verdict is .Retry(warning) {
+            outcome = .Missed("$reason $warning")
+        } else if !(verdict is .Continue) { outcome = move verdict }
+    }
     let failure: Option<str> = match outcome {
-        .Retry(reason) | .Failed(reason) => .Some(reason.clone()),
+        .Retry(reason) | .Failed(reason) | .Missed(reason) => .Some(reason.clone()),
         _ => .None,
     }
     if failure is .Some(reason) {
@@ -1234,7 +1451,9 @@ priv fn agent_step(mut run: RunState, config: AgentConfig) -> StepOutcome needs 
         run.escalation_reason = "retry"
         step.event.escalation_reason = run.escalation_reason.clone()
     }
-    if steered { run.last_actions = [] } else if step.ui_changed || !(outcome is .Retry(_)) { run.last_actions = step.actions.clone() }
+    if outcome is .Continue && step.ui_changed { relax_blocking(mut run.attempts) }
+    if steered || outcome is .Missed(_) { run.last_actions = [] }
+    else if step.ui_changed || !(outcome is .Retry(_)) { run.last_actions = step.actions.clone() }
     agent_record(mut run.result, move step.event)
     outcome
 }

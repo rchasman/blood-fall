@@ -498,6 +498,8 @@ pub fn input_stop_tap() needs { InputSystem, std.Unsafe } {
 
 pub bundle InputSystem = { LibDl, ObjcApi, InputCgApi, InputHooks }
 
+priv const HOLD_GRACE_MS: u64 = 250
+
 // Reserve the release before posting a down event. Abort never has to allocate an event.
 fn InputContext.post(ctx: InputContext, ev: u64, key: u64, up: u64, epoch: u64, hold_ms: u64) -> i32 needs { InputSystem, std.Unsafe } {
     defer ctx.release(ev)
@@ -523,7 +525,7 @@ fn InputContext.post(ctx: InputContext, ev: u64, key: u64, up: u64, epoch: u64, 
         if key >= 256 { state.skip_cursor_restore = false }
         if key == 256 && hold_ms != 0 {
             let mouse = std.ffi.MutPtr.read(ctx.mouse)
-            mouse.held_deadline_ms = ctx.now() + hold_ms + 250
+            mouse.held_deadline_ms = ctx.now() + hold_ms + HOLD_GRACE_MS
             std.ffi.MutPtr.write(ctx.mouse, mouse)
         }
     }
@@ -571,6 +573,47 @@ pub fn input_hover(x: f64, y: f64, expected_epoch: u64) -> i32 needs { InputSyst
     let status = ctx.move_mouse(x, y, expected_epoch)
     if status == 0 { InputFeedback.cursor(x, y) }
     status
+}
+
+// At most 64 samples at 60 ms each, including the final hold, take 3840 ms.
+priv fn stroke_pace_ms(ms: u64) -> u64 { std.num.clamp(ms, 17, 60) }
+
+pub fn prepare_stroke_points(points: Vec<fall.core.Point>) -> Vec<fall.core.Point> {
+    if points.len() < 2 || points.len() > 64 { return [] }
+    for pt in points {
+        if !pt.x.is_finite() || !pt.y.is_finite() { return [] }
+    }
+    let lengths: Vec<f64> = []
+    for i in 1..points.len() {
+        let dx = points[i].x - points[i-1].x
+        let dy = points[i].y - points[i-1].y
+        let length = (dx * dx + dy * dy).sqrt()
+        if !length.is_finite() { return [] }
+        lengths.push(length)
+    }
+    // Reserve every vertex, then split the longest remaining gap until gaps fit eight pixels.
+    let steps = Vec.filled<u64>(lengths.len(), 1)
+    for _ in points.len()..64 {
+        let gap = 8.0
+        let longest = lengths.len()
+        for i in 0..lengths.len() {
+            let spacing = lengths[i] / steps[i].to_f64()
+            if spacing > gap { gap = spacing; longest = i }
+        }
+        if longest == lengths.len() { break }
+        steps[longest] += 1
+    }
+    let out: Vec<fall.core.Point> = [points[0]]
+    for i in 0..lengths.len() {
+        let a = points[i]
+        let b = points[i+1]
+        for j in 1..steps[i] {
+            let t = j.to_f64() / steps[i].to_f64()
+            out.push(fall.core.Point { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t })
+        }
+        out.push(b)
+    }
+    out
 }
 
 priv fn long_press_ms(ms: u64) -> u64 { std.num.clamp(ms, 100, 5000) }
@@ -677,6 +720,49 @@ pub fn input_drag(x1: f64, y1: f64, x2: f64, y2: f64, expected_epoch: u64) -> i3
     status
 }
 
+priv const STROKE_WATCHDOG_MS: u64 = 300
+
+fn InputContext.stroke_step(ctx: InputContext, ev: u64, pt: CgPoint, epoch: u64) -> i32 needs { InputSystem, std.Unsafe } {
+    defer ctx.release(ev)
+    let state = ctx.lock()
+    if state.epoch != epoch { ctx.unlock(state); return -7 }
+    let up = std.ffi.MutPtr.read_at(ctx.held_keys, 256)
+    if ev == 0 || up == 0 { ctx.abort_locked(mut state); ctx.unlock(state); return -1 }
+    // A yielded stroke ends at its last posted point. Never reserve a drag back to the start.
+    InputCgApi.set_location(ctx.events.set_location, up, move pt)
+    let mouse = std.ffi.MutPtr.read(ctx.mouse)
+    mouse.held_deadline_ms = ctx.now() + STROKE_WATCHDOG_MS
+    std.ffi.MutPtr.write(ctx.mouse, mouse)
+    ctx.send(ev)
+    ctx.unlock(state)
+    0
+}
+
+pub fn input_stroke_path(points: Vec<fall.core.Point>, pace_ms: u64, expected_epoch: u64) -> i32 needs { InputSystem, InputFeedback, std.Unsafe } {
+    let ctx = input_shared()
+    if ctx.snapshot().epoch != expected_epoch { return -7 }
+    let pts = prepare_stroke_points(points)
+    if pts.is_empty() { return -1 }
+    let pace = stroke_pace_ms(pace_ms)
+    let create = sys_sym("CGEventCreateMouseEvent")
+    let first = pts[0]
+    let down = ctx.press(CgPoint { x: first.x, y: first.y }, 0, 0, expected_epoch, STROKE_WATCHDOG_MS - HOLD_GRACE_MS)
+    if down == -3 { return -7 }
+    if down != 0 { return down }
+    InputFeedback.cursor(first.x, first.y)
+    for i in 1..pts.len() {
+        if !ctx.wait_until(ctx.now() + pace, expected_epoch, true) { return -7 }
+        let pt = CgPoint { x: pts[i].x, y: pts[i].y }
+        let ev = InputCgApi.mouse(create, 0, 6, move pt, 0)
+        let status = ctx.stroke_step(ev, pt, expected_epoch)
+        if status != 0 { return status }
+        InputFeedback.cursor(pt.x, pt.y)
+        ax_invalidate_cache()
+    }
+    let status = ctx.release_after_hold(256, pace, expected_epoch)
+    if status == -3 { -7 } else { status }
+}
+
 pub fn input_scroll(dx: i32, dy: i32, x: f64, y: f64, move_first: bool, expected_epoch: u64) -> i32 needs { InputSystem, std.Unsafe } {
     let ctx = input_shared()
     if ctx.snapshot().epoch != expected_epoch { return -3 }
@@ -707,17 +793,18 @@ priv fn InputContext.stroke(ctx: InputContext, code: u16, flags: u64, chars: [u1
     ctx.release_after_hold(code, hold_ms, epoch)
 }
 
-fn InputContext.release_after_hold(ctx: InputContext, code: u16, hold_ms: u64, epoch: u64) -> i32 needs { InputSystem, InputFeedback, std.Unsafe } {
-    if hold_ms != 0 {
-        let deadline = ctx.now() + hold_ms
-        loop {
-            if ctx.snapshot().epoch != epoch { return -3 }
-            let now = ctx.now()
-            if now >= deadline { break }
-            ctx.sleep(std.num.min(25, deadline - now))
-            if code == 256 { InputFeedback.pump() }
-        }
+priv fn InputContext.wait_until(ctx: InputContext, deadline: u64, epoch: u64, pump_ui: bool) -> bool needs { InputSystem, InputFeedback, std.Unsafe } {
+    loop {
+        if ctx.snapshot().epoch != epoch { return false }
+        let now = ctx.now()
+        if now >= deadline { return true }
+        ctx.sleep(std.num.min(25, deadline - now))
+        if pump_ui { InputFeedback.pump() }
     }
+}
+
+fn InputContext.release_after_hold(ctx: InputContext, code: u16, hold_ms: u64, epoch: u64) -> i32 needs { InputSystem, InputFeedback, std.Unsafe } {
+    if hold_ms != 0 && !ctx.wait_until(ctx.now() + hold_ms, epoch, code == 256) { return -3 }
     ctx.finish(code.to_u64(), epoch)
 }
 

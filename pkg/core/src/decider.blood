@@ -1,0 +1,215 @@
+namespace fall.core
+
+priv fn decider_loopback(url: str) -> bool {
+    if !url.starts_with("http://") { return false }
+    let end = url.find_from("/", 7) ?? url.len()
+    let authority = url[7..end].clone().split(":")
+    if authority[0] != "127.0.0.1" && authority[0] != "localhost" { return false }
+    if authority.len() == 1 { return true }
+    if authority.len() != 2 || authority[1].is_empty() { return false }
+    for c in authority[1].chars() {
+        if c < '0' || c > '9' { return false }
+    }
+    let port = std.num.parse_u64(authority[1]) ?? return false
+    port > 0 && port <= 65535
+}
+
+pub fn resolve_decider_route(config: AgentConfig, liquid_key: str, local_decider_url: str) -> DeciderRoute {
+    if !config.local_base_url.is_empty() && config.api_key.is_empty() {
+        if decider_loopback(local_decider_url) { return .Loopback }
+        return .Off
+    }
+    if !liquid_key.is_empty() { return .Liquid }
+    if !config.jev_api_key.is_empty() && !config.jev_base_url.is_empty() { return .Gateway }
+    .Off
+}
+
+priv fn decision_id(q: DecideQuestion) -> str {
+    match q {
+        .Predicate { id, .. } => id.clone(),
+        .Box { id, .. } => id.clone(),
+        .Choice { id, .. } => id.clone(),
+    }
+}
+
+priv fn decision_type(q: DecideQuestion, gateway: bool) -> str {
+    match q {
+        .Predicate { .. } => if gateway { "predicate" } else { "noul" },
+        .Box { .. } => "box",
+        .Choice { .. } => "choice",
+    }
+}
+
+priv fn decision_image(image: DecideImage) -> str {
+    "data:${image.media_type};base64,${encode_base64(image.bytes)}"
+}
+
+priv fn gateway_input(mut w: std.json.Writer, req: DecideRequest) {
+    w.key("input")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("role", "user")
+    w.key("content")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "input_text")
+    w.field_str("text", req.state)
+    w.end_object()
+    for image in req.images {
+        w.begin_object()
+        w.field_str("type", "input_image")
+        w.field_str("image_url", decision_image(image))
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.end_array()
+}
+
+priv fn liquid_input(mut w: std.json.Writer, req: DecideRequest) {
+    w.field_str("state", req.state)
+    w.key("images")
+    w.begin_array()
+    for image in req.images { w.str(decision_image(image)) }
+    w.end_array()
+}
+
+pub fn encode_decide_request(req: DecideRequest) -> Result<str, str> {
+    if req.route == .Off { return .Err("Decider is off") }
+    if req.questions.is_empty() { return .Err("No decision questions") }
+    let gateway = req.route == .Gateway
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", req.model)
+    if gateway { gateway_input(mut w, req) } else { liquid_input(mut w, req) }
+    w.key("questions")
+    if gateway { w.begin_array() } else { w.begin_object() }
+    let ids: Vec<str> = []
+    for q in req.questions {
+        let id = decision_id(q)
+        if id.is_empty() || ids.contains(id) { return .Err("Invalid decision id") }
+        ids.push(id.clone())
+        if !gateway { w.key(id) }
+        w.begin_object()
+        if gateway { w.field_str("name", id) }
+        w.field_str("type", decision_type(q, gateway))
+        match q {
+            .Box { instructions, .. } => w.field_str("instructions", instructions),
+            .Predicate { instructions, .. } => w.field_str("instructions", instructions),
+            .Choice { instructions, options, .. } => {
+                w.field_str("instructions", instructions)
+                if gateway {
+                    w.key("choices")
+                    w.begin_array()
+                    for (key, label) in options {
+                        w.begin_object()
+                        w.field_str("value", key)
+                        w.field_str("instructions", label)
+                        w.end_object()
+                    }
+                    w.end_array()
+                } else {
+                    w.key("criteria")
+                    w.begin_object()
+                    for (key, label) in options { w.field_str(key, label) }
+                    w.end_object()
+                }
+            },
+        }
+        w.end_object()
+    }
+    if gateway { w.end_array() } else { w.end_object() }
+    w.end_object()
+    .Ok(std.json.Writer.finish(move w))
+}
+
+priv fn decision_score(value: f64) -> bool {
+    value >= 0.0 && value <= 1.0
+}
+
+priv fn decision_answer(q: DecideQuestion, item: std.json.Cursor, gateway: bool) -> Option<DecideAnswer> fails { std.json.Bad } {
+    let id = decision_id(q)
+    let expected = decision_type(q, gateway)
+    let kind = if gateway { item.field("type")?.as_str()? } else { item.str_or("type", expected)? }
+    if kind != expected { return .None }
+    if gateway && item.field("name")?.as_str()? != id { return .None }
+    if !gateway && item.get_field("id")? is .Some(key) && key.as_str()? != id { return .None }
+    if q is .Predicate { .. } {
+        let field = if !gateway && item.get_field("noul")?.is_some() { "noul" } else { "probability" }
+        let probability = item.field(field)?.as_f64()?
+        if !decision_score(probability) { return .None }
+        return .Some(.Predicate { id, probability })
+    }
+    let confidence = item.field("confidence")?.as_f64()?
+    if !decision_score(confidence) { return .None }
+    if q is .Choice { options, .. } {
+        let choice = item.field("choice")?.as_str()?
+        for (key, _) in options {
+            if choice == key { return .Some(.Choice { id, choice, confidence }) }
+        }
+        return .None
+    }
+    let found = if gateway { item.f64_or("found", confidence)? } else { item.field("found")?.as_f64()? }
+    if !decision_score(found) { return .None }
+    let field = if gateway || item.get_field("box")?.is_some() { "box" } else { "rect" }
+    let .Some(box) = item.opt_field(field)? else {
+        if !gateway && found != 0.0 { return .None }
+        return .Some(.Box { id, rect: .None, found: 0.0, confidence })
+    }
+    let left = box.field("left")?.as_f64()?
+    let top = box.field("top")?.as_f64()?
+    let right = box.field("right")?.as_f64()?
+    let bottom = box.field("bottom")?.as_f64()?
+    if !(0.0 <= left && left <= right && right <= 1.0 && 0.0 <= top && top <= bottom && bottom <= 1.0) { return .None }
+    .Some(.Box { id, rect: .Some(NormBox { left, top, right, bottom }), found, confidence })
+}
+
+priv fn decision_response(gateway: bool, questions: Vec<DecideQuestion>, body: str, latency_ms: f64) -> Result<DecideResponse, str> fails { std.json.Bad } {
+    let docs = std.json.Cursor.new(body)
+    let .Some(root) = docs.next_doc()? else { return .Err("Missing decision response") }
+    let wire = root.field("answers")?
+    let answers: Vec<DecideAnswer> = []
+    for q in questions {
+        let id = decision_id(q)
+        let item = if gateway { wire.next_elem()? } else { wire.get_field(id)? }
+        let .Some(value) = item else { return .Err("Missing decision answer: $id") }
+        let .Some(answer) = decision_answer(q, value, gateway)? else { return .Err("Invalid decision answer: $id") }
+        answers.push(answer)
+    }
+    if gateway && wire.next_elem()?.is_some() { return .Err("Unexpected decision answer") }
+    let model = root.str_or("model", "")?
+    if !docs.at_end() { return .Err("Trailing decision data") }
+    .Ok(DecideResponse { model, answers, latency_ms })
+}
+
+pub fn decode_decide_response(route: DeciderRoute, questions: Vec<DecideQuestion>, body: str, latency_ms: f64) -> Result<DecideResponse, str> {
+    if route == .Off { return .Err("Decider is off") }
+    if questions.is_empty() { return .Err("No decision questions") }
+    decision_response(route == .Gateway, questions, body, latency_ms) ?? .Err("Malformed decision response")
+}
+
+pub fn box_center_pixels(b: NormBox, width: u32, height: u32) -> Point {
+    Point { x: std.f64.clamp((b.left + b.right) * 0.5, 0.0, 1.0) * width.to_f64(),
+        y: std.f64.clamp((b.top + b.bottom) * 0.5, 0.0, 1.0) * height.to_f64() }
+}
+
+pub fn decide_answer_predicate(resp: DecideResponse, id: str) -> Option<f64> {
+    for answer in resp.answers {
+        if answer is .Predicate { id: key, probability } && key == id { return .Some(probability) }
+    }
+    .None
+}
+
+pub fn decide_answer_box(resp: DecideResponse, id: str) -> Option<(NormBox, f64, f64)> {
+    for answer in resp.answers {
+        if answer is .Box { id: key, rect: .Some(b), found, confidence } && key == id { return .Some((b, found, confidence)) }
+    }
+    .None
+}
+
+pub fn decide_answer_choice(resp: DecideResponse, id: str) -> Option<(str, f64)> {
+    for answer in resp.answers {
+        if answer is .Choice { id: key, choice, confidence } && key == id { return .Some((choice.clone(), confidence)) }
+    }
+    .None
+}
