@@ -1,0 +1,575 @@
+namespace fall.macos
+
+pub fn speaker_model_path() -> str needs { std.sys.Env } {
+    let path = std.sys.Env.var("BLOOD_FALL_SPEAKER_MODEL") ?? ""
+    if !path.is_empty() { return path }
+    let home = std.sys.Env.var("HOME") ?? return ""
+    "$home/Library/Application Support/blood-fall/models/wespeaker-resnet34.onnx"
+}
+
+pub fn voiceprint_default_path(testing: bool) -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if testing || home.is_empty() || std.sys.Env.var("BLOODFALL_SIM") == .Some("1") { return "" }
+    "$home/.config/blood-fall/voiceprint.json"
+}
+
+priv fn speaker_bytes(path: str, limit: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return .None
+    defer std.sys.Fs.close(move fd) ?? ()
+    let info = std.sys.Fs.stat_fd(fd) ?? return .None
+    if info.kind != .File || info.len > limit { return .None }
+    .Some(std.sys.Fs.read_exact_at(fd, 0, info.len) ?? return .None)
+}
+
+pub fn voiceprint_read_raw(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = speaker_bytes(path, 32768) ?? return .None
+    .Some(std.text.from_utf8_slice(bytes.view_of()) ?? return .None)
+}
+
+pub fn voiceprint_write_raw(path: str, json: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() || json.len() > 32768 { return false }
+    let dir = std.path.parent(path) ?? return false
+    std.sys.Fs.make_dir_all(dir) ?? return false
+    let file = std.sys.AtomicFile.create(path, 0o600) ?? return false
+    if (try file.write_all(json)).is_err() {
+        std.sys.AtomicFile.abort(move file)
+        return false
+    }
+    (try std.sys.AtomicFile.commit(move file)).is_ok()
+}
+
+pub fn voiceprint_remove(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    if (try std.sys.Fs.remove(path)) is .Err(e) { return e.kind == .NotFound }
+    true
+}
+
+// Length-delimited fields stay in the input buffer until their type is known.
+@derive(Copy)
+priv struct Wire { tag: u64, value: u64 = 0, start: u64 = 0, end: u64 = 0 }
+
+priv fn varint(data: [u8], mut pos: u64) -> Option<u64> {
+    let x = 0u64
+    for i in 0..10 {
+        if pos >= data.len() { return .None }
+        let b = data[pos].to_u64()
+        pos += 1
+        if i == 9 && b > 1 { return .None }
+        x |= (b & 127) << (7 * i)
+        if b < 128 { return .Some(x) }
+    }
+    .None
+}
+
+priv fn wire_field(data: [u8], mut pos: u64) -> Option<Wire> {
+    let tag = varint(data, mut pos) ?? return .None
+    if tag < 8 || tag > 0xffffffff { return .None }
+    let kind = tag & 7
+    if kind == 0 { return .Some(Wire { tag, value: varint(data, mut pos) ?? return .None }) }
+    let size = match kind {
+        1 => 8u64,
+        2 => varint(data, mut pos) ?? return .None,
+        5 => 4u64,
+        _ => return .None,
+    }
+    if size > data.len() - pos { return .None }
+    let start = pos
+    pos += size
+    .Some(Wire { tag, start, end: pos })
+}
+
+priv fn Wire.text(w: Wire, data: [u8]) -> Option<str> {
+    if w.end == w.start || w.end - w.start > 256 { return .None }
+    .Some(std.text.from_utf8_slice(data[w.start..w.end]) ?? return .None)
+}
+
+priv fn wire_numbers(data: [u8], mut nums: Vec<u64>) -> bool {
+    let p = 0u64
+    while p < data.len() {
+        if nums.len() >= 8 { return false }
+        nums.push(varint(data, mut p) ?? return false)
+    }
+    true
+}
+
+priv struct Weight { dims: Vec<u64> = [], values: Vec<f32> = [] }
+
+priv fn read_weight(data: [u8], mut weights: Map<str, Weight>) -> bool {
+    let p = 0u64
+    let name = ""
+    let dtype = 0u64
+    let w = Weight {}
+    let raw = false
+    while p < data.len() {
+        let f = wire_field(data, mut p) ?? return false
+        match f.tag {
+            8 => w.dims.push(f.value),
+            10 => { if !wire_numbers(data[f.start..f.end], mut w.dims) { return false } },
+            16 => { if dtype != 0 || f.value != 1 { return false }; dtype = f.value },
+            66 => { if !name.is_empty() { return false }; name = f.text(data) ?? return false },
+            34 | 37 | 74 => {
+                if raw || (f.tag == 74 && !w.values.is_empty()) || (f.end - f.start) % 4 != 0 { return false }
+                raw = f.tag == 74
+                let reader = std.bytes.Reader.new(data[f.start..f.end])
+                while reader.u32_le() is .Some(bits) {
+                    let v = std.f32.from_bits(bits)
+                    if !v.is_finite() { return false }
+                    w.values.push(v)
+                }
+            },
+            _ => return false,
+        }
+        if w.dims.len() > 4 { return false }
+    }
+    if dtype != 1 || name.is_empty() || weights.contains(name) || weights.len() >= 75 { return false }
+    let count = 1u64
+    for d in w.dims {
+        if d == 0 || d > 5120 { return false }
+        count *= d
+    }
+    if count != w.values.len() { return false }
+    weights.insert(move name, move w)
+    true
+}
+
+priv struct SpNode { op: str = "", inputs: Vec<str> = [], output: str = "", attrs: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>() }
+
+priv fn scalar_tensor(data: [u8]) -> Option<u64> {
+    let p = 0u64
+    let dtype = 0u64
+    let vector = false
+    let raw = Wire { tag: 0 }
+    while p < data.len() {
+        let f = wire_field(data, mut p) ?? return .None
+        match f.tag {
+            8 if !vector && f.value == 1 => vector = true,
+            16 if dtype == 0 => dtype = f.value,
+            74 if raw.tag == 0 => raw = f,
+            _ => return .None,
+        }
+    }
+    let reader = std.bytes.Reader.new(data[raw.start..raw.end])
+    if dtype == 7 && vector && raw.end - raw.start == 8 { return reader.u64_le() }
+    if dtype == 1 && !vector && raw.end - raw.start == 4 { return .Some((reader.u32_le() ?? return .None).to_u64()) }
+    .None
+}
+
+priv fn read_attr(data: [u8], mut node: SpNode) -> bool {
+    let name = ""
+    let nums: Vec<u64> = []
+    let p = 0u64
+    let kind = 0u64
+    let declared = 0u64
+    while p < data.len() {
+        let f = wire_field(data, mut p) ?? return false
+        match f.tag {
+            10 if name.is_empty() => name = f.text(data) ?? return false,
+            21 if kind == 0 => {
+                kind = 1
+                let reader = std.bytes.Reader.new(data[f.start..f.end])
+                nums.push((reader.u32_le() ?? return false).to_u64())
+            },
+            24 if kind == 0 => { kind = 2; nums.push(f.value) },
+            42 if kind == 0 => { kind = 4; nums.push(scalar_tensor(data[f.start..f.end]) ?? return false) },
+            64 if kind == 0 || kind == 7 => { kind = 7; nums.push(f.value) },
+            66 if kind == 0 || kind == 7 => {
+                kind = 7
+                if !wire_numbers(data[f.start..f.end], mut nums) { return false }
+            },
+            160 if declared == 0 => declared = f.value,
+            _ => return false,
+        }
+        if nums.len() > 8 { return false }
+    }
+    if declared != kind || kind == 0 || name.is_empty() || node.attrs.contains(name) || node.attrs.len() >= 8 { return false }
+    node.attrs.insert(move name, move nums)
+    true
+}
+
+priv fn read_node(data: [u8]) -> Option<SpNode> {
+    let node = SpNode {}
+    let p = 0u64
+    while p < data.len() {
+        let f = wire_field(data, mut p) ?? return .None
+        match f.tag {
+            10 => node.inputs.push(f.text(data) ?? return .None),
+            18 => { if !node.output.is_empty() { return .None }; node.output = f.text(data) ?? return .None },
+            34 => { if !node.op.is_empty() { return .None }; node.op = f.text(data) ?? return .None },
+            42 => { if !read_attr(data[f.start..f.end], mut node) { return .None } },
+            26 => (),
+            _ => return .None,
+        }
+        if node.inputs.len() > 3 { return .None }
+    }
+    if node.output.is_empty() || node.op.is_empty() { return .None }
+    .Some(move node)
+}
+
+priv struct SpeakerGraph { nodes: Vec<SpNode> = [], weights: Map<str, Weight> = Map.new<str, Weight>() }
+
+priv fn speaker_graph(data: [u8]) -> Option<SpeakerGraph> {
+    let graph = SpeakerGraph {}
+    let p = 0u64
+    let outputs = Set.new<str>()
+    while p < data.len() {
+        let f = wire_field(data, mut p) ?? return .None
+        if f.tag == 10 {
+            let node = read_node(data[f.start..f.end]) ?? return .None
+            if graph.nodes.len() >= 110 || node.output == "feats" || !outputs.insert(node.output.clone()) { return .None }
+            graph.nodes.push(move node)
+        } else if f.tag == 42 {
+            if !read_weight(data[f.start..f.end], mut graph.weights) { return .None }
+        }
+    }
+    if graph.nodes.len() != 110 || graph.weights.len() != 75 { return .None }
+    for name in graph.weights.keys_view() { if outputs.contains(name) || name == "feats" { return .None } }
+    .Some(move graph)
+}
+
+priv fn speaker_onnx(data: [u8]) -> Option<SpeakerGraph> {
+    let p = 0u64
+    let graph: Option<SpeakerGraph> = .None
+    while p < data.len() {
+        let f = wire_field(data, mut p) ?? return .None
+        if f.tag == 58 {
+            if graph.is_some() { return .None }
+            graph = speaker_graph(data[f.start..f.end])
+            if graph.is_none() { return .None }
+        }
+    }
+    graph
+}
+
+priv fn SpNode.attr(node: SpNode, key: str, expected: [u64]) -> bool {
+    let values = node.attrs.get_view(key) ?? return false
+    if values.len() != expected.len() { return false }
+    for i in 0..expected.len() { if values[i] != expected[i] { return false } }
+    true
+}
+
+priv fn SpeakerGraph.edge(g: SpeakerGraph, op: str, input: str, arity: u64, kernel: u64 = 0) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..g.nodes.len() {
+        let n = g.nodes[i]
+        if n.op != op || n.inputs.len() != arity { continue }
+        if n.inputs[0] != input && !(op == "Add" && n.inputs[1] == input) { continue }
+        if kernel != 0 && !n.attr("kernel_shape", [kernel, kernel]) { continue }
+        if found.is_some() { return .None }
+        found = .Some(i)
+    }
+    found
+}
+
+priv fn SpeakerGraph.source(g: SpeakerGraph, output: str, op: str, arity: u64) -> Option<u64> {
+    for i in 0..g.nodes.len() {
+        let n = g.nodes[i]
+        if n.output == output && n.op == op && n.inputs.len() == arity { return .Some(i) }
+    }
+    .None
+}
+
+priv fn take_weight(mut weights: Map<str, Weight>, name: str, dims: [u64]) -> Option<Vec<f32>> {
+    let w = weights.remove(name) ?? return .None
+    if dims.len() != w.dims.len() { return .None }
+    for i in 0..dims.len() { if dims[i] != w.dims[i] { return .None } }
+    .Some(move w.values)
+}
+
+priv struct SpConv { cin: u64, cout: u64, kernel: u64, stride: u64, weights: Vec<f32>, bias: Vec<f32> }
+priv struct SpNet { convs: Vec<SpConv>, projection: Vec<f32>, bias: Vec<f32>, mean: Vec<f32> }
+
+priv fn SpeakerGraph.conv(mut g: SpeakerGraph, mut layers: Vec<SpConv>, input: str, cin: u64, cout: u64, kernel: u64, stride: u64) -> Option<str> {
+    let i = g.edge("Conv", input, 3, kernel) ?? return .None
+    let n = g.nodes[i]
+    let pad = kernel / 2
+    if n.attrs.len() != 5 || !n.attr("strides", [stride, stride]) || !n.attr("pads", [pad, pad, pad, pad]) ||
+        !n.attr("group", [1]) || !n.attr("dilations", [1, 1]) { return .None }
+    let weights = take_weight(mut g.weights, n.inputs[1], [cout, cin, kernel, kernel]) ?? return .None
+    let bias = take_weight(mut g.weights, n.inputs[2], [cout]) ?? return .None
+    layers.push(SpConv { cin, cout, kernel, stride, weights, bias })
+    .Some(n.output.clone())
+}
+
+priv fn SpeakerGraph.relu(g: SpeakerGraph, input: str) -> Option<str> {
+    let i = g.edge("Relu", input, 1) ?? return .None
+    .Some(g.nodes[i].output.clone())
+}
+
+priv fn SpeakerGraph.constant(g: SpeakerGraph, output: str, expected: u64) -> bool {
+    let index = g.source(output, "Constant", 0) ?? return false
+    g.nodes[index].attr("value", [expected])
+}
+
+priv fn SpeakerGraph.pool(g: SpeakerGraph, last: str, output: str) -> bool {
+    let concat = g.nodes[g.source(output, "Concat", 2) ?? return false]
+    if !concat.attr("axis", [1]) { return false }
+    let means = g.nodes[g.source(concat.inputs[0], "Flatten", 1) ?? return false]
+    let stds = g.nodes[g.source(concat.inputs[1], "Flatten", 1) ?? return false]
+    if !means.attr("axis", [1]) || !stds.attr("axis", [1]) { return false }
+    let mean = g.nodes[g.source(means.inputs[0], "ReduceMean", 1) ?? return false]
+    if mean.inputs[0] != last || !mean.attr("keepdims", [0]) || !mean.attr("axes", [std.u64.MAX]) { return false }
+    let sqrt = g.nodes[g.source(stds.inputs[0], "Sqrt", 1) ?? return false]
+    let add = g.nodes[g.source(sqrt.inputs[0], "Add", 2) ?? return false]
+    let div = g.nodes[g.source(add.inputs[0], "Div", 2) ?? return false]
+    let num = g.nodes[g.source(div.inputs[0], "Mul", 2) ?? return false]
+    let den = g.nodes[g.source(div.inputs[1], "Sub", 2) ?? return false]
+    if den.inputs[0] != num.inputs[1] || !g.constant(den.inputs[1], 0x3f800000) || !g.constant(add.inputs[1], 0x322bcc77) { return false }
+    let cast = g.nodes[g.source(num.inputs[1], "Cast", 1) ?? return false]
+    let prod = g.nodes[g.source(cast.inputs[0], "ReduceProd", 1) ?? return false]
+    let gather = g.nodes[g.source(prod.inputs[0], "Gather", 2) ?? return false]
+    let shape = g.nodes[g.source(gather.inputs[0], "Shape", 1) ?? return false]
+    if shape.inputs[0] != last || !g.constant(gather.inputs[1], std.u64.MAX) || !gather.attr("axis", [0]) || !prod.attr("keepdims", [0]) || !cast.attr("to", [1]) { return false }
+    let variance = g.nodes[g.source(num.inputs[0], "ReduceMean", 1) ?? return false]
+    let square = g.nodes[g.source(variance.inputs[0], "Mul", 2) ?? return false]
+    if square.inputs[0] != square.inputs[1] || !variance.attr("axes", [std.u64.MAX]) || !variance.attr("keepdims", [0]) { return false }
+    let sub = g.nodes[g.source(square.inputs[0], "Sub", 2) ?? return false]
+    let center = g.nodes[g.source(sub.inputs[1], "ReduceMean", 1) ?? return false]
+    sub.inputs[0] == last && center.inputs[0] == last && center.attr("keepdims", [1]) && center.attr("axes", [std.u64.MAX])
+}
+
+priv fn SpeakerGraph.validate(mut g: SpeakerGraph) -> Option<SpNet> {
+    let t = g.nodes[g.edge("Transpose", "feats", 1) ?? return .None]
+    if !t.attr("perm", [0, 2, 1]) { return .None }
+    let u = g.nodes[g.edge("Unsqueeze", t.output, 2) ?? return .None]
+    if !g.constant(u.inputs[1], 1) { return .None }
+    let convs: Vec<SpConv> = []
+    let start = u.output.clone()
+    let stem = g.conv(mut convs, start, 1, 32, 3, 1) ?? return .None
+    let x = g.relu(stem) ?? return .None
+    let stages: Vec<u64> = [3, 4, 6, 3]
+    let channels = 32u64
+    for stage in 0..4 {
+        let cout = 32u64 << stage
+        for block in 0..stages[stage] {
+            let stride = if stage > 0 && block == 0 { 2u64 } else { 1u64 }
+            let first = g.conv(mut convs, x, channels, cout, 3, stride) ?? return .None
+            let middle = g.relu(first) ?? return .None
+            let second = g.conv(mut convs, middle, cout, cout, 3, 1) ?? return .None
+            let add = g.nodes[g.edge("Add", second, 2) ?? return .None]
+            let other = if add.inputs[0] == second { add.inputs[1].clone() } else { add.inputs[0].clone() }
+            let output = add.output.clone()
+            if stride == 2 {
+                let skip = g.conv(mut convs, x, channels, cout, 1, 2) ?? return .None
+                if other != skip { return .None }
+            } else if other != x { return .None }
+            x = g.relu(output) ?? return .None
+            channels = cout
+        }
+    }
+    let sub = g.nodes[g.source("embs", "Sub", 2) ?? return .None]
+    if sub.inputs[1] != "mean_vec" || convs.len() != 36 { return .None }
+    let fc = g.nodes[g.source(sub.inputs[0], "Gemm", 3) ?? return .None]
+    if fc.attrs.len() != 3 || !fc.attr("alpha", [0x3f800000]) || !fc.attr("beta", [0x3f800000]) || !fc.attr("transB", [1]) || !g.pool(x, fc.inputs[0]) { return .None }
+    let projection = take_weight(mut g.weights, fc.inputs[1], [256, 5120]) ?? return .None
+    let bias = take_weight(mut g.weights, fc.inputs[2], [256]) ?? return .None
+    let mean = take_weight(mut g.weights, sub.inputs[1], [256]) ?? return .None
+    .Some(SpNet { convs, projection, bias, mean })
+}
+
+// @ptr passes one pointer (no length). All buffers remain borrowed through each call.
+priv extern service SpeakerApi {
+    @indirect fn gemm(f: u64, order: i32, ta: i32, tb: i32, m: i32, n: i32, k: i32, alpha: f32, @ptr a: [f32], lda: i32, @ptr b: [f32], ldb: i32, beta: f32, @ptr mut c: [f32], ldc: i32)
+    @indirect fn copy(f: u64, n: i32, @ptr x: [f32], ix: i32, @ptr mut y: [f32], iy: i32)
+    @indirect fn mmov(f: u64, @ptr a: [f32], @ptr mut c: [f32], m: u64, n: u64, ta: u64, tc: u64)
+    @indirect fn scalar(f: u64, @ptr a: [f32], ia: i64, @ptr b: [f32], @ptr mut c: [f32], ic: i64, n: u64)
+    @indirect fn add(f: u64, @ptr a: [f32], ia: i64, @ptr b: [f32], ib: i64, @ptr mut c: [f32], ic: i64, n: u64)
+    @indirect fn clear(f: u64, @ptr mut c: [f32], ic: i64, n: u64)
+}
+
+pub bundle SpeakerSystem = { LibDl, SpeakerApi }
+
+@derive(Copy)
+priv struct SpDsp { gemm: u64, copy: u64, mmov: u64, relu: u64, add: u64, bias: u64, clear: u64 }
+
+priv fn SpDsp.open() -> Option<SpDsp> needs { LibDl } {
+    let h = dl_open("/System/Library/Frameworks/Accelerate.framework/Accelerate", false)
+    if h == 0 { return .None }
+    let dsp = SpDsp {
+        gemm: dl_sym(h, "cblas_sgemm"), copy: dl_sym(h, "cblas_scopy"), mmov: dl_sym(h, "vDSP_mmov"),
+        relu: dl_sym(h, "vDSP_vthres"), add: dl_sym(h, "vDSP_vadd"), bias: dl_sym(h, "vDSP_vsadd"), clear: dl_sym(h, "vDSP_vclr"),
+    }
+    if dsp.gemm == 0 || dsp.copy == 0 || dsp.mmov == 0 || dsp.relu == 0 || dsp.add == 0 || dsp.bias == 0 || dsp.clear == 0 { return .None }
+    .Some(dsp)
+}
+
+// Largest K is 2304; even a single output row must fit in SP_TILE.
+priv const SP_FRAMES: u64 = 448
+priv const SP_SIZE: u64 = 32 * 80 * SP_FRAMES
+priv const SP_PADDED: u64 = 32 * 82 * (SP_FRAMES + 2)
+priv const SP_TILE: u64 = 1048576
+
+priv struct SpScratch {
+    tile: Vec<f32> = Vec.filled(SP_TILE, 0.0f32)
+    padded: Vec<f32> = Vec.filled(SP_PADDED, 0.0f32)
+    raw: Vec<f32> = Vec.filled(SP_SIZE, 0.0f32)
+}
+
+pub struct SpeakerModel {
+    priv net: SpNet
+    priv dsp: SpDsp
+    priv scratch: SpScratch
+    priv x: Vec<f32>
+    priv y: Vec<f32>
+    priv z: Vec<f32>
+    priv skip: Vec<f32>
+    priv stats: Vec<f32>
+}
+
+pub fn SpeakerModel.load(path: str) -> Result<SpeakerModel, str> needs { std.sys.Fs, LibDl } {
+    let data = speaker_bytes(path, 40000000) ?? return .Err("Cannot read speaker model")
+    let graph = speaker_onnx(data.view_of()) ?? return .Err("Invalid speaker ONNX")
+    let net = graph.validate() ?? return .Err("Expected WeSpeaker ResNet34 with TSTP")
+    let dsp = SpDsp.open() ?? return .Err("Cannot load Accelerate")
+    .Ok(SpeakerModel { net, dsp, scratch: SpScratch {}, x: Vec.filled(SP_SIZE, 0.0f32), y: Vec.filled(SP_SIZE, 0.0f32),
+        z: Vec.filled(SP_SIZE, 0.0f32), skip: Vec.filled(SP_SIZE / 2, 0.0f32), stats: Vec.filled(5120, 0.0f32) })
+}
+
+priv fn SpDsp.pad(d: SpDsp, input: [f32], mut padded: Vec<f32>, ch: u64, h: u64, w: u64) needs { SpeakerApi } {
+    let plane = (h + 2) * (w + 2)
+    let size = ch * plane
+    SpeakerApi.clear(d.clear, mut padded.slice_mut(0, size), 1, size)
+    for c in 0..ch {
+        let dst = c * plane + w + 3
+        SpeakerApi.mmov(d.mmov, input[c * h * w..input.len()], mut padded.slice_mut(dst, size), w, h, w, w + 2)
+    }
+}
+
+// At stride one, copy complete contiguous rows, then clear the wrapped column.
+priv fn SpDsp.contiguous(d: SpDsp, l: SpConv, input: [f32], mut tile: Vec<f32>, h: u64, w: u64, row: u64, rows: u64) needs { SpeakerApi } {
+    let n = rows * w
+    let end = l.cin * 9 * n
+    for c in 0..l.cin {
+        for y in 0..3 {
+            let top = if row == 0 && y == 0 { w } else { 0u64 }
+            let bottom = if row + rows == h && y == 2 { w } else { 0u64 }
+            let count = n - top - bottom
+            let base = (c * h + row + y) * w + top - w
+            for x in 0..3 {
+                let dst = ((c * 3 + y) * 3 + x) * n
+                let left = if x == 0 { 1u64 } else { 0u64 }
+                let right = if x == 2 { 1u64 } else { 0u64 }
+                if top > 0 { SpeakerApi.clear(d.clear, mut tile.slice_mut(dst, end), 1, w) }
+                if bottom > 0 { SpeakerApi.clear(d.clear, mut tile.slice_mut(dst + n - w, end), 1, w) }
+                if count > left + right {
+                    let len = count - left - right
+                    SpeakerApi.mmov(d.mmov, input[base + right..input.len()], mut tile.slice_mut(dst + top + left, end), len, 1, len, len)
+                }
+                if x != 1 {
+                    let offset = if x == 0 { 0u64 } else { w - 1 }
+                    SpeakerApi.clear(d.clear, mut tile.slice_mut(dst + offset, end), w.to_i64(), rows)
+                }
+            }
+        }
+    }
+}
+
+priv fn SpDsp.columns(d: SpDsp, l: SpConv, input: [f32], mut tile: Vec<f32>, h: u64, w: u64, row: u64, rows: u64, ow: u64) needs { SpeakerApi } {
+    let n = rows * ow
+    let k = l.kernel
+    let pitch = w + k - 1
+    let plane = (h + k - 1) * pitch
+    let end = l.cin * k * k * n
+    for c in 0..l.cin {
+        for y in 0..k {
+            for x in 0..k {
+                let src = c * plane + (row * l.stride + y) * pitch + x
+                let dst = ((c * k + y) * k + x) * n
+                for r in 0..rows {
+                    SpeakerApi.copy(d.copy, ow.to_i32(), input[src + r * 2 * pitch..input.len()], 2, mut tile.slice_mut(dst + r * ow, end), 1)
+                }
+            }
+        }
+    }
+}
+
+priv fn SpDsp.conv(d: SpDsp, l: SpConv, input: [f32], mut out: Vec<f32>, mut s: SpScratch, h: u64, w: u64) needs { SpeakerApi } {
+    let oh = (h + l.stride - 1) / l.stride
+    let ow = (w + l.stride - 1) / l.stride
+    let k = l.cin * l.kernel * l.kernel
+    let plane = oh * ow
+    let total = l.cout * plane
+    let step = std.num.clamp(s.tile.len() / (k * ow), 1u64, oh)
+    if l.kernel == 3 && l.stride == 2 { d.pad(input, mut s.padded, l.cin, h, w) }
+    let row = 0u64
+    while row < oh {
+        let rows = std.num.min(step, oh - row)
+        let n = rows * ow
+        if l.stride == 1 { d.contiguous(l, input, mut s.tile, h, w, row, rows) }
+        else if l.kernel == 3 { d.columns(l, s.padded.view_of(), mut s.tile, h, w, row, rows, ow) }
+        else { d.columns(l, input, mut s.tile, h, w, row, rows, ow) }
+        SpeakerApi.gemm(d.gemm, 101, 111, 111, l.cout.to_i32(), n.to_i32(), k.to_i32(), 1.0f32, l.weights.view_of(), k.to_i32(),
+            s.tile.view_of(), n.to_i32(), 0.0f32, mut s.raw.slice_mut(row * ow, total), plane.to_i32())
+        row += rows
+    }
+    for c in 0..l.cout {
+        let start = c * plane
+        SpeakerApi.scalar(d.bias, s.raw.view_of()[start..total], 1, l.bias.view_of()[c..l.cout], mut out.slice_mut(start, total), 1, plane)
+    }
+}
+
+priv fn SpDsp.activate(d: SpDsp, input: [f32], mut out: Vec<f32>, count: u64) needs { SpeakerApi } {
+    SpeakerApi.scalar(d.relu, input, 1, [0.0f32], mut out.slice_mut(0, count), 1, count)
+}
+
+priv fn speaker_stats(input: [f32], width: u64, mut stats: Vec<f32>) {
+    for c in 0..2560 {
+        let sum = 0.0f32
+        let start = c * width
+        for i in 0..width { sum += input[start + i] }
+        let mean = sum / width.to_f32()
+        let ss = 0.0f32
+        for i in 0..width {
+            let delta = input[start + i] - mean
+            ss += delta * delta
+        }
+        stats[c] = mean
+        let variance = if width > 1 { ss / (width - 1).to_f32() } else { 0.0f32 }
+        stats[2560 + c] = (variance + 1e-8f32).sqrt()
+    }
+}
+
+pub fn SpeakerModel.embed_fbank(mut m: SpeakerModel, feats_th: Vec<f32>, frames: u64) -> Option<Vec<f32>> needs { SpeakerApi } {
+    if frames == 0 || frames > SP_FRAMES || feats_th.len() != frames * 80 { return .None }
+    let d = m.dsp
+    for i in 0..80 {
+        SpeakerApi.copy(d.copy, frames.to_i32(), feats_th.view_of()[i..feats_th.len()], 80, mut m.y.slice_mut(i * frames, 80 * frames), 1)
+    }
+    let h = 80u64
+    let w = frames
+    d.conv(m.net.convs[0], m.y.view_of(), mut m.z, mut m.scratch, h, w)
+    d.activate(m.z.view_of(), mut m.x, 32 * h * w)
+    let i = 1u64
+    while i < m.net.convs.len() {
+        let stride = m.net.convs[i].stride
+        let oh = (h + stride - 1) / stride
+        let ow = (w + stride - 1) / stride
+        let size = m.net.convs[i].cout * oh * ow
+        d.conv(m.net.convs[i], m.x.view_of(), mut m.y, mut m.scratch, h, w)
+        d.activate(m.y.view_of(), mut m.z, size)
+        d.conv(m.net.convs[i + 1], m.z.view_of(), mut m.y, mut m.scratch, oh, ow)
+        i += 2
+        if stride == 2 {
+            d.conv(m.net.convs[i], m.x.view_of(), mut m.skip, mut m.scratch, h, w)
+            SpeakerApi.add(d.add, m.y.view_of(), 1, m.skip.view_of(), 1, mut m.z.slice_mut(0, size), 1, size)
+            i += 1
+        } else {
+            SpeakerApi.add(d.add, m.y.view_of(), 1, m.x.view_of(), 1, mut m.z.slice_mut(0, size), 1, size)
+        }
+        d.activate(m.z.view_of(), mut m.x, size)
+        h = oh
+        w = ow
+    }
+    speaker_stats(m.x.view_of(), w, mut m.stats)
+    let out = m.net.bias.clone()
+    SpeakerApi.gemm(d.gemm, 101, 111, 111, 256, 1, 5120, 1.0f32, m.net.projection.view_of(), 5120, m.stats.view_of(), 1, 1.0f32, mut out.slice_mut(0, 256), 1)
+    let norm = 0.0f32
+    for j in 0..256 {
+        out[j] -= m.net.mean[j]
+        norm += out[j] * out[j]
+    }
+    if !norm.is_finite() || norm <= 0.0f32 { return .None }
+    let length = norm.sqrt()
+    for j in 0..256 { out[j] /= length }
+    .Some(move out)
+}
