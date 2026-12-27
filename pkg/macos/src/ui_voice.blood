@@ -3,12 +3,92 @@ namespace fall.macos
 @derive(Copy)
 priv enum VoiceRoute { Command(bool), Aside }
 
+priv enum VoiceCloudState { Queued(Vec<f32>), Active(u64), Ready(str) }
+
+priv struct VoiceCloud {
+    epoch: u64, gen: u64, seq: u64, speech_ms: u64, hint: str, state: VoiceCloudState,
+    prompt: str = "", route: VoiceRoute = .Command(false), deadline_ms: u64 = 0
+}
+
 struct VoiceMailbox {
+    cloud_enabled: bool = false, cloud: Option<VoiceCloud> = .None, cancel_job: u64 = 0,
+    discarded_gen: u64 = 0, discarded_seq: u64 = 0,
     task_active: bool = false, stop: bool = false, started: bool = false, failed: bool = false, level: i32 = 0,
     decoder_id: u64 = 0, speaking_gen: u64 = 0, partial_pending: bool = false, next_partial: u64 = 0,
     reply_until_ms: u64 = 0, dialogue_gen: u64 = 0, routing: bool = false, routing_gen: u64 = 0,
     fast_release_gen: u64 = 0, fast_release_seq: u64 = 0,
     commands: std.VecDeque<(u64, str, VoiceRoute)>
+}
+
+priv fn VoiceMailbox.retire_cloud(mut m: VoiceMailbox, epoch: u64, use_ready: bool = false) {
+    let job = std.mem.replace(mut m.cloud, .None) ?? return
+    if job.state is .Active(id) { m.cancel_job = id }
+    if m.routing_gen == job.gen { m.routing = false }
+    if job.epoch != epoch || m.stop || job.prompt.is_empty() { return }
+    let text = if use_ready && job.state is .Ready(cloud) {
+        accept_cloud_transcript(job.prompt, cloud, job.hint)
+    } else { job.prompt.clone() }
+    m.commands.push_back((epoch, move text, job.route))
+}
+
+fn VoiceMailbox.discard_cloud(mut m: VoiceMailbox, gen: u64, seq: u64) {
+    m.discarded_gen = gen
+    m.discarded_seq = seq
+    if m.cloud is .Some(job) && job.prompt.is_empty() && job.gen == gen && job.seq <= seq {
+        m.retire_cloud(job.epoch)
+    }
+}
+
+fn VoiceMailbox.park_cloud(mut m: VoiceMailbox, slice: fall.core.VoiceCommit, epoch: u64, prompt: str, route: VoiceRoute, spec: bool, now: u64) {
+    if spec && (slice.gen < m.discarded_gen || (slice.gen == m.discarded_gen && slice.spec_seq <= m.discarded_seq)) { return }
+    let reuse = false
+    if !spec && m.cloud is .Some(old) {
+        reuse = old.epoch == epoch && old.gen == slice.gen && old.seq == slice.spec_seq && old.speech_ms == slice.speech_ms && old.prompt.is_empty()
+    }
+    if !reuse {
+        m.retire_cloud(epoch)
+        m.cloud = .Some(VoiceCloud { epoch, gen: slice.gen, seq: slice.spec_seq, speech_ms: slice.speech_ms,
+            hint: "Safari, Finder", state: .Queued(slice.samples.clone()) })
+    }
+    if !spec {
+        let job = std.mem.replace(mut m.cloud, .None) ?? return
+        job.prompt = prompt.clone()
+        job.route = route
+        job.deadline_ms = now + 1200
+        m.cloud = .Some(move job)
+    }
+    m.routing = true
+    m.routing_gen = slice.gen
+}
+
+priv fn VoiceMailbox.cancel_retired(mut m: VoiceMailbox) needs { CloudStt } {
+    if m.cancel_job != 0 { CloudStt.cancel(std.mem.replace(mut m.cancel_job, 0)) }
+}
+
+fn VoiceMailbox.poll_cloud(mut m: VoiceMailbox, epoch: u64, now: u64) needs { CloudStt } {
+    m.cancel_retired()
+    let job = std.mem.replace(mut m.cloud, .None) ?? return
+    if m.stop || job.epoch != epoch || (!job.prompt.is_empty() && now >= job.deadline_ms) {
+        m.cloud = .Some(move job)
+        m.retire_cloud(epoch)
+        m.cancel_retired()
+        return
+    }
+    if job.state is .Queued(samples) {
+        let id = CloudStt.start(samples, job.hint)
+        job.state = if id == 0 { .Ready("") } else { .Active(id) }
+    }
+    if job.state is .Active(id) {
+        match CloudStt.poll(id) {
+            .Pending => { m.cloud = .Some(move job); return },
+            .Done(text) => job.state = .Ready(move text),
+            .Failed(_) => job.state = .Ready(""),
+        }
+        CloudStt.cancel(id)
+    }
+    let committed = !job.prompt.is_empty()
+    m.cloud = .Some(move job)
+    if committed { m.retire_cloud(epoch, true) }
 }
 
 fn VoiceMailbox.latch_dialogue(mut m: VoiceMailbox, gen: u64, now: u64) {
@@ -214,7 +294,13 @@ priv fn VoiceDecoder.run(move d: VoiceDecoder) needs { UiSystem, std.Unsafe } {
                         v.route_text(spoken, slice, spec)
                     }
                 }
-                if !spec { voice_mailbox(d.mail) { mut m => if m.routing_gen == gen { m.routing = false } } }
+                if !spec { voice_mailbox(d.mail) { mut m =>
+                    if m.cloud is .Some(job) && job.gen == gen && job.prompt.is_empty() { m.retire_cloud(v.epoch) }
+                    if m.routing_gen == gen {
+                        m.routing = m.cloud.is_some()
+                        if m.cloud is .Some(job) { m.routing_gen = job.gen }
+                    }
+                } }
             },
         }
     }
@@ -230,12 +316,12 @@ fn VoiceSession.route_text(mut v: VoiceSession, text: str, slice: fall.core.Voic
     let stopped = true
     let task_active = false
     let dialogue_gen: u64 = 0
-    let release = spec && fall.core.is_closed_reflex_phrase(text)
+    let reflex = fall.core.is_closed_reflex_phrase(text)
     voice_mailbox(v.mail) { mut m =>
         stopped = m.stop
         task_active = m.task_active
         dialogue_gen = m.dialogue_gen
-        if !stopped && release {
+        if !stopped && spec && reflex {
             m.fast_release_gen = slice.gen
             m.fast_release_seq = slice.spec_seq
         }
@@ -251,10 +337,18 @@ fn VoiceSession.route_text(mut v: VoiceSession, text: str, slice: fall.core.Voic
     if prompt.is_empty() { return }
     let verdict = if voice_needs_ane_gate(action, prompt) { v.gate(prompt, slice, spec) } else { 1 }
     if verdict < 0 && !fall.core.has_explicit_voice_action(fall.core.normalize_voice_words(prompt)) { return }
-    if spec || v.epoch != input_stop_epoch() || (!stop && ui_human_typing()) { return }
+    if v.epoch != input_stop_epoch() || (!stop && ui_human_typing()) { return }
     let route = if verdict == 0 { VoiceRoute.Aside }
         else { VoiceRoute.Command(stop || (v.stopped && v.stopped_gen == slice.gen)) }
-    voice_mailbox(v.mail) { mut m => if !m.stop { m.commands.push_back((v.epoch, prompt.clone(), route)) } }
+    voice_mailbox(v.mail) { mut m =>
+        if m.stop { return }
+        if m.cloud_enabled && route is .Command(false) && !reflex {
+            m.park_cloud(slice, v.epoch, prompt, route, spec, sys_now_ms())
+        } else if !spec {
+            m.retire_cloud(v.epoch)
+            m.commands.push_back((v.epoch, prompt.clone(), route))
+        }
+    }
 }
 
 @derive(Copy)
@@ -319,7 +413,7 @@ fn start_decoder(move decoder: VoiceDecoder) -> bool needs { UiSystem } {
     true
 }
 
-priv fn ui_live_voice(id: u64) needs { UiSystem, AudioApi, AudioCallbacks, std.sys.Env, std.sys.Fs, std.Unsafe } {
+priv fn ui_live_voice(id: u64, tick: (mut VoiceMailbox) -> ()) needs { UiSystem, AudioApi, AudioCallbacks, std.sys.Env, std.sys.Fs, std.Unsafe } {
     let asr = ui_asr_open() ?? return
     let jobs = std.sync.Channel.new<(u64, VoiceDecode)>(8)
     let send = jobs.sink()
@@ -352,6 +446,7 @@ priv fn ui_live_voice(id: u64) needs { UiSystem, AudioApi, AudioCallbacks, std.s
         let rel_gen: u64 = 0
         let rel_seq: u64 = 0
         voice_mailbox(id) { mut m =>
+            tick(mut m)
             stop = m.stop
             m.level = level
             rel_gen = std.mem.replace(mut m.fast_release_gen, 0)
@@ -389,9 +484,14 @@ priv fn ui_live_voice(id: u64) needs { UiSystem, AudioApi, AudioCallbacks, std.s
             level = 0
             framer = fall.core.AudioFramer.new()
             let generation = pipeline.vad.generation
+            let seq = pipeline.vad.spec_seq
             pipeline = fall.core.VoicePipeline.new()
             pipeline.vad.generation = generation
-            voice_mailbox(id) { mut m => m.speaking_gen = 0; m.routing = false }
+            voice_mailbox(id) { mut m =>
+                m.discard_cloud(generation, seq)
+                m.speaking_gen = 0
+                m.routing = m.cloud.is_some()
+            }
             if detector is .Some(vad) { vad.reset() }
             continue
         }
@@ -427,12 +527,19 @@ priv fn ui_live_voice(id: u64) needs { UiSystem, AudioApi, AudioCallbacks, std.s
             }
             match move event {
                 .ResetDetector => { if detector is .Some(vad) { vad.reset() } },
+                .Discard(gen) => voice_mailbox(id) { mut m => m.discard_cloud(gen, pipeline.vad.spec_seq) },
                 .Speculate(slice) => { let _ = send.send((epoch, VoiceDecode.Route(move slice, true))) },
                 .Commit(slice) => { let _ = send.send((epoch, VoiceDecode.Route(move slice, false))) },
                 _ => {},
             }
         }
     }
+}
+
+fn voice_enable_cloud(id: u64) -> bool needs { std.sys.Env } {
+    if cloud_stt_config().is_none() { return false }
+    voice_mailbox(id) { mut m => m.cloud_enabled = true }
+    true
 }
 
 @c_fn("bf_hud_voice")
@@ -447,7 +554,12 @@ pub fn bf_hud_voice(id: u64) {
         return
     }
     provide { std.Unsafe } { provide { UiSystem, AudioApi, AudioCallbacks, std.sys.SystemEnv, std.sys.SystemFs } {
-        ui_live_voice(id)
+        // The capture callback owns one service layer across all 8 ms ticks.
+        if voice_enable_cloud(id) {
+            provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup, CloudStt.Live } {
+                ui_live_voice(id) { mut m => m.poll_cloud(input_stop_epoch(), sys_now_ms()) }
+            }
+        } else { ui_live_voice(id) { mut _m => } }
     } }
     let stopped = false
     voice_mailbox(id) { mut m => stopped = m.stop; m.failed = true }

@@ -392,3 +392,146 @@ test "only closed speculative reflexes request a fast release for their exact sl
         assert released
     } }
 }
+
+priv fn check_voice_stt(started: std.sync.Atomic<u64>) {
+    assert started.load(.Acquire) == 2
+}
+
+priv layer VoiceSttTest(reply: CloudSttPoll): CloudStt {
+    let started: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    defer check_voice_stt(started)
+    fn start(samples: Vec<f32>, prompt_hint: str) -> u64 {
+        assert started.fetch_add(1, .Relaxed) == 0
+        assert samples.len() == 1 && prompt_hint == "Safari, Finder"
+        42
+    }
+    fn poll(id: u64) -> CloudSttPoll { assert id == 42; reply.clone() }
+    fn cancel(id: u64) { assert id == 42 && started.fetch_add(1, .Relaxed) == 1 }
+}
+
+priv fn voice_cloud_slice() -> fall.core.VoiceCommit {
+    fall.core.VoiceCommit { gen: 3, spec_seq: 7, samples: [0.5f32], start_sample: 0, end_sample: 1,
+        peak_milli: 500, speech_ms: 1000, capped: false }
+}
+
+test "voice cloud reuses a finished speculative correction and rejects prompt echoes" {
+    provide { std.Unsafe } { provide { UiSystem } {
+        for (reply, expected) in [(" Click Report ", "Click Report"), ("Safari, Finder now", "Click Export")] {
+            provide { VoiceSttTest(.Done(reply.clone())) } {
+                let .Ok(id) = std.hot.try_box_new_shared(VoiceMailbox { cloud_enabled: true, commands: std.VecDeque.new() }) else { fail NotFound {} }
+                defer { let _ = std.hot.try_box_into_inner<VoiceMailbox>(id) }
+                let s = test_hud()
+                s.sync_epoch()
+                s.voice = id
+                s.queues.task = 7
+                let epoch = s.queues.stop_epoch
+                let v = VoiceSession { mail: id, epoch }
+                let slice = voice_cloud_slice()
+                v.route_text("Click Export", slice, true)
+                voice_mailbox(id) { mut m => m.poll_cloud(epoch, sys_now_ms()) }
+                s.poll_voice()
+                assert s.user_speaking() && s.queues.barge.is_empty()
+                v.route_text("Click Export", slice, false)
+                voice_mailbox(id) { mut m => m.poll_cloud(epoch, sys_now_ms()) }
+                s.poll_voice()
+                assert s.queues.barge.pop_front() == .Some(expected.clone()) && !s.user_speaking()
+            }
+        }
+    } }
+}
+
+test "voice cloud falls back exactly once on failure or at the commit deadline" {
+    for failed in [true, false] {
+        let result: CloudSttPoll = if failed { .Failed("offline") } else { .Pending }
+        provide { VoiceSttTest(result) } {
+            let m = VoiceMailbox { cloud_enabled: true, commands: std.VecDeque.new() }
+            m.park_cloud(voice_cloud_slice(), 9, "Click Export", .Command(false), false, 100)
+            m.poll_cloud(9, 1299)
+            if !failed {
+                assert m.routing && m.commands.is_empty()
+                m.poll_cloud(9, 1300)
+            }
+            assert !m.routing && m.cloud.is_none()
+            m.poll_cloud(9, 1301)
+            let (epoch, prompt, route) = m.commands.pop_front() ?? return assert false
+            assert epoch == 9 && prompt == "Click Export" && route is .Command(false) && m.commands.is_empty()
+        }
+    }
+}
+
+test "voice cloud drops pending commands on hard abort or capture stop" {
+    for stop in [false, true] {
+        provide { VoiceSttTest(.Pending) } {
+            let m = VoiceMailbox { cloud_enabled: true, commands: std.VecDeque.new() }
+            m.park_cloud(voice_cloud_slice(), 9, "Click Export", .Command(false), false, 100)
+            m.poll_cloud(9, 101)
+            assert m.routing && m.commands.is_empty()
+            m.stop = stop
+            m.poll_cloud(if stop { 9 } else { 10 }, 102)
+            assert !m.routing && m.cloud.is_none() && m.commands.is_empty()
+        }
+    }
+}
+
+priv layer VoiceCloudEnv(opt: Option<str>): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        match name {
+            "BLOODFALL_CLOUD_STT" => opt.clone(),
+            "OPENAI_API_KEY" => .Some("test-only"),
+            _ => .None,
+        }
+    }
+    ..
+}
+
+test "voice cloud requires consent and keeps reflexes and stop replacements local" {
+    provide { std.Unsafe } { provide { UiSystem, std.sys.SystemEnv } {
+        for enabled in [false, true] {
+            let .Ok(id) = std.hot.try_box_new_shared(VoiceMailbox { commands: std.VecDeque.new() }) else { fail NotFound {} }
+            defer { let _ = std.hot.try_box_into_inner<VoiceMailbox>(id) }
+            let opt: Option<str> = if enabled { .Some("1") } else { .None }
+            provide { VoiceCloudEnv(opt) } { assert voice_enable_cloud(id) == enabled }
+            let v = VoiceSession { mail: id, epoch: input_stop_epoch() }
+            let slice = voice_cloud_slice()
+            v.route_text("Click Export", slice, true)
+            v.route_text("Click Export", slice, false)
+            voice_mailbox(id) { mut m =>
+                assert m.cloud.is_some() == enabled && m.commands.is_empty() == enabled
+                if !enabled {
+                    let (_, text, _) = m.commands.pop_front() ?? return assert false
+                    assert text == "Click Export"
+                }
+            }
+            slice.gen += 1
+            v.route_text("New tab", slice, false)
+            voice_mailbox(id) { mut m =>
+                assert m.cloud.is_none()
+                if enabled {
+                    let (_, text, _) = m.commands.pop_front() ?? return assert false
+                    assert text == "Click Export"
+                }
+                let (_, text, _) = m.commands.pop_front() ?? return assert false
+                assert text == "New tab"
+            }
+            slice.gen += 1
+            v.route_text("Stop, click Save", slice, false)
+            voice_mailbox(id) { mut m =>
+                let (_, text, route) = m.commands.pop_front() ?? return assert false
+                assert text == "click Save" && route is .Command(true) && m.cloud.is_none()
+            }
+        }
+    } }
+}
+
+test "voice cloud discards resumed speech and ignores late speculative decodes" {
+    provide { VoiceSttTest(.Pending) } {
+        let m = VoiceMailbox { cloud_enabled: true, commands: std.VecDeque.new() }
+        let slice = voice_cloud_slice()
+        m.park_cloud(slice, 9, "Click Export", .Command(false), true, 100)
+        m.poll_cloud(9, 101)
+        m.discard_cloud(3, 7)
+        m.park_cloud(slice, 9, "Click Export", .Command(false), true, 102)
+        m.poll_cloud(9, 103)
+        assert !m.routing && m.cloud.is_none() && m.commands.is_empty()
+    }
+}
