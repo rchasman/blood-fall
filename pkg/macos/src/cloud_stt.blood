@@ -1,6 +1,13 @@
 namespace fall.macos
 
+priv const GATEWAY_URL: str = "https://ai-gateway.vercel.sh/v4/ai/transcription-model"
+priv const OPENAI_URL: str = "https://api.openai.com/v1/audio/transcriptions"
+
+@derive(Copy)
+pub enum SttProvider { Gateway, OpenAi, Local }
+
 pub struct CloudSttConfig {
+    pub provider: SttProvider
     pub url: str
     pub api_key: str
     pub model: str
@@ -13,21 +20,50 @@ priv fn stt_setting(name: str, fallback: str) -> str needs { std.sys.Env } {
 }
 
 pub fn cloud_stt_config() -> Option<CloudSttConfig> needs { std.sys.Env } {
-    if std.sys.Env.var("BLOODFALL_CLOUD_STT") != .Some("1") { return .None }
-    let url = stt_setting("BLOODFALL_STT_URL", "https://api.openai.com/v1/audio/transcriptions")
-    let parsed = http.parse_url(url) ?? return .None
-    let local = url_is_loopback(url)
-    if !local && !(parsed.scheme is .Https) { return .None }
-    let explicit = stt_setting("BLOODFALL_STT_API_KEY", "")
-    let api_key = if explicit.is_empty() {
-        let fallback = stt_setting("OPENAI_API_KEY", "")
-        if fallback.is_empty() { return .None }
-        if local { "" } else { fallback }
-    } else { explicit }
-    let model = stt_setting("BLOODFALL_STT_MODEL", "gpt-4o-mini-transcribe")
+    let opt = stt_setting("BLOODFALL_CLOUD_STT", "")
+    if opt == "0" { return .None }
+    let gateway = stt_setting("AI_GATEWAY_API_KEY", "")
+    let (provider, endpoint, key, default_model) = if gateway.is_empty() {
+        if opt != "1" { return .None }
+        (SttProvider.OpenAi, OPENAI_URL, stt_setting("OPENAI_API_KEY", ""), "gpt-4o-mini-transcribe")
+    } else { (SttProvider.Gateway, GATEWAY_URL, gateway, "microsoft/mai-transcribe-2.5") }
+    if key.is_empty() { return .None }
+    let url = stt_setting("BLOODFALL_STT_URL", endpoint)
+    if url != endpoint && !url_is_loopback(url) { return .None }
+    let api_key = if url == endpoint { key } else { "" }
+    let model = stt_setting("BLOODFALL_STT_MODEL", default_model)
     if model.contains("\r") || model.contains("\n") { return .None }
-    let timeout = std.num.parse_u64(stt_setting("BLOODFALL_STT_TIMEOUT_MS", "1200")) ?? 1200
-    .Some(CloudSttConfig { url, api_key, model, timeout_ms: std.num.clamp(timeout, 100, 3000) })
+    let timeout = std.num.parse_u64(stt_setting("BLOODFALL_STT_TIMEOUT_MS", "")) ?? 1800
+    .Some(CloudSttConfig { provider, url, api_key, model, timeout_ms: std.num.clamp(timeout, 300, 5000) })
+}
+
+pub struct LocalSttConfig {
+    pub url: str
+    pub model: str
+    pub timeout_ms: u64
+}
+
+pub fn local_stt_config() -> Option<LocalSttConfig> needs { std.sys.Env } {
+    let url = stt_setting("BLOODFALL_LOCAL_STT_URL", "")
+    if !url_is_loopback(url) { return .None }
+    let model = stt_setting("BLOODFALL_LOCAL_STT_MODEL", "mlx-community/Qwen3-ASR-1.7B-8bit")
+    if model.contains("\r") || model.contains("\n") { return .None }
+    let timeout_ms = std.num.parse_u64(stt_setting("BLOODFALL_LOCAL_STT_TIMEOUT_MS", "")) ?? 500
+    .Some(LocalSttConfig { url, model, timeout_ms })
+}
+
+pub fn load_user_stt_vocab() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? return []
+    if home.is_empty() { return [] }
+    let text = std.sys.Fs.read_text("$home/.config/blood-fall/vocab.txt") ?? return []
+    let words: Vec<str> = []
+    for line in text.lines() {
+        let phrase = line.trim()
+        if phrase.is_empty() || phrase.starts_with("#") { continue }
+        words.push(move phrase)
+        if words.len() == 40 { break }
+    }
+    words
 }
 
 pub fn encode_pcm16_wav(samples: [f32]) -> Vec<u8> {
@@ -69,10 +105,9 @@ priv fn stt_prompt(hint: str) -> str {
     prompt
 }
 
-pub fn build_stt_multipart(boundary: str, model: str, prompt_hint: str, wav: [u8]) -> Vec<u8> {
+fn build_stt_multipart(boundary: str, model: str, prompt: str, wav: [u8]) -> Vec<u8> {
     let body = std.bytes.Bytes.with_capacity(wav.len() + 768)
-    let prompt = stt_prompt(prompt_hint)
-    for (name, value) in [("model", model.clone()), ("language", "en"), ("prompt", prompt)] {
+    for (name, value) in [("model", model.clone()), ("language", "en"), ("prompt", prompt.clone())] {
         if value.is_empty() { continue }
         body.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"$name\"\r\n\r\n$value\r\n")
     }
@@ -111,17 +146,18 @@ priv const STT_LIMIT: u64 = 65536
 @derive(std.Json)
 priv struct SttResponse { text: str }
 
-priv struct SttJob {
+pub struct CloudSttJob {
     id: u64
     deadline: u64
     config: CloudSttConfig
     samples: Vec<f32>
-    hint: str
+    vocab: Vec<str>
 }
 
 priv struct SttInput {
-    jobs: std.sync.Channel<SttJob>
-    replies: std.sync.Sink<(u64, CloudSttPoll)>
+    jobs: std.sync.Channel<CloudSttJob>
+    roots: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<tls.TrustStore>>>>
+    replies: std.sync.Sink<(u64, CloudSttState)>
     active: std.sync.Shared<std.sync.Atomic<u64>>
 }
 
@@ -136,34 +172,82 @@ priv fn stt_retire(active: std.sync.Shared<std.sync.Atomic<u64>>, id: u64) -> bo
     }
 }
 
-priv fn stt_exchange(job: SttJob, input: SttInput) -> CloudSttPoll needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+pub enum CloudSttState { Pending, Ready(str), AuthFailed(u16), Failed(u16, str) }
+
+priv fn gateway_audio(model: str, wav: [u8], vocab: Vec<str>) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_str("{\"audio\":\"${fall.core.encode_base64(wav)}\",\"mediaType\":\"audio/wav\",\"providerOptions\":{\"gateway\":{\"zeroDataRetention\":true}")
+    if model.starts_with("microsoft/mai-") {
+        let phrases = vocab.filter { phrase => fall.core.mai_phrase_valid(phrase) }
+        if !phrases.is_empty() {
+            body.push_str(",\"azure\":{\"transcribeStyle\":\"clean\",\"phraseList\":{\"phrases\":${std.json.encode(phrases)}}}")
+        }
+    } else if model.starts_with("mistral/voxtral-") {
+        let words = fall.core.build_voxtral_context_bias(vocab)
+        if !words.is_empty() { body.push_str(",\"mistral\":{\"contextBias\":${std.json.encode(words)}}") }
+    }
+    body.push_str("}}")
+    body.into_vec()
+}
+
+priv fn stt_request(config: CloudSttConfig, vocab: Vec<str>, wav: [u8], boundary: str) -> Option<http.ClientRequest> {
+    let local = url_is_loopback(config.url)
+    if !local {
+        match config.provider {
+            .Gateway => if config.url != GATEWAY_URL { return .None },
+            .OpenAi => if config.url != OPENAI_URL { return .None },
+            .Local => return .None,
+        }
+        if config.api_key.is_empty() { return .None }
+    }
+    let gateway = config.provider is .Gateway
+    let bytes = if gateway { gateway_audio(config.model, wav, vocab) } else {
+        build_stt_multipart(boundary, config.model, std.text.join(vocab, ", "), wav)
+    }
+    let request = http.ClientRequest.post(config.url).with_bytes_body(move bytes)
+    if gateway {
+        request.headers.set("Content-Type", "application/json") ?? return .None
+        request.headers.set("ai-gateway-protocol-version", "0.0.1") ?? return .None
+        request.headers.set("ai-transcription-model-specification-version", "4") ?? return .None
+        request.headers.set("ai-model-id", config.model) ?? return .None
+    } else {
+        request.headers.set("Content-Type", "multipart/form-data; boundary=$boundary") ?? return .None
+    }
+    if !local { request.headers.set("Authorization", "Bearer ${config.api_key}") ?? return .None }
+    request.max_response_bytes = STT_LIMIT
+    .Some(move request)
+}
+
+priv fn stt_exchange(job: CloudSttJob, input: SttInput, wav: [u8], vocab: Vec<str>) -> CloudSttState needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     let config = job.config
     let local = url_is_loopback(config.url)
-    let url = http.parse_url(config.url) ?? return .Failed("Invalid cloud STT endpoint")
-    let boundary = "bloodfall-${job.id}-${std.sys.Clock.now()}"
-    let bytes = build_stt_multipart(boundary, config.model, job.hint, encode_pcm16_wav(job.samples))
-    let request = http.ClientRequest.post(config.url).with_bytes_body(move bytes)
-    request.headers.set("Content-Type", "multipart/form-data; boundary=$boundary") ?? return .Failed("Invalid content type")
-    if !config.api_key.is_empty() {
-        request.headers.set("Authorization", "Bearer ${config.api_key}") ?? return .Failed("Invalid cloud STT credential")
-    }
-    request.timeout = http.ClientTimeout { total_ms: config.timeout_ms }
-    request.max_response_bytes = STT_LIMIT
+    let url = http.parse_url(config.url) ?? return .Failed(0, "Invalid STT endpoint")
+    let request = stt_request(config, vocab, wav, "bloodfall-${job.id}-${std.sys.Clock.now()}") ?? return .Failed(0, "Invalid STT request")
     let options = http.ClientReactorConfig { allow_http: local, allow_private_ips: local, max_stream_body_bytes: .Some(STT_LIMIT) }
-    let roots: Option<tls.TrustStore> = if url.scheme is .Https {
-        .Some(tls.TrustStore.system() ?? return .Failed("Cloud STT TLS unavailable"))
-    } else { .None }
-    let core = http.ClientReactorCore.open(options) ?? return .Failed("Cloud STT unavailable")
+    let core = http.ClientReactorCore.open(options) ?? return .Failed(0, "Cloud STT unavailable")
     defer core.shutdown()
-    let prepared = options.resolve_request(move request, move roots) ?? return .Failed("Cloud STT host unavailable")
+    let addresses: Vec<str> = match url.host {
+        "localhost" => ["127.0.0.1", "::1"],
+        "127.0.0.1" => ["127.0.0.1"],
+        "::1" | "[::1]" => ["::1"],
+        _ => http.HostLookup.resolve(url.host) ?? return .Failed(0, "Cloud STT host unavailable"),
+    }
+    let now = std.sys.Clock.now()
+    if !stt_active(input.active, job.id) || now >= job.deadline { return .Failed(0, "Cloud STT timed out") }
+    request.timeout = http.ClientTimeout { total_ms: (job.deadline - now + 999_999) / 1_000_000 }
+    let roots: Option<std.sync.Shared<tls.TrustStore>> = if url.scheme is .Https {
+        .Some(net_roots(input.roots) ?? return .Failed(0, "Cloud STT TLS unavailable"))
+    } else { .None }
+    let prepared = options.prepare_request_shared(move request, move roots, addresses) ?? return .Failed(0, "Cloud STT host unavailable")
     if !stt_active(input.active, job.id) || std.sys.Clock.now() >= job.deadline {
         prepared.zeroize()
-        return .Failed("Cloud STT timed out")
+        return .Failed(0, "Cloud STT timed out")
     }
     let _ = core.submit_open(move prepared, std.sys.Clock.now())
     let handle: Option<http.BodyHandle> = .None
     let data = std.bytes.Bytes.new()
     let read = false
+    let status_code: u16 = 0
     let failed = false
     let done = false
     while !failed && !done && stt_active(input.active, job.id) && std.sys.Clock.now() < job.deadline {
@@ -178,6 +262,7 @@ priv fn stt_exchange(job: SttJob, input: SttInput) -> CloudSttPoll needs { std.s
             match move event {
                 .Opened { response, .. } => {
                     let (status, _, body) = response.into_parts()
+                    status_code = status
                     failed = status != 200
                     let old = std.mem.replace(mut handle, .Some(move body))
                     if move old is .Some(prev) { let _ = core.submit_close(move prev, true, std.sys.Clock.now()) }
@@ -194,13 +279,15 @@ priv fn stt_exchange(job: SttJob, input: SttInput) -> CloudSttPoll needs { std.s
         }
     }
     if move handle is .Some(body) { let _ = core.submit_close(move body, !done, std.sys.Clock.now()) }
-    if failed || !done { return .Failed("Cloud STT request failed") }
-    let json = data.to_str() ?? return .Failed("Invalid cloud STT encoding")
-    let response = std.json.decode<SttResponse>(json) ?? return .Failed("Invalid cloud STT response")
-    .Done(response.text.trim())
+    if status_code == 401 || status_code == 403 { return .AuthFailed(status_code) }
+    if failed || !done { return .Failed(status_code, "Cloud STT request failed") }
+    let json = data.to_str() ?? return .Failed(0, "Invalid cloud STT encoding")
+    let response = std.json.decode<SttResponse>(json) ?? return .Failed(0, "Invalid cloud STT response")
+    .Ready(response.text.trim())
 }
 
 priv fn close_stt_input(move input: SttInput) {
+    release_roots(move input.roots)
     std.sync.Channel.release(move input.jobs)
     std.sync.Sink.release(move input.replies)
     std.sync.Shared.release_atomic(move input.active)
@@ -211,29 +298,35 @@ priv fn stt_worker(move input: SttInput) needs { std.sys.Net, std.sys.Poll, std.
     loop {
         let job = input.jobs.recv() ?? break
         if !stt_active(input.active, job.id) || std.sys.Clock.now() >= job.deadline { continue }
-        let result = stt_exchange(job, input)
+        let wav = encode_pcm16_wav(job.samples)
+        let result = stt_exchange(job, input, wav, job.vocab)
+        if result is .Failed(400, _) && job.config.provider is .Gateway && !job.vocab.is_empty() && stt_active(input.active, job.id) && std.sys.Clock.now() + 350_000_000 <= job.deadline {
+            result = stt_exchange(job, input, wav, [])
+        }
         if stt_active(input.active, job.id) { let _ = input.replies.try_send((job.id, move result)) }
     }
 }
 
 priv struct SttWorker {
-    jobs: std.sync.Sink<SttJob>
-    replies: std.sync.Channel<(u64, CloudSttPoll)>
+    expires: std.sync.Atomic<u64>
+    local: std.sync.Atomic<bool>
+    jobs: std.sync.Sink<CloudSttJob>
+    replies: std.sync.Channel<(u64, CloudSttState)>
     active: std.sync.Shared<std.sync.Atomic<u64>>
     thread: Option<std.sys.Thread<()>>
 }
 
-priv fn open_stt() -> SttWorker needs { std.sys.Threads, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
-    let jobs = std.sync.Channel.new<SttJob>(1)
+priv fn open_stt(roots: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<tls.TrustStore>>>>) -> SttWorker needs { std.sys.Threads, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let jobs = std.sync.Channel.new<CloudSttJob>(1)
     let send = jobs.sink()
-    let replies = std.sync.Channel.new<(u64, CloudSttPoll)>(2)
+    let replies = std.sync.Channel.new<(u64, CloudSttState)>(2)
     let active = std.sync.Shared.new_atomic<u64>(0)
-    let input = SttInput { jobs, replies: replies.sink(), active: active.share() }
+    let input = SttInput { roots: roots.share(), jobs, replies: replies.sink(), active: active.share() }
     let thread: Option<std.sys.Thread<()>> = match std.sys.Thread.spawn(move input, { move args => stt_worker(move args) }) {
         .Ok(worker) => .Some(move worker),
         .Err(err) => { close_stt_input(move err.arg); .None },
     }
-    SttWorker { jobs: send, replies, active, thread }
+    SttWorker { expires: std.sync.Atomic.new<u64>(0), local: std.sync.Atomic.new<bool>(false), jobs: send, replies, active, thread }
 }
 
 priv fn close_stt(move worker: SttWorker) {
@@ -244,39 +337,132 @@ priv fn close_stt(move worker: SttWorker) {
     std.sync.Shared.release_atomic(move worker.active)
 }
 
-// One utterance at a time. Only the worker owns the socket; cancel invalidates its token.
-pub layer CloudStt.Live: CloudStt needs { std.sys.Env, std.sys.Threads, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
-    let worker: SttWorker = open_stt()
-    defer close_stt(move worker)
-    let sequence: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1)
-    let expires: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+@derive(Copy)
+pub struct LocalSttBreaker {
+    failures: u64 = 0
+    until_ms: u64 = 0
+}
 
+pub fn LocalSttBreaker.allows(breaker: LocalSttBreaker, now_ms: u64) -> bool {
+    now_ms >= breaker.until_ms
+}
+
+pub fn LocalSttBreaker.record(mut breaker: LocalSttBreaker, success: bool, now_ms: u64) {
+    if success { breaker = LocalSttBreaker {}; return }
+    breaker.failures += 1
+    if breaker.failures >= 3 { breaker.until_ms = now_ms + 30_000 }
+}
+
+@derive(Copy)
+pub struct CloudSttHandle { pub id: u64 }
+
+pub service SttJobs {
+    fn submit(config: CloudSttConfig, samples: Vec<f32>, vocab: Vec<str>, deadline_ms: u64) -> u64
+    fn poll(id: u64) -> CloudSttState
+    fn cancel(id: u64)
+}
+
+pub fn start_stt_job(config: CloudSttConfig, samples: Vec<f32>, vocab: Vec<str>, deadline_ms: u64) -> CloudSttHandle needs { SttJobs } {
+    CloudSttHandle { id: SttJobs.submit(config, samples, vocab, deadline_ms) }
+}
+
+pub fn start_local_stt_job(config: LocalSttConfig, samples: Vec<f32>, vocab: Vec<str>, deadline_ms: u64) -> CloudSttHandle needs { SttJobs } {
+    let local = CloudSttConfig { provider: .Local, url: config.url.clone(), api_key: "", model: config.model.clone(), timeout_ms: config.timeout_ms }
+    start_stt_job(local, samples, vocab, deadline_ms)
+}
+
+pub fn CloudSttHandle.poll(handle: CloudSttHandle) -> CloudSttState needs { SttJobs } { SttJobs.poll(handle.id) }
+pub fn CloudSttHandle.cancel(handle: CloudSttHandle) needs { SttJobs } { SttJobs.cancel(handle.id) }
+
+priv fn stt_submit(worker: SttWorker, id: u64, config: CloudSttConfig, samples: Vec<f32>, vocab: Vec<str>, deadline: u64) -> bool {
+    if worker.thread.is_none() { return false }
+    let (_, reserved) = std.sync.Shared.with(worker.active) { token => token.compare_exchange(0, id, .AcqRel, .Acquire) }
+    if !reserved { return false }
+    while worker.replies.try_recv() is .Ok(_) {}
+    worker.expires.store(deadline, .Release)
+    worker.local.store(config.provider is .Local, .Release)
+    let job = CloudSttJob { id, deadline, config: config.clone(), samples: samples.clone(), vocab: vocab.clone() }
+    if worker.jobs.try_send(move job) is .Err(_) { let _ = stt_retire(worker.active, id); return false }
+    true
+}
+
+priv fn stt_poll(worker: SttWorker, id: u64, now: u64) -> CloudSttState {
+    if now >= worker.expires.load(.Acquire) {
+        let _ = stt_retire(worker.active, id)
+        return .Failed(0, "Cloud STT timed out")
+    }
+    while worker.replies.try_recv() is .Ok(reply) {
+        let (which, result) = move reply
+        if which == id && stt_retire(worker.active, id) { return result }
+    }
+    .Pending
+}
+
+pub layer SttJobs.Live: SttJobs needs { std.sys.Threads, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let roots: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<tls.TrustStore>>>> = std.sync.Shared.new_mutex(Option.None<std.sync.Shared<tls.TrustStore>>)
+    defer release_roots(move roots)
+    let first: SttWorker = open_stt(roots)
+    defer close_stt(move first)
+    let second: SttWorker = open_stt(roots)
+    defer close_stt(move second)
+    let sequence: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1)
+    let breaker: std.sync.Mutex<LocalSttBreaker> = std.sync.Mutex.new(LocalSttBreaker {})
+    defer close_breaker(move breaker)
+    let disabled: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+
+    fn submit(config: CloudSttConfig, samples: Vec<f32>, vocab: Vec<str>, deadline_ms: u64) -> u64 {
+        let now = std.sys.Clock.now()
+        let now_ms = now / 1_000_000
+        if samples.is_empty() || deadline_ms <= now_ms { return 0 }
+        if config.provider is .Local {
+            if !url_is_loopback(config.url) || !(breaker.with { mut b => b.allows(now_ms) }) { return 0 }
+        } else if disabled.load(.Acquire) { return 0 }
+        let budget = std.num.min(std.num.min(deadline_ms - now_ms, config.timeout_ms), (std.u64.MAX - now) / 1_000_000)
+        if budget == 0 { return 0 }
+        let deadline = now_ms * 1_000_000 + budget * 1_000_000
+        let id = sequence.fetch_add(1, .Relaxed)
+        if stt_submit(first, id, config, samples, vocab, deadline) || stt_submit(second, id, config, samples, vocab, deadline) { return id }
+        0
+    }
+
+    fn poll(id: u64) -> CloudSttState {
+        if id == 0 { return .Failed(0, "Inactive cloud STT request") }
+        let now = std.sys.Clock.now()
+        let (local, result) = if stt_active(first.active, id) {
+            (first.local.load(.Acquire), stt_poll(first, id, now))
+        } else if stt_active(second.active, id) {
+            (second.local.load(.Acquire), stt_poll(second, id, now))
+        } else { return .Failed(0, "Inactive cloud STT request") }
+        if local && !(result is .Pending) {
+            breaker.with { mut b => b.record(result is .Ready(_), now / 1_000_000) }
+        } else if result is .AuthFailed(_) { disabled.store(true, .Release) }
+        result
+    }
+
+    fn cancel(id: u64) {
+        let _ = stt_retire(first.active, id)
+        let _ = stt_retire(second.active, id)
+    }
+}
+
+priv fn close_breaker(move breaker: std.sync.Mutex<LocalSttBreaker>) { let _ = std.sync.Mutex.into_inner(move breaker) }
+
+pub bundle CloudStt.Live = { SttJobs.Live, VoiceCloudStt }
+
+priv layer VoiceCloudStt: CloudStt needs { std.sys.Env, SttJobs } {
     fn start(samples: Vec<f32>, prompt_hint: str) -> u64 {
         let config = cloud_stt_config() ?? return 0
-        if samples.is_empty() || worker.thread.is_none() { return 0 }
-        let id = sequence.fetch_add(1, .Relaxed)
-        let (_, reserved) = std.sync.Shared.with(worker.active) { token => token.compare_exchange(0, id, .AcqRel, .Acquire) }
-        if !reserved { return 0 }
-        while worker.replies.try_recv() is .Ok(_) {}
-        let deadline = std.sys.Clock.now() + config.timeout_ms * 1_000_000
-        expires.store(deadline, .Release)
-        let job = SttJob { id, deadline, config, samples: samples.clone(), hint: stt_prompt(prompt_hint) }
-        if worker.jobs.try_send(move job) is .Err(_) { let _ = stt_retire(worker.active, id); return 0 }
-        id
+        let prompt = stt_prompt(prompt_hint)
+        let vocab: Vec<str> = if prompt.is_empty() { [] } else { prompt.split(", ") }
+        start_stt_job(config, samples, vocab, std.u64.MAX).id
     }
-
     fn poll(id: u64) -> CloudSttPoll {
-        if id == 0 || !stt_active(worker.active, id) { return .Failed("Inactive cloud STT request") }
-        if std.sys.Clock.now() >= expires.load(.Acquire) {
-            let _ = stt_retire(worker.active, id)
-            return .Failed("Cloud STT timed out")
+        match SttJobs.poll(id) {
+            .Pending => .Pending,
+            .Ready(text) => .Done(text.clone()),
+            .AuthFailed(status) => .Failed("Cloud STT authorization failed: $status"),
+            .Failed(_, message) => .Failed(message.clone()),
         }
-        while worker.replies.try_recv() is .Ok(reply) {
-            let (which, result) = move reply
-            if which == id && stt_retire(worker.active, id) { return result }
-        }
-        .Pending
     }
-
-    fn cancel(id: u64) { let _ = stt_retire(worker.active, id) }
+    fn cancel(id: u64) { SttJobs.cancel(id) }
 }
