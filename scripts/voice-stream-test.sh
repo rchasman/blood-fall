@@ -37,7 +37,39 @@ fi
 
 export BLOODFALL_STREAM_DIR=/tmp/bf-voice-stream-$$
 mkdir "$BLOODFALL_STREAM_DIR"
-trap 'rm -rf "$BLOODFALL_STREAM_DIR"' EXIT
+sidecar_pid=''
+cleanup() {
+    if [[ -n $sidecar_pid ]]; then
+        kill "$sidecar_pid" 2>/dev/null || true
+        wait "$sidecar_pid" 2>/dev/null || true
+    fi
+    rm -rf "$BLOODFALL_STREAM_DIR"
+}
+trap cleanup EXIT
+
+if [[ -z ${BLOODFALL_LOCAL_STT_URL:-} ]]; then
+    ./scripts/local-stt.sh --port 18091 --parent-pid $$ &
+    sidecar_pid=$!
+    deadline=$((SECONDS + 30))
+    health="$BLOODFALL_STREAM_DIR/health.json"
+    until status=$(curl -s --noproxy '*' --max-time 1 -o "$health" -w '%{http_code}' http://127.0.0.1:18091/health) && [[ $status == 200 ]]; do
+        if ! kill -0 "$sidecar_pid" 2>/dev/null; then
+            echo 'Qwen ASR exited before it was ready.' >&2
+            exit 1
+        fi
+        if ((SECONDS >= deadline)); then
+            echo 'Qwen ASR was not ready on port 18091 within 30 seconds.' >&2
+            exit 1
+        fi
+        sleep 0.2
+    done
+    if [[ $(plutil -extract parent_pid raw "$health") != "$$" ]]; then
+        echo 'Another service is using port 18091.' >&2
+        exit 1
+    fi
+    export BLOODFALL_LOCAL_STT_URL="http://127.0.0.1:18091/v1/audio/transcriptions"
+fi
+
 /usr/bin/python3 - "$BLOODFALL_STREAM_DIR" <<'PY'
 from pathlib import Path
 from random import Random
@@ -78,7 +110,7 @@ save('concat', pad + left + pad + arcane + pad + opening + pad)
 PY
 
 blood --db "$db" run fall.macos.voice_stream_probe 2>&1 | tee "$BLOODFALL_STREAM_DIR/probe.log"
-if ! grep -q '^stt=parakeet$' "$BLOODFALL_STREAM_DIR/probe.log"; then
-    echo 'Expected local Parakeet backend' >&2
+if ! grep -q '^stt=qwen3-asr$' "$BLOODFALL_STREAM_DIR/probe.log"; then
+    echo 'Expected local Qwen3-ASR backend' >&2
     exit 1
 fi

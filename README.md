@@ -21,7 +21,11 @@ Ask “Where is Export?” Then ask “What does it do?” Both turns appear in 
 
 With the lid open, use the built-in microphone for input and AirPods for playback. This avoids the lower audio quality of Bluetooth hands-free profile (HFP) call mode. Audio input resumes automatically after a stall. The local `VoicePipeline` uses AudioToolbox VoiceProcessingIO for echo cancellation and an anti-aliasing FIR filter for resampling from 48 kHz to 16 kHz.
 
-Silero VAD v5 measures silence in 32 ms windows. The detector resets after 1 s of idle silence. **Parakeet TDT 0.6B v3 int8** passed **33/33 streaming clips** in the [voice suite](scripts/voice-stream-test.sh), with non-blocking mid-speech early `"stop"` interruption during active runs. Replies appear as text. For silent operation, set `BLOODFALL_SOUNDS=0` to disable the soft glass cues. There is no text-to-speech output.
+Silero VAD v5 measures silence in 32 ms windows and resets after 1 s of idle silence. For local transcription, run `./scripts/local-stt.sh --install` once. This installs **Qwen3-ASR-1.7B-8bit** and its MLX dependencies on Apple Silicon. The app starts the local server when needed.
+
+With `AI_GATEWAY_API_KEY` set, audio can also go to `microsoft/mai-transcribe-2.5` through Vercel AI Gateway with zero data retention (ZDR). Set `BLOODFALL_CLOUD_STT=0` to keep transcription local.
+
+The [voice suite](scripts/voice-stream-test.sh) covers 33 streaming scenarios. Say “stop” to interrupt an active task. Replies appear as text. Set `BLOODFALL_SOUNDS=0` to mute the glass cues.
 
 ## Benchmarks
 
@@ -109,8 +113,9 @@ cd blood-fall
 # Optional: keep the same signing identity across builds.
 ./scripts/make-signing-cert.sh
 
-# For local voice, install Silero, Parakeet and their runtimes.
-./scripts/fetch-local-models.sh vad parakeet dylib
+# For local voice, install uv first (brew install uv).
+./scripts/fetch-local-models.sh vad dylib
+./scripts/local-stt.sh --install
 # Optional on macOS 27+: install Gemma 4 E2B and LiteRT.
 ./scripts/fetch-local-models.sh ane litert
 

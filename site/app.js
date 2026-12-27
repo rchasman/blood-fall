@@ -55,7 +55,7 @@
   const installCode = document.getElementById("install-code");
   const installCommands = {
     terminal: installCode.textContent,
-    agent: "Clone https://github.com/rchasman/blood-fall, use Blood 0.0.23, run ./scripts/fetch-local-models.sh vad parakeet dylib and ./scripts/install.sh, then verify with blood-fall status.",
+    agent: "Clone https://github.com/rchasman/blood-fall and enter the repo. Use Blood 0.0.23 and uv on Apple Silicon. Run ./scripts/fetch-local-models.sh vad dylib for Silero VAD v5, then ./scripts/local-stt.sh --install for Qwen3-ASR-1.7B-8bit on MLX. Run ./scripts/install.sh and verify with blood-fall status.",
     mcp: '{"mcpServers":{"blood-fall":{"command":"blood-fall","args":["mcp"]}}}',
   };
   const copyBtn = document.getElementById("install-copy");

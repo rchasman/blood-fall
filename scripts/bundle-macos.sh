@@ -9,7 +9,9 @@ stage=$(mktemp -d dist/.bundle.XXXXXXXX)
 trap 'rm -rf "$stage"' EXIT
 app="$stage/BloodFall.app"
 contents="$app/Contents"
-mkdir -p "$contents/MacOS" "$contents/Resources"
+mkdir -p "$contents/MacOS" "$contents/Resources/scripts"
+cp scripts/local-stt.sh scripts/qwen-asr-server.py "$contents/Resources/scripts/"
+chmod +x "$contents/Resources/scripts/local-stt.sh"
 
 plist="$contents/Info.plist"
 cat > "$plist" <<'PLIST'
