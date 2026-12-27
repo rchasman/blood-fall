@@ -43,13 +43,82 @@ pub struct LocalSttConfig {
     pub timeout_ms: u64
 }
 
+pub fn local_stt_port() -> u16 needs { std.sys.Env } {
+    let port = std.num.parse_u64(stt_setting("BLOODFALL_LOCAL_STT_PORT", "")) ?? 8090
+    if port > 0 && port <= 65535 { port.to_u16() } else { 8090 }
+}
+
+priv fn local_stt_enabled() -> bool needs { std.sys.Env } {
+    (std.sys.Env.var("BLOODFALL_LOCAL_STT") ?? "") != "0"
+}
+
+pub fn local_stt_is_managed() -> bool needs { std.sys.Env } {
+    local_stt_enabled() && stt_setting("BLOODFALL_LOCAL_STT_URL", "").is_empty()
+}
+
 pub fn local_stt_config() -> Option<LocalSttConfig> needs { std.sys.Env } {
-    let url = stt_setting("BLOODFALL_LOCAL_STT_URL", "")
+    if !local_stt_enabled() { return .None }
+    let url = stt_setting("BLOODFALL_LOCAL_STT_URL", "http://127.0.0.1:${local_stt_port()}/v1/audio/transcriptions")
     if !url_is_loopback(url) { return .None }
     let model = stt_setting("BLOODFALL_LOCAL_STT_MODEL", "mlx-community/Qwen3-ASR-1.7B-8bit")
     if model.contains("\r") || model.contains("\n") { return .None }
     let timeout_ms = std.num.parse_u64(stt_setting("BLOODFALL_LOCAL_STT_TIMEOUT_MS", "")) ?? 500
-    .Some(LocalSttConfig { url, model, timeout_ms })
+    .Some(LocalSttConfig { url, model, timeout_ms: std.num.clamp(timeout_ms, 150, 5000) })
+}
+
+@derive(Copy, Eq)
+pub enum QwenHealth { Ready, Loading, Foreign, Down }
+
+@derive(std.Json)
+priv struct QwenHealthResponse {
+    service: str
+    protocol: u64
+    model: str
+    state: str
+}
+
+pub fn parse_qwen_health(status: u16, body: str, expected_model: str) -> QwenHealth {
+    let response = std.json.decode<QwenHealthResponse>(body) ?? return .Foreign
+    if response.service != "bloodfall-qwen-asr" || response.protocol != 1 || response.model != expected_model { return .Foreign }
+    if status == 200 && response.state == "ready" { return .Ready }
+    if status == 503 || response.state == "loading" { return .Loading }
+    .Down
+}
+
+pub fn local_stt_health_url(transcribe_url: str) -> str {
+    if !url_is_loopback(transcribe_url) { return "" }
+    let url = http.parse_url(transcribe_url) ?? return ""
+    let scheme = if url.scheme is .Https { "https" } else { "http" }
+    let host = if url.host == "::1" { "[::1]" } else { url.host.clone() }
+    "$scheme://$host:${url.port}/health"
+}
+
+priv fn stt_loopback_addresses(host: str) -> Vec<str> {
+    match host {
+        "localhost" => ["127.0.0.1", "::1"],
+        "127.0.0.1" => ["127.0.0.1"],
+        "::1" | "[::1]" => ["::1"],
+        _ => [],
+    }
+}
+
+priv layer SttLoopbackLookup: http.HostLookup {
+    fn resolve(host: str) -> Vec<str> { stt_loopback_addresses(host) }
+}
+
+pub fn probe_qwen_health(url: str, expected_model: str, timeout_ms: u64 = 250) -> QwenHealth needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let endpoint = local_stt_health_url(url)
+    if endpoint.is_empty() { return .Foreign }
+    if timeout_ms == 0 { return .Down }
+    let request = http.ClientRequest.get(endpoint)
+    request.timeout = http.ClientTimeout { total_ms: timeout_ms }
+    request.max_response_bytes = STT_LIMIT
+    let options = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { SttLoopbackLookup, http.ClientFetch(options) } {
+        let response = http.Client.execute(request) ?? return .Down
+        let body = std.text.from_utf8(response.body) ?? return .Foreign
+        parse_qwen_health(response.status, body, expected_model)
+    }
 }
 
 pub fn load_user_stt_vocab() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
@@ -105,9 +174,12 @@ priv fn stt_prompt(hint: str) -> str {
     prompt
 }
 
-fn build_stt_multipart(boundary: str, model: str, prompt: str, wav: [u8]) -> Vec<u8> {
+priv fn build_stt_multipart(boundary: str, model: str, vocab: Vec<str>, wav: [u8], provider: SttProvider) -> Vec<u8> {
+    let (language, field, bias) = if provider is .Local {
+        ("English", "hotwords", if vocab.is_empty() { "" } else { std.json.encode(vocab) })
+    } else { ("en", "prompt", std.text.join(vocab, ", ")) }
     let body = std.bytes.Bytes.with_capacity(wav.len() + 768)
-    for (name, value) in [("model", model.clone()), ("language", "en"), ("prompt", prompt.clone())] {
+    for (name, value) in [("model", model.clone()), ("language", language), (field, bias)] {
         if value.is_empty() { continue }
         body.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"$name\"\r\n\r\n$value\r\n")
     }
@@ -202,7 +274,7 @@ priv fn stt_request(config: CloudSttConfig, vocab: Vec<str>, wav: [u8], boundary
     }
     let gateway = config.provider is .Gateway
     let bytes = if gateway { gateway_audio(config.model, wav, vocab) } else {
-        build_stt_multipart(boundary, config.model, std.text.join(vocab, ", "), wav)
+        build_stt_multipart(boundary, config.model, vocab, wav, config.provider)
     }
     let request = http.ClientRequest.post(config.url).with_bytes_body(move bytes)
     if gateway {
@@ -220,17 +292,20 @@ priv fn stt_request(config: CloudSttConfig, vocab: Vec<str>, wav: [u8], boundary
 
 priv fn stt_exchange(job: CloudSttJob, input: SttInput, wav: [u8], vocab: Vec<str>) -> CloudSttState needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     let config = job.config
+    if config.provider is .Local {
+        let now = std.sys.Clock.now()
+        if now >= job.deadline { return .Failed(0, "Local STT timed out") }
+        let timeout = std.num.min(250, (job.deadline - now + 999_999) / 1_000_000)
+        if probe_qwen_health(config.url, config.model, timeout) != .Ready { return .Failed(0, "Local STT unavailable") }
+    }
     let local = url_is_loopback(config.url)
     let url = http.parse_url(config.url) ?? return .Failed(0, "Invalid STT endpoint")
     let request = stt_request(config, vocab, wav, "bloodfall-${job.id}-${std.sys.Clock.now()}") ?? return .Failed(0, "Invalid STT request")
     let options = http.ClientReactorConfig { allow_http: local, allow_private_ips: local, max_stream_body_bytes: .Some(STT_LIMIT) }
     let core = http.ClientReactorCore.open(options) ?? return .Failed(0, "Cloud STT unavailable")
     defer core.shutdown()
-    let addresses: Vec<str> = match url.host {
-        "localhost" => ["127.0.0.1", "::1"],
-        "127.0.0.1" => ["127.0.0.1"],
-        "::1" | "[::1]" => ["::1"],
-        _ => http.HostLookup.resolve(url.host) ?? return .Failed(0, "Cloud STT host unavailable"),
+    let addresses = if local { stt_loopback_addresses(url.host) } else {
+        http.HostLookup.resolve(url.host) ?? return .Failed(0, "Cloud STT host unavailable")
     }
     let now = std.sys.Clock.now()
     if !stt_active(input.active, job.id) || now >= job.deadline { return .Failed(0, "Cloud STT timed out") }
@@ -350,7 +425,7 @@ pub fn LocalSttBreaker.allows(breaker: LocalSttBreaker, now_ms: u64) -> bool {
 pub fn LocalSttBreaker.record(mut breaker: LocalSttBreaker, success: bool, now_ms: u64) {
     if success { breaker = LocalSttBreaker {}; return }
     breaker.failures += 1
-    if breaker.failures >= 3 { breaker.until_ms = now_ms + 30_000 }
+    if breaker.failures >= 3 { breaker.until_ms = now_ms + 1_000 }
 }
 
 @derive(Copy)

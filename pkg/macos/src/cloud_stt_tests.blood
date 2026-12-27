@@ -1,9 +1,17 @@
 namespace fall.macos
 
+priv layer LocalPort(port: str): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        if name == "BLOODFALL_LOCAL_STT_PORT" { return .Some(port.clone()) }
+        std.sys.Env.var(name)
+    }
+    ..
+}
+
 priv layer SttEnv(opt: Option<str>, url: str, key: str, timeout: str, fallback: str): std.sys.Env needs { std.sys.Env } {
     fn var(name: str) -> Option<str> {
         match name {
-            "BLOODFALL_CLOUD_STT" => opt.clone(),
+            "BLOODFALL_LOCAL_STT" | "BLOODFALL_CLOUD_STT" => opt.clone(),
             "BLOODFALL_LOCAL_STT_URL" | "BLOODFALL_STT_URL" => .Some(url.clone()),
             "AI_GATEWAY_API_KEY" => .Some(key.clone()),
             "OPENAI_API_KEY" => .Some(fallback.clone()),
@@ -75,7 +83,7 @@ test "cloud STT builds little endian PCM and binary multipart with explicit voca
     let wav = encode_pcm16_wav(samples)
     let expected: Vec<u8> = [82,73,70,70,46,0,0,0,87,65,86,69,102,109,116,32,16,0,0,0,1,0,1,0,128,62,0,0,0,125,0,0,2,0,16,0,100,97,116,97,10,0,0,0,1,128,1,128,0,0,255,127,255,127]
     assert wav == expected
-    let body = build_stt_multipart("edge", "test-model", "Safari, Supabase, Finder", wav)
+    let body = build_stt_multipart("edge", "test-model", ["Safari", "Supabase", "Finder"], wav, .OpenAi)
     let wire = std.bytes.Bytes.new()
     wire.push_str("--edge\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ntest-model\r\n")
     wire.push_str("--edge\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nen\r\n")
@@ -123,7 +131,7 @@ test "cloud STT posts bytes without a fallback credential and returns decoded te
             assert headers.starts_with("POST /stt HTTP/1.1\r\n")
             let boundary = headers.split("multipart/form-data; boundary=")[1].split("\r\n")[0]
             let samples: Vec<f32> = [-1.0, 1.0]
-            assert body == build_stt_multipart(boundary, "gpt-4o-mini-transcribe", "Finder", encode_pcm16_wav(samples))
+            assert body == build_stt_multipart(boundary, "gpt-4o-mini-transcribe", ["Finder"], encode_pcm16_wav(samples), .OpenAi)
             let response = "{\"text\":\"Win for me\\u002e\"}"
             std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: ${response.len()}\r\n\r\n$response"))?
             let .Done(text) = await_stt(id) else { fail NotFound {} }
@@ -272,6 +280,110 @@ priv fn reply_stt(peer: std.os.Fd, status: u16, text: str) needs { std.sys.Net }
     std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.1 $status Response\r\nContent-Length: ${body.len()}\r\n\r\n$body"))?
 }
 
+test "local STT defaults to managed Qwen and respects opt out and overrides" {
+    provide { std.sys.Host, SttEnv(.None, "", "", "", "") } {
+        let config = local_stt_config() ?? fail NotFound {}
+        assert local_stt_is_managed() && local_stt_port() == 8090
+        assert config.url == "http://127.0.0.1:8090/v1/audio/transcriptions"
+        assert config.model == "mlx-community/Qwen3-ASR-1.7B-8bit" && config.timeout_ms == 500
+    }
+    provide { std.sys.Host, SttEnv(.Some("0"), "http://localhost:9000", "", "", "") } {
+        assert local_stt_config().is_none() && !local_stt_is_managed()
+    }
+    provide { std.sys.Host, SttEnv(.Some("0"), "", "", "", "") } {
+        assert !local_stt_is_managed() && local_stt_config().is_none()
+    }
+    provide { std.sys.Host, SttEnv(.None, "http://localhost:9000", "", "1", "") } {
+        let config = local_stt_config() ?? fail NotFound {}
+        assert !local_stt_is_managed() && config.url == "http://localhost:9000" && config.timeout_ms == 150
+    }
+    for (port, expected) in [("0", 8090u16), ("1", 1u16), ("65535", 65535u16), ("65536", 8090u16), ("bad", 8090u16)] {
+        provide { std.sys.Host, SttEnv(.None, "  ", "", "9999", ""), LocalPort(port) } {
+            let config = local_stt_config() ?? fail NotFound {}
+            assert local_stt_is_managed() && local_stt_port() == expected
+            assert config.url == "http://127.0.0.1:$expected/v1/audio/transcriptions" && config.timeout_ms == 5000
+        }
+    }
+}
+
+test "Qwen sends English and JSON hotwords only for biased requests" {
+    let config = CloudSttConfig { provider: .Local, url: "http://localhost:8090", model: "qwen", api_key: "", timeout_ms: 500 }
+    let cases: Vec<(Vec<str>, str)> = [
+        ([], ""),
+        (["Supabase", "PostHog"], "[\"Supabase\",\"PostHog\"]"),
+        (["a\"b", "c\\d", "x\ny"], "[\"a\\\"b\",\"c\\\\d\",\"x\\ny\"]"),
+    ]
+    for (words, expected) in cases {
+        let request = stt_request(config, words, [], "edge") ?? fail NotFound {}
+        let .Bytes { data } = request.body else { fail NotFound {} }
+        let body = std.text.from_utf8(data)?
+        assert body.contains("name=\"language\"\r\n\r\nEnglish\r\n") && !body.contains("prompt")
+        if words.is_empty() { assert !body.contains("hotwords") } else {
+            assert body.contains("name=\"hotwords\"\r\n\r\n$expected\r\n")
+        }
+    }
+}
+
+priv fn health_body(model: str, state: str) -> str {
+    "{\"service\":\"bloodfall-qwen-asr\",\"protocol\":1,\"model\":\"$model\",\"state\":\"$state\",\"parent_pid\":42}"
+}
+
+priv fn health_cases() -> Vec<(u16, str, QwenHealth)> {
+    let ready = health_body("qwen", "ready")
+    [
+        (200, ready.clone(), .Ready),
+        (503, ready.clone(), .Loading),
+        (200, health_body("qwen", "loading"), .Loading),
+        (503, health_body("qwen", "loading"), .Loading),
+        (200, ready.replace("bloodfall-qwen-asr", "foreign"), .Foreign),
+        (503, ready.replace("bloodfall-qwen-asr", "foreign"), .Foreign),
+        (200, ready.replace("protocol\":1", "protocol\":2"), .Foreign),
+        (200, health_body("other", "ready"), .Foreign),
+        (200, "not JSON", .Foreign),
+        (500, ready, .Down),
+        (200, health_body("qwen", "unknown"), .Down),
+    ]
+}
+
+test "Qwen health verifies identity before interpreting status and state" {
+    assert local_stt_health_url("http://localhost:8090/v1/audio/transcriptions") == "http://localhost:8090/health"
+    assert local_stt_health_url("http://[::1]:8000/custom?x=1") == "http://[::1]:8000/health"
+    for (status, body, expected) in health_cases() {
+        assert parse_qwen_health(status, body, "qwen") == expected
+    }
+}
+
+priv fn serve_health(listener: std.os.Fd, status: u16, body: str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, NotFound, std.Malformed } {
+    let peer = stt_peer(listener)?
+    defer std.sys.Net.close(move peer) ?? ()
+    let wire = std.bytes.Bytes.new()
+    while !(wire.to_str() ?? "").ends_with("\r\n\r\n") { assert std.sys.Net.recv_upto(peer, mut wire, 1)? == 1 }
+    assert wire.to_str()?.starts_with("GET /health HTTP/1.1\r\n")
+    std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.1 $status Response\r\nContent-Length: ${body.len()}\r\n\r\n$body"))?
+}
+
+test "Qwen probe checks loopback identity over HTTP and handles refused and stalled connections" {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
+        assert probe_qwen_health("http://localhost.evil.test:8090", "qwen") == .Foreign
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(listener) ?? 0
+        let url = "http://127.0.0.1:$port/v1/audio/transcriptions"
+        for (status, body, expected) in health_cases() {
+            let thread = match std.sys.Thread.spawn(url.clone(), { move endpoint => probe_qwen_health(endpoint, "qwen") }) {
+                .Ok(worker) => worker,
+                .Err(_) => { std.sys.Net.close(move listener) ?? (); fail NotFound {} },
+            }
+            serve_health(listener, status, body) ?? { assert false }
+            assert std.sys.Thread.join(move thread) == expected
+        }
+        let start = std.sys.Clock.now()
+        assert probe_qwen_health(url, "qwen", 40) == .Down
+        assert std.sys.Clock.now() - start < 200_000_000
+        std.sys.Net.close(move listener)?
+        assert probe_qwen_health(url, "qwen") == .Down
+    }
+}
+
 test "keyless local STT accepts only loopback and sends binary WAV with vocabulary" {
     for url in ["https://example.com", "http://localhost.evil.test", "http://127.0.0.1@evil.test", "http://127.0.0.2:8080"] {
         provide { std.sys.Host, SttEnv(.None, url, "", "", "") } { assert local_stt_config().is_none() }
@@ -290,14 +402,34 @@ test "keyless local STT accepts only loopback and sends binary WAV with vocabula
             let samples: Vec<f32> = [-1.0, 0.0, 1.0]
             let handle = start_local_stt_job(config, samples, ["Supabase", "PostHog"], std.u64.MAX)
             assert handle.id != 0
+            serve_health(listener, 200, health_body(config.model, "ready"))?
             let peer = stt_peer(listener)?
             defer std.sys.Net.close(move peer) ?? ()
             let (headers, body) = read_stt_request(peer)?
             assert headers.starts_with("POST /v1/audio/transcriptions HTTP/1.1")
             let boundary = headers.split("multipart/form-data; boundary=")[1].split("\r\n")[0]
-            assert body == build_stt_multipart(boundary, config.model, "Supabase, PostHog", encode_pcm16_wav(samples))
+            assert body == build_stt_multipart(boundary, config.model, ["Supabase", "PostHog"], encode_pcm16_wav(samples), .Local)
             reply_stt(peer, 200, "hello")?
             assert stt_await(handle) is .Ready("hello")
+        }
+    }
+}
+
+test "local jobs withhold audio from foreign and loading listeners" {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup, SttJobs.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close(move listener) ?? ()
+        let port = std.sys.Net.local_port(listener)?
+        let config = LocalSttConfig { url: "http://localhost:$port/stt", model: "qwen", timeout_ms: 500 }
+        for body in [health_body("other", "ready"), health_body("qwen", "loading")] {
+            let handle = start_local_stt_job(config, [0.5], [], std.u64.MAX)
+            serve_health(listener, 200, body)?
+            assert stt_await(handle) is .Failed(0, "Local STT unavailable")
+            let accepted = try std.sys.Net.accept_nonblocking(listener)
+            if move accepted is .Ok(peer) {
+                std.sys.Net.close(move peer)?
+                assert false
+            }
         }
     }
 }
@@ -384,10 +516,10 @@ test "Gateway auth failures preserve status and disable the session without retr
 test "local circuit skips request four and resets on successful cooldown probe" {
     let breaker = LocalSttBreaker {}
     for i in 0..3 { assert breaker.allows(i); breaker.record(false, i) }
-    assert !breaker.allows(30_001) && breaker.allows(30_002)
-    breaker.record(true, 30_002)
-    breaker.record(false, 30_003)
-    assert breaker.allows(30_004)
+    assert !breaker.allows(502) && !breaker.allows(1_001) && breaker.allows(1_002)
+    breaker.record(true, 1_002)
+    breaker.record(false, 1_003)
+    assert breaker.allows(1_004)
     provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup, SttJobs.Live } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close(move listener) ?? ()
@@ -396,6 +528,7 @@ test "local circuit skips request four and resets on successful cooldown probe" 
         for _i in 0..3 {
             let handle = start_local_stt_job(config, [0.0], [], std.u64.MAX)
             assert handle.id != 0
+            serve_health(listener, 200, health_body(config.model, "ready"))?
             let peer = stt_peer(listener)?
             defer std.sys.Net.close(move peer) ?? ()
             let _ = read_stt_request(peer)?
