@@ -9,9 +9,7 @@ stage=$(mktemp -d dist/.bundle.XXXXXXXX)
 trap 'rm -rf "$stage"' EXIT
 app="$stage/BloodFall.app"
 contents="$app/Contents"
-mkdir -p "$contents/MacOS" "$contents/Resources/scripts"
-cp scripts/local-stt.sh scripts/qwen-asr-server.py "$contents/Resources/scripts/"
-chmod +x "$contents/Resources/scripts/local-stt.sh"
+mkdir -p "$contents/MacOS" "$contents/Resources" "$contents/Frameworks"
 
 plist="$contents/Info.plist"
 cat > "$plist" <<'PLIST'
@@ -92,18 +90,13 @@ codesign "${sign_args[@]}" dist/blood-fall
 cp dist/blood-fall "$contents/MacOS/BloodFall"
 
 frameworks="$contents/Frameworks"
-for name in libsherpa-onnx-c-api.dylib libonnxruntime.dylib; do
-    [[ -f build/vendor/$name ]] || continue
-    mkdir -p "$frameworks"
-    lib="$frameworks/$name"
-    cp "build/vendor/$name" "$lib"
-    install_name_tool -id "@rpath/$name" "$lib"
-    if [[ $name == libsherpa-onnx-c-api.dylib ]]; then
-        if ! otool -l "$lib" | awk '$1 == "path" && $2 == "@loader_path" { found=1 } END { exit !found }'; then
-            install_name_tool -add_rpath @loader_path "$lib"
-        fi
+for name in libggml-base.dylib libggml-cpu.dylib libggml-metal.dylib libggml.dylib libtranscribe.dylib; do
+    if [[ ! -f build/vendor/$name ]]; then
+        echo "Missing build/vendor/$name. Run scripts/fetch-local-models.sh dylib." >&2
+        exit 1
     fi
-    codesign "${sign_args[@]}" "$lib"
+    cp "build/vendor/$name" "$frameworks/$name"
+    codesign "${sign_args[@]}" "$frameworks/$name"
 done
 codesign "${sign_args[@]}" "$app"
 codesign --verify --deep --strict "$app"
