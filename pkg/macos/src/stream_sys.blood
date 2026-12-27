@@ -1,0 +1,360 @@
+namespace fall.macos
+
+@repr(C) @derive(Copy)
+pub struct CmTime { pub value: i64, pub timescale: i32, pub flags: u32, pub epoch: i64 }
+
+pub extern service StreamApi {
+    @indirect fn set_interval(f: u64, obj: u64, sel: u64, move interval: CmTime)
+    @indirect fn queue(f: u64, @ptr label: [u8], attr: u64) -> u64
+    @indirect fn add(f: u64, obj: u64, sel: u64, output: u64, kind: i64, queue: u64, error: u64) -> u8
+    @indirect fn remove(f: u64, obj: u64, sel: u64, output: u64, kind: i64, error: u64) -> u8
+    @indirect fn attachments(f: u64, sample: u64, create: u8) -> u64
+    @indirect fn lock(f: u64, buffer: u64, flags: u64) -> i32
+    @indirect fn copy(f: u64, dst: u64, src: u64, length: u64) -> u64
+    @indirect fn timebase(f: u64, mut ratio: u64) -> i32
+}
+
+pub extern service StreamHooks {
+    @c_symbol("bf_stream_sample") fn sample() -> std.ffi.CFn<fn(u64, u64, u64, u64, i64) -> ()>
+    @c_symbol("bf_stream_stopped") fn stopped() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> ()>
+    @c_symbol("bf_stream_error_done") fn done() -> std.ffi.CFn<fn(u64, u64) -> ()>
+}
+
+priv struct StreamKey {
+    display: u32, bounds: fall.core.Rect, width: u64, height: u64, excluded: Vec<i32>, blocked: Vec<str>,
+}
+
+priv fn stream_key(rt: ObjcRt, display: u32, bounds: CgRect, config: u64, excluded: Vec<i32>, blocked: Vec<str>) -> StreamKey needs { ObjcApi } {
+    StreamKey { display, bounds: capture_area(bounds), width: rt.msg0(config, rt.sel("width")), height: rt.msg0(config, rt.sel("height")),
+        excluded: excluded.clone(), blocked: blocked.clone() }
+}
+
+priv struct StreamScan {
+    ended_ms: u64, generation: u64, epoch: u64, masks: fall.core.SecretRects,
+}
+
+@derive(Copy)
+priv struct StreamStamp { displayed_ms: u64, heartbeat: u64, generation: u64 }
+
+priv struct StreamHit { image: u64, displayed_ms: u64, masks: fall.core.SecretRects }
+
+priv fn stream_enabled(value: str) -> bool { value != "0" }
+
+priv fn stream_accept(frame: StreamStamp, scans: Vec<StreamScan>, after: StreamScan, last_input_ms: u64, now: u64) -> bool {
+    if frame.generation != after.generation || !after.masks.complete || frame.displayed_ms <= last_input_ms ||
+        frame.heartbeat < frame.displayed_ms || frame.heartbeat > now || now - frame.heartbeat > 350 ||
+        after.ended_ms <= frame.displayed_ms || after.ended_ms > now || now - after.ended_ms > 350 { return false }
+    let latest = 0u64
+    let matches = false
+    for scan in scans {
+        if scan.ended_ms < latest { continue }
+        let same = scan.generation == frame.generation && scan.epoch == after.epoch && scan.masks.complete && scan.masks.rects == after.masks.rects
+        if scan.ended_ms >= frame.displayed_ms {
+            if !same { return false }
+            continue
+        }
+        latest = scan.ended_ms
+        matches = same
+    }
+    matches
+}
+
+priv fn stream_input(begin: bool) needs { LibDl, CoreSysApi, ObjcApi, InputCgApi } {
+    let rt = ObjcRt.open()
+    rt.with_pool() {
+        stream_with(rt) { mut state =>
+            if begin { state.inputs += 1 } else {
+                state.inputs -= 1
+                state.last_input_ms = sys_now_ms()
+            }
+        }
+    }
+}
+
+priv fn stream_matches(key: StreamKey, active: StreamKey) -> bool {
+    key.display == active.display && key.bounds == active.bounds && key.width == active.width && key.height == active.height &&
+        key.excluded == active.excluded && key.blocked == active.blocked
+}
+
+priv fn stream_latest(rt: ObjcRt) -> (u64, StreamStamp) needs { LibDl, ObjcApi, InputCgApi } {
+    stream_with(rt) { mut state =>
+        let stamp = StreamStamp { generation: state.generation, heartbeat: state.heartbeat, displayed_ms: state.displayed_ms }
+        let image = if state.image == 0 { 0u64 } else { LibDl.call_ptr_ptr(sys_sym("CGImageRetain"), state.image) }
+        (image, stamp)
+    }
+}
+
+priv fn stream_now(rt: ObjcRt, display: u32, bounds: CgRect, width: u32, deadline: u64) -> Option<StreamHit> needs { CaptureSystem, std.Unsafe } {
+    let process = rt.msg0(rt.cls("NSProcessInfo"), rt.sel("processInfo"))
+    let env = rt.msg0(process, rt.sel("environment"))
+    let value = rt.from_ns_string(rt.msg1(env, rt.sel("objectForKey:"), rt.ns_string("BLOODFALL_STREAM")))
+    let acquired = stream_with(rt) { mut state =>
+        if state.busy { return false }
+        state.busy = true
+        true
+    }
+    if !acquired { return .None }
+    defer { stream_with(rt) { mut state => state.busy = false } }
+    let budget = std.num.min(deadline, sys_now_ms() + 350)
+    if !stream_enabled(value) || !core_check("CGPreflightScreenCaptureAccess") {
+        let _ = stream_stop(rt, budget)
+        return .None
+    }
+    let blocked = ax_blocked_entries()
+    let content = capture_request(rt, 0, 0, budget)
+    if content == 0 { return .None }
+    defer LibDl.call_ptr_void(rt.release, content)
+    let (filter, excluded) = capture_filter(rt, content, display, blocked)
+    if filter == 0 { return .None }
+    defer LibDl.call_ptr_void(rt.release, filter)
+    let config = rt.msg0(rt.cls("SCStreamConfiguration"), rt.sel("new"))
+    if config == 0 { return .None }
+    defer LibDl.call_ptr_void(rt.release, config)
+    let scale = CaptureApi.scale(rt.msg_send, filter, rt.sel("pointPixelScale")).to_f64()
+    let _ = capture_configure(rt, config, bounds, .None, scale, width, false)?
+    let key = stream_key(rt, display, bounds, config, excluded, blocked)
+    let same = stream_with(rt) { mut state =>
+        if state.failed || state.stream == 0 { return false }
+        if state.key is .Some(active) { return stream_matches(key, active) }
+        false
+    }
+    if !same {
+        let _ = stream_stop(rt, budget)
+        stream_configure(rt, config)
+        // An unchanged display may deliver only idle samples after the first complete frame.
+        let prior_epoch = input_epoch()
+        let prior = ax_secret_rects(key.bounds, 25)
+        let ended = sys_now_ms()
+        if ended >= budget || !stream_start(rt, key, filter, config, budget) { return .None }
+        stream_with(rt) { mut state =>
+            state.scans.push(StreamScan { ended_ms: ended, generation: state.generation, epoch: prior_epoch, masks: prior.clone() })
+            state.next_scan = 1
+        }
+    }
+    let epoch = input_epoch()
+    let (image, stamp) = stream_latest(rt)
+    let masks = ax_secret_rects(key.bounds, 25)
+    let after = StreamScan { ended_ms: sys_now_ms(), generation: stamp.generation, epoch, masks }
+    let valid = input_epoch() == epoch && capture_area(capture_bounds(display)) == key.bounds &&
+        (ax_with_state() { _rt, mut state => state.blocked == blocked })
+    let accepted = stream_with(rt) { mut state =>
+        if !valid || state.failed || stamp.generation != state.generation || state.inputs != 0 { return false }
+        let ok = image != 0 && stream_accept(stamp, state.scans, after, state.last_input_ms, sys_now_ms())
+        if state.scans.len() < 4 { state.scans.push(after.clone()) } else { state.scans[state.next_scan] = after.clone() }
+        state.next_scan = (state.next_scan + 1) % 4
+        ok
+    }
+    if accepted {
+        let (w, h) = capture_size(image)
+        if w == key.width && h == key.height { return .Some(StreamHit { image, displayed_ms: stamp.displayed_ms, masks: move after.masks }) }
+    }
+    capture_release_image(image)
+    .None
+}
+
+priv struct ScreenStreamState {
+    delegate: u64 = 0
+    stream: u64 = 0
+    generation: u64 = 0
+    key: Option<StreamKey> = .None
+    image: u64 = 0
+    displayed_ms: u64 = 0
+    heartbeat: u64 = 0
+    failed: bool = false
+    busy: bool = false
+    inputs: u64 = 0
+    last_input_ms: u64 = 0
+    scans: Vec<StreamScan> = []
+    next_scan: u64 = 0
+}
+
+// The callback and reader share this box. Never wait for SCK or copy pixels under this lock.
+priv fn stream_with<R>(rt: ObjcRt, work: (mut ScreenStreamState) -> R) -> R needs { LibDl, ObjcApi, InputCgApi } {
+    let owner = rt.cls("NSProcessInfo")
+    let key = rt.sel("bf_stream_state")
+    let _ = rt.sync_enter(owner)
+    defer rt.sync_exit(owner)
+    let number = InputCgApi.associated(sys_sym("objc_getAssociatedObject"), owner, key)
+    let slot = rt.msg0(number, rt.sel("unsignedLongLongValue"))
+    if slot == 0 {
+        slot = std.hot.box_new_shared(ScreenStreamState {})
+        let value = rt.msg1(rt.cls("NSNumber"), rt.sel("numberWithUnsignedLongLong:"), slot)
+        InputCgApi.associate(sys_sym("objc_setAssociatedObject"), owner, key, value, 1)
+    }
+    let state = std.hot.box_take<ScreenStreamState>(slot)
+    defer std.hot.box_put(slot, move state)
+    work(mut state)
+}
+
+priv fn stream_delegate(rt: ObjcRt) -> u64 needs { CaptureSystem } {
+    let cls = rt.define_class("NSObject", "BFBloodStreamOutput")
+    if cls == 0 { return 0 }
+    if !rt.add_method(cls, "stream:didOutputSampleBuffer:ofType:", std.ffi.CFn.raw(StreamHooks.sample()), "v@:@^{opaqueCMSampleBuffer=}q") ||
+        !rt.add_method(cls, "stream:didStopWithError:", std.ffi.CFn.raw(StreamHooks.stopped()), "v@:@@") {
+        LibDl.call_ptr_void(sys_sym("objc_disposeClassPair"), cls)
+        return 0
+    }
+    rt.register_class(cls)
+    rt.msg0(cls, rt.sel("new"))
+}
+
+priv fn stream_configure(rt: ObjcRt, config: u64) needs { StreamApi, ObjcApi } {
+    rt.msg1_void(config, rt.sel("setPixelFormat:"), 1111970369)
+    rt.msg1_void(config, rt.sel("setQueueDepth:"), 3)
+    rt.msg1_u8_void(config, rt.sel("setShowsCursor:"), 0)
+    StreamApi.set_interval(rt.msg_send, config, rt.sel("setMinimumFrameInterval:"), CmTime { value: 1, timescale: 10, flags: 1, epoch: 0 })
+}
+
+@c_fn("bf_stream_error_done")
+pub fn bf_stream_error_done(block: u64, error: u64) {
+    provide { std.Unsafe } {
+        provide { CaptureSystem } {
+            let words: std.ffi.Ptr<u64> = std.ffi.Ptr.from_raw(block)
+            let _ = capture_complete(std.ffi.Ptr.read_at(words, 4), if error == 0 { 1u64 } else { 0u64 }, capture_empty())
+        }
+    }
+}
+
+priv fn stream_command(rt: ObjcRt, stream: u64, command: str, deadline: u64) -> bool needs { CaptureSystem, std.Unsafe } {
+    let job = capture_job(deadline)
+    if job == 0 { return false }
+    let block = capture_block(rt, capture_shared(rt), std.ffi.CFn.raw(StreamHooks.done()), job)
+    if block == 0 { capture_dispose(job, capture_snapshot(job).sem); return false }
+    rt.msg1_void(stream, rt.sel(command), block)
+    LibDl.call_ptr_void(rt.block_release, block)
+    capture_wait(job).payload == 1
+}
+
+priv fn stream_stop(rt: ObjcRt, deadline: u64) -> bool needs { CaptureSystem, std.Unsafe } {
+    let (stream, delegate, image) = stream_with(rt) { mut state =>
+        let old = (state.stream, state.delegate, state.image)
+        state.stream = 0
+        state.generation += 1
+        state.image = 0
+        state.key = .None
+        state.scans = []
+        state.next_scan = 0
+        state.heartbeat = 0
+        state.displayed_ms = 0
+        old
+    }
+    capture_release_image(image)
+    if stream == 0 { return true }
+    defer LibDl.call_ptr_void(rt.release, stream)
+    let stopped = stream_command(rt, stream, "stopCaptureWithCompletionHandler:", deadline)
+    let removed = StreamApi.remove(rt.msg_send, stream, rt.sel("removeStreamOutput:type:error:"), delegate, 0, 0)
+    stopped && removed != 0
+}
+
+priv fn stream_start(rt: ObjcRt, key: StreamKey, filter: u64, config: u64, deadline: u64) -> bool needs { CaptureSystem, std.Unsafe } {
+    let delegate = stream_with(rt) { mut state =>
+        if state.delegate == 0 { state.delegate = stream_delegate(rt) }
+        state.delegate
+    }
+    if delegate == 0 { return false }
+    let obj = rt.msg0(rt.cls("SCStream"), rt.sel("alloc"))
+    let stream = rt.msg3(obj, rt.sel("initWithFilter:configuration:delegate:"), filter, config, delegate)
+    if stream == 0 { return false }
+    let queue = StreamApi.queue(sys_sym("dispatch_queue_create"), nul_bytes("fall.macos.screen").view_of(), 0)
+    if queue == 0 { LibDl.call_ptr_void(rt.release, stream); return false }
+    defer LibDl.call_ptr_void(sys_sym("dispatch_release"), queue)
+    let add = rt.sel("addStreamOutput:type:sampleHandlerQueue:error:")
+    if StreamApi.add(rt.msg_send, stream, add, delegate, 0, queue, 0) == 0 { LibDl.call_ptr_void(rt.release, stream); return false }
+    stream_with(rt) { mut state =>
+        state.generation += 1
+        state.stream = stream
+        state.key = .Some(key.clone())
+        state.failed = false
+    }
+    if stream_command(rt, stream, "startCaptureWithCompletionHandler:", deadline) { return true }
+    let _ = stream_stop(rt, deadline)
+    false
+}
+
+@c_fn("bf_stream_stopped")
+pub fn bf_stream_stopped(_self: u64, _cmd: u64, stream: u64, _error: u64) {
+    provide { std.Unsafe } {
+        provide { CaptureSystem } {
+            let rt = ObjcRt.open()
+            rt.with_pool() {
+                stream_with(rt) { mut state =>
+                    if state.stream == stream { state.failed = true; state.generation += 1 }
+                }
+            }
+        }
+    }
+}
+
+priv fn stream_bitmap(rt: ObjcRt, pb: u64) -> u64 needs { CaptureSystem } {
+    let w = LibDl.call_ptr_ptr(sys_sym("CVPixelBufferGetWidth"), pb)
+    let h = LibDl.call_ptr_ptr(sys_sym("CVPixelBufferGetHeight"), pb)
+    let stride = LibDl.call_ptr_ptr(sys_sym("CVPixelBufferGetBytesPerRow"), pb)
+    let base = LibDl.call_ptr_ptr(sys_sym("CVPixelBufferGetBaseAddress"), pb)
+    if base == 0 || w == 0 || h == 0 || stride / 4 < w { return 0 }
+    let space = LibDl.call_void_ptr(sys_sym("CGColorSpaceCreateDeviceRGB"))
+    if space == 0 { return 0 }
+    defer rt.cf_release_safe(space)
+    let ctx = CaptureApi.bitmap(sys_sym("CGBitmapContextCreate"), 0, w, h, 8, stride, space, 8198)
+    if ctx == 0 { return 0 }
+    let dst = LibDl.call_ptr_ptr(sys_sym("CGBitmapContextGetData"), ctx)
+    if dst == 0 { rt.cf_release_safe(ctx); return 0 }
+    let _ = StreamApi.copy(sys_sym("memcpy"), dst, base, stride * h)
+    ctx
+}
+
+priv fn stream_pixels(rt: ObjcRt, sample: u64) -> u64 needs { CaptureSystem } {
+    let pb = LibDl.call_ptr_ptr(sys_sym("CMSampleBufferGetImageBuffer"), sample)
+    if pb == 0 || StreamApi.lock(sys_sym("CVPixelBufferLockBaseAddress"), pb, 1) != 0 { return 0 }
+    let ctx = stream_bitmap(rt, pb)
+    let unlocked = StreamApi.lock(sys_sym("CVPixelBufferUnlockBaseAddress"), pb, 1)
+    if ctx == 0 { return 0 }
+    defer rt.cf_release_safe(ctx)
+    if unlocked != 0 { return 0 }
+    LibDl.call_ptr_ptr(sys_sym("CGBitmapContextCreateImage"), ctx)
+}
+
+priv fn stream_time(rt: ObjcRt, info: u64) -> u64 needs { CaptureSystem, std.Unsafe } {
+    let value = rt.msg1(info, rt.sel("objectForKey:"), core_constant("SCStreamFrameInfoDisplayTime"))
+    if value == 0 { return sys_now_ms() }
+    let ticks = rt.msg0(value, rt.sel("unsignedLongLongValue"))
+    let ratio = 0u64
+    if StreamApi.timebase(sys_sym("mach_timebase_info"), mut ratio) != 0 { return 0 }
+    let numerator = ratio % 4294967296
+    let denominator = ratio / 4294967296
+    if denominator == 0 { return 0 }
+    (ticks.to_f64() * numerator.to_f64() / denominator.to_f64() / 1000000.0).to_u64()
+}
+
+priv fn stream_sample(rt: ObjcRt, stream: u64, sample: u64, kind: i64) needs { CaptureSystem, std.Unsafe } {
+    let generation = stream_with(rt) { mut state =>
+        if state.stream == stream && !state.failed { state.generation } else { 0u64 }
+    }
+    if generation == 0 || kind != 0 || sample == 0 { return }
+    let array = StreamApi.attachments(sys_sym("CMSampleBufferGetSampleAttachmentsArray"), sample, 0)
+    let info = rt.msg0(array, rt.sel("firstObject"))
+    let status = rt.msg1(info, rt.sel("objectForKey:"), core_constant("SCStreamFrameInfoStatus"))
+    if status == 0 { return }
+    let code = rt.msg0_i32(status, rt.sel("intValue"))
+    let displayed = stream_time(rt, info)
+    let image = if code == 0 { stream_pixels(rt, sample) } else { 0u64 }
+    let old = stream_with(rt) { mut state =>
+        if state.stream != stream || state.generation != generation { return image }
+        if code == 1 { state.heartbeat = displayed; return 0u64 }
+        let prior = state.image
+        state.image = image
+        state.displayed_ms = displayed
+        state.heartbeat = displayed
+        prior
+    }
+    capture_release_image(old)
+}
+
+@c_fn("bf_stream_sample")
+pub fn bf_stream_sample(_self: u64, _cmd: u64, stream: u64, sample: u64, kind: i64) {
+    provide { std.Unsafe } {
+        provide { CaptureSystem } {
+            let rt = ObjcRt.open()
+            rt.with_pool() { stream_sample(rt, stream, sample, kind) }
+        }
+    }
+}

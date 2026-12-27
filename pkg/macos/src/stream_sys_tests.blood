@@ -1,0 +1,131 @@
+namespace fall.macos
+
+priv extern service StreamFixture {
+    @indirect fn interval(f: u64, obj: u64, sel: u64) -> CmTime
+}
+
+// Blood 0.0.23 groups native tests into one executable. Isolate SCK from other live capture tests.
+@timeout(ms: 60000)
+test "SCStream delivers screen pixels at the configured interval across two start and stop cycles" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("BLOODFALL_SCREEN_PROBE") == .Some("1") {
+            assert std.mem.size_of<CmTime>() == 24
+            provide { std.Unsafe } { provide { CaptureSystem, StreamFixture } { stream_probe() } }
+        } else {
+            let temp = std.r#test.TempDir.new()?
+            let cmd = std.sys.command("env")
+            cmd.args = ["BLOODFALL_SCREEN_PROBE=1", "BLOOD_TEST_COHORT=0", "blood", "--db", temp.path().clone(), "test",
+                "pkg/macos/src/stream_sys_tests.blood", "--engine", "native", "--show-output", "-k", "SCStream delivers"]
+            let output = std.sys.Process.run(cmd) catch {
+                std.sys.Nonzero { output } => { std.sys.Stdio.eprintln(output.stdout); std.sys.Stdio.eprintln(output.stderr); temp.close()?; fail NotFound {} },
+                e => { temp.close()?; fail e },
+            }
+            temp.close()?
+            let log = "${output.stdout}${output.stderr}"
+            std.sys.Stdio.eprintln(log)
+            assert log.contains("SCStream cycle 1: first pixels") || log.contains("SCStream: screen access unavailable") || log.contains("SCStream: no unlocked display")
+        }
+    }
+}
+
+priv fn stream_probe() needs { std.sys.Stdio, std.Unsafe, CaptureSystem, StreamFixture } {
+    let rt = ObjcRt.open()
+    rt.with_pool() {
+        let config = rt.msg0(rt.cls("SCStreamConfiguration"), rt.sel("new"))
+        assert config != 0
+        defer LibDl.call_ptr_void(rt.release, config)
+        stream_configure(rt, config)
+        let interval = StreamFixture.interval(rt.msg_send, config, rt.sel("minimumFrameInterval"))
+        assert interval.value == 1 && interval.timescale == 10 && interval.flags == 1 && interval.epoch == 0
+        if !core_check("CGPreflightScreenCaptureAccess") { std.sys.Stdio.eprintln("SCStream: screen access unavailable"); return }
+        let content = capture_request(rt, 0, 0, sys_now_ms() + 2000)
+        assert content != 0
+        defer LibDl.call_ptr_void(rt.release, content)
+        let displays = rt.msg0(content, rt.sel("displays"))
+        if rt.msg0(displays, rt.sel("count")) == 0 { std.sys.Stdio.eprintln("SCStream: no unlocked display"); return }
+        let display = capture_main()
+        let (filter, excluded) = capture_filter(rt, content, display, [])
+        assert filter != 0
+        defer LibDl.call_ptr_void(rt.release, filter)
+        let bounds = capture_bounds(display)
+        assert capture_configure(rt, config, bounds, .None, 1.0, 640, false).is_some()
+        let key = stream_key(rt, display, bounds, config, excluded, [])
+        for cycle in 0..2 {
+            let start = sys_now_ms()
+            let started = stream_start(rt, key, filter, config, start + 2000)
+            std.sys.Stdio.eprintln("SCStream cycle $cycle: start ${sys_now_ms() - start} ms")
+            assert started
+            while !(stream_with(rt) { mut state => state.image != 0 }) && sys_now_ms() < start + 2500 {
+                let _ = ObjcApi.cf_run_loop_pump(sys_sym("CFRunLoopRunInMode"), core_constant("kCFRunLoopDefaultMode"), 0.005, 1)
+            }
+            let ready = sys_now_ms()
+            let ns = CoreSysApi.clock_ns(sys_sym("clock_gettime_nsec_np"), 8)
+            let (image, stamp) = stream_latest(rt)
+            let acquired = CoreSysApi.clock_ns(sys_sym("clock_gettime_nsec_np"), 8) - ns
+            let displayed = stamp.displayed_ms
+            std.sys.Stdio.eprintln("SCStream cycle $cycle: first pixels ${ready - start} ms, buffered retain $acquired ns")
+            defer capture_release_image(image)
+            assert stream_stop(rt, sys_now_ms() + 2000)
+            assert image != 0
+            let (w, h) = capture_size(image)
+            assert w == key.width && h == key.height
+            assert displayed > 0 && displayed <= sys_now_ms() && displayed + 3000 >= ready
+        }
+    }
+}
+
+test "stream needs post-input pixels, a recent heartbeat and matching complete scans around display time" {
+    let rect = fall.core.Rect { x: 1.0, y: 2.0, width: 4.0, height: 6.0 }
+    let before = StreamScan { ended_ms: 100, generation: 3, epoch: 4, masks: fall.core.SecretRects { complete: true, rects: [rect] } }
+    let after = before.clone()
+    after.ended_ms = 250
+    let frame = StreamStamp { displayed_ms: 150, heartbeat: 240, generation: 3 }
+    assert stream_accept(frame, [before.clone()], after, 149, 250)
+    assert !stream_accept(frame, [before.clone()], after, 150, 250)
+    assert !stream_accept(frame, [before.clone()], after, 200, 250)
+    after.ended_ms = 999
+    assert !stream_accept(frame, [before.clone()], after, 0, 1000)
+    after.ended_ms = 250
+    assert !stream_accept(frame, [], after, 0, 250)
+    assert !stream_accept(frame, [after.clone()], after, 0, 250)
+    after.masks.rects = []
+    assert !stream_accept(frame, [before.clone()], after, 0, 250)
+    after.masks.rects = [rect]
+    after.masks.complete = false
+    assert !stream_accept(frame, [before.clone()], after, 0, 250)
+    after.masks.complete = true
+    after.generation = 5
+    assert !stream_accept(frame, [before.clone()], after, 0, 250)
+    after.generation = 3
+    before.generation = 2
+    assert !stream_accept(frame, [before.clone()], after, 0, 250)
+    before.generation = 3
+    before.epoch = 2
+    assert !stream_accept(frame, [before.clone()], after, 0, 250)
+    before.epoch = 4
+    before.masks.complete = false
+    assert !stream_accept(frame, [before.clone()], after, 0, 250)
+}
+
+test "BLOODFALL_STREAM zero forces one-shot capture" {
+    assert !stream_enabled("0")
+    assert stream_enabled("") && stream_enabled("1")
+}
+
+test "stream filters are specific to the display, dimensions, exclusions and user policy" {
+    let bounds = fall.core.Rect { x: 0.0, y: 0.0, width: 100.0, height: 50.0 }
+    let key = StreamKey { display: 1, bounds, width: 100, height: 50, excluded: [25], blocked: [] }
+    let other = key.clone()
+    assert stream_matches(key, other)
+    other.display = 2
+    assert !stream_matches(key, other)
+    other.display = 1
+    other.width = 200
+    assert !stream_matches(key, other)
+    other.width = 100
+    other.excluded.push(37)
+    assert !stream_matches(key, other)
+    other.excluded = [25]
+    other.blocked.push("private")
+    assert !stream_matches(key, other)
+}
