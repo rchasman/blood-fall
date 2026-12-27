@@ -6,7 +6,7 @@ models=${BLOOD_FALL_MODELS:-"$HOME/Library/Application Support/blood-fall/models
 lock="$root/scripts/local-models.lock"
 
 usage() {
-    echo "Usage: $0 {dylib|vad|asr|all} ..." >&2
+    echo "Usage: $0 {dylib|vad|asr|speaker|all} ..." >&2
     exit 2
 }
 
@@ -22,6 +22,8 @@ fetch_model() {
     case $4 in
         vad) bytes=1241056 ;;
         asr) bytes=2185030624 ;;
+        speaker) bytes=26530309 ;;
+        *) usage ;;
     esac
     for cache in "$HOME/Library/Application Support/"{com.kitlangton.Hex,Hex}/models; do
         [[ -d $cache ]] || continue
@@ -38,7 +40,7 @@ fetch_model() {
         exit 1
     fi
     if ! verified "$part" "$sha"; then
-        curl --proto '=https' -fL -C - --retry 3 --output "$part" "$url"
+        curl --proto '=https' -fSL -C - --retry 3 --output "$part" "$url"
         if ! verified "$part" "$sha"; then
             echo "Model SHA-256 mismatch: $part. Move it aside before retrying." >&2
             exit 1
@@ -51,8 +53,8 @@ fetch_group() {
     local wanted=$1 dir=$models group archive_sha output_sha url member dest target archive
     case $wanted in
         dylib) dir="$root/build/vendor" ;;
-        vad|asr) ;;
-        all) fetch_group dylib; fetch_group vad; fetch_group asr; return ;;
+        vad|asr|speaker) ;;
+        all) fetch_group dylib; fetch_group vad; fetch_group asr; fetch_group speaker; return ;;
         *) usage ;;
     esac
     mkdir -p "$dir"
