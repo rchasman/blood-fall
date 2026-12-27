@@ -2,7 +2,7 @@ namespace fall.core
 
 const MAX_MISSES: u64 = 6
 const MAX_RETRIES: u64 = 3
-const MAX_LIVE_TURNS: u64 = 300
+const HUMAN_QUIET_MS: u64 = 1200
 const SETTLE_MS: u64 = 180
 // One uncached capture takes 58 to 87 ms. A shorter wait expires before it can compare a frame.
 const WATCH_SLICE_MS: u64 = 150
@@ -26,12 +26,6 @@ pub struct RunResult {
 }
 
 @derive(Copy, Eq)
-priv enum Phase {
-    Task
-    Live
-}
-
-@derive(Copy, Eq)
 priv enum Tier {
     Fast
     Planner
@@ -47,10 +41,12 @@ priv enum Focus {
 priv enum StepOutcome {
     Continue
     Look
-    Watch(u64)
+    AwaitHuman
+    AwaitScreen
+    HumanActed
+    Parked
     Steered
     Merged
-    Escalate
     Retry(str)
     Missed(str)
     Finished(str)
@@ -121,10 +117,11 @@ priv struct RunState {
     priv started_ms: u64
     priv last_turn_ms: u64
     priv nonce: u64
-    priv phase: Phase
     priv tier: Tier
-    priv escalated_attempts: u64 = 0
-    priv quick: QuickClickState = QuickClickState.new()
+    priv human_moves: u64 = 0
+    priv agent_steps_since_human: u64 = 0
+    priv human_quiet_ms: u64 = HUMAN_QUIET_MS
+    priv waited_for_human: bool = false
     priv attempts: AttemptLedger = AttemptLedger {}
     priv misses: u64 = 0
     priv retries: u64
@@ -134,7 +131,6 @@ priv struct RunState {
     priv elided: u64 = 0
     priv blocker: Option<ModalBlocker> = .None
     priv held_for_speech: bool = false
-    priv answering: bool
     priv receipt: str
     priv receipt_ax: Option<AxSummary> = .None
     priv steering: Vec<str>
@@ -274,21 +270,30 @@ priv fn agent_cancelled(epochs: RunEpochs) -> bool needs { AgentExecutor, Ui } {
     agent_stopped(epochs) || AgentExecutor.epoch() != epochs.input_epoch
 }
 
+priv fn agent_human_settled(mut run: RunState, epoch: u64) -> bool needs { AgentExecutor, Ui } {
+    let human = AgentExecutor.human_state()
+    if human.idle_ms < run.human_quiet_ms || human.buttons_down || AgentExecutor.epoch() != epoch || agent_stopped(run.epochs) { return false }
+    run.epochs.input_epoch = epoch
+    run.human_moves += 1
+    run.agent_steps_since_human = 0
+    run.misses = 0
+    run.retries = 0
+    run.last_actions = []
+    run.closeup = .None
+    run.loops.reset()
+    run.history.push(agent_text_message("user", "[User took a turn / interacted with the app]"))
+    agent_trim_history(mut run.history)
+    true
+}
+
 priv fn agent_resume(mut run: RunState) -> StepOutcome needs { AgentExecutor, Ui, Clock } {
+    run.grants.revoke_all()
     let start = Clock.now_ms()
     while !agent_stopped(run.epochs) && Clock.now_ms() - start < 30_000 {
         let epoch = AgentExecutor.epoch()
-        let human = AgentExecutor.human_state()
-        if human.idle_ms >= 1200 && !human.buttons_down && AgentExecutor.epoch() == epoch && !agent_stopped(run.epochs) {
-            run.epochs.input_epoch = epoch
-            run.last_actions = []
-            run.closeup = .None
-            run.loops.reset()
-            return .Yielded
-        }
+        if epoch != run.epochs.input_epoch && agent_human_settled(mut run, epoch) { return .Yielded }
         Clock.sleep_ms(50)
     }
-    run.grants.revoke_all()
     .Interrupted
 }
 
@@ -445,14 +450,6 @@ pub fn run_dsl_live(lines: str, mode: Mode, origin: Origin) -> Vec<ExecOutcome> 
 }
 
 /// Matches whole words and phrases, ignoring case and punctuation.
-priv fn agent_mentions(prompt: str, phrases: Vec<str>) -> bool {
-    let text = " ${std.text.join(agent_words(std.text.lower(prompt)), " ")} "
-    for phrase in phrases {
-        if text.contains(" $phrase ") { return true }
-    }
-    false
-}
-
 priv fn agent_words(text: str) -> Vec<str> {
     let words: Vec<str> = []
     let start: u64 = 0
@@ -475,12 +472,19 @@ priv fn agent_text_message(move role: str, move text: str) -> ModelMessage {
     ModelMessage { role, text, jpeg: [], crop_jpeg: [], crop_label: "" }
 }
 
+priv fn agent_trim_history(mut history: Vec<ModelMessage>) {
+    while history.len() > 8 {
+        let count = if history[1].role == "assistant" { 2 } else { 1 }
+        history = history.slice(count, history.len())
+    }
+}
+
 priv fn agent_remember(mut history: Vec<ModelMessage>, turn: u64, snap: Snapshot, actions: Vec<Action>) {
-    if history.len() == 8 { history = history.slice(2, 8) }
     let descriptions: Vec<str> = []
     for action in actions { descriptions.push(action.describe()) }
     history.push(agent_text_message("user", "Turn $turn (${snap.app_name}: ${snap.window_title})"))
     history.push(agent_text_message("assistant", std.text.join(descriptions, "\n")))
+    agent_trim_history(mut history)
 }
 
 priv fn agent_loop_target(snap: Snapshot, target: Target) -> str {
@@ -595,27 +599,20 @@ priv fn agent_record(mut result: RunResult, move event: Telemetry) needs { Ui } 
 priv fn agent_start(prompt: str, mode: Mode, thread: AgentThread, start: u64, epochs: Epochs) -> RunState {
     RunState { result: agent_new(), prompt: prompt.clone(), thread: thread.context_block(prompt, false, THREAD_HISTORY),
         thread_history: thread.history_messages(THREAD_HISTORY), mode, epochs: epochs.baseline(), started_ms: start,
-        last_turn_ms: start, nonce: start, phase: .Task, tier: .Fast,
-        retries: 0, trouble: "", answering: false, receipt: "", steering: [], history: [],
+        last_turn_ms: start, nonce: start, tier: .Fast,
+        retries: 0, trouble: "", receipt: "", steering: [], history: [],
         last_ui: "", last_tiles: [], last_actions: [], loops: LoopRing.new(), click_stats: ClickStats.new() }
 }
 
-/// The only writer of `phase`, `tier`, `misses` and `retries`. Returns whether the run continues.
 priv fn agent_advance(mut run: RunState, outcome: StepOutcome) -> bool {
-    if outcome is .Yielded || outcome is .Steered { clear(mut run.attempts) }
-    if outcome is .Yielded { return true }
-    if outcome is .Continue || outcome is .Merged || outcome is .Steered || outcome is .Watch(_) {
-        run.misses = 0
-        run.retries = 0
-    }
+    if outcome is .Yielded || outcome is .Steered || outcome is .HumanActed { clear(mut run.attempts) }
     run.trouble = ""
     match outcome {
-        .Continue | .Merged => run.answering = false,
-        .Steered => run.answering = true,
-        .Watch(_) => {
-            run.phase = .Live
-            run.answering = false
+        .Continue | .Merged | .Steered | .HumanActed | .Yielded => {
+            run.misses = 0
+            run.retries = 0
         },
+        .Parked => return agent_close(mut run, true, "Paused. Speak to continue."),
         .Missed(reason) => {
             run.trouble = reason.clone()
             run.tier = .Planner
@@ -623,8 +620,7 @@ priv fn agent_advance(mut run: RunState, outcome: StepOutcome) -> bool {
             run.misses += 1
             if run.misses >= MAX_MISSES { return agent_close(mut run, false, "I tried several approaches and could not confirm that any worked") }
         },
-        .Look | .Yielded => {},
-        .Escalate => run.tier = .Planner,
+        .Look | .AwaitHuman | .AwaitScreen => {},
         .Retry(reason) => {
             run.trouble = reason.clone()
             run.tier = .Planner
@@ -649,10 +645,12 @@ priv fn agent_outcome_label(outcome: StepOutcome) -> str {
         .Continue => "continue",
         .Look => "look",
         .Yielded => "yielded",
-        .Watch(ms) => "watch ${ms}ms",
+        .AwaitHuman => "await human",
+        .AwaitScreen => "await screen",
+        .HumanActed => "human acted",
+        .Parked => "parked",
         .Steered => "steered",
         .Merged => "merged",
-        .Escalate => "escalate",
         .Retry(_) => "retry",
         .Missed(_) => "missed",
         .Finished(_) => "finished",
@@ -758,7 +756,16 @@ priv fn agent_messages(mut run: RunState, step: Step) -> Vec<ModelMessage> needs
     let tried = format_block(run.attempts)
     if !tried.is_empty() { text.push("\n$tried") }
     if !run.trouble.is_empty() { text.push("\nPrevious turn: ${run.trouble}") }
-    for note in run.steering { text.push("\n$note") }
+    let request = run.prompt.clone()
+    if !run.steering.is_empty() {
+        text.push("\nOriginal request: ${run.prompt}")
+        let latest = run.steering.len() - 1
+        for i in 0..latest { text.push("\nUser said: ${run.steering[i]}") }
+        request = run.steering[latest].clone()
+    }
+    if run.agent_steps_since_human > 0 || run.human_moves > 0 {
+        text.push("\n[Agent turns since user acted: ${run.agent_steps_since_human}]")
+    }
     if !text.is_empty() { text.push("\n\n") }
     text.push(step.ui)
     let first = !run.pointer_latched
@@ -773,9 +780,9 @@ priv fn agent_messages(mut run: RunState, step: Step) -> Vec<ModelMessage> needs
             text.push("\n[Screenshot: ${f.width}x${f.height} px; emit x,y in screenshot pixels 0..${f.width}, 0..${f.height}]")
         }
     }
-    text.push("\n\nUser just said: ${run.prompt}")
+    text.push("\n\nUser just said: $request")
     if n == 0 && run.result.turns.is_empty() {
-        let hint = format_snap_hint(snap_spoken_entity(run.prompt, extract_screen_entities(step.snap), false))
+        let hint = format_snap_hint(snap_spoken_entity(request, extract_screen_entities(step.snap), false))
         if !hint.is_empty() { text.push("\n[Screen entity hint: $hint]") }
     }
     if n == 0 {
@@ -872,7 +879,12 @@ priv fn agent_execute(mut run: RunState, mut step: Step, action: Action, origin:
     let expected: Option<WindowInfo> = if action is .ArrangeWindow { window_id, .. } { find_window_by_id(run.windows, window_id) } else { .None }
     let out = AgentExecutor.execute(action, step.snap, step.frame, run.mode, origin, run.nonce, expected, run.epochs, mut run.grants, run.started_ms, mut run.undo, run.request_id)
     if action is .Undo { run.nonce += 64 }
-    if out.ui_changed { step.ui_changed = true; run.had_ui_change = true }
+    if out.ui_changed {
+        step.ui_changed = true
+        run.had_ui_change = true
+        run.human_quiet_ms = HUMAN_QUIET_MS
+        run.waited_for_human = false
+    }
     if is_click_action(action) {
         let model = if origin == .Reflex { "reflex" } else { step.event.model.clone() }
         run.pending_clicks.push(ClickSample { model, on_control: out.on_control, snapped: out.snapped, changed_nothing: false, failed: !out.ok })
@@ -928,10 +940,9 @@ priv fn agent_poll(mut run: RunState, mut step: Step) -> StepOutcome needs { Age
     let .Some(utterance) = Ui.poll_barge_in() else { return .Continue }
     run.grants.revoke_all()
     run.request_id += 1
-    run.quick = QuickClickState.new()
     run.loops.reset()
     if agent_stopped(run.epochs) { return .Interrupted }
-    if run.result.executed.is_empty() && !step.previewed && run.steering.is_empty() && Clock.now_ms() - run.started_ms < 4000 {
+    if run.result.executed.is_empty() && step.actions.is_empty() && !step.previewed && run.steering.is_empty() && Clock.now_ms() - run.started_ms < 4000 {
         run.prompt = "${run.prompt} $utterance"
         run.result.heard = run.prompt.clone()
         return .Merged
@@ -944,8 +955,7 @@ priv fn agent_poll(mut run: RunState, mut step: Step) -> StepOutcome needs { Age
             return if played is .Continue { .Steered } else { played }
         }
     }
-    if run.steering.len() == 4 { run.steering = run.steering.slice(1, 4) }
-    run.steering.push("[User steering at T+${agent_seconds(Clock.now_ms() - run.started_ms)}s]: $utterance")
+    run.steering.push(utterance.clone())
     .Steered
 }
 
@@ -980,23 +990,43 @@ priv fn agent_settle(mut run: RunState, mut step: Step) -> StepOutcome needs { A
     .Continue
 }
 
-/// Waits for somebody else to change the screen. A quiet screen never reaches the model.
-priv fn agent_watch_tick(mut run: RunState, mut step: Step, ms: u64, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
+priv fn agent_await_human(mut run: RunState, mut step: Step) -> StepOutcome needs { AgentExecutor, Ui, Clock, Trace } {
+    if run.waited_for_human { run.human_quiet_ms = std.num.min(run.human_quiet_ms * 2, 5000) }
+    let start = Clock.now_ms()
+    while Clock.now_ms() - start < WATCH_IDLE_MS {
+        if agent_stopped(run.epochs) { return .Interrupted }
+        let epoch = AgentExecutor.epoch()
+        if epoch == run.epochs.input_epoch {
+            let polled = agent_poll(mut run, mut step)
+            if !(polled is .Continue) { return polled }
+        } else if agent_human_settled(mut run, epoch) {
+            run.waited_for_human = true
+            return .HumanActed
+        }
+        Clock.sleep_ms(50)
+    }
+    .Parked
+}
+
+priv fn agent_await_screen(mut run: RunState, mut step: Step, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
+    for _ in 0..5 {
+        let polled = agent_poll(mut run, mut step)
+        if !(polled is .Continue) { return polled }
+        Clock.sleep_ms(50)
+    }
     let baseline = Desktop.capture_frame(config.capture_max_width, config.jpeg_quality) catch {
         DesktopError { message, .. } => return .Failed("Cannot watch the screen: $message"),
     }
     run.last_tiles = move baseline.tiles
-    let settled = agent_settle(mut run, mut step)
-    if !(settled is .Continue) { return settled }
     let start = Clock.now_ms()
     while Clock.now_ms() - start < WATCH_IDLE_MS {
         let polled = agent_poll(mut run, mut step)
         if !(polled is .Continue) { return polled }
         let before = Clock.now_ms()
         if Desktop.wait_change(run.last_tiles, WATCH_SLICE_MS, 0).is_some() {
-            let animated = agent_settle(mut run, mut step)
-            return if animated is .Continue { .Watch(ms) } else { animated }
+            return agent_settle(mut run, mut step)
         }
+        if agent_cancelled(run.epochs) { return .Interrupted }
         let spent = Clock.now_ms() - before
         if spent < WATCH_SLICE_MS { Clock.sleep_ms(WATCH_SLICE_MS - spent) }
     }
@@ -1025,7 +1055,6 @@ priv fn agent_trigger_check(frame: Frame, condition: str, config: AgentConfig, e
 priv fn agent_trigger_execute(mut run: RunState, config: AgentConfig, command: str) -> StepOutcome needs { AgentExecutor, Desktop, Model, Ui, Clock, Trace } {
     run.grants.revoke_all()
     run.request_id += 1
-    run.quick = QuickClickState.new()
     run.last_actions = []
     run.closeup = .None
     run.windows = []
@@ -1035,11 +1064,8 @@ priv fn agent_trigger_execute(mut run: RunState, config: AgentConfig, command: s
         if action is .When { .. } { return .Failed("Nested triggers are unavailable") }
         agent_dispatch(mut run, mut step, [action.clone()], config)
     } else {
-        let fresh = agent_start(command, run.mode, AgentThread.new(), Clock.now_ms(), agent_epochs())
         agent_prepare_model(mut run, mut step, config)
-        let messages = agent_messages(mut fresh, step)
-        run.windows = move fresh.windows
-        agent_stream_messages(mut run, mut step, config, move messages)
+        agent_stream_messages(mut run, mut step, config, .Some(command.clone()))
     }
     agent_record(mut run.result, move step.event)
     match outcome {
@@ -1160,6 +1186,12 @@ priv fn agent_act(mut run: RunState, mut step: Step, action: Action, config: Age
     if action is .Done && step.actions.is_empty() && run.result.executed.is_empty() {
         return .Retry("Nothing has run for the current request. Act now, or use say if no action is needed.")
     }
+    if action is .Watch(target) {
+        run.grants.revoke_all()
+        step.actions.push(action.clone())
+        step.event.action_count += 1
+        return if target == .Human { .AwaitHuman } else { .AwaitScreen }
+    }
     if agent_arm_trigger(mut run, action) { return .Look }
     if action is .Ignore {
         run.result.ignored = true
@@ -1205,7 +1237,6 @@ priv fn agent_act(mut run: RunState, mut step: Step, action: Action, config: Age
     match action {
         .Undo => run.receipt = out.message.clone(),
         .Done => return .Finished("Done"),
-        .Watch(ms) => return .Watch(ms),
         .Clipboard => {
             let .Some(change) = out.approved_clip else { return .Failed("Clipboard read requires confirmation") }
             if agent_cancelled(run.epochs) { return .Interrupted }
@@ -1278,54 +1309,6 @@ pub fn agent_single_click_prompt(prompt: str) -> bool {
     true
 }
 
-priv fn agent_can_race_click(run: RunState, step: Step) -> bool {
-    run.mode == .Drive && run.phase == .Task && !step.snap.truncated && step.snap.elements.len() >= 2
-        && agent_single_click_prompt(run.prompt)
-        && !agent_mentions(run.prompt, ["it", "that", "this", "them", "those", "other", "same", "again"])
-}
-
-priv fn agent_start_race(run: RunState, step: Step, config: AgentConfig) -> u64 needs { Model } {
-    if !run.result.turns.is_empty() || run.tier == .Planner { return 0 }
-    let single_click = agent_can_race_click(run, step)
-    if !single_click && (config.jev_api_key.is_empty() || config.fast_model == config.planner_model) { return 0 }
-    if single_click { return Model.start_jev_race(config, run.prompt, step.snap.app_name, step.snap.elements) }
-    Model.start_jev_race(config, run.prompt, step.snap.app_name, [])
-}
-
-priv fn agent_start_quick(run: RunState, step: Step, config: AgentConfig, route: DeciderRoute) -> (u64, Vec<u64>) needs { Model } {
-    if route == .Off || !agent_can_race_click(run, step) || !run.result.steered.is_empty() { return (0, []) }
-    let .Some(frame) = step.frame else { return (0, []) }
-    if !frame.privacy_complete || frame.jpeg.is_empty() { return (0, []) }
-    let .Some((state, questions, ids)) = build_quick_click_questions(run.prompt, step.snap, run.quick) else { return (0, []) }
-    let id = Model.start_decide(DecideRequest {
-        route, endpoint: config.jev_base_url.clone(), api_key: config.jev_api_key.clone(), model: VISUAL_MODEL,
-        state, questions, images: [DecideImage { media_type: "image/jpeg", bytes: frame.jpeg.clone() }],
-    })
-    (id, ids)
-}
-
-priv fn agent_poll_quick(mut pending: bool, decide_id: u64, ids: Vec<u64>, mut step: Step) -> Option<u64> needs { Model } {
-    if !pending || step.previewed || !step.actions.is_empty() || step.event.action_count > 0 { return .None }
-    let poll = Model.poll_decide(decide_id)
-    if poll is .Pending { return .None }
-    pending = false
-    let .Done(resp) = poll else { return .None }
-    let .Click(id) = interpret_quick_click(resp, ids) else { return .None }
-    step.event.model = VISUAL_MODEL
-    step.event.ttft_ms = resp.latency_ms
-    step.event.model_ms = resp.latency_ms
-    .Some(id)
-}
-
-priv fn agent_race_poll(mut race: u64, step: Step) -> Option<JevRaceResult> needs { Model } {
-    if race == 0 || step.event.action_count > 0 { return .None }
-    let result = Model.poll_jev_race(race)
-    if result is .Pending { return .None }
-    race = 0
-    let .Done(jev) = result else { return .None }
-    .Some(jev)
-}
-
 priv fn agent_abort(id: u64, move outcome: StepOutcome) -> StepOutcome needs { Model } {
     Model.cancel_stream(id)
     outcome
@@ -1340,35 +1323,35 @@ priv fn agent_backoff(epochs: RunEpochs, delay: u64) needs { AgentExecutor, Cloc
     }
 }
 
-priv fn agent_stream(mut run: RunState, mut step: Step, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Model, Clock, Ui, Trace } {
-    if agent_cancelled(run.epochs) { return .Interrupted }
-    let messages = agent_messages(mut run, step)
-    agent_stream_messages(mut run, mut step, config, move messages)
-}
-
-priv fn agent_stream_messages(mut run: RunState, mut step: Step, config: AgentConfig, move messages: Vec<ModelMessage>) -> StepOutcome needs { AgentExecutor, Desktop, Model, Clock, Ui, Trace } {
-    let current = messages.len() - 1
-    let epoch = 0u64
-    let history_safe = if step.frame is .Some(f) { f.privacy_complete } else { false }
-    if run.result.turns.is_empty() && history_safe && !messages[current].jpeg.is_empty() {
-        epoch = Desktop.history_epoch()
-        messages[current].prior = Desktop.recent_frames(2)
-    }
+priv fn agent_stream_messages(mut run: RunState, mut step: Step, config: AgentConfig, command: Option<str>) -> StepOutcome needs { AgentExecutor, Desktop, Model, Clock, Ui, Trace } {
     let attempt: u64 = 0
     while !agent_cancelled(run.epochs) {
+        let messages = if command is .Some(text) {
+            let fresh = agent_start(text, run.mode, AgentThread.new(), Clock.now_ms(), agent_epochs())
+            let batch = agent_messages(mut fresh, step)
+            run.windows = move fresh.windows
+            batch
+        } else { agent_messages(mut run, step) }
+        let current = messages.len() - 1
+        let epoch = 0u64
+        if attempt == 0 && run.result.turns.is_empty() && step.frame is .Some(f) && f.privacy_complete && !messages[current].jpeg.is_empty() {
+            epoch = Desktop.history_epoch()
+            messages[current].prior = Desktop.recent_frames(2)
+        }
         return agent_stream_attempt(mut run, mut step, config, mut messages, epoch) catch {
             ModelError { code, message } => {
                 Trace.line("model error: ${scrub_model_error(message, config)}")
                 let emitted = !step.actions.is_empty() || step.previewed
                 let kind = classify_model_error(code, message)
-                let decision = retry_decision(kind, attempt, emitted, parse_retry_after_ms(message))
-                let .Retry(delay) = decision else {
-                    if emitted && (kind == .Unknown || kind == .Offline) && std.text.lower(message).contains("disconnect") {
-                        return .Retry(scrub_model_error(message, config))
-                    }
+                if emitted { return .Continue }
+                let .Retry(delay) = retry_decision(kind, attempt, emitted, parse_retry_after_ms(message)) else {
+                    if retry_decision(kind, 0, false, .None) is .Retry(_) { return .Parked }
                     return .Failed(present_model_error(code, message))
                 }
                 agent_backoff(run.epochs, delay)
+                if agent_cancelled(run.epochs) { return .Interrupted }
+                step = agent_observe(mut run, config) catch { DesktopError { message: reason, .. } => return .Failed(reason.clone()) }
+                agent_prepare_model(mut run, mut step, config)
                 attempt += 1
                 continue
             },
@@ -1382,44 +1365,11 @@ priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentCon
     let current = messages.len() - 1
     if !messages[current].prior.is_empty() && Desktop.history_epoch() != epoch { messages[current].prior = [] }
     let id = Model.start_stream(config, messages, run.tier == .Planner)?
-    let route = resolve_decider_route(config, "", config.jev_base_url)
-    let race = if route == .Off { agent_start_race(run, step, config) } else { 0 }
-    defer { if race != 0 { Model.cancel_jev_race(race) } }
-    let (decide_id, candidates) = agent_start_quick(run, step, config, route)
-    defer { if decide_id != 0 { Model.cancel_decide(decide_id) } }
-    let pending = decide_id != 0
     defer { if !step.streamed_say.is_empty() { Ui.say("") } }
     let parser = DslStreamParser.new()
     loop {
         let polled = agent_poll(mut run, mut step)
         if !(polled is .Continue) { return agent_abort(id, move polled) }
-        if agent_poll_quick(mut pending, decide_id, candidates, mut step) is .Some(pick) {
-            let .Some(el) = step.snap.find_element(pick) else { continue }
-            Model.cancel_stream(id)
-            run.quick.clicked.push(quick_click_key(step.snap.bundle_id, step.snap.window_title, el))
-            run.quick.count += 1
-            Trace.line("quick_click hit=#$pick")
-            return agent_dispatch(mut run, mut step, [.Click(.Element(pick)), .Done], config)
-        }
-        if agent_race_poll(mut race, step) is .Some(jev) {
-            if jev.complex && jev.complexity_confidence >= 0.80 && config.fast_model != config.planner_model {
-                step.event.model_ms = jev.elapsed_ms
-                step.event.escalated = true
-                step.event.escalation_reason = "complexity"
-                return agent_abort(id, .Escalate)
-            }
-            let target = Target.Element(jev.picked_element_id)
-            if !step.previewed && !jev.complex && jev.picked_element_id != 0 && jev.target_confidence >= 0.85
-                && agent_can_race_click(run, step) && step.snap.find_element(jev.picked_element_id).is_some()
-                && gate_target(.Some(target), step.snap, step.frame, false).is_some() {
-                Model.cancel_stream(id)
-                step.event.tier = .Tier1Ane
-                step.event.model = if config.jev_api_key.is_empty() { "ane" } else { "jev" }
-                step.event.ttft_ms = jev.elapsed_ms
-                step.event.model_ms = jev.elapsed_ms
-                return agent_dispatch(mut run, mut step, [.Click(target), .Done], config)
-            }
-        }
         match Model.poll_stream(id) {
             .Delta(chunk) => {
                 if chunk.is_empty() { continue }
@@ -1443,12 +1393,6 @@ priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentCon
     }
 }
 
-// The note stays visible, because a spoken "OK" may come before the requested action.
-priv fn agent_mark_answered(mut run: RunState) {
-    let .Ok(note) = try run.steering.pop() else { return }
-    run.steering.push("[Already answered] $note")
-}
-
 priv fn agent_drain(mut run: RunState, mut step: Step, res: ModelStreamResult, tail: Vec<Action>, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Model, Ui, Clock, Trace } {
     step.event.model = res.model.clone()
     for sample in mut run.pending_clicks { sample.model = res.model.clone() }
@@ -1456,19 +1400,19 @@ priv fn agent_drain(mut run: RunState, mut step: Step, res: ModelStreamResult, t
     step.event.model_ms = res.total_ms
     let acted = agent_dispatch(mut run, mut step, tail, config)
     if !(acted is .Continue) { return acted }
-    if !res.normal_stop { return .Retry("Stream ended abnormally") }
+    if !res.normal_stop {
+        if !step.actions.is_empty() || step.previewed { return .Continue }
+        return .Retry("Stream ended abnormally")
+    }
     if step.actions.is_empty() { return .Retry("No actions returned") }
     if !agent_say_only(step.actions) { return .Continue }
-    if run.answering {
-        agent_mark_answered(mut run)
-        return .Continue
-    }
     .Finished(if run.result.reply.is_empty() { "Replied" } else { run.result.reply.clone() })
 }
 
 priv fn agent_pace(mut run: RunState, mut step: Step, move outcome: StepOutcome, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
-    if outcome is .Watch(ms) { return agent_watch_tick(mut run, mut step, ms, config) }
-    if step.ui_changed || (outcome is .Continue && run.phase == .Live) {
+    if outcome is .AwaitHuman { return agent_await_human(mut run, mut step) }
+    if outcome is .AwaitScreen { return agent_await_screen(mut run, mut step, config) }
+    if step.ui_changed {
         if outcome is .Interrupted || outcome is .Failed(_) { return outcome }
         let settled = agent_settle(mut run, mut step)
         if !(settled is .Continue) { return settled }
@@ -1499,26 +1443,22 @@ priv fn agent_step(mut run: RunState, config: AgentConfig) -> StepOutcome needs 
     }
     agent_prepare_model(mut run, mut step, config)
     let started = Clock.now_ms()
-    let streamed = agent_stream(mut run, mut step, config)
-    if streamed is .Escalate && !agent_cancelled(run.epochs) {
-        run.escalation_reason = step.event.escalation_reason.clone()
-        // The cancelled attempt shares its turn budget with the planner.
-        run.escalated_attempts += 1
-        agent_record(mut run.result, move step.event)
-        return streamed
-    }
+    let streamed = agent_stream_messages(mut run, mut step, config, .None)
     if step.event.model_ms == 0.0 { step.event.model_ms = (Clock.now_ms() - started).to_f64() }
     if run.trigger.is_some() {
         agent_record(mut run.result, move step.event)
         return agent_trigger_wait(mut run, config)
     }
+    let waiting = streamed is .AwaitHuman || streamed is .AwaitScreen
+    if waiting { agent_remember(mut run.history, step.event.turn, step.snap, step.actions) }
     let paced = agent_pace(mut run, mut step, move streamed, config)
     let outcome = if agent_cancelled(run.epochs) { agent_resume(mut run) } else { paced }
     if outcome is .Yielded || outcome is .Merged { return outcome }
+    if !(outcome is .HumanActed) { run.agent_steps_since_human += 1 }
     let failed = outcome is .Retry(_) || outcome is .Missed(_)
     let steered = outcome is .Steered
-    if !failed && !steered && !step.actions.is_empty() { agent_remember(mut run.history, step.event.turn, step.snap, step.actions) }
-    if run.phase == .Task && (outcome is .Continue || outcome is .Missed(_)) {
+    if !waiting && !failed && !steered && !step.actions.is_empty() { agent_remember(mut run.history, step.event.turn, step.snap, step.actions) }
+    if outcome is .Continue || outcome is .Missed(_) {
         let verdict = agent_check_loop(mut run, step)
         if outcome is .Missed(reason) && verdict is .Retry(warning) {
             outcome = .Missed("$reason $warning")
@@ -1539,14 +1479,14 @@ priv fn agent_step(mut run: RunState, config: AgentConfig) -> StepOutcome needs 
         step.event.escalation_reason = run.escalation_reason.clone()
     }
     if outcome is .Continue && step.ui_changed { relax_blocking(mut run.attempts) }
-    if steered || outcome is .Missed(_) { run.last_actions = [] }
+    if steered || outcome is .Missed(_) || outcome is .HumanActed { run.last_actions = [] }
     else if step.ui_changed || !(outcome is .Retry(_)) { run.last_actions = step.actions.clone() }
     agent_record(mut run.result, move step.event)
     outcome
 }
 
 priv fn agent_turns_left(run: RunState, config: AgentConfig) -> bool {
-    run.result.turns.len() - run.escalated_attempts < if run.phase == .Live { MAX_LIVE_TURNS } else { config.max_turns }
+    run.agent_steps_since_human < config.max_turns
 }
 
 priv fn agent_run(prompt: str, mode: Mode, config: AgentConfig, thread: AgentThread, start: u64) -> RunResult needs { AgentExecutor, Desktop, Model, Clock, Ui, Trace } {

@@ -8,8 +8,7 @@ Use voice or text to control macOS apps. Press **Option+Shift+Space**, then say 
 
 Ask “Where is Export?” Then ask “What does it do?” Both turns appear in the same conversation. You can also use the CLI or connect an MCP client.
 
-- **Tier 1 (Apple Neural Engine):** When speech starts or the typing HUD opens, `blood-fall` prewarms the active window's Accessibility (AX) controls into a four-window LRU cache (ephemeral sessions handle deep >51-row shortlists). On turn 0 of a Drive task, an explicit single click or tap can commit through Tier 1 after live target validation, and explicit single-click voice prompts bypass the extra ambient command gate while keeping `HeardAside` routing intact.
-- **Tier 2 (Vision and local oMLX):** Each non-private model request includes a fresh screenshot and AX controls (on Retina displays, use screenshot coordinates for `zoom`). `blood-fall` auto-detects nested `~/.omlx/models/<org>/<model>` directories (with `config.json`) and pre-forks its static system prompt in the background at HUD startup using two loopback-only `max_tokens=1` calls so Turn 1 hits the in-RAM prefix cache. Configure oMLX with Metal 4 `a8_prefill` and `DFlash2` adaptive drafting on the GPU so the Neural Engine stays free for Tier 1. Stable app hints and conversation text precede the changing screen and clock lines for prefix reuse.
+- **Vision and local oMLX:** Each non-private model request includes a fresh screenshot and Accessibility (AX) controls (on Retina displays, use screenshot coordinates for `zoom`). `blood-fall` auto-detects nested `~/.omlx/models/<org>/<model>` directories (with `config.json`) and pre-forks its static system prompt in the background at HUD startup using two loopback-only `max_tokens=1` calls so Turn 1 hits the in-RAM prefix cache. Configure oMLX with Metal 4 `a8_prefill` and `DFlash2` adaptive drafting on the GPU to leave the Neural Engine available for voice processing. Stable app hints and conversation text precede the changing screen and clock lines for prefix reuse.
 - **HUD:** Drag the two-tier HUD to reposition it. It stays below the display notch. Click the 18 x 18 logo in the menu bar for **Show Last Reply**, **Copy Last Reply** or **Snap HUD to Top Center**.
 - **Callouts:** Each line has 18 pt text on a translucent background. `ReadingTime` sets the display time from 4.5 s to 45 s. Hover over a callout to pause the timer.
 - **Guide mode:** Ask for a circle, box, arrow or freehand drawing. With `draw`, strokes follow quadratic Bézier curves. Drawings with three or more strokes stay visible for 30 s. `DrawingsOnScreen` lists visible marks in the model context.
@@ -50,15 +49,12 @@ Apple M5 Max, `-O3`. Run `blood bench -O3` for the core operations.
 
 With cached AX lookups, the `dlsym` call count fell from 1,756 to 35. There were 0 calls inside `ax_walk`.
 
-### Local inference and prefix cache (`blood-fall eval --live-ane --live-omlx`)
+### Local inference and prefix cache (`blood-fall eval --live-omlx`)
 
 Measured on Apple M5 Max (128 GB, macOS 27.3) with zero desktop input posted:
 
 | Backend | Workload | Measured result |
 | --- | --- | --- |
-| **Gemma 4 E2B (ANE)** | 4-window LRU warm pass vs cold pass | **52.7 to 60.0 ms** (`4/4` hits) vs 91.8 to 97.7 ms cold (~40% faster) |
-| **Gemma 4 E2B (ANE)** | 5-window cycle (strict 4-slot LRU) | 92.0 to 113.4 ms (`0/10` hits, confirming eviction) |
-| **Gemma 4 E2B (ANE)** | Target scaling (`1 / 13 / 52 / 53` controls) | 61.8 ms / 90.6 ms / **91.4 ms** / **86.7 ms** (ephemeral overflow, 0 LRU evictions) |
 | **Qwen4-35B-A3B (oMLX)** | Coding decode + cold 10.8K prefill (`DFlash2` + `a8_prefill`) | **252 to 273 tok/s** decode, **6,583 to 6,614 tok/s** prefill, $0.00 API cost |
 | **Qwen4-35B-A3B (oMLX)** | 4-step prefix reuse (`cold -> fork -> warm1 -> warm2`) | **1,857 / 1,869 (99.4%)** and **1,857 / 1,874 (99.1%)** server-reported cached tokens; latency drops from 513 ms cold to **222 to 225 ms** warm (`5.3 ms` restore) |
 
@@ -67,7 +63,7 @@ Measured on Apple M5 Max (128 GB, macOS 27.3) with zero desktop input posted:
 - **Confirm:** Only for irreversible actions such as sending a message, press physical **Tab** after the first 500 ms. Earlier presses are rejected. Press **Esc** to cancel.
 - **Window and modal identity:** `ax_sys` resolves live macOS `CGWindowID` (`_AXUIElementGetWindow`) and nested `AXSheet` or modal `AXDialog` identity in one shared path. Focus checks compare bundle, PID, window ID and modal ID across lock and confirmation boundaries, refusing same-app window switches, window-ID loss and clicks outside an active modal.
 - **Stop:** Press **Esc twice**, say **"stop"** (including mid-speech) or move your mouse.
-- **Privacy:** Password manager windows are excluded from screenshots and AX reads. Add app bundle IDs or hosts to your own `~/.config/blood-fall/blocked.txt` to extend the exclusions. Speech classified as an aside stays in RAM only (`HeardAside`).
+- **Privacy:** Password manager windows are excluded from screenshots and AX reads. Add app bundle IDs or hosts to your own `~/.config/blood-fall/blocked.txt` to extend the exclusions. The voice gate discards rejected speech.
 - **Compile-time checks:** `pkg/core` and `pkg/sim` declare `caps: []` for zero ambient capabilities. The `Guide` and `DryRun` paths omit `Input` from `needs`. A call to `Input.perform` there is a compile error.
 - **Single use:** `Input.perform` requires a linear `Approval` token for the exact action. Consumption occurs before checks for expiry, input epoch, action digest and target fingerprint. A stale token cannot be reused. `GrantStore` and `UndoJournal` bound standing grants and reversible actions in RAM.
 
@@ -84,7 +80,7 @@ Measured on Apple M5 Max (128 GB, macOS 27.3) with zero desktop input posted:
 
 ## Project checks
 
-Verification: **602 native tests**, **0 lint findings** in touched modules and strict code signature verification. Eight exhaustive `pkg/verify` conformance suites cover the agent, approval, VAD, HUD, context and privacy, `LoopRing`, `HeardAside`, `LLMResilience`, `ClickStats`, `GrantStore` and `TriggerMachine`.
+Exhaustive `pkg/verify` conformance suites cover the agent, approval, VAD, HUD, context and privacy, `LoopRing`, `LLMResilience`, `ClickStats`, `GrantStore` and `TriggerMachine`.
 
 Three stateful multi-step simulations plus a wrong-click positive control in `pkg/sim` (`sim_dense`, `sim_canvas`, `sim_long`, `sim_control_wrong_click`) exercise the live `run_live` path with a mutable world and ground-truth scorer (**24/24 deterministic digests**, **0/158 wrong actions** across conformance trials, **6/6 anti-vacuous mutations caught**). See [docs/eval.md](docs/eval.md).
 
@@ -97,7 +93,7 @@ blood lint
 blood lint --dead
 blood bench -O3
 blood-fall eval --trials 2 --seed 42
-blood-fall eval --live-ane --live-omlx
+blood-fall eval --live-omlx
 ./scripts/voice-stream-test.sh
 ./scripts/sim-test.sh
 ```
@@ -135,7 +131,7 @@ blood-fall run "click this" --mode guide
 blood-fall dsl 'annot circle #2 "Click here"' --mode guide
 blood-fall bench --live
 blood-fall eval --trials 2 --seed 42
-blood-fall eval --live-ane --live-omlx
+blood-fall eval --live-omlx
 blood-fall mcp
 ```
 
@@ -153,7 +149,7 @@ Set variables in the process environment or in `~/.config/blood-fall/env`, `~/.z
 
 - **Provider overrides:** `BLOODFALL_BASE_URL`, `BLOODFALL_API_KEY`, `BLOODFALL_MODEL`, `BLOODFALL_PLANNER_MODEL`.
 - **Local fast model:** Automatic oMLX detection uses `~/.omlx/settings.json` and scans `~/.omlx/models/` (including nested `<org>/<model>` directories with `config.json`). Set `BLOODFALL_LOCAL_BASE_URL`, `BLOODFALL_LOCAL_API_KEY` or `BLOODFALL_LOCAL_MODEL` to override the defaults. Set `BLOODFALL_LOCAL_OFF=1` to disable this path.
-- **AI Gateway:** Parallel Jev requests are enabled by default without a local fast endpoint. Use `BLOODFALL_FORCE_JEV=1` to enable them alongside a local endpoint, `BLOODFALL_DISABLE_JEV=1` to disable them or `BLOODFALL_JEV_URL` to change the endpoint.
+- **Visual decisions:** AI Gateway handles visual `expect`, `when` and `whenever` checks. Set `BLOODFALL_DISABLE_JEV=1` to disable the gateway key for these checks or `BLOODFALL_JEV_URL` to change the endpoint.
 
 ### MCP over stdio
 
