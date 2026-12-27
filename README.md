@@ -1,12 +1,55 @@
-# blood-fall
+<div align="center">
+  <img src="assets/banner.png" width="960" alt="BLOOD-FALL">
+
+  <p><strong>Voice-first macOS desktop agent. 100% Pure Blood 0.0.25. Local or Hybrid.</strong></p>
+
+  <p>
+    <a href="https://blood-fall.vercel.app">Website</a> ·
+    <a href="#quick-start">Quickstart</a> ·
+    <a href="#local-vs-hybrid">Local vs Hybrid</a> ·
+    <a href="#benchmarks">Benchmarks</a> ·
+    <a href="#architecture">Architecture</a> ·
+    <a href="#mcp-over-stdio">MCP</a>
+  </p>
+
+  <p>
+    <a href="https://github.com/rchasman/blood-fall/actions/workflows/ci.yml"><img src="https://github.com/rchasman/blood-fall/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+    <a href="https://blood-lang.org/"><img src="https://img.shields.io/badge/Blood-0.0.25-dc1f3a" alt="Blood 0.0.25"></a>
+    <img src="https://img.shields.io/badge/0-non--Blood%20files-dc1f3a" alt="0 non-Blood files">
+    <img src="https://img.shields.io/badge/15%20MB-app-dc1f3a" alt="15 MB app">
+    <a href="#project-checks"><img src="https://img.shields.io/badge/bandage-0%20findings-dc1f3a" alt="bandage: 0 findings"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-dc1f3a" alt="License: MIT"></a>
+  </p>
+</div>
 
 Use voice or text to control macOS apps. Press **Option+Shift+Space**, then say or type a request. For example, point at a button and say `click this`, or ask where to find Export to see a circle around the control.
 
-**100% Pure [Blood](https://blood-lang.org/) 0.0.25.** The signed **15 MB** `BloodFall.app` contains the native voice library. Model weights are separate. The repository contains 0 `.c`, `.m`, `.mm`, `.h`, `.swift` or `.py` files.
+## Local vs Hybrid
+
+### All-Local (No Internet)
+
+After setup, you can run speech recognition and planning on your Mac without an internet connection. Start oMLX with `Qwen4-35B-A3B`. Set `BLOODFALL_BASE_URL` to its local `/v1` endpoint and set `BLOODFALL_MODEL` and `BLOODFALL_PLANNER_MODEL` to the installed model ID. Leave cloud provider keys unset. Check `blood-fall status` before you start.
+
+| Stage | Local model | Apple M5 Max |
+| --- | --- | ---: |
+| Detect speech | Silero VAD v6.2 on CPU | 15.3 µs/frame |
+| Check the voiceprint | WeSpeaker ResNet34 with Accelerate | 19.1 ms |
+| Transcribe speech | Qwen3-ASR-1.7B on Metal | 69.3 ms p50, 2.35% word error rate (WER) |
+| Plan actions | Qwen4-35B-A3B on oMLX | Up to 273 tok/s, 222 ms best warm turn |
+
+### Hybrid (Why It Wins)
+
+Set `AI_GATEWAY_API_KEY` and `BLOODFALL_LOCAL=1` to use local oMLX with the AI Gateway planner. Routine clicks, typing and menu selections stay on the fast path. On the M5 Max, a reflex match took **33.8 ns**, local transcription took **69.3 ms** at p50, and a warm fast turn took as little as **222 ms**.
+
+Hard multi-step tasks can escalate automatically to the frontier planner, `google/gemini-4-neon-fast`. This keeps routine actions fast and adds cloud reasoning for complex tasks. Cloud requests can include screen content. See [provider selection](#provider-selection) and [voice privacy settings](#voice).
+
+## Architecture
+
+The signed **15 MB** `BloodFall.app` contains the native voice library. Model weights are separate. The repository contains 0 `.c`, `.m`, `.mm`, `.h`, `.swift` or `.py` files.
 
 The effect-typed `pkg/core` has no ambient capabilities (`caps: []`). In `pkg/macos`, Blood calls `objc_msgSend`, CoreGraphics, CoreAudio, ScreenCaptureKit and IOKit directly through `@c_fn` and `@c_symbol`. Metal transcription runs through `libtranscribe.dylib`.
 
-## How a request runs
+### How a request runs
 
 Ask “Where is Export?” Then ask “What does it do?” Both turns appear in the same conversation. You can also use the CLI or connect an MCP client.
 
@@ -110,7 +153,12 @@ Measured on Apple M5 Max (128 GB, macOS 27.3) with zero desktop input posted:
 
 ## Project checks
 
-On the M5 Max, **874 native tests** passed with `BLOOD_RT_SCRUB=1`. All **29/29 VM proofs** passed across 9 `pkg/verify` suites. AddressSanitizer (ASan) draw, raster, and speaker tests passed. `blood lint` reported 0 findings. The signed app passed strict `codesign` verification. All **33/33** live [streaming voice scenarios](scripts/voice-stream-test.sh) passed on Metal.
+On the M5 Max, **874 native tests** passed with `BLOOD_RT_SCRUB=1`. AddressSanitizer (ASan) draw, raster, and speaker tests passed. The signed app passed strict `codesign` verification.
+
+- `blood lint: 0 findings`
+- `bandage 0.2.1: 0 findings, 0.0% duplicated`
+- **29/29 VM proofs** passed across 9 `pkg/verify` suites.
+- **33/33 live Metal scenarios** passed in the [streaming voice suite](scripts/voice-stream-test.sh).
 
 Three stateful multi-step simulations plus a wrong-click positive control in `pkg/sim` (`sim_dense`, `sim_canvas`, `sim_long`, `sim_control_wrong_click`) exercise the live `run_live` path with a mutable world and ground-truth scorer (**24/24 deterministic digests**, **0/158 wrong actions** across conformance trials, **6/6 anti-vacuous mutations caught**). See [docs/eval.md](docs/eval.md).
 
@@ -167,9 +215,9 @@ Set variables in the process environment or in `~/.config/blood-fall/env`, `~/.z
 
 | Provider | Key | Fast model / planner |
 | --- | --- | --- |
-| 1. AI Gateway | `AI_GATEWAY_API_KEY` | `anthropic/claude-haiku-5.5` / `google/gemini-4-neon-fast` |
-| 2. OpenAI | `OPENAI_API_KEY` | `gpt-4.1-mini` / `gpt-4.1` |
-| 3. Anthropic | `ANTHROPIC_API_KEY` or `FX_FABLE_ANTHROPIC_API_KEY` | `claude-haiku-4-5-20251001` / `claude-sonnet-4-5-20250929` |
+| 1. AI Gateway | `AI_GATEWAY_API_KEY` | `openai/gpt-6.2-sol-fast` / `google/gemini-4-neon-fast` |
+| 2. OpenAI | `OPENAI_API_KEY` | `gpt-6-luna-fast` / `gpt-6.2-sol-fast` |
+| 3. Anthropic | `ANTHROPIC_API_KEY` or `FX_FABLE_ANTHROPIC_API_KEY` | `claude-haiku-5.5` / `claude-sonnet-5.6` |
 | 4. Gemini | `GEMINI_API_KEY` or `GOOGLE_AI_API_KEY` | `gemini-2.5-flash` / `gemini-2.5-pro` |
 | 5. Ollama | No provider key, `http://127.0.0.1:11434/v1` | `qwen3-vl:8b` for both |
 
