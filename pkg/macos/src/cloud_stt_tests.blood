@@ -1,0 +1,172 @@
+namespace fall.macos
+
+priv layer SttEnv(opt: Option<str>, url: str, key: str, timeout: str, fallback: str): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        match name {
+            "BLOODFALL_CLOUD_STT" => opt.clone(),
+            "BLOODFALL_STT_URL" => .Some(url.clone()),
+            "BLOODFALL_STT_API_KEY" => .Some(key.clone()),
+            "OPENAI_API_KEY" => .Some(fallback.clone()),
+            "BLOODFALL_STT_TIMEOUT_MS" => .Some(timeout.clone()),
+            _ => .None,
+        }
+    }
+    ..
+}
+
+test "cloud STT requires explicit consent even with a fallback key" {
+    provide { std.sys.Host, SttEnv(.None, "", "", "", "fallback-secret") } {
+        assert cloud_stt_config().is_none()
+    }
+    provide { std.sys.Host, SttEnv(.Some("1"), "", "", "", "") } {
+        assert cloud_stt_config().is_none()
+    }
+    provide { std.sys.Host, SttEnv(.Some("true"), "", "", "", "fallback-secret") } {
+        assert cloud_stt_config().is_none()
+    }
+    provide { std.sys.Host, SttEnv(.Some("1"), "http://example.org", "", "", "fallback-secret") } {
+        assert cloud_stt_config().is_none()
+    }
+    provide { std.sys.Host, SttEnv(.Some("1"), "", "", "", "fallback-secret") } {
+        let .Some(config) = cloud_stt_config() else { fail NotFound {} }
+        assert config.url == "https://api.openai.com/v1/audio/transcriptions"
+        assert config.model == "gpt-4o-mini-transcribe" && config.timeout_ms == 1200
+        assert config.api_key == "fallback-secret"
+    }
+    provide { std.sys.Host, SttEnv(.Some("1"), "http://localhost:8000", "local-key", "5000", "fallback-secret") } {
+        let .Some(config) = cloud_stt_config() else { fail NotFound {} }
+        assert config.api_key == "local-key" && config.timeout_ms == 3000
+    }
+}
+
+test "cloud STT builds little endian PCM and binary multipart with approved labels only" {
+    let samples: Vec<f32> = [-2.0, -1.0, 0.0, 1.0, 2.0]
+    let wav = encode_pcm16_wav(samples)
+    let expected: Vec<u8> = [82,73,70,70,46,0,0,0,87,65,86,69,102,109,116,32,16,0,0,0,1,0,1,0,128,62,0,0,0,125,0,0,2,0,16,0,100,97,116,97,10,0,0,0,1,128,1,128,0,0,255,127,255,127]
+    assert wav == expected
+    let body = build_stt_multipart("edge", "test-model", "Safari, confidential client name, Finder", wav)
+    let wire = std.bytes.Bytes.new()
+    wire.push_str("--edge\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ntest-model\r\n")
+    wire.push_str("--edge\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nen\r\n")
+    wire.push_str("--edge\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nSafari, Finder\r\n")
+    wire.push_str("--edge\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n")
+    wire.push_bytes(expected)
+    wire.push_str("\r\n--edge--\r\n")
+    assert body == wire.into_vec()
+    assert build_stt_multipart("edge", "m", "Private case 123", wav) == build_stt_multipart("edge", "m", "", wav)
+}
+
+test "cloud STT rejects novel prompt echoes and keeps corrections" {
+    assert accept_cloud_transcript("stop", "  ", "") == "stop"
+    assert accept_cloud_transcript("stop", "Safari, Finder now!", "Safari, Finder") == "stop"
+    assert accept_cloud_transcript("open safari finder", "Safari, Finder!", "Safari, Finder") == "Safari, Finder!"
+    assert accept_cloud_transcript("When we're", "  Win for me. ", "Safari, Finder") == "Win for me."
+}
+
+priv fn await_stt(id: u64) -> CloudSttPoll needs { CloudStt, std.sys.Clock } {
+    let end = std.sys.Clock.now() + 2_000_000_000
+    while std.sys.Clock.now() < end {
+        let poll = CloudStt.poll(id)
+        if !(poll is .Pending) { return poll }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    .Failed("Test deadline exceeded")
+}
+
+test "cloud STT dispatch is disabled without consent" {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup, SttEnv(.None, "http://127.0.0.1:1", "", "", "fallback-secret"), CloudStt.Live } {
+        assert CloudStt.start([1.0], "") == 0
+    }
+}
+
+test "cloud STT posts bytes without a fallback credential and returns decoded text" {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close(move listener) ?? ()
+        let port = std.sys.Net.local_port(listener)?
+        provide { SttEnv(.Some("1"), "http://127.0.0.1:$port/stt", "", "", "fallback-secret"), CloudStt.Live } {
+            let id = CloudStt.start([-1.0, 1.0], "Finder")
+            assert id != 0 && CloudStt.poll(id) is .Pending
+            let peer = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close(move peer) ?? ()
+            let wire = std.bytes.Bytes.new()
+            while !(wire.to_str() ?? "").ends_with("\r\n\r\n") {
+                assert std.sys.Net.recv_upto(peer, mut wire, 1)? == 1
+            }
+            let headers = wire.to_str()?
+            assert headers.starts_with("POST /stt HTTP/1.1\r\n")
+            assert !std.text.ascii_lower_str(headers).contains("authorization:")
+            let boundary = headers.split("multipart/form-data; boundary=")[1].split("\r\n")[0]
+            let samples: Vec<f32> = [-1.0, 1.0]
+            let expected = build_stt_multipart(boundary, "gpt-4o-mini-transcribe", "Finder", encode_pcm16_wav(samples))
+            let body = std.bytes.Bytes.new()
+            while body.len() < expected.len() { assert std.sys.Net.recv_upto(peer, mut body, 4096)? > 0 }
+            assert body.into_vec() == expected
+            let response = "{\"text\":\"Win for me\\u002e\"}"
+            std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: ${response.len()}\r\n\r\n$response"))?
+            let .Done(text) = await_stt(id) else { fail NotFound {} }
+            assert text == "Win for me."
+        }
+    }
+}
+
+test "cloud STT timeout retires a request while the server withholds its reply" {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close(move listener) ?? ()
+        let port = std.sys.Net.local_port(listener)?
+        provide { SttEnv(.Some("1"), "http://127.0.0.1:$port/stt", "", "100", "fallback-secret"), CloudStt.Live } {
+            let start = std.sys.Clock.now()
+            let id = CloudStt.start([0.0], "")
+            assert id != 0
+            let peer = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close(move peer) ?? ()
+            let .Failed(message) = await_stt(id) else { fail NotFound {} }
+            assert message == "Cloud STT timed out"
+            let elapsed = std.sys.Clock.now() - start
+            assert elapsed >= 100_000_000 && elapsed < 500_000_000
+        }
+    }
+}
+
+test "cloud STT cancel immediately retires an outstanding upload" {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close(move listener) ?? ()
+        let port = std.sys.Net.local_port(listener)?
+        provide { SttEnv(.Some("1"), "http://127.0.0.1:$port/stt", "", "", "fallback-secret"), CloudStt.Live } {
+            let id = CloudStt.start([0.0], "")
+            assert id != 0
+            let peer = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close(move peer) ?? ()
+            let start = std.sys.Clock.now()
+            CloudStt.cancel(id)
+            assert std.sys.Clock.now() - start < 50_000_000
+            let .Failed(message) = CloudStt.poll(id) else { fail NotFound {} }
+            assert message == "Inactive cloud STT request"
+        }
+    }
+}
+
+test "cloud STT rejects valid JSON one byte above 64 KiB" {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close(move listener) ?? ()
+        let port = std.sys.Net.local_port(listener)?
+        provide { SttEnv(.Some("1"), "http://127.0.0.1:$port/stt", "", "", "fallback-secret"), CloudStt.Live } {
+            let id = CloudStt.start([0.0], "")
+            assert id != 0
+            let peer = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close(move peer) ?? ()
+            let request = std.bytes.Bytes.new()
+            assert std.sys.Net.recv_upto(peer, mut request, 4096)? > 0
+            let body = std.bytes.Bytes.new()
+            body.push_str("{\"text\":\"ok\"}")
+            body.push_bytes(Vec.filled<u8>(65537 - body.len(), ' '))
+            std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 65537\r\n\r\n"))?
+            std.sys.Net.send(peer, body.into_vec())?
+            let .Failed(message) = await_stt(id) else { fail NotFound {} }
+            assert message == "Cloud STT request failed"
+        }
+    }
+}

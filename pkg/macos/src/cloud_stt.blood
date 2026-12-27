@@ -1,0 +1,282 @@
+namespace fall.macos
+
+pub struct CloudSttConfig {
+    pub url: str
+    pub api_key: str
+    pub model: str
+    pub timeout_ms: u64
+}
+
+priv fn stt_setting(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let value = (std.sys.Env.var(name) ?? "").trim()
+    if value.is_empty() { fallback.clone() } else { value }
+}
+
+pub fn cloud_stt_config() -> Option<CloudSttConfig> needs { std.sys.Env } {
+    if std.sys.Env.var("BLOODFALL_CLOUD_STT") != .Some("1") { return .None }
+    let url = stt_setting("BLOODFALL_STT_URL", "https://api.openai.com/v1/audio/transcriptions")
+    let parsed = http.parse_url(url) ?? return .None
+    let local = url_is_loopback(url)
+    if !local && !(parsed.scheme is .Https) { return .None }
+    let explicit = stt_setting("BLOODFALL_STT_API_KEY", "")
+    let api_key = if explicit.is_empty() {
+        let fallback = stt_setting("OPENAI_API_KEY", "")
+        if fallback.is_empty() { return .None }
+        if local { "" } else { fallback }
+    } else { explicit }
+    let model = stt_setting("BLOODFALL_STT_MODEL", "gpt-4o-mini-transcribe")
+    if model.contains("\r") || model.contains("\n") { return .None }
+    let timeout = std.num.parse_u64(stt_setting("BLOODFALL_STT_TIMEOUT_MS", "1200")) ?? 1200
+    .Some(CloudSttConfig { url, api_key, model, timeout_ms: std.num.clamp(timeout, 100, 3000) })
+}
+
+pub fn encode_pcm16_wav(samples: [f32]) -> Vec<u8> {
+    let size = samples.len() * 2
+    let wav = std.bytes.Bytes.with_capacity(44 + size)
+    wav.push_str("RIFF")
+    wav.push_u32_le((36 + size).to_u32())
+    wav.push_str("WAVEfmt ")
+    wav.push_u32_le(16)
+    wav.push_u16_le(1)
+    wav.push_u16_le(1)
+    wav.push_u32_le(16000)
+    wav.push_u32_le(32000)
+    wav.push_u16_le(2)
+    wav.push_u16_le(16)
+    wav.push_str("data")
+    wav.push_u32_le(size.to_u32())
+    for sample in samples {
+        let pcm = (std.num.clamp(sample.to_f64(), -1.0, 1.0) * 32767.0).to_i32()
+        wav.push_u16_le((pcm & 65535).to_u16())
+    }
+    wav.into_vec()
+}
+
+priv fn stt_prompt(hint: str) -> str {
+    let prompt = ""
+    for part in hint.split(",") {
+        let label = part.trim()
+        match label {
+            "Safari" | "Finder" | "Chrome" | "Terminal" | "Mail" | "Messages" | "Calendar" | "Notes"
+            | "Slack" | "Zoom" | "Xcode" | "Settings" | "System Settings" | "Visual Studio Code" => {},
+            _ => if !fall.core.is_closed_reflex_phrase(label) || label != fall.core.normalize_voice_words(label) { continue },
+        }
+        let separator = if prompt.is_empty() { "" } else { ", " }
+        if prompt.len() + separator.len() + label.len() > 180 { break }
+        prompt.push(separator)
+        prompt.push(label)
+    }
+    prompt
+}
+
+pub fn build_stt_multipart(boundary: str, model: str, prompt_hint: str, wav: [u8]) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(wav.len() + 768)
+    let prompt = stt_prompt(prompt_hint)
+    for (name, value) in [("model", model.clone()), ("language", "en"), ("prompt", prompt)] {
+        if value.is_empty() { continue }
+        body.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"$name\"\r\n\r\n$value\r\n")
+    }
+    body.push_str("--$boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n")
+    body.push_bytes(wav)
+    body.push_str("\r\n--$boundary--\r\n")
+    body.into_vec()
+}
+
+pub fn accept_cloud_transcript(local_text: str, cloud_text: str, prompt_hint: str) -> str {
+    let cloud = cloud_text.trim()
+    if cloud.is_empty() { return local_text.clone() }
+    if !prompt_hint.is_empty() {
+        let prompt = fall.core.normalize_voice_words(prompt_hint).split(" ")
+        let local = fall.core.normalize_voice_words(local_text).split(" ")
+        let words = fall.core.normalize_voice_words(cloud).split(" ")
+        let echoes: u64 = 0
+        for word in words {
+            if !word.is_empty() && prompt.contains(word) && !local.contains(word) { echoes += 1 }
+        }
+        if echoes * 2 > words.len() { return local_text.clone() }
+    }
+    cloud
+}
+
+pub enum CloudSttPoll { Pending, Done(str), Failed(str) }
+
+pub service CloudStt {
+    fn start(samples: Vec<f32>, prompt_hint: str) -> u64
+    fn poll(id: u64) -> CloudSttPoll
+    fn cancel(id: u64)
+}
+
+priv const STT_LIMIT: u64 = 65536
+
+@derive(std.Json)
+priv struct SttResponse { text: str }
+
+priv struct SttJob {
+    id: u64
+    deadline: u64
+    config: CloudSttConfig
+    samples: Vec<f32>
+    hint: str
+}
+
+priv struct SttInput {
+    jobs: std.sync.Channel<SttJob>
+    replies: std.sync.Sink<(u64, CloudSttPoll)>
+    active: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+priv fn stt_active(active: std.sync.Shared<std.sync.Atomic<u64>>, id: u64) -> bool {
+    std.sync.Shared.with(active) { token => token.load(.Acquire) == id }
+}
+
+priv fn stt_retire(active: std.sync.Shared<std.sync.Atomic<u64>>, id: u64) -> bool {
+    std.sync.Shared.with(active) { token =>
+        let (_, removed) = token.compare_exchange(id, 0, .AcqRel, .Acquire)
+        removed
+    }
+}
+
+priv fn stt_exchange(job: SttJob, input: SttInput) -> CloudSttPoll needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let config = job.config
+    let local = url_is_loopback(config.url)
+    let url = http.parse_url(config.url) ?? return .Failed("Invalid cloud STT endpoint")
+    let boundary = "bloodfall-${job.id}-${std.sys.Clock.now()}"
+    let bytes = build_stt_multipart(boundary, config.model, job.hint, encode_pcm16_wav(job.samples))
+    let request = http.ClientRequest.post(config.url).with_bytes_body(move bytes)
+    request.headers.set("Content-Type", "multipart/form-data; boundary=$boundary") ?? return .Failed("Invalid content type")
+    if !config.api_key.is_empty() {
+        request.headers.set("Authorization", "Bearer ${config.api_key}") ?? return .Failed("Invalid cloud STT credential")
+    }
+    request.timeout = http.ClientTimeout { total_ms: config.timeout_ms }
+    request.max_response_bytes = STT_LIMIT
+    let options = http.ClientReactorConfig { allow_http: local, allow_private_ips: local, max_stream_body_bytes: .Some(STT_LIMIT) }
+    let roots: Option<tls.TrustStore> = if url.scheme is .Https {
+        .Some(tls.TrustStore.system() ?? return .Failed("Cloud STT TLS unavailable"))
+    } else { .None }
+    let core = http.ClientReactorCore.open(options) ?? return .Failed("Cloud STT unavailable")
+    defer core.shutdown()
+    let prepared = options.resolve_request(move request, move roots) ?? return .Failed("Cloud STT host unavailable")
+    if !stt_active(input.active, job.id) || std.sys.Clock.now() >= job.deadline {
+        prepared.zeroize()
+        return .Failed("Cloud STT timed out")
+    }
+    let _ = core.submit_open(move prepared, std.sys.Clock.now())
+    let handle: Option<http.BodyHandle> = .None
+    let data = std.bytes.Bytes.new()
+    let read = false
+    let failed = false
+    let done = false
+    while !failed && !done && stt_active(input.active, job.id) && std.sys.Clock.now() < job.deadline {
+        if read && handle is .Some(body) {
+            if core.submit_read(body, STT_LIMIT, std.sys.Clock.now()) is .Err(_) { break }
+            read = false
+        }
+        if !core.has_events() {
+            let .Ok(_) = try core.poll_once(.Some(5_000_000)) else { break }
+        }
+        for event in move core.take_events() {
+            match move event {
+                .Opened { response, .. } => {
+                    let (status, _, body) = response.into_parts()
+                    failed = status != 200
+                    let old = std.mem.replace(mut handle, .Some(move body))
+                    if move old is .Some(prev) { let _ = core.submit_close(move prev, true, std.sys.Clock.now()) }
+                    read = true
+                },
+                .ReadDone { chunk, .. } => {
+                    if data.len() + chunk.data.len() > STT_LIMIT { failed = true; continue }
+                    data.push_bytes(chunk.data)
+                    done = chunk.done
+                    read = true
+                },
+                .OpenFailed { .. } | .ReadFailed { .. } | .Closed { .. } => failed = true,
+            }
+        }
+    }
+    if move handle is .Some(body) { let _ = core.submit_close(move body, !done, std.sys.Clock.now()) }
+    if failed || !done { return .Failed("Cloud STT request failed") }
+    let json = data.to_str() ?? return .Failed("Invalid cloud STT encoding")
+    let response = std.json.decode<SttResponse>(json) ?? return .Failed("Invalid cloud STT response")
+    .Done(response.text.trim())
+}
+
+priv fn close_stt_input(move input: SttInput) {
+    std.sync.Channel.release(move input.jobs)
+    std.sync.Sink.release(move input.replies)
+    std.sync.Shared.release_atomic(move input.active)
+}
+
+priv fn stt_worker(move input: SttInput) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    defer close_stt_input(move input)
+    loop {
+        let job = input.jobs.recv() ?? break
+        if !stt_active(input.active, job.id) || std.sys.Clock.now() >= job.deadline { continue }
+        let result = stt_exchange(job, input)
+        if stt_active(input.active, job.id) { let _ = input.replies.try_send((job.id, move result)) }
+    }
+}
+
+priv struct SttWorker {
+    jobs: std.sync.Sink<SttJob>
+    replies: std.sync.Channel<(u64, CloudSttPoll)>
+    active: std.sync.Shared<std.sync.Atomic<u64>>
+    thread: Option<std.sys.Thread<()>>
+}
+
+priv fn open_stt() -> SttWorker needs { std.sys.Threads, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let jobs = std.sync.Channel.new<SttJob>(1)
+    let send = jobs.sink()
+    let replies = std.sync.Channel.new<(u64, CloudSttPoll)>(2)
+    let active = std.sync.Shared.new_atomic<u64>(0)
+    let input = SttInput { jobs, replies: replies.sink(), active: active.share() }
+    let thread: Option<std.sys.Thread<()>> = match std.sys.Thread.spawn(move input, { move args => stt_worker(move args) }) {
+        .Ok(worker) => .Some(move worker),
+        .Err(err) => { close_stt_input(move err.arg); .None },
+    }
+    SttWorker { jobs: send, replies, active, thread }
+}
+
+priv fn close_stt(move worker: SttWorker) {
+    std.sync.Shared.with(worker.active) { token => token.store(0, .Release) }
+    std.sync.Sink.release(move worker.jobs)
+    if move worker.thread is .Some(thread) { std.sys.Thread.join(move thread) }
+    std.sync.Channel.release(move worker.replies)
+    std.sync.Shared.release_atomic(move worker.active)
+}
+
+// One utterance at a time. Only the worker owns the socket; cancel invalidates its token.
+pub layer CloudStt.Live: CloudStt needs { std.sys.Env, std.sys.Threads, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let worker: SttWorker = open_stt()
+    defer close_stt(move worker)
+    let sequence: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1)
+    let expires: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn start(samples: Vec<f32>, prompt_hint: str) -> u64 {
+        let config = cloud_stt_config() ?? return 0
+        if samples.is_empty() || worker.thread.is_none() { return 0 }
+        let id = sequence.fetch_add(1, .Relaxed)
+        let (_, reserved) = std.sync.Shared.with(worker.active) { token => token.compare_exchange(0, id, .AcqRel, .Acquire) }
+        if !reserved { return 0 }
+        while worker.replies.try_recv() is .Ok(_) {}
+        let deadline = std.sys.Clock.now() + config.timeout_ms * 1_000_000
+        expires.store(deadline, .Release)
+        let job = SttJob { id, deadline, config, samples: samples.clone(), hint: stt_prompt(prompt_hint) }
+        if worker.jobs.try_send(move job) is .Err(_) { let _ = stt_retire(worker.active, id); return 0 }
+        id
+    }
+
+    fn poll(id: u64) -> CloudSttPoll {
+        if id == 0 || !stt_active(worker.active, id) { return .Failed("Inactive cloud STT request") }
+        if std.sys.Clock.now() >= expires.load(.Acquire) {
+            let _ = stt_retire(worker.active, id)
+            return .Failed("Cloud STT timed out")
+        }
+        while worker.replies.try_recv() is .Ok(reply) {
+            let (which, result) = move reply
+            if which == id && stt_retire(worker.active, id) { return result }
+        }
+        .Pending
+    }
+
+    fn cancel(id: u64) { let _ = stt_retire(worker.active, id) }
+}
