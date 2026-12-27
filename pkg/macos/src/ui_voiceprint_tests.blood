@@ -1,0 +1,179 @@
+namespace fall.macos
+
+test "invalid voiceprint stays on disk for recovery" {
+    provide { std.Unsafe } { provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move temp) ?? ()
+        let path = temp.join("voiceprint.json")?
+        assert speaker_profile_load(path) is .Missing
+        assert voiceprint_write_raw(path, "{}")
+        assert speaker_profile_load(path) is .Invalid
+        assert voiceprint_read_raw(path) == .Some("{}")
+    } }
+}
+
+test "idle other voice submits neither speculative nor committed ASR" {
+    provide { std.Unsafe } { provide { UiSystem, std.sys.Host, VoiceSttTest([], 0, 0) } {
+        let mail = voice_test_mail()
+        mail.debug_heard = true
+        let id = std.hot.box_new_shared(move mail)
+        defer { let _ = std.hot.try_box_into_inner<VoiceMailbox>(id) }
+        let v = VoiceSession { mail: id, epoch: input_stop_epoch() }
+        let slice = voice_cloud_slice()
+        slice.speech_ms = 1200
+        let ignored = 0u64
+        let stamps: Vec<Option<u64>> = [.Some(transcribe_asr_stamp()), .None]
+        for stamp in stamps {
+            v.decode_scored(slice, stamp, false) { .Some(0.10) }
+            voice_mailbox(id) { mut m =>
+                if m.notice == "Ignored (other voice, 0.10)" { ignored += 1 }
+                m.notice = ""
+            }
+        }
+        assert ignored == 2
+    } }
+}
+
+test "engaged stop bypasses even a negative voice match" {
+    provide { std.Unsafe } { provide { UiSystem } {
+        let mail = voice_test_mail()
+        mail.task_active = true
+        let id = std.hot.box_new_shared(move mail)
+        defer { let _ = std.hot.try_box_into_inner<VoiceMailbox>(id) }
+        let epoch = input_stop_epoch()
+        let v = VoiceSession { mail: id, epoch }
+        v.route_text_scored("stop", voice_cloud_slice(), false) { .Some(-1.0) }
+        assert input_stop_epoch() == epoch + 1
+    } }
+}
+
+test "other voice stops but cannot replace the task" {
+    provide { std.Unsafe } { provide { UiSystem } {
+        let mail = voice_test_mail()
+        mail.task_active = true
+        let id = std.hot.box_new_shared(move mail)
+        defer { let _ = std.hot.try_box_into_inner<VoiceMailbox>(id) }
+        let epoch = input_stop_epoch()
+        let v = VoiceSession { mail: id, epoch }
+        let slice = voice_cloud_slice()
+        slice.speech_ms = 1200
+        v.route_text_scored("stop, open mail", slice, false) { .Some(0.10) }
+        assert input_stop_epoch() == epoch + 1
+        voice_mailbox(id) { mut m => assert m.commands.is_empty() && m.ambient.is_none() }
+    } }
+}
+
+test "idle gray band requires an explicit wake address" {
+    provide { std.Unsafe } { provide { UiSystem } {
+        let mail = voice_test_mail()
+        mail.debug_heard = true
+        let id = std.hot.box_new_shared(move mail)
+        defer { let _ = std.hot.try_box_into_inner<VoiceMailbox>(id) }
+        let v = VoiceSession { mail: id, epoch: input_stop_epoch() }
+        let slice = voice_cloud_slice()
+        slice.speech_ms = 1200
+        v.route_text_scored("open mail", slice, false) { .Some(0.36) }
+        voice_mailbox(id) { mut m => assert m.commands.is_empty() && m.notice == "Ignored (other voice, 0.36)" }
+        v.route_text_scored("Bloodfall open mail", slice, false) { .Some(0.36) }
+        assert test_voice_command(id) == "Bloodfall open mail"
+        voice_mailbox(id) { mut m => assert m.notice == "Heard 0.36: Bloodfall open mail" && m.engaged_until_ms > sys_now_ms() }
+    } }
+}
+
+test "forget during enrollment invalidates an in-flight profile save" {
+    provide { std.Unsafe } { provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move temp) ?? ()
+        let path = temp.join("voiceprint.json")?
+        let m = VoiceMailbox { commands: std.VecDeque.new(), profile_path: path.clone(), enroll_gen: 5 }
+        let enrollment = fall.core.VoiceEnrollment.new()
+        for step in 0..3 {
+            let result = enrollment.push(fall.core.EnrollSample { speech_ms: 2000, sfx_only: false, now_ms: 100,
+                transcript: fall.core.voiceprint_enroll_prompt(step), embedding: Vec.filled(256, 1.0f32) })
+            if step != 2 { continue }
+            let .Complete(profile) = result else { assert false; return }
+            assert speaker_profile_save(path, profile)
+            m.profile = .Some(profile.clone())
+            let expected = m.profile_gen
+            m.forget_profile()
+            assert voiceprint_remove(path)
+            m.complete_enrollment(5, expected, profile)
+            assert !m.enroll_done && m.profile.is_none() && !std.sys.Fs.exists(path)?
+            m.complete_enrollment(5, m.profile_gen, profile)
+            assert m.enroll_done && m.profile.is_some() && speaker_profile_load(path) is .Loaded(_)
+        }
+    } }
+}
+
+priv layer EnrollmentStt: SttJobs {
+    let starts: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    defer check_stt_count(starts, 3)
+    fn submit(config: CloudSttConfig, samples: Vec<f32>, vocab: Vec<str>, deadline_ms: u64) -> u64 {
+        assert config.provider is .Local && samples.len() > 16000 && vocab.is_empty() && deadline_ms > 0
+        starts.fetch_add(1, .Relaxed) + 1
+    }
+    fn poll(id: u64) -> CloudSttState { .Ready(fall.core.voiceprint_enroll_prompt(id - 1)) }
+    fn cancel(_id: u64) { assert false }
+}
+
+test "decoder learns three local sentences and discards queued enrollment audio" {
+    provide { std.Unsafe } { provide { UiSystem, SpeakerApi, std.sys.Host, EnrollmentStt, VoiceDecisions("", 0) } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move temp) ?? ()
+        let path = temp.join("voiceprint.json")?
+        let mail = voice_test_mail()
+        mail.profile_path = path.clone()
+        mail.debug_heard = true
+        let id = std.hot.box_new_shared(move mail)
+        defer { let _ = std.hot.try_box_into_inner<VoiceMailbox>(id) }
+        let hud = test_hud()
+        hud.voice = id
+        hud.begin_voice_enrollment(100)
+        assert hud.frame.callout_text.contains(fall.core.voiceprint_enroll_prompt(0)) && hud.last_reply.is_empty()
+        let jobs = std.sync.Channel.new<(u64, VoiceDecode)>(6)
+        let send = jobs.sink()
+        let done = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move done)
+        let epoch = input_stop_epoch()
+        for i in 0..4 {
+            let slice = voice_cloud_slice()
+            slice.gen = i + 1
+            slice.samples = speaker_speech("Samantha", i) ?? []
+            slice.speech_ms = slice.samples.len() / 16
+            assert send.send((epoch, VoiceDecode.Enroll(move slice, hud.enroll_serial, false))) is .Ok(_)
+        }
+        let other = voice_cloud_slice()
+        other.gen = 5
+        other.samples = speaker_speech("Daniel", 0) ?? []
+        other.speech_ms = other.samples.len() / 16
+        assert send.send((epoch, VoiceDecode.Route(other.clone(), .Some(transcribe_asr_stamp()), false))) is .Ok(_)
+        assert send.send((epoch, VoiceDecode.Route(move other, .None, false))) is .Ok(_)
+        std.sync.Sink.release(move send)
+        VoiceDecoder.run(VoiceDecoder { mail: id, jobs, done: done.sink() })
+        hud.poll_voice_enrollment(200)
+        assert hud.voice_enrolled && hud.voice_profile.is_some() && hud.frame.callout_text.is_empty()
+        assert speaker_profile_load(path) is .Loaded(_)
+        voice_mailbox(id) { mut m =>
+            assert m.commands.is_empty() && m.ambient.is_none() && m.enroll_gen == 0
+            assert m.notice.starts_with("Ignored (other voice, ")
+        }
+    } }
+}
+
+test "a task starting during scoring preserves local ASR and blocks low-score cloud fallback" {
+    provide { std.Unsafe } { provide { UiSystem, std.sys.Host, VoiceSttTest([.Failed(0, "offline")], 1, 0) } {
+        let mail = voice_test_mail()
+        mail.debug_heard = true
+        let id = std.hot.box_new_shared(move mail)
+        defer { let _ = std.hot.try_box_into_inner<VoiceMailbox>(id) }
+        let v = VoiceSession { mail: id, epoch: input_stop_epoch() }
+        let slice = voice_cloud_slice()
+        slice.speech_ms = 1200
+        v.decode_scored(slice, .None, false) {
+            voice_mailbox(id) { mut m => m.task_active = true }
+            .Some(0.10)
+        }
+        assert test_voice_command(id).is_empty()
+        voice_mailbox(id) { mut m => assert m.notice == "Ignored (other voice, 0.10)" }
+    } }
+}
