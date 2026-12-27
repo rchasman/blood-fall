@@ -43,6 +43,7 @@ make_icon() {
         sips -c 740 740 assets/logo-mark.png --out "$cropped" >/dev/null || return 1
         for size in 16 32 128 256 512; do
             sips -z "$size" "$size" "$cropped" --out "$icons/icon_${size}x${size}.png" >/dev/null || return 1
+            if (( size == 512 )); then continue; fi
             local twice=$((size * 2))
             sips -z "$twice" "$twice" "$cropped" --out "$icons/icon_${size}x${size}@2x.png" >/dev/null || return 1
         done
@@ -58,10 +59,8 @@ if make_icon; then
 else
     echo 'Could not generate the icon. Using the default app icon.' >&2
 fi
-if [[ -f assets/logo-menubar.png ]] && command -v sips >/dev/null; then
+if [[ -f assets/logo-menubar.png ]]; then
     cp assets/logo-menubar.png "$contents/Resources/Emblem.png"
-elif [[ -f assets/emblem-floating.png ]] && command -v sips >/dev/null; then
-    sips -Z 256 assets/emblem-floating.png --out "$contents/Resources/Emblem.png" >/dev/null
 fi
 plutil -lint "$plist"
 
