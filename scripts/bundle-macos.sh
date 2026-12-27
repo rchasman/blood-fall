@@ -58,7 +58,9 @@ if make_icon; then
 else
     echo 'Could not generate the icon. Using the default app icon.' >&2
 fi
-if [[ -f assets/emblem-floating.png ]] && command -v sips >/dev/null; then
+if [[ -f assets/logo-menubar.png ]] && command -v sips >/dev/null; then
+    cp assets/logo-menubar.png "$contents/Resources/Emblem.png"
+elif [[ -f assets/emblem-floating.png ]] && command -v sips >/dev/null; then
     sips -Z 256 assets/emblem-floating.png --out "$contents/Resources/Emblem.png" >/dev/null
 fi
 plutil -lint "$plist"
