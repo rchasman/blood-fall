@@ -48,6 +48,7 @@ pub extern service AxApi {
     @indirect fn process(f: u64) -> i32
     @indirect fn signal(f: u64, pid: i32, sig: i32) -> i32
     @indirect fn application(f: u64, pid: i32) -> u64
+    @indirect fn window_number(f: u64, el: u64, mut out: u32) -> i32
     @indirect fn pid(f: u64, el: u64, mut out: i32) -> i32
     @indirect fn timeout(f: u64, el: u64, seconds: f32) -> i32
     @indirect fn hit(f: u64, el: u64, x: f32, y: f32, mut out: u64) -> i32
@@ -82,6 +83,8 @@ priv struct AxSyms {
     get_value: u64
     create_value: u64
     get_pid: u64
+    get_window: u64
+    hash: u64
     process: u64
     clock: u64
     trusted_fn: u64
@@ -145,6 +148,8 @@ priv fn ax_syms(rt: ObjcRt) -> AxSyms needs { LibDl, ObjcApi } {
         get_value: sys_sym("AXValueGetValue"),
         create_value: sys_sym("AXValueCreate"),
         get_pid: sys_sym("AXUIElementGetPid"),
+        get_window: dl_sym(DL_RTLD_DEFAULT, "_AXUIElementGetWindow"),
+        hash: sys_sym("CFHash"),
         process: sys_sym("getpid"),
         clock: sys_sym("clock_gettime_nsec_np"),
         trusted_fn: sys_sym("AXIsProcessTrusted"),
@@ -808,6 +813,60 @@ priv fn ax_context(rt: ObjcRt, front: u64) -> fall.core.Snapshot needs { AxSyste
     snap
 }
 
+priv struct AxIdentityFacts {
+    element: u64 = 0
+    role: str = ""
+    subrole: str = ""
+    modal: bool = false
+    depth: u64 = 0
+    status: i32 = 0
+    number: u32 = 0
+    cf_hash: u64 = 0
+    title: str = ""
+    description: str = ""
+}
+
+priv fn ax_number(facts: AxIdentityFacts) -> u64 {
+    if facts.status == 0 && facts.number != 0 { facts.number.to_u64() } else { 0u64 }
+}
+
+priv fn ax_modal_surface(facts: AxIdentityFacts) -> bool {
+    facts.role == "AXSheet" || facts.modal || facts.subrole == "AXSystemDialog"
+}
+
+priv fn ax_protect_modal_label(mut snap: fall.core.Snapshot) {
+    if !snap.modal_label.is_empty() && fall.core.context_place(snap.bundle_id, snap.app_name, snap.window_title).is_none() {
+        snap.modal_label = ""
+    }
+}
+
+priv fn ax_resolve_identity(focused: AxIdentityFacts, related: Vec<AxIdentityFacts>, mut snap: fall.core.Snapshot) -> u64 {
+    let host = focused.clone()
+    let active = focused.clone()
+    for item in related {
+        if item.role == "AXWindow" { host = item.clone() }
+        if item.role == "AXSheet" && item.depth > active.depth { active = item.clone() }
+    }
+    snap.window_id = if host.role == "AXSheet" { 0u64 } else { ax_number(host) }
+    snap.window_title = host.title.clone()
+    snap.modal_id = 0
+    snap.modal_label = ""
+    let sheet = active.role == "AXSheet"
+    if !ax_modal_surface(active) {
+        if ax_is_dialog_traits(active.role, active.subrole, active.modal) { return active.element }
+        return 0
+    }
+    let number = ax_number(active)
+    if number != 0 && (!sheet || number != snap.window_id) {
+        snap.modal_id = number
+    } else {
+        snap.modal_id = (1u64 << 63) | (active.cf_hash & 0x7FFFFFFFFFFFFFFFu64)
+    }
+    snap.modal_label = if active.title.is_empty() { ax_clip(active.description, 64) } else { ax_clip(active.title, 64) }
+    ax_protect_modal_label(mut snap)
+    active.element
+}
+
 priv fn ax_window(rt: ObjcRt, s: AxSyms, app: u64, mut snap: fall.core.Snapshot) -> u64 needs { AxSystem, std.Unsafe } fails { AxTimeout } {
     let window = ax_checked_attr(rt, s, app, "AXFocusedWindow")?
     if window == 0 { window = ax_checked_attr(rt, s, app, "AXMainWindow")? }
@@ -815,6 +874,77 @@ priv fn ax_window(rt: ObjcRt, s: AxSyms, app: u64, mut snap: fall.core.Snapshot)
     if owner == 0 || rt.msg0_i32(owner, s.pid) != snap.pid { return 0 }
     snap.window_title = ax_string(rt, s, ax_checked_attr(rt, s, window, "AXTitle")?)
     window
+}
+
+priv fn ax_identity_facts(rt: ObjcRt, s: AxSyms, el: u64, role: str, title: str, depth: u64, deadline: u64) -> AxIdentityFacts needs { AxSystem, std.Unsafe } fails { AxTimeout } {
+    let facts = AxIdentityFacts { element: el, role: role.clone(), title: title.clone(), depth }
+    if s.get_window != 0 {
+        let number = 0u32
+        facts.status = AxApi.window_number(s.get_window, el, mut number)
+        facts.number = number
+    }
+    if role != "AXSheet" {
+        facts.subrole = ax_string(rt, s, ax_deadline_attr(rt, s, el, "AXSubrole", deadline)?)
+        let modal = ax_deadline_attr(rt, s, el, "AXModal", deadline)?
+        facts.modal = ax_is(s, modal, s.cf_bool_type) && rt.msg0_u8(modal, s.boolean) != 0
+        if !ax_modal_surface(facts) { return facts }
+    }
+    facts.cf_hash = LibDl.call_ptr_ptr(s.hash, el)
+    if title.is_empty() { facts.description = ax_string(rt, s, ax_deadline_attr(rt, s, el, "AXDescription", deadline)?) }
+    facts
+}
+
+priv const AX_SHEET_LIMIT: u64 = 8
+
+priv fn ax_sheet_host(rt: ObjcRt, s: AxSyms, sheet: u64, pid: i32, deadline: u64) -> u64 needs { AxSystem, std.Unsafe } fails { AxTimeout } {
+    let current = sheet
+    for _ in 0..AX_SHEET_LIMIT {
+        current = ax_deadline_attr(rt, s, current, "AXParent", deadline)?
+        if !ax_is(s, current, s.ax_element_type) { break }
+        if ax_string(rt, s, ax_deadline_attr(rt, s, current, "AXRole", deadline)?) != "AXWindow" { continue }
+        let owner = ax_owner(rt, s, current)
+        if owner != 0 && rt.msg0_i32(owner, s.pid) == pid { return current }
+        break
+    }
+    sheet
+}
+
+// Cross-process sheets and prompts may be absent from the target app's AX tree.
+priv fn ax_collect_sheets(rt: ObjcRt, s: AxSyms, parent: u64, depth: u64, deadline: u64, mut allowed: Map<i32, bool>, mut related: Vec<AxIdentityFacts>) needs { AxSystem, std.Unsafe } fails { AxTimeout } {
+    if depth > AX_SHEET_LIMIT { return }
+    let children = ax_deadline_attr(rt, s, parent, "AXChildren", deadline)?
+    if !ax_is(s, children, s.cf_array_type) { return }
+    let i = rt.msg0(children, s.count)
+    while i > 0 {
+        if sys_now_ms() >= deadline { fail AxTimeout {} }
+        i -= 1
+        let child = rt.msg1(children, s.at, i)
+        if !ax_walk_allowed(rt, s, child, mut allowed) { continue }
+        let role = ax_string(rt, s, ax_deadline_attr(rt, s, child, "AXRole", deadline)?)
+        if role != "AXSheet" { continue }
+        let title = ax_string(rt, s, ax_deadline_attr(rt, s, child, "AXTitle", deadline)?)
+        related.push(ax_identity_facts(rt, s, child, role, title, depth, deadline)?)
+        ax_collect_sheets(rt, s, child, depth + 1, deadline, mut allowed, mut related)?
+    }
+}
+
+priv fn ax_identity_window(rt: ObjcRt, s: AxSyms, app: u64, budget: u64, mut snap: fall.core.Snapshot) -> (u64, u64) needs { AxSystem, std.Unsafe } fails { AxTimeout } {
+    let window = ax_window(rt, s, app, mut snap)?
+    if window == 0 { return (0, 0) }
+    let deadline = snap.captured_ms + budget
+    let role = ax_string(rt, s, ax_deadline_attr(rt, s, window, "AXRole", deadline)?)
+    let focused = ax_identity_facts(rt, s, window, role, snap.window_title, 0, deadline)?
+    let host = if role == "AXSheet" { ax_sheet_host(rt, s, window, snap.pid, deadline)? } else { window }
+    let related: Vec<AxIdentityFacts> = []
+    if host != window {
+        let title = ax_string(rt, s, ax_deadline_attr(rt, s, host, "AXTitle", deadline)?)
+        related.push(ax_identity_facts(rt, s, host, "AXWindow", title, 0, deadline)?)
+    }
+    let allowed = Map.new<i32, bool>()
+    allowed.insert(snap.pid, true)
+    ax_collect_sheets(rt, s, host, 1, deadline, mut allowed, mut related)?
+    let dialog = ax_resolve_identity(focused, related, mut snap)
+    (host, dialog)
 }
 
 pub fn ax_focused_context() -> Option<fall.core.Snapshot> needs { AxSystem, std.Unsafe } {
@@ -827,7 +957,7 @@ pub fn ax_focused_context() -> Option<fall.core.Snapshot> needs { AxSystem, std.
         if app == 0 && fall.core.is_user_blocked(snap.bundle_id, "", state.blocked) { return .None }
         if app != 0 {
             defer rt.cf_release_safe(app)
-            let _ = ax_window(rt, s, app, mut snap) ?? return .None
+            let _ = ax_identity_window(rt, s, app, 80, mut snap) ?? return .None
             if fall.core.is_user_blocked(snap.bundle_id, snap.window_title, state.blocked) { return .None }
             if ax_single(rt, s, ax_attr(rt, s, app, "AXFocusedUIElement"), 0, 0) is .Some(item) { snap.elements.push(move item) }
         }
@@ -1040,26 +1170,6 @@ priv fn ax_walk_allowed(rt: ObjcRt, s: AxSyms, el: u64, mut allowed: Map<i32, bo
     ok
 }
 
-priv fn ax_dialog_root(rt: ObjcRt, s: AxSyms, window: u64, deadline: u64, mut allowed: Map<i32, bool>) -> u64 needs { AxSystem, std.Unsafe } fails { AxTimeout } {
-    if window == 0 { return 0 }
-    let children = ax_deadline_attr(rt, s, window, "AXChildren", deadline)?
-    if ax_is(s, children, s.cf_array_type) {
-        let i = rt.msg0(children, s.count)
-        while i > 0 {
-            if sys_now_ms() >= deadline { fail AxTimeout {} }
-            i -= 1
-            let child = rt.msg1(children, s.at, i)
-            if !ax_walk_allowed(rt, s, child, mut allowed) { continue }
-            if ax_string(rt, s, ax_deadline_attr(rt, s, child, "AXRole", deadline)?) == "AXSheet" { return child }
-        }
-    }
-    let role = ax_string(rt, s, ax_deadline_attr(rt, s, window, "AXRole", deadline)?)
-    let subrole = ax_string(rt, s, ax_deadline_attr(rt, s, window, "AXSubrole", deadline)?)
-    let modal = ax_deadline_attr(rt, s, window, "AXModal", deadline)?
-    let is_modal = ax_is(s, modal, s.cf_bool_type) && rt.msg0_u8(modal, s.boolean) != 0
-    if ax_is_dialog_traits(role, subrole, is_modal) { window } else { 0 }
-}
-
 priv fn ax_dialog_text_allowed(rt: ObjcRt, s: AxSyms, el: u64, role: str, deadline: u64) -> bool needs { AxSystem, std.Unsafe } fails { AxTimeout } {
     let (status, sub) = ax_deadline_read(s, el, s.subrole, deadline)?
     if status == 0 && !ax_is(s, sub, s.cf_string_type) { return false }
@@ -1111,14 +1221,14 @@ priv fn ax_read_dialog(rt: ObjcRt, s: AxSyms, dialog: u64, deadline: u64, pendin
         }
     }
     snap.window_title = ax_format_dialog_title(snap.window_title, text, title)
+    ax_protect_modal_label(mut snap)
 }
 
-priv fn ax_walk(rt: ObjcRt, s: AxSyms, window: u64, app: u64, handles: u64, limit: u64, budget: u64, mut snap: fall.core.Snapshot) needs { AxSystem, std.Unsafe } fails { AxTimeout } {
+priv fn ax_walk(rt: ObjcRt, s: AxSyms, window: u64, dialog: u64, app: u64, handles: u64, limit: u64, budget: u64, mut snap: fall.core.Snapshot) needs { AxSystem, std.Unsafe } fails { AxTimeout } {
     let deadline = snap.captured_ms + budget
     let seen = rt.msg0(s.set_class, s.set)
     let allowed = Map.new<i32, bool>()
     allowed.insert(snap.pid, true)
-    let dialog = ax_dialog_root(rt, s, window, deadline, mut allowed)?
     let root = if window == 0 { app } else { window }
     for current in [dialog, root] {
         if current == 0 || rt.msg1_u8(seen, s.contains, current) != 0 { continue }
@@ -1248,7 +1358,8 @@ priv fn ax_cached(state: AxState, count: u64, limit: u64) -> Option<fall.core.Sn
 }
 
 priv fn ax_cache_matches(cached: fall.core.Snapshot, live: fall.core.Snapshot, blocked: Vec<str>) -> bool {
-    cached.pid == live.pid && cached.bundle_id == live.bundle_id && cached.window_title == live.window_title &&
+    cached.window_id == live.window_id && cached.modal_id == live.modal_id && cached.modal_label == live.modal_label &&
+        cached.pid == live.pid && cached.bundle_id == live.bundle_id && cached.window_title == live.window_title &&
         !fall.core.is_user_blocked(live.bundle_id, live.window_title, blocked)
 }
 
@@ -1275,12 +1386,11 @@ pub fn ax_capture_snapshot(max_elements: u64, time_budget_ms: u64) -> Option<fal
         ax_track(rt, mut state, front)
         let (count, _) = ax_revision(state)
         if ax_cached(state, count, max_elements) is .Some(hit) {
-            if state.blocked.is_empty() { return .Some(move hit) }
             let live = ax_context(rt, front)
             let app = ax_app(rt, s, front, 0.08)
             if app != 0 {
                 defer rt.cf_release_safe(app)
-                let window = ax_window(rt, s, app, mut live) catch {
+                let (window, _) = ax_identity_window(rt, s, app, time_budget_ms, mut live) catch {
                     AxTimeout { .. } => {
                         ax_new_table(rt, mut state)
                         return .None
@@ -1311,9 +1421,9 @@ pub fn ax_capture_snapshot(max_elements: u64, time_budget_ms: u64) -> Option<fal
             let status = ax_set(rt, s, app, "AXManualAccessibility", core_constant("kCFBooleanTrue"))
             ax_record_setup(mut state.manual, snap.pid, status)
         }
-        let window = ax_window(rt, s, app, mut snap) ?? return .None
+        let (window, dialog) = ax_identity_window(rt, s, app, time_budget_ms, mut snap) ?? return .None
         if fall.core.is_user_blocked(snap.bundle_id, snap.window_title, state.blocked) { return .None }
-        ax_walk(rt, s, window, app, state.handles, max_elements, time_budget_ms, mut snap) catch {
+        ax_walk(rt, s, window, dialog, app, state.handles, max_elements, time_budget_ms, mut snap) catch {
             AxTimeout { .. } => {
                 snap.truncated = true
                 snap.capture_ms = (sys_now_ms() - snap.captured_ms).to_f64()
