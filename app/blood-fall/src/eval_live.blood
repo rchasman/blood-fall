@@ -1,0 +1,124 @@
+namespace fall.app
+
+fn eval_elapsed(start: u64) -> f64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - start).to_f64() / 1_000_000.0
+}
+
+priv fn eval_window(window: u64, size: u64) -> Vec<fall.core.Element> {
+    let targets: Vec<fall.core.Element> = []
+    for i in 0..size {
+        let id = i + 1
+        targets.push(fall.core.Element {
+            id, handle: 0, role: "AXButton", subrole: "", title: "Window $window option $id", value: "", placeholder: "",
+            frame: fall.core.Rect { x: 10.0, y: i.to_f64() * 25.0, width: 120.0, height: 20.0 },
+            enabled: true, focused: false, has_press: true,
+        })
+    }
+    targets
+}
+
+priv fn eval_score(workload: str, window: u64, size: u64) -> EvalLive needs { fall.macos.LibDl, std.sys.Clock } {
+    let targets = eval_window(window, size)
+    let task = "Window $window option $size"
+    let (hits, misses) = fall.macos.ane_shared_cache_stats()
+    let start = std.sys.Clock.now()
+    let decision = fall.macos.ane_shared_score(targets, task, 13)
+    let ms = eval_elapsed(start)
+    let (after_hits, after_misses) = fall.macos.ane_shared_cache_stats()
+    let sample = EvalLive { backend: "ane", workload: workload.clone(), latency_ms: ms,
+        cache_hits: .Some(after_hits - hits), cache_misses: .Some(after_misses - misses), status: "failed", detail: "no decision" }
+    if decision is .Some(d) {
+        sample.status = "passed"
+        sample.detail = if d.abstained { "abstained" } else { "selected ${d.element_id}" }
+    }
+    sample
+}
+
+fn eval_ane(mut live: Vec<EvalLive>) needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.Unsafe, fall.macos.LibDl } {
+    let start = std.sys.Clock.now()
+    fall.macos.ane_shared_warmup()
+    let ms = eval_elapsed(start)
+    if fall.macos.ane_shared_status() != .Ready {
+        live.push(EvalLive { backend: "ane", workload: "cold_load", latency_ms: ms, status: "unavailable", detail: "model or runtime unavailable" })
+        return
+    }
+    live.push(EvalLive { backend: "ane", workload: "cold_load", latency_ms: ms, status: "passed", detail: "ready" })
+    // Start the five-window cycle with the new window to evict the oldest of the four.
+    let cycle: Vec<u64> = [0, 1, 2, 3, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3]
+    for i in 0..cycle.len() {
+        let hit = i >= 4 && i < 8
+        let phase = if i < 8 { "four" } else { "five" }
+        let sample = eval_score("${phase}_window_${cycle[i]}", cycle[i], 13)
+        let expected: u64 = if hit { 1 } else { 0 }
+        if sample.cache_hits != .Some(expected) || sample.cache_misses != .Some(1 - expected) {
+            sample.status = "failed"
+            sample.detail.push("; unexpected cache delta")
+        }
+        live.push(move sample)
+    }
+    let sizes: Vec<u64> = [1, 13, 52, 53]
+    for size in sizes { live.push(eval_score("targets_$size", 10, size)) }
+}
+
+priv fn eval_key() -> str needs { std.sys.Env, std.sys.Fs } {
+    let key = std.sys.Env.var("BLOODFALL_OMLX_KEY") ?? ""
+    if !key.is_empty() { return key }
+    let home = std.sys.Env.var("HOME") ?? return ""
+    let text = std.sys.Fs.read_text("$home/.omlx/settings.json") ?? return ""
+    omlx_saved_key(std.json.Cursor.new(text))
+}
+
+priv fn eval_omlx_post(url: str, key: str, body: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.args = ["-q", "--silent", "--fail", "--globoff", "--noproxy", "*", "--connect-timeout", "3", "--max-time", "90",
+        "--header", "Content-Type: application/json", "--header", "@-", "--data-binary", body.clone(), "--url", url.clone()]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    if !key.is_empty() {
+        if (try child.write_all("Authorization: Bearer $key\n")).is_err() {
+            child.abort()
+            return ""
+        }
+    }
+    let response = child.close()?
+    if response.status != (std.sys.Exit.Code { code: 0 }) { return "" }
+    response.stdout
+}
+
+fn eval_omlx_result(workload: str, ms: f64, text: str) -> EvalLive {
+    let sample = EvalLive { backend: "omlx", workload: workload.clone(), latency_ms: ms, status: "unavailable", detail: "request failed" }
+    if text.is_empty() { return sample }
+    let response = std.json.Cursor.new(text)
+    sample.status = "failed"
+    sample.detail = "invalid completion"
+    let choices = response.field("choices") ?? return sample
+    let first = choices.index(0) ?? return sample
+    let _ = first.field("message") ?? return sample
+    sample.status = "passed"
+    sample.detail = "completion received"
+    let usage = response.field("usage") ?? return sample
+    if (try usage.field("prompt_tokens")) is .Ok(tokens) { sample.prompt_tokens = (try tokens.as_u64()).ok() }
+    let details = usage.field("prompt_tokens_details") ?? return sample
+    let cached = details.field("cached_tokens") ?? return sample
+    sample.cached_tokens = (try cached.as_u64()).ok()
+    sample
+}
+
+fn eval_omlx(mut live: Vec<EvalLive>, nonce: str) needs { std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let url = std.sys.Env.var("BLOODFALL_OMLX_URL") ?? "http://127.0.0.1:9999/v1/chat/completions"
+    let key = eval_key()
+    if !hud_loopback(url) || key.contains("\n") || key.contains("\r") {
+        live.push(EvalLive { backend: "omlx", workload: "cold", latency_ms: 0.0, status: "unavailable", detail: "invalid local configuration" })
+        return
+    }
+    let model = std.sys.Env.var("BLOODFALL_LOCAL_MODEL") ?? LOCAL_MODEL_DEFAULT
+    let prefix = "$nonce Reply with the final word only. "
+    for _ in 0..256 { prefix.push("This is a synthetic text benchmark. ") }
+    let phases: Vec<str> = ["cold", "warm"]
+    for phase in phases {
+        let body = "{\"model\":${std.json.encode(model)},\"messages\":[{\"role\":\"system\",\"content\":${std.json.encode(prefix)}},{\"role\":\"user\",\"content\":\"$nonce $phase\"}],\"max_tokens\":4,\"stream\":false}"
+        let start = std.sys.Clock.now()
+        let text = eval_omlx_post(url, key, body) ?? ""
+        live.push(eval_omlx_result(phase, eval_elapsed(start), text))
+        if text.is_empty() { return }
+    }
+}
