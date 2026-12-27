@@ -55,7 +55,7 @@
   const installCode = document.getElementById("install-code");
   const installCommands = {
     terminal: installCode.textContent,
-    agent: "Clone https://github.com/rchasman/blood-fall and enter the repo. Use Blood 0.0.23 and uv on Apple Silicon. Run ./scripts/fetch-local-models.sh vad dylib for Silero VAD v5, then ./scripts/local-stt.sh --install for Qwen3-ASR-1.7B-8bit on MLX. Run ./scripts/install.sh and verify with blood-fall status. For local-only voice, set BLOODFALL_CLOUD_STT=0.",
+    agent: "Clone https://github.com/rchasman/blood-fall and enter the repo. Use Blood 0.0.23 on Apple Silicon. Run ./scripts/fetch-local-models.sh dylib vad asr for in-process transcribe.cpp v0.6.0, Silero VAD v6.2 on the CPU and Qwen3-ASR-1.7B-Q8_0.gguf on Metal. Run ./scripts/install.sh and verify with blood-fall status. Local voice requires no Python or sidecar. Set BLOODFALL_CLOUD_STT=0 to keep transcription local, or set AI_GATEWAY_API_KEY for optional cloud fallback to microsoft/mai-transcribe-2.5 through Vercel AI Gateway with zero data retention (ZDR).",
     mcp: '{"mcpServers":{"blood-fall":{"command":"blood-fall","args":["mcp"]}}}',
   };
   const copyBtn = document.getElementById("install-copy");

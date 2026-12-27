@@ -26,8 +26,9 @@ if ((guard)); then
     if ((installed)) || [[ ! -x $binary ]]; then binary=$HOME/Applications/BloodFall.app/Contents/MacOS/BloodFall; fi
     exports=$(nm -gU "$binary" | awk '$2 == "T" {print $3}')
     weak=$(nm -gmU "$binary" | awk '/weak/ {print $NF}')
-    for symbol in bf_audio_vpio_cb bf_ax_observer_cb bf_capture_{content,image}_done \
-                  bf_stream_{sample,stopped,error_done} bf_input_tap_{cb,thread} bf_panel_{key,constrain} bf_hud_{action,draw,voice,warm,prefetch}; do
+    for symbol in bf_audio_vpio_cb bf_ax_observer_cb bf_capture_{content,image}_done bf_capture_vision_thread \
+                  bf_stream_{sample,stopped,error_done} bf_input_tap_{cb,thread} bf_panel_{key,constrain} bf_hud_{action,draw,voice,warm,prefetch} \
+                  bf_transcribe_abort_cb bf_transcribe_log_cb bf_voice_stream_probe; do
         if ! grep -Fxq "_$symbol" <<<"$exports" || grep -Fxq "_$symbol" <<<"$weak"; then
             echo "Missing strong text symbol $symbol in $binary" >&2
             exit 1
@@ -35,82 +36,82 @@ if ((guard)); then
     done
 fi
 
-export BLOODFALL_STREAM_DIR=/tmp/bf-voice-stream-$$
-mkdir "$BLOODFALL_STREAM_DIR"
-sidecar_pid=''
-cleanup() {
-    if [[ -n $sidecar_pid ]]; then
-        kill "$sidecar_pid" 2>/dev/null || true
-        wait "$sidecar_pid" 2>/dev/null || true
-    fi
-    rm -rf "$BLOODFALL_STREAM_DIR"
-}
-trap cleanup EXIT
+if ((installed)); then
+    BLOOD_FALL_TRANSCRIBE_LIB="$HOME/Applications/BloodFall.app/Contents/Frameworks/libtranscribe.dylib"
+else
+    BLOOD_FALL_TRANSCRIBE_LIB="$PWD/build/vendor/libtranscribe.dylib"
+fi
+if [[ ! -r $BLOOD_FALL_TRANSCRIBE_LIB ]]; then
+    echo "Missing transcription library: $BLOOD_FALL_TRANSCRIBE_LIB" >&2
+    exit 1
+fi
+export BLOOD_FALL_TRANSCRIBE_LIB BLOODFALL_CLOUD_STT=0
 
-if [[ -z ${BLOODFALL_LOCAL_STT_URL:-} ]]; then
-    ./scripts/local-stt.sh --port 18091 --parent-pid $$ &
-    sidecar_pid=$!
-    deadline=$((SECONDS + 30))
-    health="$BLOODFALL_STREAM_DIR/health.json"
-    until status=$(curl -s --noproxy '*' --max-time 1 -o "$health" -w '%{http_code}' http://127.0.0.1:18091/health) && [[ $status == 200 ]]; do
-        if ! kill -0 "$sidecar_pid" 2>/dev/null; then
-            echo 'Qwen ASR exited before it was ready.' >&2
-            exit 1
-        fi
-        if ((SECONDS >= deadline)); then
-            echo 'Qwen ASR was not ready on port 18091 within 30 seconds.' >&2
-            exit 1
-        fi
-        sleep 0.2
-    done
-    if [[ $(plutil -extract parent_pid raw "$health") != "$$" ]]; then
-        echo 'Another service is using port 18091.' >&2
+BLOODFALL_STREAM_DIR=$(mktemp -d /tmp/bf-voice-stream.XXXXXXXX)
+export BLOODFALL_STREAM_DIR
+trap 'rm -rf "$BLOODFALL_STREAM_DIR"' EXIT
+
+(
+    cd "$BLOODFALL_STREAM_DIR"
+    speech() {
+        say -v Samantha -o "$1.aiff" "$2"
+        afconvert -f WAVE -d LEF32@16000 -c 1 "$1.aiff" "$1.wav"
+    }
+    speech arcane_shot 'arcane shot'
+    speech open_2048_now 'open 2048 now'
+    speech what_am_i_doing 'what am I doing right now'
+    speech delete_ads 'delete the ads using inspect element'
+    speech stop_and_run 'Stop, arcane shot'
+    speech left 'left'
+    speech down 'down'
+
+    /usr/bin/perl <<'PERL'
+use strict;
+use warnings;
+my $pad = "\0" x (16000 * 4);
+my %pcm;
+for my $file (glob '*.wav') {
+    open my $wav, '<:raw', $file or die "$file: $!";
+    seek $wav, 12, 0 or die $!;
+    # WAVE headers vary. Read each RIFF chunk up to the audio payload.
+    while (read($wav, my $header, 8) == 8) {
+        my ($id, $size) = unpack 'a4V', $header;
+        if ($id eq 'data') {
+            die "Invalid PCM in $file" unless $size && $size % 4 == 0 && read($wav, my $data, $size) == $size;
+            $file =~ s/\.wav$//;
+            $pcm{$file} = $data;
+            last;
+        }
+        seek $wav, $size + ($size % 2), 1 or die $!;
+    }
+    die "Missing PCM in $file" unless exists $pcm{$file};
+}
+$pcm{arcane_shot_quiet} = pack 'f<*', map { $_ * 0.08 } unpack 'f<*', $pcm{arcane_shot};
+$pcm{silence} = '';
+srand 42;
+$pcm{noise} = pack 'f<*', map { rand(0.016) - 0.008 } 1..32000;
+$pcm{concat} = join $pad, @pcm{qw(left arcane_shot open_2048_now)};
+for my $name (keys %pcm) {
+    open my $out, '>:raw', "$name.f32" or die "$name: $!";
+    print {$out} $pad, $pcm{$name}, $pad or die $!;
+    close $out or die $!;
+}
+PERL
+)
+
+log="$BLOODFALL_STREAM_DIR/probe.log"
+blood --db "$db" run fall.macos.voice_stream_probe 2>&1 | tee "$log"
+for backend in vad=silero stt=qwen3-asr; do
+    if ! grep -Fxq "$backend" "$log"; then
+        echo "Expected $backend" >&2
         exit 1
     fi
-    export BLOODFALL_LOCAL_STT_URL="http://127.0.0.1:18091/v1/audio/transcriptions"
-fi
-
-/usr/bin/python3 - "$BLOODFALL_STREAM_DIR" <<'PY'
-from pathlib import Path
-from random import Random
-from subprocess import run
-import struct, sys, wave
-
-root = Path(sys.argv[1])
-pad = [0.0] * 16000
-
-def save(name, samples):
-    (root / (name + '.f32')).write_bytes(struct.pack(f'<{len(samples)}f', *samples))
-
-def speech(name, text):
-    aiff, wav = root / 'speech.aiff', root / 'speech.wav'
-    run(['say', '-v', 'Samantha', '-o', aiff, text], check=True)
-    run(['afconvert', '-f', 'WAVE', '-d', 'LEI16@16000', '-c', '1', aiff, wav], check=True)
-    with wave.open(str(wav), 'rb') as audio:
-        assert (audio.getframerate(), audio.getnchannels(), audio.getsampwidth()) == (16000, 1, 2)
-        data = audio.readframes(audio.getnframes())
-    aiff.unlink()
-    wav.unlink()
-    samples = [x / 32768 for x, in struct.iter_unpack('<h', data)]
-    save(name, pad + samples + pad)
-    return samples
-
-arcane = speech('arcane_shot', 'arcane shot')
-save('arcane_shot_quiet', pad + [x * 0.08 for x in arcane] + pad)
-opening = speech('open_2048_now', 'open 2048 now')
-speech('what_am_i_doing', 'what am I doing right now')
-speech('delete_ads', 'delete the ads using inspect element')
-speech('stop_and_run', 'Stop, arcane shot')
-left = speech('left', 'left')
-speech('down', 'down')
-save('silence', pad + pad)
-rng = Random(42)
-save('noise', pad + [rng.uniform(-0.008, 0.008) for _ in range(32000)] + pad)
-save('concat', pad + left + pad + arcane + pad + opening + pad)
-PY
-
-blood --db "$db" run fall.macos.voice_stream_probe 2>&1 | tee "$BLOODFALL_STREAM_DIR/probe.log"
-if ! grep -q '^stt=qwen3-asr$' "$BLOODFALL_STREAM_DIR/probe.log"; then
-    echo 'Expected local Qwen3-ASR backend' >&2
+done
+if ! awk '
+    /^FAIL / { failed = 1 }
+    /^PASS / && $3 ~ /^(10ms|100ms|random)$/ && !seen[$2, $3]++ { passed++ }
+    END { exit (failed || passed != 33) }
+' "$log"; then
+    echo 'Expected all 33 voice streaming scenarios to pass' >&2
     exit 1
 fi

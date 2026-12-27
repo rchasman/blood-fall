@@ -20,9 +20,9 @@ Ask “Where is Export?” Then ask “What does it do?” Both turns appear in 
 
 With the lid open, use the built-in microphone for input and AirPods for playback. This avoids the lower audio quality of Bluetooth hands-free profile (HFP) call mode. Audio input resumes automatically after a stall. The local `VoicePipeline` uses AudioToolbox VoiceProcessingIO for echo cancellation and an anti-aliasing FIR filter for resampling from 48 kHz to 16 kHz.
 
-Silero VAD v5 measures silence in 32 ms windows and resets after 1 s of idle silence. For local transcription, run `./scripts/local-stt.sh --install` once. This installs **Qwen3-ASR-1.7B-8bit** and its MLX dependencies on Apple Silicon. The app starts the local server when needed.
+Run `./scripts/fetch-local-models.sh dylib vad asr` to install the local voice models and library. **transcribe.cpp v0.6.0** runs in the app process on Apple Silicon. Silero VAD v6.2 detects speech on the CPU. Metal accelerates transcription with `Qwen3-ASR-1.7B-Q8_0.gguf`. Local voice requires no Python, sidecar or network connection.
 
-With `AI_GATEWAY_API_KEY` set, audio can also go to `microsoft/mai-transcribe-2.5` through Vercel AI Gateway with zero data retention (ZDR). Set `BLOODFALL_CLOUD_STT=0` to keep transcription local.
+For optional cloud fallback, set `AI_GATEWAY_API_KEY`. Audio can then go to `microsoft/mai-transcribe-2.5` through Vercel AI Gateway with zero data retention (ZDR). Set `BLOODFALL_CLOUD_STT=0` to keep transcription local.
 
 Explicit commands and follow-ups skip the speech check. When idle, Blood Fall can send the transcript, active app, redacted window title and a short excerpt of the last reply to Jev through AI Gateway with ZDR. Set `BLOODFALL_AMBIENT_GATE=0` to disable this check. Without a Gateway key or a confident answer, the HUD shows what it heard. Press **Type** to send it.
 
@@ -111,12 +111,16 @@ cd blood-fall
 # Optional: keep the same signing identity across builds.
 ./scripts/make-signing-cert.sh
 
-# For local voice, install uv first (brew install uv).
-./scripts/fetch-local-models.sh vad dylib
-./scripts/local-stt.sh --install
+./scripts/fetch-local-models.sh dylib vad asr
 
 ./scripts/install.sh
 open ~/Applications/BloodFall.app
+```
+
+If you upgraded from an earlier build, you can remove the old virtual environment after you verify local voice:
+
+```bash
+rm -rf ~/Library/Application\ Support/BloodFall/venv/qwen-asr
 ```
 
 In **System Settings > Privacy & Security**, grant **Accessibility** and **Screen Recording**. For voice, grant **Microphone** and, if requested, **Speech Recognition**.
