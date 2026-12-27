@@ -43,6 +43,9 @@ pub enum PipelineEvent {
 
 pub struct VoicePipeline {
     pub vad: VadState
+    pub floor: NoiseFloor
+    tail_run: u64 = 0
+    tail_end_sample: u64 = 0
     preroll: PreRollRing
     utterance: Vec<f32>
     pub total_samples: u64 = 0
@@ -58,7 +61,7 @@ pub fn VoicePipeline.new() -> VoicePipeline {
 
 pub fn VoicePipeline.with_sizes(window_samples: u64, window_ms: u64, preroll_samples: u64) -> VoicePipeline {
     assert window_samples > 0 && window_ms > 0
-    VoicePipeline { vad: VadState.new(), preroll: PreRollRing.new(preroll_samples), utterance: [], window_samples, window_ms }
+    VoicePipeline { vad: VadState.new(), floor: NoiseFloor.new(), preroll: PreRollRing.new(preroll_samples), utterance: [], window_samples, window_ms }
 }
 
 pub fn VoicePipeline.enable_hold(mut p: VoicePipeline) { p.vad.enable_hold() }
@@ -69,15 +72,13 @@ pub fn VoicePipeline.use_short_endpoint(mut p: VoicePipeline, generation: u64, s
     p.vad.use_short_endpoint(generation, spec_seq)
 }
 
+priv fn rms_milli(rms: f64) -> i32 { (rms * 8500.0).min(1000.0).to_i32() }
+
 pub fn window_rms_milli(window: [f32]) -> (f64, i32) {
     if window.is_empty() { return (0.0, 0) }
-    let sum = 0.0
-    for sample in window {
-        let x = sample.to_f64()
-        sum += x * x
-    }
+    let sum = frame_energy(window)
     let rms = (sum / window.len().to_f64()).sqrt()
-    (rms, (rms * 8500.0).min(1000.0).to_i32())
+    (rms, rms_milli(rms))
 }
 
 @derive(Copy)
@@ -94,36 +95,63 @@ pub fn vad_onset_gate(w: OnsetWindow) -> bool {
 priv fn VoicePipeline.snapshot(mut p: VoicePipeline) -> VoiceCommit {
     let samples = if p.vad.in_speech { p.utterance.clone() } else { std.mem.take(mut p.utterance) }
     VoiceCommit { gen: p.vad.generation, spec_seq: p.vad.spec_seq, samples, start_sample: p.utt_start_sample, end_sample: p.total_samples,
-        peak_milli: p.utt_peak_milli, speech_ms: p.vad.speech_ms, capped: p.vad.capped() }
+        peak_milli: p.utt_peak_milli, speech_ms: p.vad.speech_ms, capped: p.vad.capped(), tail_voiced: p.tail_end_sample > 0 }
 }
 
-pub fn VoicePipeline.push_window(mut p: VoicePipeline, window: [f32], speech: bool) -> PipelineEvent {
+priv fn VoicePipeline.clear_tail(mut p: VoicePipeline) {
+    p.tail_run = 0
+    p.tail_end_sample = 0
+}
+
+pub fn VoicePipeline.push_window(mut p: VoicePipeline, window: [f32], speech: bool, silero_positive: Option<bool> = .None) -> PipelineEvent {
     assert window.len() == p.window_samples
+    let power = frame_energy(window) / window.len().to_f64()
+    // A raw positive may be suppressed by the onset gate. Ignore out-of-range PCM.
+    let negative = !speech && !(silero_positive ?? speech) && power <= 1.0
+    if !p.vad.in_speech && negative { p.floor.push_background(power_dbfs(power)) }
     if !p.vad.in_speech && speech {
+        p.clear_tail()
         p.utterance = p.preroll.drain()
         p.utt_start_sample = p.total_samples - p.utterance.len()
         p.utt_peak_milli = 0
     }
     p.total_samples += window.len()
+    if p.vad.spec_fired {
+        if negative && power_dbfs(power) >= p.floor.tail_threshold_db() {
+            p.tail_run += 1
+            if p.tail_run >= VAD_TAIL_VOICED_WINDOWS {
+                p.tail_end_sample = p.total_samples
+            }
+        } else {
+            p.tail_run = 0
+        }
+    }
     if p.vad.in_speech || speech {
-        let (_, level) = window_rms_milli(window)
-        p.utt_peak_milli = std.num.max(p.utt_peak_milli, level)
+        p.utt_peak_milli = std.num.max(p.utt_peak_milli, rms_milli(power.sqrt()))
         for sample in window { p.utterance.push(sample) }
     } else {
         p.preroll.push(window)
     }
     match p.vad.step(speech, p.window_ms) {
         .Idle => .None,
-        .ResetDetector => .ResetDetector,
+        .ResetDetector => {
+            p.clear_tail()
+            .ResetDetector
+        },
         .SpeculativeDecode { .. } => .Speculate(p.snapshot()),
-        .DiscardSpeculative { generation } => .Discard(generation),
+        .DiscardSpeculative { generation } => {
+            p.clear_tail()
+            .Discard(generation)
+        },
         .Commit { .. } => {
             let c = p.snapshot()
             if !c.capped {
                 let silence = p.vad.silence_ms / p.window_ms * p.window_samples
-                let carry = std.num.min(silence, p.preroll.capacity)
+                let quiet = std.num.min(silence, p.total_samples - p.tail_end_sample)
+                let carry = std.num.min(quiet, p.preroll.capacity)
                 p.preroll.push(c.samples[c.samples.len() - carry..c.samples.len()])
             }
+            p.clear_tail()
             .Commit(move c)
         },
     }
