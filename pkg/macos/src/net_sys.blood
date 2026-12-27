@@ -6,6 +6,30 @@ pub struct NetReadResult {
     pub data: Vec<u8>
 }
 
+@derive(Copy, Eq)
+pub enum NetFault { None, Resolve, Tls, Prepare, Connect, HeadersTimeout, ReadTimeout, Disconnected, Cancelled }
+
+pub fn NetFault.name(f: NetFault) -> str {
+    match f {
+        .None => "none",
+        .Resolve => "resolve",
+        .Tls => "tls",
+        .Prepare => "prepare",
+        .Connect => "connect",
+        .HeadersTimeout => "headers_timeout",
+        .ReadTimeout => "read_timeout",
+        .Disconnected => "disconnected",
+        .Cancelled => "cancelled",
+    }
+}
+
+priv struct NetRequest {
+    url: str
+    headers: Vec<(str, str)>
+    body: str
+    hedge_ms: u64 = 4000
+}
+
 priv const NET_BUFFER_BYTES: u64 = 262_144
 
 priv struct NetStreamState {
@@ -15,13 +39,16 @@ priv struct NetStreamState {
     cancelled: bool = false
     wake: Option<std.sys.Waker> = .None
     diagnostic: str = ""
+    fault: NetFault = .None
+    fault_detail: str = ""
+    retry_after: str = ""
     ready: std.sync.Channel<bool>
     space: std.sync.Channel<bool>
 }
 
 priv struct NetJob {
     state: std.sync.Shared<std.sync.Mutex<NetStreamState>>
-    request: http.ClientRequest
+    request: NetRequest
 }
 
 priv struct NetStream {
@@ -41,7 +68,6 @@ priv struct NetWorkerInput {
 }
 
 priv fn net_request(url: str, headers: Vec<(str, str)>, body: str) -> Option<http.ClientRequest> {
-    let .Ok(_) = try http.parse_url(url) else { return .None }
     let req = if body.is_empty() { http.ClientRequest.get(url) } else { http.ClientRequest.post(url).with_json_body(body) }
     req.timeout = http.ClientTimeout { headers_ms: 15000, idle_ms: 20000, total_ms: 0 }
     for (name, value) in headers {
@@ -63,9 +89,9 @@ priv fn net_diagnostic(data: [u8]) -> str {
     while end < data.len() && end > 0 && data[end] >= 128 && data[end] < 192 { end -= 1 }
     let text = std.text.from_utf8_slice(data[0..end]) ?? return "[redacted]"
     let lower = std.text.ascii_lower_str(text)
-    if lower.contains("authorization") || lower.contains("token") || lower.contains("api-key") || lower.contains("cookie") { return "[redacted]" }
-    let safe = fall.core.session_safe(text) ?? return "[redacted]"
-    if safe.contains("[redacted]") { return "[redacted]" }
+    for prefix in ["sk-", "vck_", "bearer ", "api_key=", "authorization"] {
+        if lower.contains(prefix) { return "[redacted]" }
+    }
     text.replace("\r", " ").replace("\n", " ")
 }
 
@@ -80,22 +106,66 @@ priv fn net_roots(cache: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<t
     }
 }
 
-priv fn net_run(mut core: http.ClientReactorCore, input: NetWorkerInput, state: std.sync.Shared<std.sync.Mutex<NetStreamState>>, move request: http.ClientRequest) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+priv fn net_fail(state: std.sync.Shared<std.sync.Mutex<NetStreamState>>, fault: NetFault, detail: str) -> bool {
+    std.sync.Shared.with_mutex(state) { mut s =>
+        if !s.cancelled {
+            s.fault = fault
+            s.fault_detail = detail.clone()
+        }
+    }
+    false
+}
+
+priv fn net_transport_error(state: std.sync.Shared<std.sync.Mutex<NetStreamState>>, err: http.ClientError, reading: bool) {
+    if err is .Request { kind, .. } {
+        match kind {
+            .Tls { .. } => { net_fail(state, .Tls, "TLS handshake failed"); return },
+            .Dns { .. } => { net_fail(state, .Resolve, "host lookup failed"); return },
+            .Timeout { phase: .Header } => { net_fail(state, .HeadersTimeout, "no response headers within 15000ms"); return },
+            .Timeout { .. } if reading => { net_fail(state, .ReadTimeout, "no response data within 20000ms"); return },
+            .Cancelled => { net_fail(state, .Cancelled, "stream cancelled"); return },
+            _ => (),
+        }
+    }
+    if reading { let _ = net_fail(state, .Disconnected, "response ended before completion") }
+    else { let _ = net_fail(state, .Connect, "connection failed before response headers") }
+}
+
+priv fn net_prepare(config: http.ClientReactorConfig, input: NetWorkerInput, request: NetRequest, secure: bool, addresses: Vec<str>) -> Result<http.PreparedOpen, NetFault> needs { std.sys.TlsRoots } {
+    let req = net_request(request.url, request.headers, request.body) ?? return .Err(.Prepare)
+    let roots: Option<std.sync.Shared<tls.TrustStore>> = if secure {
+        .Some(net_roots(input.roots) ?? return .Err(.Tls))
+    } else { .None }
+    let prepared = config.prepare_request_shared(move req, move roots, addresses) ?? return .Err(.Prepare)
+    .Ok(move prepared)
+}
+
+priv fn net_run(mut core: http.ClientReactorCore, input: NetWorkerInput, state: std.sync.Shared<std.sync.Mutex<NetStreamState>>, request: NetRequest) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     let config = core.config()
-    let wake = core.waker(std.sys.Token { raw: 0 }) ?? return false
+    let wake = core.waker(std.sys.Token { raw: 0 }) ?? return net_fail(state, .Prepare, "cannot create network waker")
     let cancelled = std.sync.Shared.with_mutex(state) { mut s =>
         let old = std.mem.replace(mut s.wake, .Some(move wake))
         if move old is .Some(w) { w.release() }
         s.cancelled
     }
     if cancelled { return false }
-    let url = http.parse_url(request.url) ?? return false
-    let addresses = http.HostLookup.resolve(url.host) ?? return false
+    let url = http.parse_url(request.url) ?? return net_fail(state, .Prepare, "invalid request URL")
+    let addresses = http.HostLookup.resolve(url.host) ?? return net_fail(state, .Resolve, "host lookup failed")
+    if addresses.is_empty() { return net_fail(state, .Resolve, "host lookup returned no addresses") }
     if (std.sync.Shared.with_mutex(state) { mut s => s.cancelled }) { return false }
-    let roots: Option<std.sync.Shared<tls.TrustStore>> = if url.scheme is .Https { .Some(net_roots(input.roots) ?? return false) } else { .None }
-    let prepared = config.prepare_request_shared(move request, move roots, addresses) ?? return false
+    let secure = url.scheme is .Https
+    let prepared = match net_prepare(config, input, request, secure, addresses) {
+        .Ok(prep) => move prep,
+        .Err(.Tls) => return net_fail(state, .Tls, "cannot load TLS trust store"),
+        .Err(_) => return net_fail(state, .Prepare, "cannot prepare HTTP request"),
+    }
     if (std.sync.Shared.with_mutex(state) { mut s => s.cancelled }) { prepared.zeroize(); return false }
-    let ticket = core.submit_open(move prepared, std.sys.Clock.now())
+    let started = std.sys.Clock.now()
+    let ticket = core.submit_open(move prepared, started)
+    let hedge: Option<http.ReactorTicket> = .None
+    let hedge_pending = request.hedge_ms > 0
+    let primary_live = true
+    let winner: Option<http.ReactorTicket> = .None
     let handle: Option<http.BodyHandle> = .None
     let success = false
     let diagnostic = std.bytes.Bytes.new()
@@ -112,19 +182,54 @@ priv fn net_run(mut core: http.ClientReactorCore, input: NetWorkerInput, state: 
             continue
         }
         if read && handle is .Some(h) {
-            if core.submit_read(h, std.num.min(65536, room), std.sys.Clock.now()) is .Err(_) { break }
+            if core.submit_read(h, std.num.min(65536, room), std.sys.Clock.now()) is .Err(err) {
+                net_transport_error(state, err, true)
+                break
+            }
             read = false
         }
         if !core.has_events() {
-            let .Ok(_) = try core.poll_once(.None) else { break }
+            let wait: Option<u64> = .None
+            if hedge_pending {
+                let elapsed = std.sys.Clock.now() - started
+                let delay = request.hedge_ms * 1_000_000
+                if elapsed >= delay {
+                    hedge_pending = false
+                    // Each open gets its own reactor slot. No per-host connection limit queues the twin.
+                    if move net_prepare(config, input, request, secure, addresses) is .Ok(twin) {
+                        if (std.sync.Shared.with_mutex(state) { mut s => s.cancelled }) { twin.zeroize(); break }
+                        hedge = .Some(core.submit_open(move twin, std.sys.Clock.now()))
+                    }
+                    continue
+                }
+                wait = .Some(delay - elapsed)
+            }
+            let .Ok(_) = try core.poll_once(wait) else {
+                net_fail(state, .Disconnected, "network poll failed")
+                break
+            }
         }
         let events = core.take_events()
         for event in move events {
             match move event {
-                .Opened { response, .. } => {
-                    let (status, _, body) = response.into_parts()
+                .Opened { slot, gen, response } => {
+                    let (status, headers, body) = response.into_parts()
+                    if winner is .Some(_) {
+                        let _ = core.submit_close(move body, true, std.sys.Clock.now())
+                        continue
+                    }
+                    let opened = http.ReactorTicket { slot, gen }
+                    winner = .Some(opened)
+                    hedge_pending = false
+                    if opened != ticket { let _ = core.submit_cancel(ticket, std.sys.Clock.now()) }
+                    if hedge is .Some(other) && opened != other { let _ = core.submit_cancel(other, std.sys.Clock.now()) }
                     success = status >= 200 && status < 300
-                    std.sync.Shared.with_mutex(state) { mut s => s.status = status.to_i32() }
+                    std.sync.Shared.with_mutex(state) { mut s =>
+                        s.status = status.to_i32()
+                        if status == 429 || status == 503 || status == 529 {
+                            s.retry_after = headers.get("retry-after") ?? ""
+                        }
+                    }
                     let old = std.mem.replace(mut handle, .Some(move body))
                     if move old is .Some(prev) { let _ = core.submit_close(move prev, true, std.sys.Clock.now()) }
                     read = true
@@ -145,13 +250,30 @@ priv fn net_run(mut core: http.ClientReactorCore, input: NetWorkerInput, state: 
                     }
                     read = true
                 },
-                .OpenFailed { .. } => done = true,
-                .ReadFailed { .. } => done = true,
-                .Closed { .. } => done = true,
+                .OpenFailed { slot, gen, err, .. } => {
+                    if winner is .Some(_) { continue }
+                    let failed = http.ReactorTicket { slot, gen }
+                    if failed == ticket { primary_live = false }
+                    if hedge == .Some(failed) { hedge = .None }
+                    if !primary_live && hedge.is_none() {
+                        net_transport_error(state, err, false)
+                        done = true
+                    }
+                },
+                .ReadFailed { err, .. } => {
+                    net_transport_error(state, err, true)
+                    done = true
+                },
+                .Closed { slot, gen } => {
+                    if winner == .Some(http.ReactorTicket { slot, gen }) && !complete {
+                        net_fail(state, .Disconnected, "response closed before completion")
+                        done = true
+                    }
+                },
             }
         }
     }
-    if !success {
+    if !success && winner is .Some(_) {
         let message = net_diagnostic(diagnostic.into_vec())
         let data = std.bytes.of_str(message)
         std.sync.Shared.with_mutex(state) { mut s => s.data = move data; s.diagnostic = move message; s.terminal = -1 }
@@ -160,6 +282,7 @@ priv fn net_run(mut core: http.ClientReactorCore, input: NetWorkerInput, state: 
         let _ = core.submit_close(move body, !complete, std.sys.Clock.now())
     } else {
         let _ = core.submit_cancel(ticket, std.sys.Clock.now())
+        if hedge is .Some(other) { let _ = core.submit_cancel(other, std.sys.Clock.now()) }
     }
     for event in move core.take_events() {
         if move event is .Opened { response, .. } {
@@ -173,6 +296,8 @@ priv fn net_run(mut core: http.ClientReactorCore, input: NetWorkerInput, state: 
 priv fn net_stop(move stream: NetStream) {
     std.sync.Shared.with_mutex(stream.state) { mut s =>
         s.cancelled = true
+        s.fault = .Cancelled
+        s.fault_detail = "stream cancelled"
         s.terminal = -1
         s.space.close()
         s.ready.close()
@@ -183,7 +308,7 @@ priv fn net_stop(move stream: NetStream) {
 
 priv fn release_active(move active: std.sync.Shared<std.sync.Mutex<Option<NetStream>>>) {
     std.sync.Shared.release_mutex_with(move active) { move current =>
-        if move current is .Some(stream) { net_stop(move stream) }
+        if move current is .Some(stream) { release_stream(move stream) }
     }
 }
 
@@ -207,6 +332,7 @@ priv fn net_worker(move input: NetWorkerInput) needs { std.sys.Net, std.sys.Poll
             .Ok(reactor) => break move reactor,
             .Err(_) => {
                 let job = input.requests.recv() ?? return
+                net_fail(job.state, .Prepare, "cannot open HTTP reactor")
                 net_finish(input, move job.state, false)
             },
         }
@@ -215,7 +341,7 @@ priv fn net_worker(move input: NetWorkerInput) needs { std.sys.Net, std.sys.Poll
     loop {
         let job = input.requests.recv() ?? break
         let NetJob { state, request } = move job
-        let ok = net_run(mut core, input, state, move request)
+        let ok = net_run(mut core, input, state, request)
         net_finish(input, move state, ok)
     }
 }
@@ -244,7 +370,7 @@ priv fn net_dispatch(mut slots: Vec<NetSlot>, roots: std.sync.Shared<std.sync.Mu
         }
         if reserved { return .Some(slots[i].send.share()) }
     }
-    if slots.len() >= 32 { return .None }
+    if slots.len() >= 32 { net_fail(state, .Connect, "network worker limit reached"); return .None }
     let active = std.sync.Shared.new_mutex(Option.Some(NetStream { state: state.share() }))
     let requests = std.sync.Channel.new<NetJob>(1)
     let send = requests.sink()
@@ -256,6 +382,7 @@ priv fn net_dispatch(mut slots: Vec<NetSlot>, roots: std.sync.Shared<std.sync.Mu
             .Some(move sender)
         },
         .Err(err) => {
+            net_fail(state, .Prepare, "cannot start network worker")
             release_input(move err.arg)
             release_active(move active)
             std.sync.Sink.release(move send)
@@ -264,18 +391,36 @@ priv fn net_dispatch(mut slots: Vec<NetSlot>, roots: std.sync.Shared<std.sync.Mu
     }
 }
 
-priv fn net_stream_start(mut slots: Vec<NetSlot>, roots: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<tls.TrustStore>>>>, url: str, headers: Vec<(str, str)>, body: str) -> u64 needs { std.sys.Threads, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
-    let request = net_request(url, headers, body) ?? return 0
-    let state = std.sync.Shared.new_mutex(NetStreamState { ready: std.sync.Channel.new<bool>(1), space: std.sync.Channel.new<bool>(1) })
-    let .Some(sender) = net_dispatch(mut slots, roots, state) else { release_net_state(move state); return 0 }
+priv fn net_stream_start(mut slots: Vec<NetSlot>, roots: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<tls.TrustStore>>>>, move request: NetRequest) -> u64 needs { std.sys.Threads, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let state = net_state()
+    let .Some(sender) = net_dispatch(mut slots, roots, state) else { return net_failed_stream(move state) }
     defer std.sync.Sink.release(move sender)
     let job = NetJob { state: state.share(), request }
     if sender.send(move job) is .Err(error) {
         let unused = match move error { .Closed { item } => move item, .Full { item } => move item }
         release_net_state(move unused.state)
-        release_net_state(move state)
-        return 0
+        net_fail(state, .Prepare, "network worker unavailable")
+        return net_failed_stream(move state)
     }
+    net_box(move state)
+}
+
+priv fn net_state() -> std.sync.Shared<std.sync.Mutex<NetStreamState>> {
+    std.sync.Shared.new_mutex(NetStreamState { ready: std.sync.Channel.new<bool>(1), space: std.sync.Channel.new<bool>(1) })
+}
+
+priv fn net_launch_failure() -> u64 {
+    let state = net_state()
+    net_fail(state, .Prepare, "network launcher unavailable")
+    net_failed_stream(move state)
+}
+
+priv fn net_failed_stream(move state: std.sync.Shared<std.sync.Mutex<NetStreamState>>) -> u64 {
+    std.sync.Shared.with_mutex(state) { mut s => s.terminal = -1; s.ready.close() }
+    net_box(move state)
+}
+
+priv fn net_box(move state: std.sync.Shared<std.sync.Mutex<NetStreamState>>) -> u64 {
     match std.hot.try_box_new_shared(NetStream { state }) {
         .Ok(id) => id,
         .Err(unused) => { net_stop(move unused); 0 },
@@ -322,8 +467,18 @@ pub fn net_stream_read(id: u64, timeout_ms: u64) -> NetReadResult needs { std.sy
 
 pub fn net_stream_error(id: u64) -> str {
     std.hot.try_with_box<NetStream, str>(id) { stream =>
-        std.sync.Shared.with_mutex(stream.state) { mut s => "HTTP ${s.status}: ${s.diagnostic}" }
-    } ?? "Stream cancelled"
+        std.sync.Shared.with_mutex(stream.state) { mut s =>
+            let message = if s.fault != .None {
+                "transport_fault=${s.fault.name()}: ${s.fault_detail}"
+            } else if s.status == 0 {
+                "transport_fault=connect: awaiting response headers"
+            } else {
+                "HTTP ${s.status}: ${s.diagnostic}"
+            }
+            if !s.retry_after.is_empty() { message.push(" retry-after: ${s.retry_after}") }
+            message
+        }
+    } ?? "transport_fault=cancelled: stream cancelled"
 }
 
 pub service NetWorker {
@@ -332,9 +487,7 @@ pub service NetWorker {
 
 // Spawn only from the network layer. Model.Live also uses main-thread UI and ANE bindings.
 priv struct NetLaunch {
-    url: str
-    headers: Vec<(str, str)>
-    body: str
+    request: NetRequest
     reply: std.sync.Sink<u64>
 }
 
@@ -359,7 +512,7 @@ priv fn open_launcher() -> NetLauncher needs { std.sys.Threads, std.sys.Net, std
         }
         loop {
             let job = requests.recv() ?? break
-            let id = net_stream_start(mut slots, roots, job.url, job.headers, job.body)
+            let id = net_stream_start(mut slots, roots, move job.request)
             if job.reply.send(id) is .Err(_) { net_stream_cancel(id) }
             std.sync.Sink.release(move job.reply)
         }
@@ -383,20 +536,34 @@ pub layer NetWorker.Live: NetWorker needs { std.sys.Threads, std.sys.Net, std.sy
     let launcher: NetLauncher = open_launcher()
     defer close_launcher(move launcher)
     fn start(url: str, headers: Vec<(str, str)>, body: str) -> u64 {
-        let reply = std.sync.Channel.new<u64>(1)
-        defer std.sync.Channel.release(move reply)
-        let job = NetLaunch { url: url.clone(), headers: headers.clone(), body: body.clone(), reply: reply.sink() }
-        let sent = launcher.send.send(move job)
-        match move sent {
-            .Ok(_) => reply.recv() ?? 0,
-            .Err(error) => {
-                let unused = match move error {
-                    .Closed { item } => move item,
-                    .Full { item } => move item,
-                }
-                std.sync.Sink.release(move unused.reply)
-                0
-            },
-        }
+        let request = NetRequest { url: url.clone(), headers: headers.clone(), body: body.clone() }
+        net_launch(launcher, move request)
+    }
+}
+
+priv fn net_streaming(request: NetRequest) -> bool {
+    if request.body.is_empty() { return false }
+    for (name, value) in request.headers {
+        if std.text.ascii_lower_str(name) == "accept" && std.text.ascii_lower_str(value).contains("text/event-stream") { return true }
+    }
+    false
+}
+
+priv fn net_launch(launcher: NetLauncher, move request: NetRequest) -> u64 {
+    if !net_streaming(request) { request.hedge_ms = 0 }
+    let reply = std.sync.Channel.new<u64>(1)
+    defer std.sync.Channel.release(move reply)
+    let job = NetLaunch { request, reply: reply.sink() }
+    let sent = launcher.send.send(move job)
+    match move sent {
+        .Ok(_) => reply.recv() ?? net_launch_failure(),
+        .Err(error) => {
+            let unused = match move error {
+                .Closed { item } => move item,
+                .Full { item } => move item,
+            }
+            std.sync.Sink.release(move unused.reply)
+            net_launch_failure()
+        },
     }
 }

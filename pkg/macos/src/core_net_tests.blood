@@ -73,7 +73,7 @@ test "HTTP error includes the status and diagnostic body across reads" {
         defer std.sys.Net.close(move peer) ?? ()
         let wire = std.bytes.Bytes.new()
         assert std.sys.Net.recv_upto(peer, mut wire, 4096)? > 0
-        std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.1 429 Too Many Requests\r\nContent-Length: 10\r\n\r\nrate"))?
+        std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.1 429 Too Many Requests\r\nrEtRy-AfTeR: 2\r\nContent-Length: 10\r\n\r\nrate"))?
         assert net_stream_read(id, 50).code == -2
         std.sys.Net.send(peer, std.bytes.of_str(" limit"))?
         let result = net_stream_read(id, 2000)
@@ -81,11 +81,16 @@ test "HTTP error includes the status and diagnostic body across reads" {
         assert std.text.from_utf8_slice(result.data)? == "rate limit"
         let failed = net_stream_read(id, 0)
         assert failed.code == -1 && failed.status == 429 && failed.data.is_empty()
-        assert net_stream_error(id) == "HTTP 429: rate limit"
+        assert net_stream_error(id) == "HTTP 429: rate limit retry-after: 2"
+        assert fall.core.parse_retry_after_ms("Model stream failed (${net_stream_error(id)})") == .Some(2000)
     }
 }
 
 test "HTTP diagnostics cap the body and suppress credentials" {
+    assert net_diagnostic("context_length_exceeded: max_tokens") == "context_length_exceeded: max_tokens"
+    assert net_diagnostic("token limit") == "token limit"
+    assert net_diagnostic("invalid_api_key") == "invalid_api_key"
+    assert net_diagnostic("Bearer sk-secret") == "[redacted]"
     assert net_diagnostic("authorization: Bearer abc") == "[redacted]"
     assert net_diagnostic("sk-abc") == "[redacted]"
     let body = ""
@@ -93,6 +98,90 @@ test "HTTP diagnostics cap the body and suppress credentials" {
     assert net_diagnostic(body) == body
     body.push("y")
     assert net_diagnostic(body).len() == 512
+}
+
+test "one hedge on a separate socket wins stalled headers and closes the slow socket" {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
+        let launcher = open_launcher()
+        defer close_launcher(move launcher)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close(move listener) ?? ()
+        let port = std.sys.Net.local_port(listener)?
+        let started = std.sys.Clock.now()
+        let id = net_launch(launcher, NetRequest { url: "http://127.0.0.1:$port/chat", headers: [("Accept", "text/event-stream")], body: "hello", hedge_ms: 80 })
+        defer net_stream_cancel(id)
+        let slow = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close(move slow) ?? ()
+        let first = std.bytes.Bytes.new()
+        while !(first.to_str() ?? "").ends_with("\r\n\r\nhello") {
+            assert std.sys.Net.recv_upto(slow, mut first, 4096)? > 0
+        }
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let events: Vec<std.sys.PollEvent> = []
+        std.sys.Poll.register_fd(mut poll, listener.borrow(), .{ raw: 1 }, .of(.Readable))?
+        assert std.sys.Poll.wait(mut poll, mut events, .Some(2_000_000_000))? == 1
+        let fast = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close(move fast) ?? ()
+        assert std.sys.Clock.now() - started >= 80_000_000
+        std.sys.Poll.register_fd(mut poll, slow.borrow(), .{ raw: 2 }, .of(.Readable))?
+        let second = std.bytes.Bytes.new()
+        while !(second.to_str() ?? "").ends_with("\r\n\r\nhello") {
+            assert std.sys.Net.recv_upto(fast, mut second, 4096)? > 0
+        }
+        assert first.to_str()? == second.to_str()?
+        std.sys.Net.send(fast, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n"))?
+        assert std.sys.Poll.wait(mut poll, mut events, .Some(500_000_000))? == 1
+        assert events[0].token.raw == 2
+        assert std.sys.Net.recv_upto(slow, mut first, 1)? == 0
+        std.sys.Poll.deregister_fd(mut poll, slow.borrow())?
+        std.sys.Net.send(fast, std.bytes.of_str("fast"))?
+        let result = net_stream_read(id, 500)
+        assert result.code == 1 && result.status == 200 && std.text.from_utf8_slice(result.data)? == "fast"
+        assert net_stream_read(id, 500).code == 0
+        assert std.sys.Clock.now() - started < 500_000_000
+        assert std.sys.Poll.wait(mut poll, mut events, .Some(0))? == 0
+    }
+}
+
+test "refused TCP connection reports a typed fault without response bytes" {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup, NetWorker.Live } {
+        let port = {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close(move listener) ?? ()
+            std.sys.Net.local_port(listener)?
+        }
+        let id = NetWorker.start("http://127.0.0.1:$port/refused", [], "")
+        defer net_stream_cancel(id)
+        let failed = net_stream_read(id, 2000)
+        assert failed.code == -1 && failed.status == 0 && failed.data.is_empty()
+        assert net_stream_error(id).starts_with("transport_fault=connect: ")
+        assert !net_stream_error(id).contains("HTTP 0:")
+    }
+}
+
+test "invalid request and truncated body expose distinct faults" {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup, NetWorker.Live } {
+        let bad = NetWorker.start("invalid", [], "")
+        defer net_stream_cancel(bad)
+        assert net_stream_read(bad, 2000).code == -1
+        assert net_stream_error(bad).starts_with("transport_fault=prepare: ")
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close(move listener) ?? ()
+        let port = std.sys.Net.local_port(listener)?
+        let id = NetWorker.start("http://127.0.0.1:$port/short", [], "")
+        defer net_stream_cancel(id)
+        {
+            let peer = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close(move peer) ?? ()
+            let wire = std.bytes.Bytes.new()
+            assert std.sys.Net.recv_upto(peer, mut wire, 4096)? > 0
+            std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n"))?
+        }
+        let failed = net_stream_read(id, 2000)
+        assert failed.code == -1 && failed.status == 200 && failed.data.is_empty()
+        assert net_stream_error(id).starts_with("transport_fault=disconnected: ")
+    }
 }
 
 priv layer SlowLookup: http.HostLookup needs { std.sys.Clock } {
