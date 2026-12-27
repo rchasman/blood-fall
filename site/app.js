@@ -55,7 +55,7 @@
   const installCode = document.getElementById("install-code");
   const installCommands = {
     terminal: installCode.textContent,
-    agent: `On Apple Silicon with macOS 15 or later, check for Blood 0.0.23 and Xcode Command Line Tools. Run this command:\n${installCode.textContent}\nVerify with blood-fall status. Model weights install separately. Set BLOODFALL_CLOUD_STT=0 to keep transcription local.`,
+    agent: `On Apple Silicon with macOS 15 or later, check for Blood 0.0.25 and Xcode Command Line Tools. Run this command:\n${installCode.textContent}\nVerify with blood-fall status. Model weights install separately. Set BLOODFALL_CLOUD_STT=0 to keep transcription local.`,
     mcp: '{"mcpServers":{"blood-fall":{"command":"blood-fall","args":["mcp"]}}}',
   };
   const copyBtn = document.getElementById("install-copy");

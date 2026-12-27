@@ -65,27 +65,23 @@ elif [[ -f assets/emblem-floating.png ]] && command -v sips >/dev/null; then
 fi
 plutil -lint "$plist"
 
-identity=${BLOODFALL_SIGN_IDENTITY:-}
-sign_keychain=''
-if [[ -z $identity ]]; then
-    local_kc="$HOME/.config/blood-fall/signing.keychain-db"
-    local_pass="$HOME/.config/blood-fall/signing.pass"
-    if [[ -f $local_kc && -f $local_pass ]]; then
-        security unlock-keychain -p "$(cat "$local_pass")" "$local_kc" >/dev/null 2>&1 || true
-        if security find-identity -p codesigning "$local_kc" 2>/dev/null | /usr/bin/grep -F '"BloodFall Local Dev"' >/dev/null; then
-            identity='BloodFall Local Dev'
-            sign_keychain="$local_kc"
-        fi
-    fi
+SIGN_ID=${BLOODFALL_CODESIGN_ID:-${CODESIGN_IDENTITY:-}}
+if [[ -z $SIGN_ID ]]; then
+    SIGN_ID=$(security find-identity -v -p codesigning | awk '
+        /"BloodFall Local Dev"/ && !dev { dev = $2 }
+        /"Developer ID Application:/ && !distribution { distribution = $2 }
+        /"Apple Development:/ && !apple { apple = $2 }
+        END {
+            if (dev) print dev
+            else if (distribution) print distribution
+            else if (apple) print apple
+        }')
 fi
-if [[ -z $identity ]]; then
-    identity=-
-    echo 'Using an ad-hoc signature. Run scripts/make-signing-cert.sh for a stable identity.' >&2
+if [[ -z $SIGN_ID ]]; then
+    SIGN_ID=-
+    echo 'Note: ad-hoc signing (-). Run ./scripts/setup-dev-cert.sh once for stable macOS TCC permissions across rebuilds.' >&2
 fi
-sign_args=(--force --sign "$identity")
-if [[ -n $sign_keychain ]]; then
-    sign_args+=(--keychain "$sign_keychain")
-fi
+sign_args=(--force --sign "$SIGN_ID")
 codesign "${sign_args[@]}" dist/blood-fall
 cp dist/blood-fall "$contents/MacOS/BloodFall"
 

@@ -2,7 +2,7 @@
 
 Use voice or text to control macOS apps. Press **Option+Shift+Space**, then say or type a request. For example, point at a button and say `click this`, or ask where to find Export to see a circle around the control.
 
-**100% Pure [Blood](https://blood-lang.org/) 0.0.23.** The signed **16 MB** `BloodFall.app` contains the native voice library. Model weights are separate. The repository contains 0 `.c`, `.m`, `.mm`, `.h`, `.swift` or `.py` files.
+**100% Pure [Blood](https://blood-lang.org/) 0.0.25.** The signed **16 MB** `BloodFall.app` contains the native voice library. Model weights are separate. The repository contains 0 `.c`, `.m`, `.mm`, `.h`, `.swift` or `.py` files.
 
 The effect-typed `pkg/core` has no ambient capabilities (`caps: []`). In `pkg/macos`, Blood calls `objc_msgSend`, CoreGraphics, CoreAudio, ScreenCaptureKit and IOKit directly through `@c_fn` and `@c_symbol`. Metal transcription runs through `libtranscribe.dylib`.
 
@@ -24,6 +24,8 @@ Ask “Where is Export?” Then ask “What does it do?” Both turns appear in 
 
 Local speech detection and transcription run in the app process with **transcribe.cpp v0.6.0**. After setup, local voice works offline. It uses no sidecar process or loopback HTTP server. The [setup script](scripts/fetch-local-models.sh) installs the model files separately from the app.
 
+Before speech recognition (ASR), the pure Blood `declick` filter repairs brief mouth clicks and keyboard ticks. Untimed Metal ASR runs use `TRANSCRIBE_TIMESTAMPS_NONE` to skip timestamp generation.
+
 Measured on an Apple M5 Max:
 
 | Stage | Model | Load | Warm time |
@@ -34,6 +36,8 @@ Measured on an Apple M5 Max:
 The 24 American English clips included background noise, technical terms and minimal pairs. Word error rate was **2.35%**. Exact matches: **20/22** scored transcripts. The `ScreenVocabulary` prompt includes names and labels from the screen. Terms from `AXDocument` stay local.
 
 **Learn My Voice.** Choose this option in the menu bar. Read three sentences aloud to save a voiceprint in `~/.config/blood-fall/voiceprint.json`. The pure Blood implementation of WeSpeaker ResNet34 uses Accelerate (`cblas_sgemm` and `vDSP`). In tests, it filtered out YouTube audio, podcasts and other speakers in the room before transcription. **“Stop” bypasses the voiceprint check.**
+
+Pure Blood code checks the CoreAudio process list (`kAudioHardwarePropertyProcessObjectList`) for active media playback. While media plays, the idle voiceprint check automatically requires a closer match.
 
 With the lid open, use the built-in mic and play audio through AirPods. For stereo hands-free mode, set `BLOODFALL_AIRPODS_STEREO=1`. IOKit supplies lid state. `MicWatchdog` detects digital silence and restarts stalled input. The Frontdesk-inspired noise floor adapts to the room. A final check masks the app’s own sound cues.
 
@@ -93,7 +97,7 @@ Measured on Apple M5 Max (128 GB, macOS 27.3) with zero desktop input posted:
 - **Compile-time checks:** `pkg/core` and `pkg/sim` declare `caps: []` for zero ambient capabilities. The `Guide` and `DryRun` paths omit `Input` from `needs`. A call to `Input.perform` there is a compile error.
 - **Single use:** `Input.perform` requires a linear `Approval` token for the exact action. Consumption occurs before checks for expiry, input epoch, action digest and target fingerprint. A stale token cannot be reused. `GrantStore` and `UndoJournal` bound standing grants and reversible actions in RAM.
 
-## Built-in Blood 0.0.23 packages
+## Built-in Blood 0.0.25 packages
 
 | Package | Use in blood-fall |
 | --- | --- |
@@ -106,7 +110,7 @@ Measured on Apple M5 Max (128 GB, macOS 27.3) with zero desktop input posted:
 
 ## Project checks
 
-On the M5 Max, **861 native tests** passed with `BLOOD_RT_SCRUB=1`. All **29/29 VM proofs** passed across 9 `pkg/verify` suites. AddressSanitizer (ASan) draw, raster, and speaker tests passed. `blood lint` reported 0 findings. The signed app passed strict `codesign` verification. All **33/33** live [streaming voice scenarios](scripts/voice-stream-test.sh) passed on Metal.
+On the M5 Max, **873 native tests** passed with `BLOOD_RT_SCRUB=1`. All **29/29 VM proofs** passed across 9 `pkg/verify` suites. AddressSanitizer (ASan) draw, raster, and speaker tests passed. `blood lint` reported 0 findings. The signed app passed strict `codesign` verification. All **33/33** live [streaming voice scenarios](scripts/voice-stream-test.sh) passed on Metal.
 
 Three stateful multi-step simulations plus a wrong-click positive control in `pkg/sim` (`sim_dense`, `sim_canvas`, `sim_long`, `sim_control_wrong_click`) exercise the live `run_live` path with a mutable world and ground-truth scorer (**24/24 deterministic digests**, **0/158 wrong actions** across conformance trials, **6/6 anti-vacuous mutations caught**). See [docs/eval.md](docs/eval.md).
 
@@ -126,14 +130,14 @@ blood-fall eval --live-omlx
 
 ## Quick Start
 
-Use an Apple Silicon Mac with macOS 15.0+, Xcode Command Line Tools and Blood 0.0.23. For local vision with oMLX, start the server with a vision model.
+Use an Apple Silicon Mac with macOS 15.0+, Xcode Command Line Tools and Blood 0.0.25. For local vision with oMLX, start the server with a vision model.
 
 ```bash
 git clone https://github.com/rchasman/blood-fall.git
 cd blood-fall
 
-# Optional: keep the same signing identity across builds.
-./scripts/make-signing-cert.sh
+# Optional: run once to keep macOS TCC permissions across rebuilds.
+./scripts/setup-dev-cert.sh
 
 ./scripts/fetch-local-models.sh all
 
