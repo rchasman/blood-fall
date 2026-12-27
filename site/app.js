@@ -55,7 +55,7 @@
   const installCode = document.getElementById("install-code");
   const installCommands = {
     terminal: installCode.textContent,
-    agent: "Clone https://github.com/rchasman/blood-fall and enter the repo. Use Blood 0.0.23 on Apple Silicon. Run ./scripts/fetch-local-models.sh dylib vad asr for in-process transcribe.cpp v0.6.0, Silero VAD v6.2 on the CPU and Qwen3-ASR-1.7B-Q8_0.gguf on Metal. Run ./scripts/install.sh and verify with blood-fall status. Local voice requires no Python or sidecar. Set BLOODFALL_CLOUD_STT=0 to keep transcription local, or set AI_GATEWAY_API_KEY for optional cloud fallback to microsoft/mai-transcribe-2.5 through Vercel AI Gateway with zero data retention (ZDR).",
+    agent: `On Apple Silicon with macOS 15 or later, check for Blood 0.0.23 and Xcode Command Line Tools. Run this command:\n${installCode.textContent}\nVerify with blood-fall status. Model weights install separately. Set BLOODFALL_CLOUD_STT=0 to keep transcription local.`,
     mcp: '{"mcpServers":{"blood-fall":{"command":"blood-fall","args":["mcp"]}}}',
   };
   const copyBtn = document.getElementById("install-copy");
@@ -123,8 +123,8 @@
       callout: "",
       status: "Your pointer is over Share. The share sheet is open.",
       lines: [
-        { cmd: "click @cursor", tag: "Share (#6) under pointer" },
-        { cmd: "done", tag: "AXPress" },
+        { cmd: "click @cursor", tag: "pointer close-up: Share (#6)" },
+        { cmd: "done", tag: "AXPress: Confirmed" },
       ],
     },
     share: {
@@ -138,7 +138,7 @@
       status: "Choose a recipient in the share sheet. Nothing has been sent.",
       lines: [
         { cmd: "click #6", tag: "Share control" },
-        { cmd: "done", tag: "share sheet open" },
+        { cmd: "await human", tag: "choose a recipient" },
       ],
     },
     circle: {
@@ -278,7 +278,7 @@
     } else {
       approvalPanel.hidden = true;
       safetyCaption.hidden = false;
-      safetyCaption.innerHTML = "The <code>caps: []</code> declaration in <code>pkg/core/package.blood</code> means no ambient capabilities. The macOS FFI is in <code>pkg/macos</code>.";
+      safetyCaption.innerHTML = "The <code>caps: []</code> declaration in <code>pkg/core/package.blood</code> means no ambient capabilities. Blood calls macOS APIs directly from <code>pkg/macos</code> through <code>@c_fn</code> and <code>@c_symbol</code>.";
       safetyCode.innerHTML = `
         <span class="source-row"><code class="source-text"><span class="tk-t">Package</span> {</code></span>
         <span class="source-row"><code class="source-text">    name: <span class="tk-s">"fall_core"</span></code></span>

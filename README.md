@@ -2,31 +2,54 @@
 
 Use voice or text to control macOS apps. Press **Option+Shift+Space**, then say or type a request. For example, point at a button and say `click this`, or ask where to find Export to see a circle around the control.
 
-**100% pure [Blood](https://blood-lang.org/) 0.0.23.** The app, packages and tests contain 0 `.m`, `.c`, `.h` or `.swift` files. Native macOS bindings use `@c_fn` and `@c_symbol`.
+**100% Pure [Blood](https://blood-lang.org/) 0.0.23.** The signed **16 MB** `BloodFall.app` contains the native voice library. Model weights are separate. The repository contains 0 `.c`, `.m`, `.mm`, `.h`, `.swift` or `.py` files.
+
+The effect-typed `pkg/core` has no ambient capabilities (`caps: []`). In `pkg/macos`, Blood calls `objc_msgSend`, CoreGraphics, CoreAudio, ScreenCaptureKit and IOKit directly through `@c_fn` and `@c_symbol`. Metal transcription runs through `libtranscribe.dylib`.
 
 ## How a request runs
 
 Ask “Where is Export?” Then ask “What does it do?” Both turns appear in the same conversation. You can also use the CLI or connect an MCP client.
 
-- **Vision and local oMLX:** Each non-private model request includes a fresh screenshot and Accessibility (AX) controls (on Retina displays, use screenshot coordinates for `zoom`). `blood-fall` auto-detects nested `~/.omlx/models/<org>/<model>` directories (with `config.json`) and pre-forks its static system prompt in the background at HUD startup using two loopback-only `max_tokens=1` calls so Turn 1 hits the in-RAM prefix cache. Configure oMLX with Metal 4 `a8_prefill` and `DFlash2` adaptive drafting on the GPU. Stable app hints and conversation text precede the changing screen and clock lines for prefix reuse.
+- **Point and ask:** Point at a control and ask “What does this do?” The request includes a close-up around the pointer. A persistent ScreenCaptureKit `SCStream` records 10 fps to a RAM-only ring buffer. A six-frame storyboard shows recent changes. Warm reuse took **11 ms or less** on the M5 Max.
+- **Take turns:** Use `await human` to pause for your input or `await screen` to wait for a screen change. Use `combo` for timed key sequences. Drag paths avoid gaps between displays.
+- **Local vision:** For non-private requests, the model context includes a screenshot and macOS Accessibility (AX) controls. Use screenshot coordinates for `zoom` on Retina displays. With oMLX, two startup requests cache the static prompt before the first turn.
 - **HUD:** Drag the two-tier HUD to reposition it. It stays below the display notch. Click the 18 x 18 logo in the menu bar for **Show Last Reply**, **Copy Last Reply** or **Snap HUD to Top Center**.
 - **Callouts:** Each line has 18 pt text on a translucent background. `ReadingTime` sets the display time from 4.5 s to 45 s. Hover over a callout to pause the timer.
-- **Guide mode:** Ask for a circle, box, arrow or freehand drawing. With `draw`, strokes follow quadratic Bézier curves. Drawings with three or more strokes stay visible for 30 s. `DrawingsOnScreen` lists visible marks in the model context.
+- **Guide mode:** Ask for a circle, box, arrow or freehand drawing. Three or more strokes stay visible for 30 s. Each annotation has a version so an old visibility update cannot hide a newer mark.
 - **Windows:** Use `arrange left`, `arrange right`, `arrange full` or `arrange top_left` with any app that supports window positioning through macOS Accessibility (AX). `WindowArranger` uses AX for placement. `DialogReader` adds modal sheets and alerts to the context.
 - **Conversation:** The thread is in `~/.config/blood-fall/session.json` (mode `0600`). Older exchanges are summarized on your Mac while the HUD is idle. The timeline includes the active app and window title. Set `BLOODFALL_TIMELINE_OFF=1` to disable sampling.
 - **Provider privacy:** Cloud requests can include conversation context, control text and screenshots. A local fast model can run alongside a cloud planner. Check `blood-fall status` before you use sensitive data.
 
 ## Voice
 
-With the lid open, use the built-in microphone for input and AirPods for playback. This avoids the lower audio quality of Bluetooth hands-free profile (HFP) call mode. Audio input resumes automatically after a stall. The local `VoicePipeline` uses AudioToolbox VoiceProcessingIO for echo cancellation and an anti-aliasing FIR filter for resampling from 48 kHz to 16 kHz.
+Local speech detection and transcription run in the app process with **transcribe.cpp v0.6.0**. After setup, local voice works offline. It uses no sidecar process or loopback HTTP server. The [setup script](scripts/fetch-local-models.sh) installs the model files separately from the app.
 
-Run `./scripts/fetch-local-models.sh dylib vad asr` to install the local voice models and library. **transcribe.cpp v0.6.0** runs in the app process on Apple Silicon. Silero VAD v6.2 detects speech on the CPU. Metal accelerates transcription with `Qwen3-ASR-1.7B-Q8_0.gguf`. Local voice requires no Python, sidecar or network connection.
+Measured on an Apple M5 Max:
+
+| Stage | Model | Load | Warm time |
+| --- | --- | ---: | ---: |
+| Speech detection on CPU | `silero-vad-v6.2-F32.gguf` | 36 ms | 15.3 µs/frame |
+| Transcription on Metal | `Qwen3-ASR-1.7B-Q8_0.gguf` | 119 ms cold (`mmap`) | **69.3 ms p50** |
+
+The 24 American English clips included background noise, technical terms and minimal pairs. Word error rate was **2.35%**. Exact matches: **20/22** scored transcripts. The `ScreenVocabulary` prompt includes names and labels from the screen. Terms from `AXDocument` stay local.
+
+**Learn My Voice.** Choose this option in the menu bar. Read three sentences aloud to save a voiceprint in `~/.config/blood-fall/voiceprint.json`. The pure Blood implementation of WeSpeaker ResNet34 uses Accelerate (`cblas_sgemm` and `vDSP`). In tests, it filtered out YouTube audio, podcasts and other speakers in the room before transcription. **“Stop” bypasses the voiceprint check.**
+
+With the lid open, use the built-in mic and play audio through AirPods. For stereo hands-free mode, set `BLOODFALL_AIRPODS_STEREO=1`. IOKit supplies lid state. `MicWatchdog` detects digital silence and restarts stalled input. The Frontdesk-inspired noise floor adapts to the room. A final check masks the app’s own sound cues.
 
 For optional cloud fallback, set `AI_GATEWAY_API_KEY`. Audio can then go to `microsoft/mai-transcribe-2.5` through Vercel AI Gateway with zero data retention (ZDR). Set `BLOODFALL_CLOUD_STT=0` to keep transcription local.
 
 Explicit commands and follow-ups skip the speech check. When idle, Blood Fall can send the transcript, active app, redacted window title and a short excerpt of the last reply to Jev through AI Gateway with ZDR. Set `BLOODFALL_AMBIENT_GATE=0` to disable this check. Without a Gateway key or a confident answer, the HUD shows what it heard. Press **Type** to send it.
 
-The [voice suite](scripts/voice-stream-test.sh) covers 33 streaming scenarios. Say “stop” to interrupt an active task. Replies appear as text. Set `BLOODFALL_SOUNDS=0` to mute the glass cues.
+Say “stop” to interrupt a task, even mid-speech. Replies appear as text. Set `BLOODFALL_SOUNDS=0` to mute the glass cues.
+
+## The drop
+
+The liquid-ruby drop shows **12 states at 60 Hz**. It stretches into an oval during planning. A wave moves through it as text streams. A directional spring pulls it toward click and drag targets. It pulses for confirmation and turns dark garnet in privacy mode. Click to poke it. Click three times for a heartbeat.
+
+The pure Blood 2.5D rasterizer combines a signed distance field and a heightfield at 192 × 192 pixels. Linear HDR shading uses Beer-Lambert transmission, swirling plasma veins and a separable tent filter for bloom. Shear thinning lets the drop stretch more as it moves faster. At 16 kHz, `VoiceSpectrum` uses a 256-point Hann-windowed FFT for the 12-capsule HUD waveform.
+
+On the M5 Max with `--release`, **p95 raster time ranged from 1.01 to 1.16 ms** across all 9 sustained states. Warm frames had **0 heap allocations**.
 
 ## Benchmarks
 
@@ -62,7 +85,8 @@ Measured on Apple M5 Max (128 GB, macOS 27.3) with zero desktop input posted:
 
 ## Safety
 
-- **Confirm:** Only for irreversible actions such as sending a message, press physical **Tab** after the first 500 ms. Earlier presses are rejected. Press **Esc** to cancel.
+- **Confirm:** To send a message or take another irreversible action, wait 500 ms and press **Tab** once on your keyboard. Earlier presses have no effect. Press **Esc** to cancel.
+- **Delivery:** Each input has a receipt: `NotSent`, `Confirmed`, `Partial` or `Uncertain`. For partial delivery, the receipt gives the count already sent. Undo stops at a barrier such as a sent message. Feedback times are relative to screen capture, so you can tell which actions a frame can show.
 - **Window and modal identity:** `ax_sys` resolves live macOS `CGWindowID` (`_AXUIElementGetWindow`) and nested `AXSheet` or modal `AXDialog` identity in one shared path. Focus checks compare bundle, PID, window ID and modal ID across lock and confirmation boundaries, refusing same-app window switches, window-ID loss and clicks outside an active modal.
 - **Stop:** Press **Esc twice**, say **"stop"** (including mid-speech) or move your mouse.
 - **Privacy:** Password manager windows are excluded from screenshots and AX reads. Add app bundle IDs or hosts to your own `~/.config/blood-fall/blocked.txt` to extend the exclusions. The voice gate discards rejected speech.
@@ -82,7 +106,7 @@ Measured on Apple M5 Max (128 GB, macOS 27.3) with zero desktop input posted:
 
 ## Project checks
 
-Exhaustive `pkg/verify` conformance suites cover the agent, approval, VAD, HUD, context and privacy, `LoopRing`, `LLMResilience`, `ClickStats`, `GrantStore` and `TriggerMachine`.
+On the M5 Max, **855 native tests** passed with `BLOOD_RT_SCRUB=1`. All **29/29 VM proofs** passed across 9 `pkg/verify` suites. AddressSanitizer (ASan) draw, raster, and speaker tests passed. `blood lint` reported 0 findings. The signed app passed strict `codesign` verification. All **33/33** live [streaming voice scenarios](scripts/voice-stream-test.sh) passed on Metal.
 
 Three stateful multi-step simulations plus a wrong-click positive control in `pkg/sim` (`sim_dense`, `sim_canvas`, `sim_long`, `sim_control_wrong_click`) exercise the live `run_live` path with a mutable world and ground-truth scorer (**24/24 deterministic digests**, **0/158 wrong actions** across conformance trials, **6/6 anti-vacuous mutations caught**). See [docs/eval.md](docs/eval.md).
 
@@ -90,7 +114,7 @@ Run the voice suite after you install the local models and build the app. Use a 
 
 ```bash
 blood check
-blood test
+BLOOD_RT_SCRUB=1 blood test
 blood lint
 blood lint --dead
 blood bench -O3
@@ -111,16 +135,10 @@ cd blood-fall
 # Optional: keep the same signing identity across builds.
 ./scripts/make-signing-cert.sh
 
-./scripts/fetch-local-models.sh dylib vad asr
+./scripts/fetch-local-models.sh all
 
 ./scripts/install.sh
 open ~/Applications/BloodFall.app
-```
-
-If you upgraded from an earlier build, you can remove the old virtual environment after you verify local voice:
-
-```bash
-rm -rf ~/Library/Application\ Support/BloodFall/venv/qwen-asr
 ```
 
 In **System Settings > Privacy & Security**, grant **Accessibility** and **Screen Recording**. For voice, grant **Microphone** and, if requested, **Speech Recognition**.
@@ -145,7 +163,7 @@ Set variables in the process environment or in `~/.config/blood-fall/env`, `~/.z
 
 | Provider | Key | Fast model / planner |
 | --- | --- | --- |
-| 1. AI Gateway | `AI_GATEWAY_API_KEY` | `anthropic/claude-haiku-5.5` / `openai/gpt-6.2-sol-fast` |
+| 1. AI Gateway | `AI_GATEWAY_API_KEY` | `anthropic/claude-haiku-5.5` / `google/gemini-4-neon-fast` |
 | 2. OpenAI | `OPENAI_API_KEY` | `gpt-4.1-mini` / `gpt-4.1` |
 | 3. Anthropic | `ANTHROPIC_API_KEY` or `FX_FABLE_ANTHROPIC_API_KEY` | `claude-haiku-4-5-20251001` / `claude-sonnet-4-5-20250929` |
 | 4. Gemini | `GEMINI_API_KEY` or `GOOGLE_AI_API_KEY` | `gemini-2.5-flash` / `gemini-2.5-pro` |
