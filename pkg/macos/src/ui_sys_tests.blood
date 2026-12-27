@@ -224,13 +224,11 @@ test "voice decoder drains partial and commit jobs and clears speaking when reco
         for _ in 0..50 { let _ = pipeline.push_window(window.view_of(), true) }
         let recent = partial_samples(pipeline)
         assert recent.len() == 25600 && recent[0] == 0.0f32
-        let asr = ParakeetAsr { handle: std.Box.new(0), destroy: 0, create_stream: 0, destroy_stream: 0,
-            accept: 0, decode: 0, get_result: 0, destroy_result: 0 }
         let jobs = std.sync.Channel.new<(u64, VoiceDecode)>(0)
         let send = jobs.sink()
         let done = std.sync.Channel.new<bool>(1)
         defer std.sync.Channel.release(move done)
-        assert start_decoder(VoiceDecoder { mail: id, asr, jobs, done: done.sink() })
+        assert start_decoder(VoiceDecoder { mail: id, asr: .None, jobs, done: done.sink() })
         let sent = send.send((input_stop_epoch(), VoiceDecode.Partial(1, move recent)))
         let s = test_hud()
         s.voice = id
@@ -426,11 +424,11 @@ priv fn voice_test_mail() -> VoiceMailbox {
 
 priv fn resolve_test(mut v: VoiceSession, now: u64) needs { SttJobs, UiSystem, std.Unsafe } {
     let next: Option<(u64, VoiceDecode)> = .None
-    voice_mailbox(v.mail) { mut m => next = m.poll_cloud(input_stop_epoch(), now) }
+    voice_mailbox(v.mail) { mut m => next = m.poll_cloud(input_stop_epoch(), now, m.loopback.is_some()) }
     if move next is .Some((epoch, job)) && job is .Resolve(slice, text, dialogue) { v.resolve(epoch, slice, text, dialogue) }
 }
 
-test "untrusted and empty Parakeet escalate real speech and execute Tab once" {
+test "untrusted and empty local transcripts escalate real speech and execute Tab once" {
     let cases = ["Таб.", "", "赢", "When we have a little bit more"]
     let executed = 0u64
     provide { std.Unsafe } { provide { UiSystem } {
@@ -468,16 +466,14 @@ test "cloud stop waits for decoder classification then invalidates queued speech
         slice.gen += 1
         v.route_text("Click Save", slice, false)
         let next: Option<(u64, VoiceDecode)> = .None
-        voice_mailbox(id) { mut m => next = m.poll_cloud(epoch, 100); assert m.commands.is_empty() }
+        voice_mailbox(id) { mut m => next = m.poll_cloud(epoch, 100, false); assert m.commands.is_empty() }
         assert input_stop_epoch() == epoch
         let resolution = next ?? fail NotFound {}
         let jobs = std.sync.Channel.new<(u64, VoiceDecode)>(1)
         let send = jobs.sink()
         let done = std.sync.Channel.new<bool>(1)
         defer std.sync.Channel.release(move done)
-        let asr = ParakeetAsr { handle: std.Box.new(0), destroy: 0, create_stream: 0, destroy_stream: 0,
-            accept: 0, decode: 0, get_result: 0, destroy_result: 0 }
-        assert start_decoder(VoiceDecoder { mail: id, asr, jobs, done: done.sink() })
+        assert start_decoder(VoiceDecoder { mail: id, asr: .None, jobs, done: done.sink() })
         let result = send.send(move resolution)
         std.sync.Sink.release(move send)
         assert result is .Ok(_)
@@ -566,6 +562,82 @@ priv fn voice_qwen_mail() -> VoiceMailbox {
     let m = voice_test_mail()
     m.loopback = .Some(LocalSttConfig { url: "http://127.0.0.1:9000", model: "Qwen3-ASR", timeout_ms: 500 })
     m
+}
+
+priv fn check_gateway_only(state: SidecarState, message: str) needs { UiSystem, std.Unsafe, SttJobs } {
+    let mail = voice_qwen_mail()
+    let config = mail.loopback.clone()
+    assert !mail.apply_sidecar(state, config)
+    assert mail.listening == message && mail.notice == message && mail.loopback.is_none()
+    let .Ok(id) = std.hot.try_box_new_shared(move mail) else { assert false; return }
+    defer { let _ = std.hot.try_box_into_inner<VoiceMailbox>(id) }
+    let v = VoiceSession { mail: id, epoch: input_stop_epoch() }
+    v.route_text("", voice_cloud_slice(), false)
+    resolve_test(mut v, 100)
+    assert test_voice_command(id) == "Tab"
+}
+
+test "failed Qwen with Gateway listens and routes speech to MAI" {
+    provide { std.Unsafe } { provide { UiSystem, VoiceSttTest([.Ready("Tab")], 1, 0) } {
+        check_gateway_only(.Failed, "Cloud speech only. Voice stop is slower.")
+    } }
+}
+
+test "failed Qwen without Gateway reports the local install action" {
+    let mail = voice_qwen_mail()
+    mail.gateway = .None
+    let config = mail.loopback.clone()
+    assert mail.apply_sidecar(.Failed, config)
+    assert mail.failure == "Local speech unavailable. Run local-stt.sh --install"
+}
+
+test "foreign Qwen port permits only Gateway requests" {
+    provide { std.Unsafe } { provide { UiSystem, VoiceSttTest([.Ready("Tab")], 1, 0) } {
+        check_gateway_only(.ForeignPort, "Port 8090 in use")
+    } }
+}
+
+priv layer VoiceEpochJobs: SttJobs needs { UiSystem, std.Unsafe } {
+    let cancels: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    defer check_stt_count(cancels, 1)
+    fn submit(config: CloudSttConfig, samples: Vec<f32>, vocab: Vec<str>, deadline_ms: u64) -> u64 {
+        assert config.provider is .Local && samples == [0.5f32] && vocab.is_empty() && deadline_ms > 0
+        1
+    }
+    fn poll(id: u64) -> CloudSttState {
+        assert id == 1
+        let _ = input_abort_all()
+        .Pending
+    }
+    fn cancel(id: u64) { assert id == 1; let _ = cancels.fetch_add(1, .Relaxed) }
+}
+
+test "epoch change cancels plain Qwen before a late command can route" {
+    provide { std.Unsafe } { provide { UiSystem, std.sys.Host, VoiceEpochJobs } {
+        let mail = voice_qwen_mail()
+        let asr = QwenAsr.new(mail.loopback ?? fail NotFound {})
+        let .Ok(id) = std.hot.try_box_new_shared(move mail) else { fail NotFound {} }
+        defer { let _ = std.hot.try_box_into_inner<VoiceMailbox>(id) }
+        let v = VoiceSession { mail: id, epoch: input_stop_epoch() }
+        let slice = voice_cloud_slice()
+        let text = v.plain(.Some(asr), slice.samples.view_of(), .None) ?? ""
+        assert text.is_empty() && input_stop_epoch() == v.epoch + 1
+        v.route_text(text, slice, false)
+        voice_mailbox(id) { mut m => assert m.commands.is_empty() && m.cloud.is_empty() }
+    } }
+}
+
+test "biased Qwen vocabulary echo falls back to the plain command" {
+    provide { std.Unsafe } { provide { UiSystem, VoiceSttTest([.Ready("PostHog Supabase Vercel")], 1, 0) } {
+        let mail = voice_qwen_mail()
+        mail.gateway = .None
+        let .Ok(id) = std.hot.try_box_new_shared(move mail) else { fail NotFound {} }
+        defer { let _ = std.hot.try_box_into_inner<VoiceMailbox>(id) }
+        let v = VoiceSession { mail: id, epoch: input_stop_epoch() }
+        v.route_text("Click Save", voice_cloud_slice(), false)
+        resolve_test(mut v, 100)
+        assert test_voice_command(id) == "Click Save"
+    } }
 }
 
 test "Qwen agreement cancels pending Gateway before its deadline" {
@@ -671,7 +743,10 @@ test "Gateway activates once while trusted asides reflexes and stops stay local"
         provide { VoiceCloudEnv(.None) } { assert voice_enable_cloud(id) }
         let s = test_hud()
         s.voice = id
-        voice_mailbox(id) { mut m => assert m.notice == "Gateway ZDR STT active (BLOODFALL_CLOUD_STT=0 to disable)" }
+        voice_mailbox(id) { mut m =>
+            let config = m.gateway ?? return assert false
+            assert config.provider is .Gateway && config.model == "microsoft/mai-transcribe-2.5"
+        }
         s.poll_voice()
         voice_mailbox(id) { mut m => assert m.notice.is_empty() }
         let slice = voice_cloud_slice()

@@ -12,9 +12,9 @@ priv struct VoiceCloud {
 struct VoiceMailbox {
     gateway: Option<CloudSttConfig> = .None, loopback: Option<LocalSttConfig> = .None,
     cloud: std.VecDeque<VoiceCloud> = std.VecDeque.new(), retired: Vec<u64> = [], resolving: u64 = 0,
-    user_vocab: Vec<str> = [], screen_vocab: Vec<str> = [], screen_gen: u64 = 0, notice: str = "",
+    user_vocab: Vec<str> = [], screen_vocab: Vec<str> = [], screen_gen: u64 = 0, notice: str = "", listening: str = "Listening",
     discarded_gen: u64 = 0, discarded_seq: u64 = 0,
-    task_active: bool = false, stop: bool = false, started: bool = false, failed: bool = false, level: i32 = 0,
+    task_active: bool = false, stop: bool = false, started: bool = false, failed: bool = false, failure: str = "Voice worker unavailable", level: i32 = 0,
     decoder_id: u64 = 0, speaking_gen: u64 = 0, partial_pending: bool = false, next_partial: u64 = 0,
     reply_until_ms: u64 = 0, dialogue_gen: u64 = 0, routing: bool = false, routing_gen: u64 = 0,
     fast_release_gen: u64 = 0, fast_release_seq: u64 = 0,
@@ -60,10 +60,7 @@ priv fn VoiceMailbox.park_cloud(mut m: VoiceMailbox, slice: fall.core.VoiceCommi
         m.cloud.push_back(move job)
     }
     if reused { return }
-    if m.cloud.len() >= 2 {
-        if !spec { m.notice = "Voice queue full. Please repeat." }
-        return
-    }
+    if spec && m.cloud.len() >= 2 { return }
     let vocab = if m.screen_gen == slice.gen { m.screen_vocab.clone() } else { m.user_vocab.clone() }
     m.cloud.push_back(VoiceCloud { epoch, slice: slice.clone(), local: text.clone(), spec, dialogue, vocab })
     m.routing = true
@@ -73,15 +70,15 @@ priv fn VoiceMailbox.cancel_retired(mut m: VoiceMailbox) needs { SttJobs } {
     loop { let id = m.retired.pop() ?? break; SttJobs.cancel(id) }
 }
 
-priv fn VoiceMailbox.advance_cloud(mut m: VoiceMailbox, mut job: VoiceCloud, now: u64, busy: u64) needs { SttJobs } {
+priv fn VoiceMailbox.advance_cloud(mut m: VoiceMailbox, mut job: VoiceCloud, now: u64, busy: u64, ready: bool) needs { SttJobs } {
     if job.winner.is_some() { return }
     if job.deadline == 0 {
-        if m.gateway is .Some(config) { job.deadline = now + config.timeout_ms }
+        if m.gateway is .Some(config) { job.deadline = now + std.num.min(config.timeout_ms, std.u64.MAX - now) }
         else if m.loopback is .Some(config) { job.deadline = now + std.num.min(config.timeout_ms, std.u64.MAX - now) }
     }
     if !job.submitted && now < job.deadline {
-        if busy == 2 { return }
-        if m.loopback is .Some(config) { job.qwen = start_local_stt_job(config, job.slice.samples, job.vocab, job.deadline).id }
+        if busy >= 2 { return }
+        if ready && m.loopback is .Some(config) { job.qwen = start_local_stt_job(config, job.slice.samples, job.vocab, job.deadline).id }
         job.submitted = true
     }
     let ms = job.slice.speech_ms
@@ -143,7 +140,7 @@ priv fn VoiceMailbox.advance_cloud(mut m: VoiceMailbox, mut job: VoiceCloud, now
     }
 }
 
-fn VoiceMailbox.poll_cloud(mut m: VoiceMailbox, epoch: u64, now: u64) -> Option<(u64, VoiceDecode)> needs { SttJobs } {
+fn VoiceMailbox.poll_cloud(mut m: VoiceMailbox, epoch: u64, now: u64, ready: bool) -> Option<(u64, VoiceDecode)> needs { SttJobs } {
     m.cancel_retired()
     if m.cloud.is_empty() { return .None }
     let pending = std.mem.replace(mut m.cloud, std.VecDeque.new())
@@ -152,7 +149,7 @@ fn VoiceMailbox.poll_cloud(mut m: VoiceMailbox, epoch: u64, now: u64) -> Option<
     loop {
         let job = pending.pop_front() ?? break
         if m.stop || job.epoch != epoch { m.retire_cloud(job); continue }
-        m.advance_cloud(mut job, now, busy)
+        m.advance_cloud(mut job, now, busy, ready)
         if job.qwen != 0 { busy += 1 }
         if job.remote != 0 { busy += 1 }
         if next.is_none() && m.cloud.is_empty() && !job.spec && job.winner is .Some(text) {
@@ -194,9 +191,32 @@ priv fn ui_dispatch(entry: u64, id: u64) needs { LibDl } {
     LibDl.dispatch_async(dl_sym(DL_RTLD_DEFAULT, "dispatch_async_f"), queue, id, entry)
 }
 
+fn voice_probe_sidecar(config: LocalSttConfig) -> SidecarHealth needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    match probe_qwen_health(local_stt_health_url(config.url), config.model) {
+        .Ready => .Ready, .Loading => .Loading, .Foreign => .Foreign, .Down => .Down,
+    }
+}
+
+priv bundle VoiceSidecarSystem = { LibDl, ObjcApi, InputCgApi, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys,
+    std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+
+priv fn voice_ensure_sidecar(config: LocalSttConfig, trigger: SidecarTrigger) -> SidecarState needs { VoiceSidecarSystem } {
+    let rt = ObjcRt.open()
+    let bundle = rt.msg0(rt.cls("NSBundle"), rt.sel("mainBundle"))
+    let path = rt.from_ns_string(rt.msg0(bundle, rt.sel("bundlePath")))
+    let (script, python) = sidecar_resolve_paths(path, std.sys.Env.var("HOME") ?? "", ".")
+    let health = voice_probe_sidecar(config)
+    let state = qwen_sidecar_ensure(local_stt_is_managed(), health, script, python, trigger)
+    if health == .Foreign { return .ForeignPort }
+    if state == .Unmanaged && health == .Down { return .Failed }
+    if state == .Stopped || ((state == .Adopted || state == .Unmanaged) && health == .Loading) { return .Loading }
+    state
+}
+
 @c_fn("bf_hud_warm")
 pub fn bf_hud_warm(_id: u64) {
-    provide { std.Unsafe } { provide { LibDl, std.sys.SystemFs, std.sys.SystemEnv, ObjcApi, InputCgApi, SoundApi } {
+    provide { std.Unsafe } { provide { LibDl, std.sys.Host, std.sys.ProcSys, ObjcApi, InputCgApi, SoundApi } {
+        if local_stt_config() is .Some(config) { let _ = voice_ensure_sidecar(config, .Poll) }
         sound_cues_warmup()
         ane_shared_warmup()
     } }
@@ -354,11 +374,10 @@ fn VoiceSession.partial_text(mut v: VoiceSession, text: str, gen: u64) needs { U
 priv enum VoiceDecode { Partial(u64, Vec<f32>), Route(fall.core.VoiceCommit, bool), Resolve(fall.core.VoiceCommit, str, bool) }
 
 priv struct VoiceDecoder {
-    mail: u64, asr: ParakeetAsr, done: std.sync.Sink<bool>, jobs: std.sync.Channel<(u64, VoiceDecode)>
+    mail: u64, asr: Option<QwenAsr>, done: std.sync.Sink<bool>, jobs: std.sync.Channel<(u64, VoiceDecode)>
 }
 
-priv fn VoiceDecoder.close(move d: VoiceDecoder) needs { LibDl } {
-    d.asr.close()
+priv fn VoiceDecoder.close(move d: VoiceDecoder) {
     std.sync.Channel.release(move d.jobs)
     std.sync.Sink.release(move d.done)
 }
@@ -372,7 +391,19 @@ fn VoiceCache.decode(mut cache: VoiceCache, slice: fall.core.VoiceCommit, spec: 
     spoken
 }
 
-priv fn VoiceDecoder.run(move d: VoiceDecoder) needs { UiSystem, std.Unsafe } {
+fn VoiceSession.plain(v: VoiceSession, asr: Option<QwenAsr>, samples: [f32], partial_gen: Option<u64>) -> Option<str> needs { UiSystem, std.Unsafe, SttJobs, std.sys.Clock } {
+    let qwen = asr ?? return .None
+    let timeout: u64 = if partial_gen.is_some() { 250 } else { 500 }
+    qwen.transcribe_plain(samples, timeout) {
+        let cancelled = true
+        voice_mailbox(v.mail) { mut m =>
+            cancelled = m.stop || (partial_gen is .Some(gen) && m.speaking_gen != gen)
+        }
+        cancelled || v.epoch != input_stop_epoch()
+    }
+}
+
+priv fn VoiceDecoder.run(move d: VoiceDecoder) needs { UiSystem, std.Unsafe, SttJobs, std.sys.Clock } {
     defer VoiceDecoder.close(move d)
     let v = VoiceSession { mail: d.mail }
     let generation: u64 = 0
@@ -391,18 +422,24 @@ priv fn VoiceDecoder.run(move d: VoiceDecoder) needs { UiSystem, std.Unsafe } {
         }
         let live = false
         let active = false
-        voice_mailbox(d.mail) { mut m => live = !m.stop; active = m.task_active && m.speaking_gen == gen }
+        let local = false
+        voice_mailbox(d.mail) { mut m =>
+            live = !m.stop
+            active = m.task_active && m.speaking_gen == gen
+            local = m.loopback.is_some()
+        }
+        let ready = local && qwen_sidecar_is_ready()
         match job {
             .Resolve(_, _, _) => {},
             .Partial(_, samples) => {
                 if live && active && v.epoch == input_stop_epoch() && (!v.stopped || v.stopped_gen != gen) {
-                    if d.asr.transcribe(samples.view_of()) is .Some(text) { v.partial_text(text, gen) }
+                    if ready && v.plain(d.asr, samples.view_of(), .Some(gen)) is .Some(text) { v.partial_text(text, gen) }
                 }
                 voice_mailbox(d.mail) { mut m => m.partial_pending = false }
             },
             .Route(slice, spec) => {
                 if live && v.epoch == input_stop_epoch() {
-                    let spoken = cache.decode(slice, spec) { samples => d.asr.transcribe(samples) }
+                    let spoken = cache.decode(slice, spec) { samples => if ready { v.plain(d.asr, samples, .None) } else { .None } }
                     v.route_text(spoken, slice, spec)
                 }
                 if !spec { voice_mailbox(d.mail) { mut m =>
@@ -548,8 +585,25 @@ fn start_decoder(move decoder: VoiceDecoder) -> bool needs { UiSystem } {
     true
 }
 
-priv fn ui_live_voice(id: u64, tick: (mut VoiceMailbox) -> Option<(u64, VoiceDecode)>) needs { UiSystem, AudioApi, AudioCallbacks, std.sys.Env, std.sys.Fs, std.Unsafe } {
-    let asr = ui_asr_open() ?? return
+priv fn ui_live_voice(id: u64, tick: (mut VoiceMailbox) -> Option<(u64, VoiceDecode)>) needs { UiSystem, AudioApi, AudioCallbacks, VoiceSidecarSystem } {
+    let config = local_stt_config()
+    let asr: Option<QwenAsr> = if config is .Some(cfg) { .Some(QwenAsr.new(cfg)) } else { .None }
+    let sleep = dl_sym(DL_RTLD_DEFAULT, "usleep")
+    let state = if config is .Some(cfg) { voice_ensure_sidecar(cfg, .ManualStart) } else { SidecarState.Failed }
+    loop {
+        let hold = true
+        let stopped = true
+        voice_mailbox(id) { mut m =>
+            stopped = m.stop
+            hold = m.apply_sidecar(state, config)
+        }
+        if stopped { return }
+        if !hold { break }
+        if !voice_warming(state) { return }
+        let _ = LibDl.sleep_us(sleep, 250_000)
+        if config is .Some(cfg) { state = voice_ensure_sidecar(cfg, .Poll) }
+    }
+    let next_probe = sys_now_ms() + 500
     let jobs = std.sync.Channel.new<(u64, VoiceDecode)>(8)
     let send = jobs.sink()
     let done = std.sync.Channel.new<bool>(1)
@@ -580,7 +634,6 @@ priv fn ui_live_voice(id: u64, tick: (mut VoiceMailbox) -> Option<(u64, VoiceDec
     } else { voice_mailbox(id) { mut m => m.started = true } }
     let epoch = input_stop_epoch()
     let out: Vec<f32> = []
-    let sleep = dl_sym(DL_RTLD_DEFAULT, "usleep")
     loop {
         let rel_gen: u64 = 0
         let rel_seq: u64 = 0
@@ -598,6 +651,11 @@ priv fn ui_live_voice(id: u64, tick: (mut VoiceMailbox) -> Option<(u64, VoiceDec
         if rel_gen != 0 { let _ = pipeline.use_short_endpoint(rel_gen, rel_seq) }
         let _ = LibDl.sleep_us(sleep, 8000)
         let now = sys_now_ms()
+        if voice_warming(state) && now >= next_probe && config is .Some(cfg) {
+            state = voice_ensure_sidecar(cfg, .Poll)
+            next_probe = sys_now_ms() + 500
+            voice_mailbox(id) { mut m => let _ = m.apply_sidecar(state, config) }
+        }
         if capture == 0 {
             if now < recovery.retry_at { continue }
             let retry_mode = recovery.retry_mode(mode)
@@ -605,7 +663,10 @@ priv fn ui_live_voice(id: u64, tick: (mut VoiceMailbox) -> Option<(u64, VoiceDec
             if capture == 0 {
                 if startup_retries > 0 {
                     startup_retries -= 1
-                    if startup_retries == 0 { return }
+                    if startup_retries == 0 {
+                        voice_mailbox(id) { mut m => m.failure = "Mic unavailable" }
+                        return
+                    }
                 }
                 recovery.use_aec = true
                 recovery.retry(sys_now_ms())
@@ -662,10 +723,12 @@ priv fn ui_live_voice(id: u64, tick: (mut VoiceMailbox) -> Option<(u64, VoiceDec
                     m.routing_gen = pipeline.vad.generation
                 }
                 m.speaking_gen = if pipeline.vad.in_speech { pipeline.vad.generation } else { 0 }
-                partial = m.reserve_partial(pipeline.vad, now)
+                partial = m.loopback.is_some() && m.reserve_partial(pipeline.vad, now)
             }
             if partial {
-                let _ = send.send((epoch, VoiceDecode.Partial(pipeline.vad.generation, partial_samples(pipeline))))
+                if send.try_send((epoch, VoiceDecode.Partial(pipeline.vad.generation, partial_samples(pipeline)))) is .Err(_) {
+                    voice_mailbox(id) { mut m => m.partial_pending = false }
+                }
             }
             match move event {
                 .ResetDetector => { if detector is .Some(vad) { vad.reset() } },
@@ -678,17 +741,26 @@ priv fn ui_live_voice(id: u64, tick: (mut VoiceMailbox) -> Option<(u64, VoiceDec
     }
 }
 
+priv fn voice_warming(state: SidecarState) -> bool {
+    state == .Starting || state == .Loading || state == .Backoff
+}
+
+fn VoiceMailbox.apply_sidecar(mut m: VoiceMailbox, state: SidecarState, config: Option<LocalSttConfig>) -> bool {
+    let hud = sidecar_hud_state(state, m.gateway.is_some())
+    m.loopback = if state == .Ready || state == .Adopted || state == .Unmanaged { config.clone() } else { .None }
+    if !hud.hold_mic { m.listening = hud.message.clone() }
+    if hud.hold_mic && !voice_warming(state) { m.failure = hud.message.clone() }
+    else { m.notice = hud.message.clone() }
+    hud.hold_mic
+}
+
 fn voice_enable_cloud(id: u64) -> bool needs { std.sys.Env, std.sys.Fs } {
     let gateway = cloud_stt_config()
     let loopback = local_stt_config()
     if gateway.is_none() && loopback.is_none() { return false }
     let vocab = fall.core.build_stt_vocabulary(load_user_stt_vocab(), "", [], 40)
     voice_mailbox(id) { mut m =>
-        if gateway is .Some(config) && config.provider is .Gateway {
-            m.notice = "Gateway ZDR STT active (BLOODFALL_CLOUD_STT=0 to disable)"
-        }
         m.gateway = gateway.clone()
-        m.loopback = loopback.clone()
         m.user_vocab = vocab.clone()
     }
     true
@@ -700,16 +772,17 @@ pub fn bf_hud_voice(id: u64) {
     let slot: u64 = 0
     voice_mailbox(id) { mut m => slot = std.mem.replace(mut m.decoder_id, 0) }
     if slot != 0 {
-        provide { std.Unsafe } { provide { UiSystem } {
+        provide { std.Unsafe } { provide { UiSystem, std.sys.Host, std.sys.Threads.Live, http.DnsLookup, SttJobs.Live } {
             VoiceDecoder.run(std.hot.box_into_inner<VoiceDecoder>(slot))
         } }
         return
     }
-    provide { std.Unsafe } { provide { UiSystem, AudioApi, AudioCallbacks, std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.Unsafe } { provide { UiSystem, AudioApi, AudioCallbacks, std.sys.Host, std.sys.ProcSys } {
         // The capture callback owns one service layer across all 8 ms ticks.
         if voice_enable_cloud(id) {
-            provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup, SttJobs.Live } {
-                ui_live_voice(id) { mut m => m.poll_cloud(input_stop_epoch(), std.sys.Clock.now() / 1_000_000) }
+            provide { std.sys.Threads.Live, http.DnsLookup, SttJobs.Live } {
+                ui_live_voice(id) { mut m => m.poll_cloud(input_stop_epoch(), std.sys.Clock.now() / 1_000_000,
+                    !m.cloud.is_empty() && m.loopback.is_some() && qwen_sidecar_is_ready()) }
             }
         } else { ui_live_voice(id) { mut _m => .None } }
     } }
@@ -722,7 +795,7 @@ fn UiState.start_voice(mut s: UiState) needs { UiSystem } {
     s.stop_voice()
     match std.hot.try_box_new_shared(VoiceMailbox { task_active: s.queues.task != 0, commands: std.VecDeque.new() }) {
         .Ok(id) => { s.voice = id; ui_dispatch(std.ffi.CFn.raw(UiApi.voice()), id) },
-        .Err(_) => { let _ = s.hud.step(.CaptureFailed(s.hud.capture_epoch)); s.status_text("Mic unavailable") },
+        .Err(_) => { let _ = s.hud.step(.CaptureFailed(s.hud.capture_epoch)); s.status_text("Voice worker unavailable") },
     }
 }
 
@@ -738,11 +811,13 @@ fn UiState.stop_voice(mut s: UiState) {
 fn UiState.poll_voice(mut s: UiState) needs { UiSystem, std.Unsafe } {
     if s.voice == 0 { return }
     let failed = false
+    let failure = ""
     let started = false
     let notice = ""
     let commands: std.VecDeque<(u64, str, VoiceRoute)> = std.VecDeque.new()
     voice_mailbox(s.voice) { mut m =>
         failed = m.failed
+        if failed { failure = m.failure.clone() }
         started = m.started
         m.started = false
         s.level = m.level
@@ -752,7 +827,7 @@ fn UiState.poll_voice(mut s: UiState) needs { UiSystem, std.Unsafe } {
     if failed {
         s.stop_voice()
         s.event(.CaptureFailed(s.hud.capture_epoch))
-        s.status_text("Mic unavailable")
+        s.status_text(failure)
         return
     }
     if started { s.event(.CaptureStarted(s.hud.capture_epoch)) }
@@ -769,9 +844,4 @@ fn UiState.poll_voice(mut s: UiState) needs { UiSystem, std.Unsafe } {
             },
         }
     }
-}
-
-priv fn ui_asr_open() -> Option<ParakeetAsr> needs { LibDl, std.sys.Fs, std.sys.Env } {
-    if (std.sys.Env.var("BLOODFALL_PARAKEET") ?? "") == "0" { return .None }
-    ParakeetAsr.open(parakeet_dir())
 }
