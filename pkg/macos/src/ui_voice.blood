@@ -3,8 +3,9 @@ namespace fall.macos
 @derive(Copy)
 priv enum VoiceRoute { Command(bool), Aside }
 
-priv struct VoiceMailbox {
+struct VoiceMailbox {
     task_active: bool = false, stop: bool = false, started: bool = false, failed: bool = false, level: i32 = 0,
+    decoder_id: u64 = 0, speaking_gen: u64 = 0, partial_pending: bool = false, next_partial: u64 = 0,
     commands: std.VecDeque<(u64, str, VoiceRoute)>
 }
 
@@ -98,10 +99,73 @@ priv fn VoiceSession.gate(mut v: VoiceSession, prompt: str, slice: fall.core.Voi
     v.verdict
 }
 
-priv fn VoiceSession.route(mut v: VoiceSession, asr: ParakeetAsr, slice: fall.core.VoiceCommit, spec: bool) needs { UiSystem, std.Unsafe } {
-    if v.epoch != input_stop_epoch() { return }
-    let text = asr.transcribe(slice.samples.view_of()) ?? return
-    v.route_text(text, slice, spec)
+fn VoiceMailbox.reserve_partial(mut m: VoiceMailbox, vad: fall.core.VadState, now: u64) -> bool {
+    if !vad.in_speech || vad.silence_ms != 0 || vad.speech_ms < 450 { return false }
+    if !m.task_active || m.stop || m.partial_pending || now < m.next_partial { return false }
+    m.partial_pending = true
+    m.next_partial = now + 250
+    true
+}
+
+priv fn VoiceSession.abort_once(mut v: VoiceSession, gen: u64, partial: bool) -> bool needs { UiSystem, std.Unsafe } {
+    if v.stopped && v.stopped_gen == gen { return true }
+    let aborted = false
+    voice_mailbox(v.mail) { mut m =>
+        if partial && (!m.task_active || m.speaking_gen != gen) { return }
+        if !m.stop && v.epoch == input_stop_epoch() {
+            let _ = input_abort_all()
+            aborted = true
+        }
+    }
+    if aborted {
+        v.epoch += 1
+        v.stopped_gen = gen
+        v.stopped = true
+    }
+    aborted
+}
+
+fn VoiceSession.partial_text(mut v: VoiceSession, text: str, gen: u64) needs { UiSystem, std.Unsafe } {
+    if fall.core.is_early_stop_phrase(text) { let _ = v.abort_once(gen, true) }
+}
+
+priv enum VoiceDecode { Partial(u64, Vec<f32>), Route(fall.core.VoiceCommit, bool) }
+
+priv struct VoiceDecoder {
+    mail: u64, asr: ParakeetAsr, done: std.sync.Sink<bool>, jobs: std.sync.Channel<(u64, VoiceDecode)>
+}
+
+priv fn VoiceDecoder.close(move d: VoiceDecoder) needs { LibDl } {
+    d.asr.close()
+    std.sync.Channel.release(move d.jobs)
+    std.sync.Sink.release(move d.done)
+}
+
+priv fn VoiceDecoder.run(move d: VoiceDecoder) needs { UiSystem, std.Unsafe } {
+    defer VoiceDecoder.close(move d)
+    let v = VoiceSession { mail: d.mail }
+    let generation: u64 = 0
+    loop {
+        let (epoch, job) = d.jobs.recv() ?? break
+        let gen = match job { .Partial(g, _) => g, .Route(slice, _) => slice.gen }
+        if generation != gen { generation = gen; v.epoch = epoch }
+        let live = false
+        let active = false
+        voice_mailbox(d.mail) { mut m => live = !m.stop; active = m.task_active && m.speaking_gen == gen }
+        match job {
+            .Partial(_, samples) => {
+                if live && active && v.epoch == input_stop_epoch() && (!v.stopped || v.stopped_gen != gen) {
+                    if d.asr.transcribe(samples.view_of()) is .Some(text) { v.partial_text(text, gen) }
+                }
+                voice_mailbox(d.mail) { mut m => m.partial_pending = false }
+            },
+            .Route(slice, spec) => {
+                if live && v.epoch == input_stop_epoch() {
+                    if d.asr.transcribe(slice.samples.view_of()) is .Some(text) { v.route_text(text, slice, spec) }
+                }
+            },
+        }
+    }
 }
 
 priv fn voice_needs_ane_gate(action: fall.core.VoiceAction, prompt: str) -> bool {
@@ -110,6 +174,7 @@ priv fn voice_needs_ane_gate(action: fall.core.VoiceAction, prompt: str) -> bool
 
 fn VoiceSession.route_text(mut v: VoiceSession, text: str, slice: fall.core.VoiceCommit, spec: bool) needs { UiSystem, std.Unsafe } {
     if text.is_empty() || v.epoch != input_stop_epoch() { return }
+    if v.stopped && v.stopped_gen == slice.gen && fall.core.is_early_stop_phrase(text) { return }
     let stopped = true
     let task_active = false
     voice_mailbox(v.mail) { mut m => stopped = m.stop; task_active = m.task_active }
@@ -118,19 +183,7 @@ fn VoiceSession.route_text(mut v: VoiceSession, text: str, slice: fall.core.Voic
         task_active, is_live_mic: true, sim_mode: false, human_typing: ui_human_typing() })
     if action == .Ignore { return }
     let stop = action == .Stop || action == .StopAndRun
-    if stop && (!v.stopped || v.stopped_gen != slice.gen) {
-        let next: u64 = 0
-        voice_mailbox(v.mail) { mut m =>
-            if !m.stop && v.epoch == input_stop_epoch() {
-                let _ = input_abort_all()
-                next = v.epoch + 1
-            }
-        }
-        if next == 0 { return }
-        v.epoch = next
-        v.stopped_gen = slice.gen
-        v.stopped = true
-    }
+    if stop && !v.abort_once(slice.gen, false) { return }
     if action == .Stop || (spec && stop) { return }
     let prompt = if stop { fall.core.split_stop_remainder(text) ?? return } else { text.clone() }
     if prompt.is_empty() { return }
@@ -184,9 +237,35 @@ fn silero_window(mut pipeline: fall.core.VoicePipeline, window: [f32], detected:
     event
 }
 
+fn partial_samples(pipeline: fall.core.VoicePipeline) -> Vec<f32> {
+    let end = pipeline.utterance.len()
+    let start = end - std.num.min(end, fall.core.VAD_SAMPLE_RATE * 16 / 10)
+    [sample for sample in pipeline.utterance[start..end]]
+}
+
+fn start_decoder(move decoder: VoiceDecoder) -> bool needs { UiSystem } {
+    let id = decoder.mail
+    let slot = match std.hot.try_box_new_shared(move decoder) {
+        .Ok(slot) => slot,
+        .Err(unused) => {
+            VoiceDecoder.close(move unused)
+            return false
+        },
+    }
+    voice_mailbox(id) { mut m => m.decoder_id = slot }
+    ui_dispatch(std.ffi.CFn.raw(UiApi.voice()), id)
+    true
+}
+
 priv fn ui_live_voice(id: u64) needs { UiSystem, AudioApi, AudioCallbacks, std.sys.Env, std.sys.Fs, std.Unsafe } {
     let asr = ui_asr_open() ?? return
-    defer asr.close()
+    let jobs = std.sync.Channel.new<(u64, VoiceDecode)>(0)
+    let send = jobs.sink()
+    let done = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move done)
+    defer { std.sync.Sink.release(move send); let _ = done.recv() ?? false }
+    let decoder = VoiceDecoder { mail: id, asr, jobs, done: done.sink() }
+    if !start_decoder(move decoder) { return }
     let detector: Option<SileroVad> = if (std.sys.Env.var("BLOODFALL_SILERO") ?? "") == "0" { .None }
         else { SileroVad.open("${dl_models_root()}/voice/silero_vad_v5.onnx", 0.5f32) }
     defer { if std.mem.replace(mut detector, .None) is .Some(vad) { vad.destroy() } }
@@ -200,7 +279,7 @@ priv fn ui_live_voice(id: u64) needs { UiSystem, AudioApi, AudioCallbacks, std.s
     defer { if capture != 0 { audio_capture_close(capture) } }
     let recovery = VoiceRecovery { last_frame: sys_now_ms() }
     voice_mailbox(id) { mut m => m.started = true }
-    let v = VoiceSession { mail: id, epoch: input_stop_epoch() }
+    let epoch = input_stop_epoch()
     let out: Vec<f32> = []
     let sleep = dl_sym(DL_RTLD_DEFAULT, "usleep")
     loop {
@@ -227,8 +306,10 @@ priv fn ui_live_voice(id: u64) needs { UiSystem, AudioApi, AudioCallbacks, std.s
             recovery.retry(sys_now_ms())
             level = 0
             framer = fall.core.AudioFramer.new()
+            let generation = pipeline.vad.generation
             pipeline = fall.core.VoicePipeline.new()
-            v = VoiceSession { mail: id, epoch: input_stop_epoch() }
+            pipeline.vad.generation = generation
+            voice_mailbox(id) { mut m => m.speaking_gen = 0 }
             if detector is .Some(vad) { vad.reset() }
             continue
         }
@@ -245,13 +326,21 @@ priv fn ui_live_voice(id: u64) needs { UiSystem, AudioApi, AudioCallbacks, std.s
             }
             level = if pipeline.vad.in_speech { milli } else { 0 }
             if !in_speech && pipeline.vad.in_speech {
-                v.epoch = input_stop_epoch()
+                epoch = input_stop_epoch()
                 voice_prefetch_start()
             }
-            match event {
+            let partial = false
+            voice_mailbox(id) { mut m =>
+                m.speaking_gen = if pipeline.vad.in_speech { pipeline.vad.generation } else { 0 }
+                partial = m.reserve_partial(pipeline.vad, now)
+            }
+            if partial {
+                let _ = send.send((epoch, VoiceDecode.Partial(pipeline.vad.generation, partial_samples(pipeline))))
+            }
+            match move event {
                 .ResetDetector => { if detector is .Some(vad) { vad.reset() } },
-                .Speculate(slice) => v.route(asr, slice, true),
-                .Commit(slice) => v.route(asr, slice, false),
+                .Speculate(slice) => { let _ = send.send((epoch, VoiceDecode.Route(move slice, true))) },
+                .Commit(slice) => { let _ = send.send((epoch, VoiceDecode.Route(move slice, false))) },
                 _ => {},
             }
         }
@@ -260,7 +349,13 @@ priv fn ui_live_voice(id: u64) needs { UiSystem, AudioApi, AudioCallbacks, std.s
 
 @c_fn("bf_hud_voice")
 pub fn bf_hud_voice(id: u64) {
-    provide { std.Unsafe } { provide { UiSystem, AudioApi, AudioCallbacks, std.sys.SystemEnv, std.sys.SystemFs } { ui_live_voice(id) } }
+    // Both dispatch jobs enter here. Only the decoder takes the recognizer and channel.
+    let slot: u64 = 0
+    voice_mailbox(id) { mut m => slot = m.decoder_id; m.decoder_id = 0 }
+    provide { std.Unsafe } { provide { UiSystem, AudioApi, AudioCallbacks, std.sys.SystemEnv, std.sys.SystemFs } {
+        if slot != 0 { VoiceDecoder.run(std.hot.box_into_inner<VoiceDecoder>(slot)); return }
+        ui_live_voice(id)
+    } }
     let stopped = false
     voice_mailbox(id) { mut m => stopped = m.stop; m.failed = true }
     if stopped { let _ = std.hot.try_box_into_inner<VoiceMailbox>(id) }
