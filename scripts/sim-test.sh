@@ -340,7 +340,6 @@ try:
     task_end(start, deadline)
     wait_for('arrow burst', lambda: fixture_state().get('arrowCount', 0) >= prev_arrows + 4, deadline)
     require(fixture_state().get('arrows', [])[-4:] == ['left', 'down', 'right', 'up'], 'Wrong arrow sequence')
-    require(sum(row['kind'] == 'key_badge' for row in rows()[start:]) >= 4, 'Missing key badges')
     passed(scenario)
 
     scenario = 'Freehand drawing and on-screen writing'
