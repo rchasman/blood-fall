@@ -100,7 +100,7 @@ priv fn gate_target(t: Option<Target>, snapshot: Snapshot, frame: Option<Frame>,
 
 priv fn gate_primary(action: Action) -> Option<Target> {
     match action {
-        .Click(t) | .DoubleClick(t) | .RightClick(t) | .Move(t) => .Some(t),
+        .Click(t) | .DoubleClick(t) | .RightClick(t) | .Move(t) | .Hover(t) | .LongPress { at: t, .. } => .Some(t),
         .Set { element_id, .. } => .Some(.Element(element_id)),
         .Drag { from, .. } | .AnnotateArrow { from, .. } => .Some(from),
         .Scroll { at, .. } => at,
@@ -203,7 +203,7 @@ priv fn gate_fingerprint(el: Option<Element>) -> str {
 }
 
 priv fn gate_resolve(action: Action, snapshot: Snapshot, frame: Option<Frame>) -> Option<GateLive> needs { Desktop } {
-    let .Some(a) = gate_target(gate_primary(action), snapshot, frame, is_click_action(action)) else { return .None }
+    let .Some(a) = gate_target(gate_primary(action), snapshot, frame, is_click_action(action) || action is .LongPress { .. }) else { return .None }
     let .Some(b) = gate_target(gate_destination(action), snapshot, frame, false) else { return .None }
     let ctx = Desktop.focused_context()
     let focus = if ctx is .Some(s) { s.context_fingerprint() } else { "unknown" }
@@ -232,15 +232,45 @@ priv fn gate_perform(move approval: Approval, live: GateLive, background: bool, 
 
 pub fn execute_gated_action(move action: Action, snapshot: Snapshot, frame: Option<Frame>, mode: Mode, origin: Origin, nonce: u64,
     expected: Option<WindowInfo> = .None) -> ExecOutcome needs { Desktop, Input, Confirm, Clock, Ui } {
+    let grants = GrantStore.new()
+    execute_gated_action_with_grants(move action, snapshot, frame, mode, origin, nonce, Input.current_epoch(), mut grants, nonce, expected)
+}
+
+pub fn execute_gated_action_with_grants(move action: Action, snapshot: Snapshot, frame: Option<Frame>, mode: Mode, origin: Origin,
+    nonce: u64, expected_epoch: u64, mut grants: GrantStore, run_id: u64, expected: Option<WindowInfo> = .None) -> ExecOutcome needs { Desktop, Input, Confirm, Clock, Ui } {
+    let epochs = RunEpochs { input_epoch: expected_epoch, stop_epoch: Input.stop_epoch(), ui_epoch: Ui.cancel_epoch() }
+    let journal = UndoJournal.new()
+    gate_checked(move action, snapshot, frame, mode, origin, nonce, epochs, mut grants, run_id, expected, .None, mut journal, .None)
+}
+
+priv fn gate_current(epochs: RunEpochs) -> bool needs { Input, Ui } {
+    Ui.cancel_epoch() == epochs.ui_epoch && Input.stop_epoch() == epochs.stop_epoch && Input.current_epoch() == epochs.input_epoch
+}
+
+priv fn gate_checked(move action: Action, snapshot: Snapshot, frame: Option<Frame>, mode: Mode, origin: Origin,
+    nonce: u64, epochs: RunEpochs, mut grants: GrantStore, run_id: u64, expected: Option<WindowInfo>, reverse: Option<UndoChange>, mut journal: UndoJournal, request_id: Option<u64>) -> ExecOutcome needs { Desktop, Input, Confirm, Clock, Ui } {
+    if !gate_current(epochs) { return gate_result(Clock.now_ms(), "Stopped (interrupted)", .Denied) }
     let read = action is .Clipboard
     if mode == .DryRun || (!read && (mode == .Guide || (!action.causes_ui_change() && !(action is .Move(_)) && !(action is .Confirm { .. })))) {
         return execute_readonly_action(action, snapshot, frame, mode)
     }
     let start = Clock.now_ms()
     if !read && !Input.is_tap_operational() { return gate_result(start, "Input monitor unavailable", .Denied) }
-    let epoch = Input.current_epoch()
+    if action is .Undo {
+        if request_id.is_none() { return gate_result(start, "Undo requires a request journal", .Denied) }
+        return gate_undo(mut journal, frame, mode, origin, nonce, epochs)
+    }
+    if mode == .Background && action is .Hover(_) { return gate_result(start, "Hover requires foreground input", .Denied) }
     let .Some(live) = gate_resolve(action, snapshot, frame) else { return gate_result(start, "Target unavailable", .Missed) }
-    let result = gate_apply(move action, snapshot, frame, mode, origin, nonce, live, epoch, start, expected)
+    let before: Option<UndoChange> = if request_id.is_some() { gate_before(action, snapshot, live) } else { .None }
+    let result = gate_apply(action.clone(), snapshot, frame, mode, origin, nonce, live, epochs, start, expected, mut grants, run_id, reverse)
+    if request_id is .Some(request) && result.ok && result.ui_changed {
+        let change: UndoChange = .Barrier("irreversible action")
+        if before is .Some(candidate) && gate_current(epochs) {
+            if gate_after(candidate, snapshot) is .Some(verified) { change = move verified }
+        }
+        journal.record(UndoEntry { request_id: request, recorded_ms: Clock.now_ms(), label: action_log_label(action), change })
+    }
     result.snapped = live.a.snapped
     if live.a.el is .Some(el) { result.on_control = el.is_control() }
     result
@@ -258,8 +288,30 @@ priv fn gate_arranged(outcome: Result<str, str>, start: u64) -> ExecOutcome need
     }
 }
 
+priv fn gate_browser(bundle: str) -> bool {
+    undo_browser_allowed(bundle) || std.text.lower(bundle) == "app.zen-browser.zen"
+}
+
+priv fn gate_host(context: Option<Snapshot>) -> str needs { Desktop } {
+    let .Some(snap) = context else { return "" }
+    if !gate_browser(snap.bundle_id) { return "" }
+    let .Some(info) = Desktop.focus_info(25) else { return "" }
+    if info.pid != snap.pid || info.secure { return "" }
+    let url = std.text.ascii_lower_str(info.url)
+    if !url.starts_with("https://") && !url.starts_with("http://") { return "" }
+    let host = url.split("/")[2].split("?")[0].split("#")[0]
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if !(b >= 'a' && b <= 'z') && !(b >= '0' && b <= '9') && b != '.' && b != '-' && b != ':' { return "" }
+    }
+    host.clone()
+}
+
 priv fn gate_apply(move action: Action, snapshot: Snapshot, frame: Option<Frame>, mode: Mode, origin: Origin, nonce: u64,
-    live: GateLive, epoch: u64, start: u64, expected: Option<WindowInfo>) -> ExecOutcome needs { Desktop, Input, Confirm, Clock, Ui } {
+    live: GateLive, epochs: RunEpochs, start: u64, expected: Option<WindowInfo>, mut grants: GrantStore, run_id: u64, reverse: Option<UndoChange>) -> ExecOutcome needs { Desktop, Input, Confirm, Clock, Ui } {
+    if !gate_current(epochs) { return gate_result(start, "Stopped (interrupted)", .Denied) }
+    let epoch = epochs.input_epoch
+    if !gate_matches_reverse(live, reverse) { return gate_result(start, "Undo target changed", .Denied) }
     let changed = action.causes_ui_change()
     let background = mode == .Background
     if background && !(action is .ArrangeWindow { .. }) && !(action is .Clipboard) && !(action is .OpenApp(_)) && !(action is .OpenUrl(_)) && !(action is .Menu(_)) && !(action is .Arrange { .. }) && !(action is .Confirm { .. }) {
@@ -277,23 +329,36 @@ priv fn gate_apply(move action: Action, snapshot: Snapshot, frame: Option<Frame>
         .Blocked(reason) => gate_result(start, reason, .Denied),
         .Auto => {
             if action is .Arrange { layout } {
-                if Input.current_epoch() != epoch { return gate_result(start, "Stopped (interrupted)", .Denied) }
+                if !gate_current(epochs) { return gate_result(start, "Stopped (interrupted)", .Denied) }
                 return gate_arranged(Desktop.arrange_window(layout), start)
             }
             if action is .ArrangeWindow { window_id, layout } {
                 let .Some(win) = find_window_by_id(Desktop.window_list(), window_id) else { return gate_result(start, "Window unavailable", .Missed) }
                 if expected is .Some(old) && old != win { return gate_result(start, "Window changed", .Missed) }
                 if context_place(win.bundle, win.app, win.title).is_none() { return gate_result(start, "Private window is protected", .Denied) }
-                if Input.current_epoch() != epoch { return gate_result(start, "Stopped (interrupted)", .Denied) }
+                if !gate_current(epochs) { return gate_result(start, "Stopped (interrupted)", .Denied) }
                 return gate_arranged(Desktop.arrange_target(win, layout), start)
             }
+            if !gate_current(epochs) { return gate_result(start, "Stopped (interrupted)", .Denied) }
             let token = mint_auto_approval(move action, live.fingerprint, epoch, Clock.now_ms())
             gate_perform(move token, live, background, start, desc, changed)
         },
         .NeedsApproval(reason) => {
+            let risk = classify_risk(action, PolicyContext { live_ctx: live.context.clone(), primary_el: primary.clone(), hit_el: hit.clone(), dest_el: live.b.el.clone(), clip: live.clip })
+            let bundle = if live.context is .Some(ctx) { ctx.bundle_id.clone() } else { "" }
+            let browser = gate_browser(bundle)
+            let host = gate_host(live.context)
+            let eligible = risk_allows_standing(risk, bundle, browser, host)
+            let key = GrantKey { run_id, bundle, host, kind: desc.split(" ")[0].clone(), risk }
+            let now = Clock.now_ms()
+            if !gate_current(epochs) { return gate_result(start, "Stopped (interrupted)", .Denied) }
+            if eligible && grants.consume_if_valid(key, now) {
+                let permit = mint_auto_approval(move action, live.fingerprint, epoch, now)
+                return gate_perform(move permit, live, background, start, desc, changed)
+            }
             let timeout_ms = if action is .Confirm { ms, .. } { ms } else { 15000u64 }
             let request = ConfirmationRequest { nonce, action_desc: desc.clone(), reason: reason.clone(), target_fingerprint: live.fingerprint.clone(),
-                x: live.a.pt.x, y: live.a.pt.y, has_point: gate_primary(action).is_some(), timeout_ms }
+                x: live.a.pt.x, y: live.a.pt.y, has_point: gate_primary(action).is_some(), timeout_ms, allow_standing: eligible }
             let asked_ms = Clock.now_ms()
             let receipt = Confirm.ask(request, epoch)
             let token = mint_confirmed_approval(action.clone(), live.fingerprint, nonce, epoch, asked_ms, receipt) catch {
@@ -315,7 +380,7 @@ priv fn gate_apply(move action: Action, snapshot: Snapshot, frame: Option<Frame>
                 result.approved_clip = .Some(fresh.clip.change)
                 return result
             }
-            if fresh.fingerprint != live.fingerprint || Input.current_epoch() != epoch || !Input.is_tap_operational() {
+            if fresh.fingerprint != live.fingerprint || (eligible && gate_host(fresh.context) != key.host) || !gate_matches_reverse(fresh, reverse) || !gate_current(epochs) || !Input.is_tap_operational() {
                 Approval.cancel(move token)
                 return gate_result(start, "Target or focus changed", .Missed)
             }
@@ -323,7 +388,177 @@ priv fn gate_apply(move action: Action, snapshot: Snapshot, frame: Option<Frame>
                 Approval.cancel(move token)
                 return gate_result(start, desc, .Passed)
             }
-            gate_perform(move token, fresh, background, start, desc, changed)
+            let performed = gate_perform(move token, fresh, background, start, desc, changed)
+            if performed.ok && eligible && receipt.accepted && receipt.standing { let _ = grants.grant(key, receipt.decided_ms, browser) }
+            performed
         },
     }
+}
+
+priv fn gate_identity(ctx: Snapshot, el: Element) -> UndoIdentity {
+    UndoIdentity { pid: ctx.pid, bundle: ctx.bundle_id.clone(), window_title: ctx.window_title.clone(), handle: el.handle,
+        role: el.role.clone(), label: "${el.title} ${el.placeholder}" }
+}
+
+priv fn gate_plain_value(ctx: Snapshot, el: Element) -> Option<str> needs { Desktop } {
+    if el.short_role() != "input" || std.text.lower(el.subrole).contains("secure") || is_terminal_context(.Some(ctx.clone())) { return .None }
+    if !undo_text_allowed(gate_identity(ctx, el), "", "") { return .None }
+    let info = Desktop.focus_info(25)?
+    if info.secure || info.pid != ctx.pid { return .None }
+    Desktop.full_element_value(el.handle)
+}
+
+priv fn gate_matches_reverse(live: GateLive, reverse: Option<UndoChange>) -> bool needs { Desktop } {
+    let .Some(change) = reverse else { return true }
+    let .Some(ctx) = live.context else { return false }
+    let .Some(el) = live.a.el else { return false }
+    let current = gate_identity(ctx, el)
+    match change {
+        .Text { id, after, .. } => undo_identity_matches(id, current) && gate_plain_value(ctx, el) == .Some(after.clone()),
+        .Toggle { id, after_on, .. } => undo_identity_matches(id, current) && el.value == if after_on { "1" } else { "0" },
+        _ => false,
+    }
+}
+
+priv fn gate_before(action: Action, snap: Snapshot, live: GateLive) -> Option<UndoChange> needs { Desktop } {
+    if action is .Arrange { .. } || action is .ArrangeWindow { .. } {
+        let windows = Desktop.window_list()
+        for i in 0..windows.len() {
+            let win = windows[i]
+            if action is .ArrangeWindow { window_id, .. } {
+                if i + 1 != window_id { continue }
+            } else if !win.front { continue }
+            if win.pid == 0 || win.bundle.is_empty() || win.frame.is_empty() { return .None }
+            return .Some(.Window { pid: win.pid, bundle: win.bundle.clone(), title: win.title.clone(), before: win.frame, after: win.frame })
+        }
+        return .None
+    }
+    if !(action is .Set { .. }) && !(action is .Click(_)) { return .None }
+    let .Some(el) = live.a.el else { return .None }
+    if el.handle == 0 || (el.role != "AXCheckBox" && !(action is .Set { .. })) { return .None }
+    let .Some(ctx) = live.context else { return .None }
+    if is_password_manager_context(live.context) { return .None }
+    if ctx.pid == 0 || ctx.pid != snap.pid || ctx.bundle_id.is_empty() || ctx.bundle_id != snap.bundle_id || ctx.window_title != snap.window_title { return .None }
+    let id = gate_identity(ctx, el)
+    if action is .Set { text, .. } {
+        if !undo_text_allowed(id, "", text) { return .None }
+        let before = gate_plain_value(ctx, el)?
+        if !undo_text_allowed(id, before, text) { return .None }
+        return .Some(.Text { id, before, after: text.clone() })
+    }
+    if el.value != "0" && el.value != "1" { return .None }
+    .Some(.Toggle { id, before_on: el.value == "1", after_on: el.value == "0" })
+}
+
+priv fn gate_window_index(windows: Vec<WindowInfo>, pid: i32, bundle: str, title: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..windows.len() {
+        let w = windows[i]
+        if w.pid != pid || w.bundle != bundle || w.title != title { continue }
+        if found.is_some() { return .None }
+        found = .Some(i + 1)
+    }
+    found
+}
+
+priv fn gate_element_id(snap: Snapshot, saved: UndoIdentity) -> Option<u64> {
+    for el in snap.elements {
+        if undo_identity_matches(saved, gate_identity(snap, el)) { return .Some(el.id) }
+    }
+    .None
+}
+
+priv fn gate_after(change: UndoChange, snap: Snapshot) -> Option<UndoChange> needs { Desktop } {
+    match change {
+        .Window { pid, bundle, title, before, .. } => {
+            let windows = Desktop.window_list()
+            let index = gate_window_index(windows, pid, bundle, title)?
+            let after = windows[index - 1].frame
+            if after == before || after.is_empty() { return .None }
+            .Some(.Window { pid, bundle: bundle.clone(), title: title.clone(), before, after })
+        },
+        .Text { id, .. } | .Toggle { id, .. } => {
+            let element_id = gate_element_id(snap, id)?
+            let live = gate_resolve(.Click(.Element(element_id)), snap, .None)?
+            if !gate_matches_reverse(live, .Some(change.clone())) { return .None }
+            .Some(change.clone())
+        },
+        _ => .None,
+    }
+}
+
+priv fn gate_restore_layout(rect: Rect, frame: Option<Frame>) -> Option<str> {
+    let screen = frame?.display.bounds
+    if screen.is_empty() { return .None }
+    if rect == screen { return .Some("full") }
+    let x = rect.x - screen.x
+    let y = rect.y - screen.y
+    let horizontal = if x == 0.0 { "left" } else { "right" }
+    let vertical = if y == 0.0 { "top" } else { "bottom" }
+    let half_width = rect.width * 2.0 == screen.width && (x == 0.0 || x == rect.width)
+    let half_height = rect.height * 2.0 == screen.height && (y == 0.0 || y == rect.height)
+    if half_width && half_height { return .Some("${vertical}_$horizontal") }
+    if half_width && y == 0.0 && rect.height == screen.height { return .Some(horizontal) }
+    if half_height && x == 0.0 && rect.width == screen.width { return .Some(vertical) }
+    .None
+}
+
+priv fn gate_rollback(change: UndoChange, frame: Option<Frame>, mode: Mode, origin: Origin, nonce: u64, epochs: RunEpochs) -> bool needs { Desktop, Input, Confirm, Clock, Ui } {
+    if !gate_current(epochs) { return false }
+    let grants = GrantStore.new()
+    let journal = UndoJournal.new()
+    if change is .Window { pid, bundle, title, before, after } {
+        let windows = Desktop.window_list()
+        let .Some(index) = gate_window_index(windows, pid, bundle, title) else { return false }
+        let win = windows[index - 1]
+        if win.frame != after { return false }
+        let .Some(layout) = gate_restore_layout(before, frame) else { return false }
+        let action = Action.ArrangeWindow { window_id: index, layout }
+        let out = gate_checked(move action, Snapshot.empty(), frame, mode, origin, nonce, epochs, mut grants, nonce, .Some(win.clone()), .None, mut journal, .None)
+        if !out.ok { return false }
+        let fresh = Desktop.window_list()
+        let .Some(restored) = gate_window_index(fresh, pid, bundle, title) else { return false }
+        return fresh[restored - 1].frame == before
+    }
+    let snap = Desktop.capture_snapshot(200, 100) catch { DesktopError { .. } => return false }
+    let action: Action = match change {
+        .Text { id, before, .. } => {
+            let .Some(element_id) = gate_element_id(snap, id) else { return false }
+            .Set { element_id, text: before.clone() }
+        },
+        .Toggle { id, .. } => {
+            let .Some(element_id) = gate_element_id(snap, id) else { return false }
+            .Click(.Element(element_id))
+        },
+        _ => return false,
+    }
+    let out = gate_checked(action.clone(), snap, .None, mode, origin, nonce, epochs, mut grants, nonce, .None, .Some(change.clone()), mut journal, .None)
+    if !out.ok { return false }
+    let .Some(live) = gate_resolve(action, snap, .None) else { return false }
+    let restored: UndoChange = match change {
+        .Text { id, before, after } => .Text { id: id.clone(), before: after.clone(), after: before.clone() },
+        .Toggle { id, before_on, after_on } => .Toggle { id: id.clone(), before_on: after_on, after_on: before_on },
+        _ => return false,
+    }
+    gate_matches_reverse(live, .Some(restored))
+}
+
+priv fn gate_undo(mut undo: UndoJournal, frame: Option<Frame>, mode: Mode, origin: Origin, nonce: u64, epochs: RunEpochs) -> ExecOutcome needs { Desktop, Input, Confirm, Clock, Ui } {
+    let start = Clock.now_ms()
+    let steps = undo.pop_request_steps(start)
+    let count: u64 = 0
+    let reason = ""
+    for entry in steps {
+        if entry.change is .Barrier(msg) { reason = msg.clone(); break }
+        if !gate_rollback(entry.change, frame, mode, origin, nonce + count, epochs) {
+            reason = "target changed or unavailable"
+            break
+        }
+        count += 1
+    }
+    let report = format_undo_report(count, steps.len(), reason)
+    Ui.status(report)
+    let result = gate_result(start, report, .Passed)
+    result.ui_changed = count > 0
+    result
 }
