@@ -49,6 +49,7 @@ priv enum StepOutcome {
     Look
     Watch(u64)
     Steered
+    Merged
     Escalate
     Retry(str)
     Missed(str)
@@ -132,6 +133,7 @@ priv struct RunState {
     priv failures: Vec<str> = []
     priv elided: u64 = 0
     priv blocker: Option<ModalBlocker> = .None
+    priv held_for_speech: bool = false
     priv answering: bool
     priv receipt: str
     priv receipt_ax: Option<AxSummary> = .None
@@ -561,6 +563,7 @@ priv fn agent_flush_clicks(mut run: RunState, outcome: ClickOutcomeKind) {
 }
 
 priv fn agent_finish(move run: RunState) -> RunResult needs { Clock, Ui, Trace } {
+    run.result.heard = run.prompt.clone()
     run.grants.revoke_all()
     agent_flush_clicks(mut run, .Unverified)
     if run.click_stats.clicks > 0 {
@@ -601,13 +604,13 @@ priv fn agent_start(prompt: str, mode: Mode, thread: AgentThread, start: u64, ep
 priv fn agent_advance(mut run: RunState, outcome: StepOutcome) -> bool {
     if outcome is .Yielded || outcome is .Steered { clear(mut run.attempts) }
     if outcome is .Yielded { return true }
-    if outcome is .Continue || outcome is .Steered || outcome is .Watch(_) {
+    if outcome is .Continue || outcome is .Merged || outcome is .Steered || outcome is .Watch(_) {
         run.misses = 0
         run.retries = 0
     }
     run.trouble = ""
     match outcome {
-        .Continue => run.answering = false,
+        .Continue | .Merged => run.answering = false,
         .Steered => run.answering = true,
         .Watch(_) => {
             run.phase = .Live
@@ -648,6 +651,7 @@ priv fn agent_outcome_label(outcome: StepOutcome) -> str {
         .Yielded => "yielded",
         .Watch(ms) => "watch ${ms}ms",
         .Steered => "steered",
+        .Merged => "merged",
         .Escalate => "escalate",
         .Retry(_) => "retry",
         .Missed(_) => "missed",
@@ -764,9 +768,9 @@ priv fn agent_messages(mut run: RunState, step: Step) -> Vec<ModelMessage> needs
             text.push("\n[Screenshot: ${f.width}x${f.height} px; emit x,y in screenshot pixels 0..${f.width}, 0..${f.height}]")
         }
     }
-    text.push("\n\nCurrent request: ${run.prompt}")
+    text.push("\n\nUser just said: ${run.prompt}")
     if n == 0 {
-        text.push("\n[No action has succeeded for this request yet. Earlier exchanges are separate, closed requests. Carry out a repeated request again.]")
+        text.push("\n[New turn in the same conversation. Nothing has run for it yet. Use earlier turns to resolve short replies, pronouns and misheard words. If the user repeats an instruction, run it again.]")
     }
     let now = Clock.now_ms()
     let captured = if step.frame is .Some(f) { f.captured_ms } else { step.snap.captured_ms }
@@ -897,8 +901,10 @@ priv fn agent_applied(mut run: RunState, action: Action) {
     run.result.labels.push(action_log_label(action))
 }
 
-priv fn agent_reflex(mut run: RunState, plan: ReflexPlan) -> StepOutcome needs { AgentExecutor, Ui, Trace } {
+priv fn agent_reflex(mut run: RunState, plan: ReflexPlan) -> StepOutcome needs { AgentExecutor, Ui, Clock, Trace } {
     let step = agent_step_new(agent_event(0, "reflex", 0.0, false), Snapshot.empty())
+    let held = agent_hold_for_speech(mut run, mut step)
+    if !(held is .Continue) { return held }
     let played = agent_play(mut run, mut step, plan.actions)
     agent_record(mut run.result, move step.event)
     match played {
@@ -916,6 +922,12 @@ priv fn agent_poll(mut run: RunState, mut step: Step) -> StepOutcome needs { Age
     run.request_id += 1
     run.quick = QuickClickState.new()
     run.loops.reset()
+    if agent_stopped(run.epochs) { return .Interrupted }
+    if run.result.executed.is_empty() && !step.previewed && run.steering.is_empty() && Clock.now_ms() - run.started_ms < 4000 {
+        run.prompt = "${run.prompt} $utterance"
+        run.result.heard = run.prompt.clone()
+        return .Merged
+    }
     Trace.line("steer ${redact_utterance(utterance)}")
     run.result.steered.push(utterance.clone())
     if match_reflex(utterance) is .Some(plan) {
@@ -927,6 +939,19 @@ priv fn agent_poll(mut run: RunState, mut step: Step) -> StepOutcome needs { Age
     if run.steering.len() == 4 { run.steering = run.steering.slice(1, 4) }
     run.steering.push("[User steering at T+${agent_seconds(Clock.now_ms() - run.started_ms)}s]: $utterance")
     .Steered
+}
+
+priv fn agent_hold_for_speech(mut run: RunState, mut step: Step) -> StepOutcome needs { AgentExecutor, Ui, Clock, Trace } {
+    if run.held_for_speech || !run.result.executed.is_empty() || step.previewed || !Ui.user_speaking() { return .Continue }
+    run.held_for_speech = true
+    let start = Clock.now_ms()
+    loop {
+        let polled = agent_poll(mut run, mut step)
+        if !(polled is .Continue) { return polled }
+        let elapsed = Clock.now_ms() - start
+        if elapsed >= 2000 || !Ui.user_speaking() { return .Continue }
+        Clock.sleep_ms(std.num.min(25, 2000 - elapsed))
+    }
 }
 
 /// Lets the screen finish reacting to an input while still listening for the user.
@@ -1095,6 +1120,8 @@ priv fn agent_dispatch(mut run: RunState, mut step: Step, batch: Vec<Action>, co
     for action in batch {
         let polled = agent_poll(mut run, mut step)
         if !(polled is .Continue) { return polled }
+        let held = agent_hold_for_speech(mut run, mut step)
+        if !(held is .Continue) { return held }
         if !step.streamed_say.is_empty() {
             let preview = std.mem.take(mut step.streamed_say)
             if action is .Say(text) && text == preview {
@@ -1126,7 +1153,10 @@ priv fn agent_act(mut run: RunState, mut step: Step, action: Action, config: Age
         return .Retry("Nothing has run for the current request. Act now, or use say if no action is needed.")
     }
     if agent_arm_trigger(mut run, action) { return .Look }
-    if action is .Ignore { return .Finished("Ignored") }
+    if action is .Ignore {
+        run.result.ignored = true
+        return .Finished("Ignored")
+    }
     if agent_note(mut run, mut step, action) { return .Continue }
     if action is .Clipboard && Desktop.clipboard_info().kind == .Private {
         return .Retry("Clipboard holds private/concealed content and cannot be read")
@@ -1243,12 +1273,13 @@ pub fn agent_single_click_prompt(prompt: str) -> bool {
 priv fn agent_can_race_click(run: RunState, step: Step) -> bool {
     run.mode == .Drive && run.phase == .Task && !step.snap.truncated && step.snap.elements.len() >= 2
         && agent_single_click_prompt(run.prompt)
+        && !agent_mentions(run.prompt, ["it", "that", "this", "them", "those", "other", "same", "again"])
 }
 
 priv fn agent_start_race(run: RunState, step: Step, config: AgentConfig) -> u64 needs { Model } {
     if !run.result.turns.is_empty() || run.tier == .Planner { return 0 }
     let single_click = agent_can_race_click(run, step)
-    if config.jev_api_key.is_empty() && !single_click { return 0 }
+    if !single_click && (config.jev_api_key.is_empty() || config.fast_model == config.planner_model) { return 0 }
     if single_click { return Model.start_jev_race(config, run.prompt, step.snap.app_name, step.snap.elements) }
     Model.start_jev_race(config, run.prompt, step.snap.app_name, [])
 }
@@ -1354,7 +1385,7 @@ priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentCon
             return agent_dispatch(mut run, mut step, [.Click(.Element(pick)), .Done], config)
         }
         if agent_race_poll(mut race, step) is .Some(jev) {
-            if jev.complex && jev.complexity_confidence >= 0.80 {
+            if jev.complex && jev.complexity_confidence >= 0.80 && config.fast_model != config.planner_model {
                 step.event.model_ms = jev.elapsed_ms
                 step.event.escalated = true
                 step.event.escalation_reason = "complexity"
@@ -1382,6 +1413,8 @@ priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentCon
                 if !(acted is .Continue) { return agent_abort(id, move acted) }
                 if chunk.contains("\n") { step.streamed_say = "" }
                 if parser.partial_say() is .Some(partial) && partial.len() > step.streamed_say.len() {
+                    let held = agent_hold_for_speech(mut run, mut step)
+                    if !(held is .Continue) { return agent_abort(id, move held) }
                     Ui.say(partial)
                     step.previewed = true
                     step.streamed_say = move partial
@@ -1464,7 +1497,7 @@ priv fn agent_step(mut run: RunState, config: AgentConfig) -> StepOutcome needs 
     }
     let paced = agent_pace(mut run, mut step, move streamed, config)
     let outcome = if agent_cancelled(run.epochs) { agent_resume(mut run) } else { paced }
-    if outcome is .Yielded { return outcome }
+    if outcome is .Yielded || outcome is .Merged { return outcome }
     let failed = outcome is .Retry(_) || outcome is .Missed(_)
     let steered = outcome is .Steered
     if !failed && !steered && !step.actions.is_empty() { agent_remember(mut run.history, step.event.turn, step.snap, step.actions) }
@@ -1503,12 +1536,10 @@ priv fn agent_run(prompt: str, mode: Mode, config: AgentConfig, thread: AgentThr
     defer Desktop.set_last_click_marker(.None)
     Trace.line("run start mode=${mode.name()} prompt=${redact_utterance(prompt)}")
     let run = agent_start(prompt, mode, thread, start, agent_epochs())
-    if match_reflex(prompt) is .Some(plan) {
+    let running = if match_reflex(prompt) is .Some(plan) {
         let outcome = agent_reflex(mut run, plan)
-        let _ = agent_advance(mut run, outcome)
-        return agent_finish(move run)
-    }
-    let running = true
+        agent_advance(mut run, outcome)
+    } else { true }
     while running {
         let outcome = if agent_cancelled(run.epochs) {
             agent_resume(mut run)
@@ -1532,6 +1563,7 @@ pub fn run_live(prompt: str, mode: Mode, config: AgentConfig, thread: AgentThrea
     let start = Clock.now_ms()
     if mode == .Drive && !Input.is_tap_operational() {
         let result = agent_new()
+        result.heard = prompt.clone()
         result.summary = "Drive mode requires an active safety event tap (grant Accessibility)"
         Ui.error(result.summary)
         return agent_report(move result, start)
