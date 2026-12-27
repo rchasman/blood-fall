@@ -34,10 +34,10 @@ priv enum Tier {
     Planner
 }
 
-/// The app that may receive the next input of a step. `Switching` accepts any app once.
+/// Use the observed snapshot until an explicit app switch locks a new context.
 priv enum Focus {
-    Fresh
-    Locked(str)
+    Observed
+    Switched(Snapshot)
     Switching
 }
 
@@ -67,6 +67,7 @@ priv struct Step {
     priv moved: bool
     priv focus: Focus
     priv actions: Vec<Action>
+    priv failed_action: str = "stream"
     priv streamed_say: str = ""
     priv previewed: bool = false
     priv ui_changed: bool = false
@@ -100,8 +101,13 @@ priv struct RunState {
     priv nonce: u64
     priv phase: Phase
     priv tier: Tier
+    priv escalated_attempts: u64 = 0
     priv retries: u64
     priv trouble: str
+    priv escalation_reason: str = ""
+    priv failures: Vec<str> = []
+    priv elided: u64 = 0
+    priv blocker: Option<ModalBlocker> = .None
     priv answering: bool
     priv receipt: str
     priv receipt_ax: Option<AxSummary> = .None
@@ -121,12 +127,71 @@ priv struct RunState {
     priv pending_clicks: Vec<ClickSample> = []
 }
 
+priv enum FocusIssue {
+    Unavailable
+    Changed(Snapshot)
+}
+
+priv fn focus_issue_message(issue: FocusIssue) -> str {
+    if issue is .Unavailable { "Focus unavailable" } else { "Focus changed" }
+}
+
+priv service ConfirmationFocus {
+    fn invalidate(issue: FocusIssue)
+    fn error_message(msg: str) -> str
+    fn take_change() -> Option<FocusIssue>
+}
+
+priv fn release_confirmation_focus(move change: std.sync.Shared<std.sync.Mutex<Option<FocusIssue>>>) {
+    std.sync.Shared.release_mutex(move change)
+}
+
+priv layer ConfirmationFocus.Local: ConfirmationFocus {
+    let change: std.sync.Shared<std.sync.Mutex<Option<FocusIssue>>> = std.sync.Shared.new_mutex<Option<FocusIssue>>(.None)
+    defer release_confirmation_focus(move change)
+    fn invalidate(issue: FocusIssue) {
+        std.sync.Shared.with_mutex(change) { mut seen => seen = .Some(issue.clone()) }
+    }
+    fn take_change() -> Option<FocusIssue> {
+        std.sync.Shared.with_mutex(change) { mut seen => std.mem.replace(mut seen, .None) }
+    }
+    fn error_message(msg: str) -> str {
+        std.sync.Shared.with_mutex(change) { mut seen =>
+            if seen is .Some(issue) { focus_issue_message(issue) } else { msg.clone() }
+        }
+    }
+}
+
+priv layer Ui.ConfirmationStatus: Ui needs { Ui, ConfirmationFocus } {
+    fn error(msg: str) { Ui.error(ConfirmationFocus.error_message(msg)) }
+    ..
+}
+
+// The gate resolves the target again after ask. Focus can still change between the final check and OS posting.
+priv layer Confirm.AgentFocus(observed: Snapshot): Confirm needs { Confirm, Desktop, ConfirmationFocus } {
+    fn ask(req: ConfirmationRequest, expected_epoch: u64) -> Receipt {
+        let receipt = Confirm.ask(req, expected_epoch)
+        if !receipt.accepted { return receipt }
+        if Desktop.focused_context() is .Some(live) {
+            if !agent_focus_changed(observed, live) { return receipt }
+            ConfirmationFocus.invalidate(.Changed(live))
+        } else {
+            if !agent_has_identity(observed) { return receipt }
+            ConfirmationFocus.invalidate(.Unavailable)
+        }
+        receipt.accepted = false
+        receipt
+    }
+}
+
 priv service AgentExecutor {
+    fn confirmation_change() -> Option<FocusIssue>
     fn epoch() -> u64
     fn execute(action: Action, snapshot: Snapshot, frame: Option<Frame>, mode: Mode, origin: Origin, nonce: u64, expected: Option<WindowInfo>) -> ExecOutcome
 }
 
 priv layer AgentExecutor.Readonly: AgentExecutor needs { Desktop, Clock, Ui } {
+    fn confirmation_change() -> Option<FocusIssue> { .None }
     fn epoch() -> u64 { 0 }
     fn execute(action: Action, snapshot: Snapshot, frame: Option<Frame>, mode: Mode, _origin: Origin, _nonce: u64, _expected: Option<WindowInfo>) -> ExecOutcome {
         execute_readonly_action(action, snapshot, frame, mode)
@@ -147,10 +212,13 @@ priv layer Input.AgentMarker: Input needs { Input, Desktop } {
     ..
 }
 
-priv layer AgentExecutor.Live: AgentExecutor needs { Desktop, Input, Confirm, Clock, Ui } {
+priv layer AgentExecutor.Live: AgentExecutor needs { Desktop, Input, Confirm, ConfirmationFocus, Clock, Ui } {
+    fn confirmation_change() -> Option<FocusIssue> { ConfirmationFocus.take_change() }
     fn epoch() -> u64 { Input.current_epoch() }
     fn execute(action: Action, snapshot: Snapshot, frame: Option<Frame>, mode: Mode, origin: Origin, nonce: u64, expected: Option<WindowInfo>) -> ExecOutcome {
-        execute_gated_action(action.clone(), snapshot, frame, mode, origin, nonce, expected)
+        provide { Confirm.AgentFocus(snapshot.clone()) } {
+            execute_gated_action(action.clone(), snapshot, frame, mode, origin, nonce, expected)
+        }
     }
 }
 
@@ -175,9 +243,9 @@ priv fn agent_matches(snap: Snapshot, needle: str) -> bool {
     false
 }
 
-priv fn agent_guard(mut out: ExecOutcome, action: Action, limit: u64, epochs: Epochs) needs { Desktop, Clock, AgentExecutor, Ui } {
-    let .Expect(expected) = action else { return }
-    if !out.ok { return }
+priv fn agent_guard(mut out: ExecOutcome, action: Action, limit: u64, epochs: Epochs) -> bool needs { Desktop, Clock, AgentExecutor, Ui } {
+    let .Expect(expected) = action else { return false }
+    if !out.ok { return false }
     let needle = std.text.lower(expected)
     let start = Clock.now_ms()
     while !agent_cancelled(epochs) {
@@ -190,7 +258,7 @@ priv fn agent_guard(mut out: ExecOutcome, action: Action, limit: u64, epochs: Ep
         if snap is .Some(s) {
             if agent_matches(s, needle) {
                 out.duration_ms += spent.to_f64()
-                return
+                return false
             }
         }
         let next_poll = std.num.min(elapsed + 50, 600)
@@ -198,7 +266,9 @@ priv fn agent_guard(mut out: ExecOutcome, action: Action, limit: u64, epochs: Ep
     }
     out.ok = false
     out.duration_ms += (Clock.now_ms() - start).to_f64()
-    out.message = if agent_cancelled(epochs) { "Stopped (interrupted)" } else { "Expected '$expected' did not appear" }
+    let interrupted = agent_cancelled(epochs)
+    out.message = if interrupted { "Stopped (interrupted)" } else { "Expected '$expected' did not appear" }
+    !interrupted
 }
 
 priv fn agent_dsl(lines: str, mode: Mode, origin: Origin) -> Vec<ExecOutcome> needs { Desktop, Clock, Ui, AgentExecutor } {
@@ -208,7 +278,7 @@ priv fn agent_dsl(lines: str, mode: Mode, origin: Origin) -> Vec<ExecOutcome> ne
     let actions = parser.feed(lines)
     for tail in parser.finish(true) { actions.push(tail.clone()) }
     let outcomes: Vec<ExecOutcome> = []
-    let focus = Focus.Fresh
+    let focus = Focus.Observed
     let nonce = Clock.now_ms()
     for action in actions {
         if agent_cancelled(epochs) {
@@ -217,13 +287,21 @@ priv fn agent_dsl(lines: str, mode: Mode, origin: Origin) -> Vec<ExecOutcome> ne
         }
         if action is .Ignore { break }
         if action is .Note(_) { continue }
-        if agent_focus_jumped(mut focus, snapshot, action) {
+        let basis = ""
+        let blocker: Option<ModalBlocker> = .None
+        if agent_focus_jumped(mut focus, snapshot, action, .None, mut basis, mut blocker) {
             outcomes.push(agent_error("Focused app changed"))
             break
         }
         let out = AgentExecutor.execute(action, snapshot, .None, mode, origin, nonce + outcomes.len(), .None)
-        if out.ui_changed { agent_track_focus(mut focus, snapshot, action) }
-        agent_guard(mut out, action, 200, epochs)
+        if !out.ok {
+            if AgentExecutor.confirmation_change() is .Some(issue) {
+                out.denied = false
+                out.message = focus_issue_message(issue)
+            }
+        }
+        if out.ui_changed { agent_track_focus(mut focus, action) }
+        let _ = agent_guard(mut out, action, 200, epochs)
         let stop = !out.ok || out.finished || out.needs_vision
         outcomes.push(move out)
         if stop { break }
@@ -237,7 +315,7 @@ pub fn run_dsl_readonly(lines: str, mode: Mode) -> Vec<ExecOutcome> needs { Desk
 
 pub fn run_dsl_live(lines: str, mode: Mode, origin: Origin) -> Vec<ExecOutcome> needs { Desktop, Input, Confirm, Clock, Ui } {
     if mode == .Guide || mode == .DryRun { return run_dsl_readonly(lines, mode) }
-    provide { AgentExecutor.Live } { agent_dsl(lines, mode, origin) }
+    provide { ConfirmationFocus.Local, Ui.ConfirmationStatus, AgentExecutor.Live } { agent_dsl(lines, mode, origin) }
 }
 
 /// Matches whole words and phrases, ignoring case and punctuation.
@@ -307,8 +385,8 @@ priv fn agent_check_loop(mut run: RunState, step: Step) -> StepOutcome {
         if action.causes_ui_change() { parts.push(agent_loop_action(step.snap, action)) }
     }
     if parts.is_empty() { return .Continue }
-    let key = "${step.snap.bundle_id}\n${step.snap.window_title}\n${std.text.join(parts, "\n")}"
-    match run.loops.observe(key, run.last_tiles.clone()) {
+    let key = "${step.snap.bundle_id}\n${step.snap.window_id}\n${std.text.join(parts, "\n")}"
+    match run.loops.observe(key, run.last_tiles, fnv1a_bytes(14695981039346656037u64, step.ui)) {
         .Clear => .Continue,
         .Warn(p) => .Retry("You repeated a $p-step loop without changing the screen. Try a completely different approach or explain what is blocking you."),
         .Halt(p) => .Failed("I stopped after repeating a $p-step loop without progress. What should I try instead?"),
@@ -353,18 +431,19 @@ priv fn agent_new() -> RunResult {
     RunResult { completed: false, summary: "", reply: "", place: "", steered: [], turns: [], executed: [], labels: [], notes: [], total_ms: 0.0 }
 }
 
-priv fn agent_flush_clicks(mut run: RunState, unchanged: bool) {
+priv fn agent_flush_clicks(mut run: RunState, outcome: ClickOutcomeKind) {
     for sample in mut run.pending_clicks {
-        sample.changed_nothing = unchanged && !sample.failed
+        sample.outcome = if sample.failed { .Unverified } else { outcome }
         run.click_stats.record(sample)
     }
     run.pending_clicks = []
 }
 
 priv fn agent_finish(move run: RunState) -> RunResult needs { Clock, Ui, Trace } {
-    agent_flush_clicks(mut run, false)
+    agent_flush_clicks(mut run, .Unverified)
     if run.click_stats.clicks > 0 {
         for line in run.click_stats.summary_line().lines() { Trace.line(line) }
+        for line in click_outcome_lines(run.click_stats) { Trace.line(line) }
     }
     agent_report(move run.result, run.started_ms)
 }
@@ -377,7 +456,9 @@ priv fn agent_report(move result: RunResult, start: u64) -> RunResult needs { Cl
 }
 
 priv fn agent_event(turn: u64, source: str, ax_ms: f64, planner: bool) -> Telemetry {
-    Telemetry { turn, source: source.clone(), ax_ms, capture_ms: 0.0, ttft_ms: 0.0, model_ms: 0.0, exec_ms: 0.0,
+    let tier = if planner { ExecutionTier.Tier3Planner } else { ExecutionTier.Tier2Fast }
+    if source == "reflex" { tier = .Tier0Reflex }
+    Telemetry { tier, turn, source: source.clone(), ax_ms, capture_ms: 0.0, ttft_ms: 0.0, model_ms: 0.0, exec_ms: 0.0,
         action_count: 0, model: "", escalated: planner }
 }
 
@@ -561,6 +642,11 @@ priv fn agent_messages(mut run: RunState, step: Step) -> Vec<ModelMessage> needs
     text.push("\n[Time: T+${agent_seconds(now - run.started_ms)}s | dt=${now - run.last_turn_ms}ms | frame_age=${age}ms]")
     let drawn = Ui.drawings_summary()
     if !drawn.is_empty() { text.push("\n$drawn") }
+    if std.mem.replace(mut run.blocker, .None) is .Some(blocker) { text.push("\n${modal_line(blocker)}") }
+    if !run.failures.is_empty() {
+        text.push("\n[Failed turns: do not replay committed actions; ${run.elided} older entries elided]")
+        for entry in run.failures { text.push("\n$entry") }
+    }
     run.last_turn_ms = now
     let jpeg: Vec<u8> = if step.frame is .Some(f) { f.jpeg.clone() } else { [] }
     let messages: Vec<ModelMessage> = [agent_text_message("system", system_prompt(run.mode))]
@@ -582,7 +668,7 @@ priv fn agent_messages(mut run: RunState, step: Step) -> Vec<ModelMessage> needs
 }
 
 priv fn agent_step_new(move event: Telemetry, move snap: Snapshot) -> Step {
-    Step { event, snap, frame: .None, ui: "", moved: true, focus: .Fresh, actions: [] }
+    Step { event, snap, frame: .None, ui: "", moved: true, focus: .Observed, actions: [] }
 }
 
 priv fn agent_tiles_moved(before: [u8], after: [u8]) -> bool {
@@ -596,6 +682,7 @@ priv fn agent_observe(mut run: RunState, config: AgentConfig) -> Step needs { De
     }
     let planner = run.tier == .Planner
     let event = agent_event(run.result.turns.len() + 1, "ax", snap.capture_ms, planner)
+    event.escalation_reason = run.escalation_reason.clone()
     event.model = if planner { config.planner_model.clone() } else { config.fast_model.clone() }
     run.result.place = "${snap.app_name}: ${snap.window_title}"
     agent_step_new(move event, move snap)
@@ -614,7 +701,7 @@ priv fn agent_prepare_model(mut run: RunState, mut step: Step, config: AgentConf
         if agent_tiles_moved(run.last_tiles, tiles) { step.moved = true }
     }
     run.last_tiles = move tiles
-    agent_flush_clicks(mut run, !step.moved)
+    agent_flush_clicks(mut run, if step.moved { .Changed } else { .Unchanged })
 }
 
 priv fn agent_note(mut run: RunState, mut step: Step, action: Action) -> bool {
@@ -738,23 +825,35 @@ priv fn agent_watch_tick(mut run: RunState, mut step: Step, ms: u64, config: Age
 }
 
 priv fn agent_is_repeat(run: RunState, step: Step, action: Action) -> bool {
-    !step.moved && step.focus is .Fresh && action.causes_ui_change() && run.last_actions.contains(action)
+    !step.moved && !step.ui_changed && action.causes_ui_change() && run.last_actions.contains(action)
 }
 
-priv fn agent_focus_jumped(mut focus: Focus, snap: Snapshot, action: Action) -> bool needs { Desktop } {
-    if !action.causes_ui_change() || action is .OpenApp(_) || action is .OpenUrl(_) { return false }
-    if focus is .Fresh && snap.pid == 0 { return false }
-    let .Some(context) = Desktop.focused_context() else { return snap.pid != 0 }
-    if focus is .Fresh { return context.pid != snap.pid || context.bundle_id != snap.bundle_id }
-    if focus is .Locked(bundle) { return !bundle.is_empty() && context.bundle_id != bundle }
-    focus = .Locked(context.bundle_id.clone())
-    false
+priv fn agent_has_identity(snap: Snapshot) -> bool {
+    snap.pid != 0 || snap.window_id != 0 || snap.modal_id != 0
 }
 
-priv fn agent_track_focus(mut focus: Focus, snap: Snapshot, action: Action) {
+priv fn agent_focus_changed(expected: Snapshot, live: Snapshot) -> bool {
+    expected.bundle_id != live.bundle_id || expected.modal_id != live.modal_id ||
+        (expected.pid != 0 && live.pid != 0 && expected.pid != live.pid) ||
+        (expected.window_id != 0 && live.window_id != 0 && expected.window_id != live.window_id)
+}
+
+priv fn agent_focus_jumped(mut focus: Focus, snap: Snapshot, action: Action, frame: Option<Frame>, mut basis: str,
+    mut blocker: Option<ModalBlocker>) -> bool needs { Desktop } {
+    if action is .OpenApp(_) || action is .OpenUrl(_) { return false }
+    if !action.causes_ui_change() && !(action is .Move(_)) && !(action is .Confirm { .. }) && !(action is .Clipboard) { return false }
+    let .Some(context) = Desktop.focused_context() else { return agent_has_identity(snap) }
+    if focus is .Switching { focus = .Switched(context.clone()) }
+    let expected = if focus is .Switched(locked) { locked } else { snap }
+    basis = if expected.window_id != 0 && context.window_id != 0 { "window" } else { "bundle" }
+    blocker = modal_blocker(expected, context, action, frame)
+    blocker.is_some() || agent_focus_changed(expected, context)
+}
+
+priv fn agent_track_focus(mut focus: Focus, action: Action) {
     if action is .OpenApp(_) || action is .OpenUrl(_) || action is .Key("cmd+tab") || action is .Hotkey("cmd+tab") {
         focus = .Switching
-    } else if focus is .Fresh { focus = .Locked(snap.bundle_id.clone()) }
+    }
 }
 
 priv fn agent_dispatch(mut run: RunState, mut step: Step, batch: Vec<Action>, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
@@ -770,10 +869,12 @@ priv fn agent_dispatch(mut run: RunState, mut step: Step, batch: Vec<Action>, co
                 continue
             }
         }
+        step.failed_action = action.describe()
         if agent_is_repeat(run, step, action) { return .Retry("Blocked repeat of ${action.describe()}: the screen has not changed") }
-        if agent_focus_jumped(mut step.focus, step.snap, action) { return .Look }
+        if agent_focus_jumped(mut step.focus, step.snap, action, step.frame, mut step.event.focus_basis, mut run.blocker) { return .Look }
         let acted = agent_act(mut run, mut step, action, config)
         if !(acted is .Continue) { return acted }
+        step.failed_action = "stream"
     }
     .Continue
 }
@@ -789,8 +890,16 @@ priv fn agent_act(mut run: RunState, mut step: Step, action: Action, config: Age
     }
     if action is .ArrangeWindow { window_id, .. } && find_window_by_id(run.windows, window_id).is_none() { return .Retry("Window unavailable") }
     let out = agent_execute(mut run, mut step, action, .Agent)
-    agent_guard(mut out, action, config.ax_max_elements, run.epochs)
+    if action is .Expect(_) {
+        let pre_ms = out.duration_ms
+        step.event.guard_timeout = agent_guard(mut out, action, config.ax_max_elements, run.epochs)
+        step.event.guard_ms += out.duration_ms - pre_ms
+    }
     if !out.ok {
+        if AgentExecutor.confirmation_change() is .Some(issue) {
+            if issue is .Changed(live) { run.blocker = modal_blocker(step.snap, live, action, step.frame) }
+            return .Look
+        }
         run.receipt_ax = .None
         run.receipt = "Last action: ${agent_failed_action(action, step.actions).describe()} -> FAIL (${out.message})"
         return agent_fault(run, out)
@@ -798,7 +907,7 @@ priv fn agent_act(mut run: RunState, mut step: Step, action: Action, config: Age
     if out.ui_changed {
         run.receipt = "Last action: ${action.describe()} -> OK"
         run.receipt_ax = .Some(AxSummary { pid: step.snap.pid, bundle: step.snap.bundle_id.clone(), window: step.snap.window_title.clone(), controls: step.snap.elements.len() })
-        agent_track_focus(mut step.focus, step.snap, action)
+        agent_track_focus(mut step.focus, action)
     }
     match action {
         .Done => return .Finished("Done"),
@@ -850,7 +959,7 @@ priv fn agent_zoom(mut run: RunState, step: Step, at: Point, width: f64, height:
     if f.jpeg.is_empty() || f.width == 0 || f.height == 0 || f.display.bounds.is_empty() { return .Retry("Zoom needs a full screenshot") }
     let .Some(ctx) = Desktop.focused_context() else { return .Retry("Cannot verify the focused window") }
     if context_place(ctx.bundle_id, ctx.app_name, ctx.window_title).is_none() { return .Failed("Private window is protected") }
-    if ctx.pid != step.snap.pid || ctx.bundle_id != step.snap.bundle_id || ctx.app_name != step.snap.app_name { return .Look }
+    if agent_focus_changed(step.snap, ctx) || ctx.app_name != step.snap.app_name { return .Look }
     let mapper = f.mapper()
     let r = closeup_bounds(mapper, at, width, height)
     let crop = Desktop.capture_crop(r, 1280, 0.85) catch {
@@ -948,12 +1057,18 @@ priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentCon
         let polled = agent_poll(mut run, mut step)
         if !(polled is .Continue) { return agent_abort(id, move polled) }
         if agent_race_poll(mut race, step) is .Some(jev) {
-            if jev.complex && jev.complexity_confidence >= 0.80 { return agent_abort(id, .Escalate) }
+            if jev.complex && jev.complexity_confidence >= 0.80 {
+                step.event.model_ms = jev.elapsed_ms
+                step.event.escalated = true
+                step.event.escalation_reason = "complexity"
+                return agent_abort(id, .Escalate)
+            }
             let target = Target.Element(jev.picked_element_id)
             if !step.previewed && !jev.complex && jev.picked_element_id != 0 && jev.target_confidence >= 0.85
                 && agent_can_race_click(run, step) && step.snap.find_element(jev.picked_element_id).is_some()
                 && gate_target(.Some(target), step.snap, step.frame, false).is_some() {
                 Model.cancel_stream(id)
+                step.event.tier = .Tier1Ane
                 step.event.model = if config.jev_api_key.is_empty() { "ane" } else { "jev" }
                 step.event.ttft_ms = jev.elapsed_ms
                 step.event.model_ms = jev.elapsed_ms
@@ -1012,18 +1127,34 @@ priv fn agent_pace(mut run: RunState, mut step: Step, move outcome: StepOutcome,
     outcome
 }
 
+priv fn agent_ledger_entry(mut run: RunState, entry: str) {
+    if run.failures.len() == 8 {
+        run.failures = run.failures.slice(1, 8)
+        run.elided += 1
+    }
+    run.failures.push(log_clip(entry, 200))
+}
+
 priv fn agent_step(mut run: RunState, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Model, Clock, Ui, Trace } {
     let step = agent_observe(mut run, config) catch {
         DesktopError { message, .. } => {
             Ui.error(message)
-            agent_record(mut run.result, agent_event(run.result.turns.len() + 1, "ax", 0.0, run.tier == .Planner))
+            let event = agent_event(run.result.turns.len() + 1, "ax", 0.0, run.tier == .Planner)
+            event.escalation_reason = run.escalation_reason.clone()
+            agent_record(mut run.result, move event)
             return .Failed(message.clone())
         },
     }
     agent_prepare_model(mut run, mut step, config)
     let started = Clock.now_ms()
     let streamed = agent_stream(mut run, mut step, config)
-    if streamed is .Escalate { return streamed }
+    if streamed is .Escalate {
+        run.escalation_reason = step.event.escalation_reason.clone()
+        // The cancelled attempt shares its turn budget with the planner.
+        run.escalated_attempts += 1
+        agent_record(mut run.result, move step.event)
+        return streamed
+    }
     if step.event.model_ms == 0.0 { step.event.model_ms = (Clock.now_ms() - started).to_f64() }
     let paced = agent_pace(mut run, mut step, move streamed, config)
     let outcome = if agent_cancelled(run.epochs) { StepOutcome.Interrupted } else { paced }
@@ -1031,13 +1162,27 @@ priv fn agent_step(mut run: RunState, config: AgentConfig) -> StepOutcome needs 
     let steered = outcome is .Steered
     if !failed && !steered && !step.actions.is_empty() { agent_remember(mut run.history, step.event.turn, step.snap, step.actions) }
     if run.phase == .Task && outcome is .Continue { outcome = agent_check_loop(mut run, step) }
+    let failure: Option<str> = match outcome {
+        .Retry(reason) | .Failed(reason) => .Some(reason.clone()),
+        _ => .None,
+    }
+    if failure is .Some(reason) {
+        for action in step.actions {
+            if !(action is .Note(_)) { agent_ledger_entry(mut run, "committed: ${action.describe()}") }
+        }
+        agent_ledger_entry(mut run, "failed: ${step.failed_action} ($reason)")
+    }
+    if outcome is .Retry(_) {
+        run.escalation_reason = "retry"
+        step.event.escalation_reason = run.escalation_reason.clone()
+    }
     if steered { run.last_actions = [] } else if step.ui_changed || !(outcome is .Retry(_)) { run.last_actions = step.actions.clone() }
     agent_record(mut run.result, move step.event)
     outcome
 }
 
 priv fn agent_turns_left(run: RunState, config: AgentConfig) -> bool {
-    run.result.turns.len() < if run.phase == .Live { MAX_LIVE_TURNS } else { config.max_turns }
+    run.result.turns.len() - run.escalated_attempts < if run.phase == .Live { MAX_LIVE_TURNS } else { config.max_turns }
 }
 
 priv fn agent_run(prompt: str, mode: Mode, config: AgentConfig, thread: AgentThread, start: u64) -> RunResult needs { AgentExecutor, Desktop, Model, Clock, Ui, Trace } {
@@ -1077,5 +1222,5 @@ pub fn run_live(prompt: str, mode: Mode, config: AgentConfig, thread: AgentThrea
         Ui.error(result.summary)
         return agent_report(move result, start)
     }
-    provide { Input.AgentMarker, AgentExecutor.Live } { agent_run(prompt, mode, config, thread, start) }
+    provide { Input.AgentMarker, ConfirmationFocus.Local, Ui.ConfirmationStatus, AgentExecutor.Live } { agent_run(prompt, mode, config, thread, start) }
 }
