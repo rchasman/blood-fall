@@ -1,10 +1,13 @@
 namespace fall.macos
 
 struct VoiceMailbox {
+    lid_ctx: u64 = 0, debug_heard: bool = false, lease_released: bool = true,
+    pub sfx_mask: fall.core.SfxMaskWindow = fall.core.SfxMaskWindow {},
+    sfx_only: bool = false,
     app: str = "", title: str = "", last_reply: str = "",
     ambient_gate: bool = true, ambient: Option<AmbientDecision> = .None,
     gateway: Option<CloudSttConfig> = .None, cloud_stt: Option<CloudSttConfig> = .None, loopback: Option<LocalSttConfig> = .None, local_llm: bool = false,
-    user_vocab: Vec<str> = [], screen_vocab: Vec<str> = [], screen_gen: u64 = 0, notice: str = "",
+    user_vocab: Vec<str> = [], screen_vocab: Vec<str> = [], screen_vocab_cloud: Vec<str> = [], screen_gen: u64 = 0, notice: str = "",
     task_active: bool = false, stop: bool = false, started: bool = false, failed: bool = false, failure: str = "Voice worker unavailable", level: i32 = 0,
     pub visual: fall.core.VoiceVisual = fall.core.VoiceVisual {},
     decoder_id: u64 = 0, speaking_gen: u64 = 0, partial_pending: bool = false, next_partial: u64 = 0,
@@ -52,7 +55,7 @@ priv fn ui_dispatch(entry: u64, id: u64) needs { LibDl } {
     LibDl.dispatch_async(dl_sym(DL_RTLD_DEFAULT, "dispatch_async_f"), queue, id, entry)
 }
 
-priv struct VoiceScreen { app: str = "", title: str = "", user: Vec<str> = [], gen: u64 = 0, vocab: Vec<str> = [] }
+priv struct VoiceScreen { app: str = "", title: str = "", user: Vec<str> = [], gen: u64 = 0, screen_vocab: Vec<str> = [], screen_vocab_cloud: Vec<str> = [] }
 
 priv struct VoicePrefetch {
     flag: std.sync.Shared<std.sync.Mutex<bool>>, screen: std.sync.Shared<std.sync.Mutex<VoiceScreen>>, gen: u64
@@ -74,16 +77,22 @@ priv fn voice_prefetch_reserve(flag: std.sync.Shared<std.sync.Mutex<bool>>, scre
     } ?? .None
 }
 
-priv fn voice_prefetch_finish(id: u64, labels: Vec<str> = [], title: str = "", app: str = "") {
+priv fn voice_prefetch_finish(id: u64, labels: Vec<str> = [], title: str = "", app: str = "", docs: Vec<str> = []) {
     let work = std.hot.box_into_inner<VoicePrefetch>(id)
     defer drop_prefetch(move work)
     if work.gen != 0 {
         let user = std.sync.Shared.with_mutex<VoiceScreen, Vec<str>>(work.screen) { mut screen => screen.user.clone() }
-        let vocab = fall.core.build_stt_vocabulary(user, title, labels, 40)
+        let labels_plus_title = [fall.core.redact_utterance(label) for label in labels]
+        if !title.is_empty() && !labels_plus_title.contains(title) { labels_plus_title.push(title.clone()) }
+        let local_terms = fall.core.extract_screen_vocab(docs, labels_plus_title, user)
+        let cloud_terms = fall.core.extract_screen_vocab([], labels_plus_title, user)
+        let vocab = fall.core.build_stt_vocabulary(user, "", local_terms, 40)
+        let vocab_cloud = fall.core.build_stt_vocabulary(user, "", cloud_terms, 40)
         std.sync.Shared.with_mutex(work.screen) { mut screen =>
             if work.gen < screen.gen { return }
             screen.gen = work.gen
-            screen.vocab = vocab.clone()
+            screen.screen_vocab = vocab.clone()
+            screen.screen_vocab_cloud = vocab_cloud.clone()
             screen.app = app.clone()
             screen.title = title.clone()
         }
@@ -95,7 +104,8 @@ priv fn voice_take_screen(mut m: VoiceMailbox, screen: std.sync.Shared<std.sync.
     let _ = std.sync.Shared.try_with_mutex<VoiceScreen, bool>(screen) { mut ready =>
         if ready.gen <= m.screen_gen { return false }
         m.screen_gen = ready.gen
-        m.screen_vocab = std.mem.take(mut ready.vocab)
+        m.screen_vocab = std.mem.take(mut ready.screen_vocab)
+        m.screen_vocab_cloud = std.mem.take(mut ready.screen_vocab_cloud)
         m.app = std.mem.take(mut ready.app)
         m.title = std.mem.take(mut ready.title)
         true
@@ -117,7 +127,8 @@ pub fn bf_hud_prefetch(id: u64) {
     let labels: Vec<str> = []
     let title = ""
     let name = ""
-    defer voice_prefetch_finish(id, labels, title, name)
+    let docs: Vec<str> = []
+    defer voice_prefetch_finish(id, labels, title, name, docs)
     provide { std.Unsafe } { provide { AxSystem, std.sys.SystemFs, std.sys.SystemEnv } {
         let rt = ObjcRt.open()
         rt.with_pool() {
@@ -125,7 +136,9 @@ pub fn bf_hud_prefetch(id: u64) {
             let workspace = rt.msg0(rt.cls("NSWorkspace"), rt.sel("sharedWorkspace"))
             let app = rt.msg0(workspace, rt.sel("frontmostApplication"))
             if ax_allowed(rt, app) {
-                if ax_capture_snapshot(160, 100) is .Some(snap) && voice_place(snap, ax_blocked_entries()) is .Some(place) {
+                if ax_capture_snapshot(160, 100) is .Some(snap) {
+                    if ax_focused_document(snap.pid, snap.window_id) is .Some(doc) { docs.push(move doc) }
+                    let place = voice_place(snap, ax_blocked_entries()) ?? return
                     name = place.app.clone()
                     title = fall.core.redact_utterance(place.title)
                     snap.window_title = title.clone()
@@ -192,7 +205,7 @@ fn VoiceSession.partial_text(mut v: VoiceSession, text: str, gen: u64) needs { U
     if fall.core.is_early_stop_phrase(text) { let _ = v.abort_once(gen, true) }
 }
 
-priv enum VoiceDecode { Partial(u64, Vec<f32>, u64), Route(fall.core.VoiceCommit, Option<u64>) }
+priv enum VoiceDecode { Partial(u64, Vec<f32>, u64), Route(fall.core.VoiceCommit, Option<u64>, bool) }
 
 priv struct VoiceDecoder {
     mail: u64, done: std.sync.Sink<bool>, jobs: std.sync.Channel<(u64, VoiceDecode)>
@@ -212,7 +225,7 @@ priv fn VoiceSession.cancelled(v: VoiceSession, stamp: Option<u64>) -> bool need
     stopped
 }
 
-priv fn VoiceSession.http_text(v: VoiceSession, handle: CloudSttHandle, deadline: u64, stamp: Option<u64>, cloud: bool) -> Option<str> needs { VoiceRecognition } {
+priv fn VoiceSession.http_text(v: VoiceSession, handle: CloudSttHandle, deadline: u64, stamp: Option<u64>, cloud: bool, sfx_only: bool = false) -> Option<str> needs { VoiceRecognition } {
     if handle.id == 0 { return .None }
     while !v.cancelled(stamp) && std.sys.Clock.now() / 1_000_000 < deadline {
         match handle.poll() {
@@ -222,7 +235,7 @@ priv fn VoiceSession.http_text(v: VoiceSession, handle: CloudSttHandle, deadline
             .AuthFailed(status) => {
                 if cloud { voice_mailbox(v.mail) { mut m =>
                     m.cloud_stt = .None
-                    m.notice = "Cloud STT disabled (auth $status)"
+                    if !sfx_only { m.notice = "Cloud STT disabled (auth $status)" }
                 } }
                 return .None
             },
@@ -247,18 +260,19 @@ priv fn VoiceSession.local_text(v: VoiceSession, samples: Vec<f32>, vocab: Vec<s
     asr_wait(ticket ?? return .None, deadline) { v.cancelled(stamp) }
 }
 
-fn VoiceSession.recognize(v: VoiceSession, slice: fall.core.VoiceCommit) -> str needs { VoiceRecognition } {
+fn VoiceSession.recognize(v: VoiceSession, slice: fall.core.VoiceCommit, sfx_only: bool = false) -> str needs { VoiceRecognition } {
     let vocab: Vec<str> = []
+    let vocab_cloud: Vec<str> = []
     let cloud: Option<CloudSttConfig> = .None
     voice_mailbox(v.mail) { mut m =>
         vocab = if m.screen_gen == slice.gen { m.screen_vocab.clone() } else { m.user_vocab.clone() }
+        vocab_cloud = if m.screen_gen == slice.gen { m.screen_vocab_cloud.clone() } else { m.user_vocab.clone() }
         cloud = m.cloud_stt.clone()
     }
     let ms = slice.speech_ms
     if v.local_text(slice.samples, vocab, .None) is .Some(biased) {
         if fall.core.decide_biased_local_stt(biased, ms, vocab) == .UseBiased { return biased.trim() }
         if v.local_text(slice.samples, [], .None) is .Some(plain) {
-            if fall.core.has_prompt_echo_run(plain, vocab) { return "" }
             let decision = fall.core.decide_plain_local_stt(plain, ms, cloud.is_some())
             if decision == .NoSpeech { return "" }
             if decision == .UsePlain { return plain.trim() }
@@ -267,16 +281,16 @@ fn VoiceSession.recognize(v: VoiceSession, slice: fall.core.VoiceCommit) -> str 
     let cfg = cloud ?? return ""
     if ms < 150 || slice.samples.is_empty() || v.cancelled(.None) || ui_human_typing() { return "" }
     let deadline = std.sys.Clock.now() / 1_000_000 + cfg.timeout_ms
-    let handle = start_stt_job(cfg, slice.samples, vocab, deadline)
-    let text = v.http_text(handle, deadline, .None, true) ?? return ""
-    let sent = if cfg.model.starts_with("mistral/voxtral-") { fall.core.build_voxtral_context_bias(vocab) } else { vocab }
+    let handle = start_stt_job(cfg, slice.samples, vocab_cloud, deadline)
+    let text = v.http_text(handle, deadline, .None, true, sfx_only) ?? return ""
+    let sent = if cfg.model.starts_with("mistral/voxtral-") { fall.core.build_voxtral_context_bias(vocab_cloud) } else { vocab_cloud }
     fall.core.accept_stt_result(text, ms, true, sent) ?? ""
 }
 
-fn VoiceSession.decode(mut v: VoiceSession, slice: fall.core.VoiceCommit, stamp: Option<u64>) needs { VoiceRecognition } {
+fn VoiceSession.decode(mut v: VoiceSession, slice: fall.core.VoiceCommit, stamp: Option<u64>, sfx_only: bool = false) needs { VoiceRecognition } {
     let spec = stamp.is_some()
-    let text = if spec { v.local_text(slice.samples, [], stamp) ?? "" } else { v.recognize(slice) }
-    if v.cancelled(stamp) { return }
+    let text = if spec { v.local_text(slice.samples, [], stamp) ?? "" } else { v.recognize(slice, sfx_only) }
+    if v.cancelled(stamp) || !fall.core.sfx_allow_transcript(sfx_only, text) { return }
     if !spec && !fall.core.is_trusted_local_transcript(text, slice.speech_ms) {
         voice_mailbox(v.mail) { mut m => if !m.stop && m.notice.is_empty() { m.notice = "Didn't catch that" } }
         return
@@ -296,7 +310,7 @@ priv fn VoiceDecoder.run(move d: VoiceDecoder) needs { VoiceRecognition, Decider
             received = next.ok()
         } else { received = try d.jobs.recv() }
         let (epoch, job) = received ?? break
-        let gen = match job { .Partial(g, _, _) => g, .Route(slice, _) => slice.gen }
+        let gen = match job { .Partial(g, _, _) => g, .Route(slice, _, _) => slice.gen }
         if generation != gen {
             generation = gen
             v.begin_generation(epoch)
@@ -310,8 +324,8 @@ priv fn VoiceDecoder.run(move d: VoiceDecoder) needs { VoiceRecognition, Decider
                 }
                 voice_mailbox(d.mail) { mut m => m.partial_pending = false }
             },
-            .Route(slice, stamp) => {
-                v.decode(slice, stamp)
+            .Route(slice, stamp, sfx_only) => {
+                v.decode(slice, stamp, sfx_only)
                 if stamp.is_none() { voice_mailbox(d.mail) { mut m =>
                     if m.routing_gen == gen { m.routing_gen = 0 }
                     m.refresh_routing()
@@ -345,8 +359,8 @@ priv struct AmbientDecision {
     epoch: u64, prompt: str, state: str, key: str, id: u64 = 0
 }
 
-priv fn VoiceMailbox.heard(mut m: VoiceMailbox, prompt: str) {
-    m.notice = "Heard: ${voice_clip(prompt, 40)} (press Type to send)"
+fn VoiceMailbox.heard(mut m: VoiceMailbox, prompt: str) {
+    if m.debug_heard { m.notice = "Heard: ${voice_clip(prompt, 40)}" }
 }
 
 priv fn VoiceMailbox.check_ambient(mut m: VoiceMailbox, epoch: u64, gen: u64, prompt: str) {
@@ -369,7 +383,7 @@ priv fn voice_questions() -> Vec<fall.core.DecideQuestion> {
 priv fn AmbientDecision.poll(mut job: AmbientDecision) -> VoiceAdmission needs { DeciderNet } {
     if job.id == 0 {
         let req = fall.core.DecideRequest { route: .Gateway, endpoint: "https://ai-gateway.vercel.sh/v1/decisions",
-            api_key: std.mem.take(mut job.key), model: "typesafe-ai/jev-1.16.0", state: std.mem.take(mut job.state), images: [], questions: voice_questions(), timeout_ms: 600 }
+            api_key: std.mem.take(mut job.key), model: "typesafe-ai/jev-1.16.0", state: std.mem.take(mut job.state), images: [], questions: voice_questions(), timeout_ms: 1500 }
         let .Ok(encoded) = fall.core.encode_decide_request(req) else { return .Uncertain }
         if !encoded.ends_with("}") { return .Uncertain }
         let body = "${encoded[0..encoded.len() - 1]},\"providerOptions\":{\"gateway\":{\"zeroDataRetention\":true}}}"
@@ -534,7 +548,7 @@ priv fn send_commit(send: std.sync.Sink<(u64, VoiceDecode)>, move job: (u64, Voi
     }
 }
 
-priv fn ui_live_voice(id: u64) needs { UiSystem, AudioApi, AudioCallbacks, TranscribeSystem, AsrWorker, std.sys.Threads, std.Unsafe, std.sys.Env, std.sys.Fs } {
+priv fn ui_live_voice(id: u64) needs { UiSystem, AxApi, StereoHal, AudioCallbacks, TranscribeSystem, AsrWorker, std.sys.Threads, std.Unsafe, std.sys.Env, std.sys.Fs } {
     let sleep = dl_sym(DL_RTLD_DEFAULT, "usleep")
     let override = false
     voice_mailbox(id) { mut m => override = m.loopback.is_some() }
@@ -555,16 +569,34 @@ priv fn ui_live_voice(id: u64) needs { UiSystem, AudioApi, AudioCallbacks, Trans
     let pipeline = fall.core.VoicePipeline.new()
     let spectrum = fall.core.VoiceSpectrum.new()
     let visual = fall.core.VoiceVisual {}
+    let sfx_guard = fall.core.SfxUtteranceGuard {}
+    let sfx_mask = fall.core.SfxMaskWindow {}
     let level: i32 = 0
     let stop = true
     let user: Vec<str> = []
-    voice_mailbox(id) { mut m => stop = m.stop; user = m.user_vocab.clone() }
+    let lid_ctx = 0u64
+    voice_mailbox(id) { mut m =>
+        stop = m.stop
+        user = m.user_vocab.clone()
+        lid_ctx = m.lid_ctx
+        if !stop { m.lease_released = false }
+    }
     let prefetching = std.sync.Shared.new_mutex(false)
     defer std.sync.Shared.release_mutex(move prefetching)
     let screen = std.sync.Shared.new_mutex(VoiceScreen { user })
     defer std.sync.Shared.release_mutex(move screen)
     if stop { return }
-    let mode = audio_mic_mode_from_env()
+    let configured_mode = audio_mic_mode_from_env()
+    let last_lid_gen = lid_watch_generation(lid_ctx)
+    let lid_changed_ms = 0u64
+    let watchdog = fall.core.MicWatchdog {}
+    let (route_id, route_uid, route_bt) = audio_selected_input_route()
+    let stereo = AirpodsStereoLease.acquire(StereoRequest { input_uid: route_uid.clone(), is_bluetooth: route_bt, explicit_vpio: configured_mode == .Vpio })
+    defer {
+        stereo.release()
+        voice_mailbox(id) { mut m => m.lease_released = true }
+    }
+    let mode = if stereo.requires_raw_hal() { MicMode.Raw } else { configured_mode }
     let capture = audio_capture_open_mode(mode) ?? 0
     defer { if capture != 0 { audio_capture_close(capture) } }
     let recovery = VoiceRecovery { last_frame: sys_now_ms() }
@@ -581,6 +613,7 @@ priv fn ui_live_voice(id: u64) needs { UiSystem, AudioApi, AudioCallbacks, Trans
         voice_mailbox(id) { mut m =>
             if pipeline.vad.generation > m.screen_gen { voice_take_screen(mut m, screen) }
             stop = m.stop
+            sfx_mask = m.sfx_mask
             m.publish_visual(level, visual)
             rel_gen = std.mem.replace(mut m.fast_release_gen, 0)
             rel_seq = std.mem.replace(mut m.fast_release_seq, 0)
@@ -592,6 +625,16 @@ priv fn ui_live_voice(id: u64) needs { UiSystem, AudioApi, AudioCallbacks, Trans
         let now = sys_now_ms()
         if capture == 0 {
             if now < recovery.retry_at { continue }
+            let (next_id, next_uid, bluetooth) = audio_selected_input_route()
+            if next_id != route_id || next_uid != route_uid {
+                route_id = next_id
+                route_uid = move next_uid
+                stereo.release()
+                stereo = AirpodsStereoLease.acquire(StereoRequest { input_uid: route_uid.clone(), is_bluetooth: bluetooth, explicit_vpio: configured_mode == .Vpio })
+                mode = if stereo.requires_raw_hal() { MicMode.Raw } else { configured_mode }
+                recovery.use_aec = true
+                watchdog.rearm()
+            }
             let retry_mode = recovery.retry_mode(mode)
             capture = audio_capture_open_mode(retry_mode) ?? 0
             if capture == 0 {
@@ -615,12 +658,39 @@ priv fn ui_live_voice(id: u64) needs { UiSystem, AudioApi, AudioCallbacks, Trans
         }
         out.clear()
         let frames = audio_capture_drain_16k(capture, mut out)
-        if recovery.observe(now, frames, audio_capture_health(capture)) {
+        let health = audio_capture_health(capture)
+        let vad_active = pipeline.vad.in_speech
+        let reopen = recovery.observe(now, frames, health)
+        let gen = lid_watch_generation(lid_ctx)
+        if gen != last_lid_gen { last_lid_gen = gen; lid_changed_ms = now }
+        if lid_changed_ms != 0 && now - lid_changed_ms >= 400 && !vad_active {
+            lid_changed_ms = 0
+            let (selected, uid, _) = audio_selected_input_route()
+            if selected != health.device_id || uid != route_uid { reopen = true }
+            else { watchdog.rearm() }
+        }
+        let action = watchdog.observe(now, fall.core.MicFrame { frames: out.len(), all_zero: fall.core.samples_all_zero(out), in_speech: vad_active })
+        if action == .Check {
+            let held = audio_device_is_held(health.device_id)
+            match watchdog.resolve(now, held) {
+                .Reopen => {
+                    if configured_mode == .Auto && !health.vpio { mode = .Raw }
+                    reopen = true
+                },
+                .ReopenRaw => {
+                    if configured_mode == .Auto { mode = .Raw }
+                    reopen = true
+                },
+                _ => {},
+            }
+        }
+        if reopen {
             audio_capture_close(capture)
             capture = 0
             recovery.retry(sys_now_ms())
             level = 0
             spectrum.reset()
+            sfx_guard = fall.core.SfxUtteranceGuard {}
             visual = fall.core.VoiceVisual {}
             framer = fall.core.AudioFramer.new()
             let generation = pipeline.vad.generation
@@ -647,14 +717,19 @@ priv fn ui_live_voice(id: u64) needs { UiSystem, AudioApi, AudioCallbacks, Trans
             }
             level = if pipeline.vad.in_speech { milli } else { 0 }
             if !in_speech && pipeline.vad.in_speech {
+                sfx_guard.on_onset(sfx_mask, now, in_speech)
                 epoch = input_stop_epoch()
                 voice_screen_start(prefetching, screen, pipeline.vad.generation)
             }
+            if pipeline.vad.in_speech { sfx_guard.on_progress(sfx_mask, now, pipeline.vad.silence_ms) }
+            let sfx_only = sfx_guard.sfx_only
+            if !pipeline.vad.in_speech { sfx_guard = fall.core.SfxUtteranceGuard {} }
             let partial = false
             let committing = event is .Commit(_)
             voice_mailbox(id) { mut m =>
                 if !in_speech && pipeline.vad.in_speech { m.latch_dialogue(pipeline.vad.generation, now) }
-                if committing {
+                m.sfx_only = sfx_only
+                if committing && !sfx_only {
                     m.routing = true
                     m.routing_gen = pipeline.vad.generation
                 }
@@ -671,12 +746,12 @@ priv fn ui_live_voice(id: u64) needs { UiSystem, AudioApi, AudioCallbacks, Trans
                 .Discard(_) => transcribe_asr_preempt(),
                 .Speculate(slice) => {
                     transcribe_asr_preempt()
-                    if pending.is_none() { let _ = send.try_send((epoch, VoiceDecode.Route(move slice, .Some(transcribe_asr_stamp())))) }
+                    if pending.is_none() { let _ = send.try_send((epoch, VoiceDecode.Route(move slice, .Some(transcribe_asr_stamp()), sfx_only))) }
                 },
                 .Commit(slice) => {
                     transcribe_asr_preempt()
-                    if pending.is_none() { pending = send_commit(send, (epoch, VoiceDecode.Route(move slice, .None))) }
-                    else { voice_mailbox(id) { mut m => m.notice = "Speech queue full"; m.routing_gen = 0; m.refresh_routing() } }
+                    if pending.is_none() { pending = send_commit(send, (epoch, VoiceDecode.Route(move slice, .None, sfx_only))) }
+                    else if !sfx_only { voice_mailbox(id) { mut m => m.notice = "Speech queue full"; m.routing_gen = 0; m.refresh_routing() } }
                 },
                 _ => {},
             }
@@ -719,7 +794,7 @@ pub fn bf_hud_voice(id: u64) {
         } }
         return
     }
-    provide { std.Unsafe } { provide { UiSystem, AudioApi, AudioCallbacks, TranscribeApi, TranscribeCallbacks, AsrWorker, std.sys.Host, std.sys.Threads.Live } {
+    provide { std.Unsafe } { provide { UiSystem, AxApi, StereoApi, StereoHal.Live, AudioCallbacks, TranscribeApi, TranscribeCallbacks, AsrWorker, std.sys.Host, std.sys.Threads.Live } {
         voice_configure(id)
         ui_live_voice(id)
     } }
@@ -730,7 +805,7 @@ pub fn bf_hud_voice(id: u64) {
 
 fn UiState.start_voice(mut s: UiState) needs { UiSystem } {
     s.stop_voice()
-    match std.hot.try_box_new_shared(VoiceMailbox { task_active: s.queues.task != 0, last_reply: voice_clip(s.last_reply, 240), commands: std.VecDeque.new() }) {
+    match std.hot.try_box_new_shared(VoiceMailbox { lid_ctx: s.lid_ctx, debug_heard: s.debug_heard, task_active: s.queues.task != 0, last_reply: voice_clip(s.last_reply, 240), commands: std.VecDeque.new() }) {
         .Ok(id) => { s.voice = id; ui_dispatch(std.ffi.CFn.raw(UiApi.voice()), id) },
         .Err(_) => { let _ = s.hud.step(.CaptureFailed(s.hud.capture_epoch)); s.status_text("Voice worker unavailable") },
     }
@@ -746,6 +821,7 @@ fn UiState.stop_voice(mut s: UiState) {
         m.clear_dialogue()
     }
     if failed { let _ = std.hot.try_box_into_inner<VoiceMailbox>(s.voice) }
+    s.closing_voice = s.voice
     s.voice = 0
     s.level = 0
     s.visual = fall.core.VoiceVisual {}
