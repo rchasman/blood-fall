@@ -6,7 +6,21 @@ priv enum VoiceRoute { Command(bool), Aside }
 struct VoiceMailbox {
     task_active: bool = false, stop: bool = false, started: bool = false, failed: bool = false, level: i32 = 0,
     decoder_id: u64 = 0, speaking_gen: u64 = 0, partial_pending: bool = false, next_partial: u64 = 0,
+    reply_until_ms: u64 = 0, dialogue_gen: u64 = 0, routing: bool = false, routing_gen: u64 = 0,
+    fast_release_gen: u64 = 0, fast_release_seq: u64 = 0,
     commands: std.VecDeque<(u64, str, VoiceRoute)>
+}
+
+fn VoiceMailbox.latch_dialogue(mut m: VoiceMailbox, gen: u64, now: u64) {
+    m.dialogue_gen = if now < m.reply_until_ms { gen } else { 0 }
+}
+
+fn VoiceMailbox.clear_dialogue(mut m: VoiceMailbox) {
+    m.reply_until_ms = 0
+    m.dialogue_gen = 0
+    m.routing = false
+    m.fast_release_gen = 0
+    m.fast_release_seq = 0
 }
 
 @inline
@@ -122,6 +136,7 @@ priv fn VoiceSession.abort_once(mut v: VoiceSession, gen: u64, partial: bool) ->
         if partial && (!m.task_active || m.speaking_gen != gen) { return }
         if !m.stop && v.epoch == input_stop_epoch() {
             let _ = input_abort_all()
+            m.clear_dialogue()
             aborted = true
         }
     }
@@ -199,6 +214,7 @@ priv fn VoiceDecoder.run(move d: VoiceDecoder) needs { UiSystem, std.Unsafe } {
                         v.route_text(spoken, slice, spec)
                     }
                 }
+                if !spec { voice_mailbox(d.mail) { mut m => if m.routing_gen == gen { m.routing = false } } }
             },
         }
     }
@@ -213,10 +229,20 @@ fn VoiceSession.route_text(mut v: VoiceSession, text: str, slice: fall.core.Voic
     if v.stopped && v.stopped_gen == slice.gen && fall.core.is_early_stop_phrase(text) { return }
     let stopped = true
     let task_active = false
-    voice_mailbox(v.mail) { mut m => stopped = m.stop; task_active = m.task_active }
+    let dialogue_gen: u64 = 0
+    let release = spec && fall.core.is_closed_reflex_phrase(text)
+    voice_mailbox(v.mail) { mut m =>
+        stopped = m.stop
+        task_active = m.task_active
+        dialogue_gen = m.dialogue_gen
+        if !stopped && release {
+            m.fast_release_gen = slice.gen
+            m.fast_release_seq = slice.spec_seq
+        }
+    }
     if stopped { return }
     let action = fall.core.classify_transcript(text, fall.core.TranscriptContext { peak_milli: slice.peak_milli,
-        task_active, is_live_mic: true, sim_mode: false, human_typing: ui_human_typing() })
+        in_dialogue: dialogue_gen == slice.gen && slice.gen != 0, task_active, is_live_mic: true, sim_mode: false, human_typing: ui_human_typing() })
     if action == .Ignore { return }
     let stop = action == .Stop || action == .StopAndRun
     if stop && !v.abort_once(slice.gen, false) { return }
@@ -323,8 +349,16 @@ priv fn ui_live_voice(id: u64) needs { UiSystem, AudioApi, AudioCallbacks, std.s
     let out: Vec<f32> = []
     let sleep = dl_sym(DL_RTLD_DEFAULT, "usleep")
     loop {
-        voice_mailbox(id) { mut m => stop = m.stop; m.level = level }
+        let rel_gen: u64 = 0
+        let rel_seq: u64 = 0
+        voice_mailbox(id) { mut m =>
+            stop = m.stop
+            m.level = level
+            rel_gen = std.mem.replace(mut m.fast_release_gen, 0)
+            rel_seq = std.mem.replace(mut m.fast_release_seq, 0)
+        }
         if stop { return }
+        if rel_gen != 0 { let _ = pipeline.use_short_endpoint(rel_gen, rel_seq) }
         let _ = LibDl.sleep_us(sleep, 8000)
         let now = sys_now_ms()
         if capture == 0 {
@@ -357,7 +391,7 @@ priv fn ui_live_voice(id: u64) needs { UiSystem, AudioApi, AudioCallbacks, std.s
             let generation = pipeline.vad.generation
             pipeline = fall.core.VoicePipeline.new()
             pipeline.vad.generation = generation
-            voice_mailbox(id) { mut m => m.speaking_gen = 0 }
+            voice_mailbox(id) { mut m => m.speaking_gen = 0; m.routing = false }
             if detector is .Some(vad) { vad.reset() }
             continue
         }
@@ -378,7 +412,13 @@ priv fn ui_live_voice(id: u64) needs { UiSystem, AudioApi, AudioCallbacks, std.s
                 voice_prefetch_start()
             }
             let partial = false
+            let committing = event is .Commit(_)
             voice_mailbox(id) { mut m =>
+                if !in_speech && pipeline.vad.in_speech { m.latch_dialogue(pipeline.vad.generation, now) }
+                if committing {
+                    m.routing = true
+                    m.routing_gen = pipeline.vad.generation
+                }
                 m.speaking_gen = if pipeline.vad.in_speech { pipeline.vad.generation } else { 0 }
                 partial = m.reserve_partial(pipeline.vad, now)
             }
@@ -425,7 +465,7 @@ fn UiState.start_voice(mut s: UiState) needs { UiSystem } {
 fn UiState.stop_voice(mut s: UiState) {
     if s.voice == 0 { return }
     let failed = false
-    voice_mailbox(s.voice) { mut m => failed = m.failed; m.stop = true }
+    voice_mailbox(s.voice) { mut m => failed = m.failed; m.stop = true; m.clear_dialogue() }
     if failed { let _ = std.hot.try_box_into_inner<VoiceMailbox>(s.voice) }
     s.voice = 0
     s.level = 0
@@ -455,7 +495,7 @@ fn UiState.poll_voice(mut s: UiState) needs { UiSystem, std.Unsafe } {
         match route {
             .Command(replace) => { let _ = s.submit(text, .Drive, !replace, .Some(epoch)) },
             .Aside => {
-                s.sync_epoch(sys_now_ms())
+                s.sync_epoch()
                 if epoch != s.queues.stop_epoch { continue }
                 if s.queues.asides.len() >= fall.core.ASIDE_MAX { let _ = s.queues.asides.pop_front() }
                 s.queues.asides.push_back(move text)
