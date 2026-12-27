@@ -1,0 +1,227 @@
+namespace fall.macos
+
+@derive(Copy, Eq, Show)
+pub enum LocalAsrState { Unloaded, Loading, Ready, MissingModel, Failed }
+
+priv bundle AsrAccess = { LibDl, ObjcApi, InputCgApi }
+
+priv struct AsrRuntime {
+    state: LocalAsrState = .Unloaded
+    q: fall.core.AsrQueue = fall.core.AsrQueue {}
+    abort_id: u64 = 0
+    wake: Option<std.sync.Sink<bool>> = .None
+    worker: Option<std.sys.Thread<()>> = .None
+}
+
+priv fn asr_release(move unused: AsrRuntime) {
+    if move unused.wake is .Some(sink) { std.sync.Sink.release(move sink) }
+    if move unused.worker is .Some(thread) { std.sys.Thread.join(move thread) }
+}
+
+// Only the lookup uses the Objective-C monitor. The hot box serializes queue operations.
+priv fn asr_runtime() -> u64 needs { AsrAccess } {
+    let rt = ObjcRt.open()
+    let owner = rt.cls("NSNumber")
+    let key = rt.sel("bfTranscribeAsrRuntime")
+    if owner == 0 || rt.sync_enter(owner) != 0 { return 0 }
+    defer rt.sync_exit(owner)
+    let number = InputCgApi.associated(sys_sym("objc_getAssociatedObject"), owner, key)
+    if number != 0 { return rt.msg0(number, rt.sel("unsignedLongLongValue")) }
+    let slot = match std.hot.try_box_new_shared(AsrRuntime {}) {
+        .Ok(id) => id,
+        .Err(unused) => { asr_release(move unused); return 0 },
+    }
+    let value = rt.msg1(owner, rt.sel("numberWithUnsignedLongLong:"), slot)
+    InputCgApi.associate(sys_sym("objc_setAssociatedObject"), owner, key, value, 1)
+    slot
+}
+
+@inline
+fn with_asr(f: (mut AsrRuntime) -> ()) needs { AsrAccess } {
+    let id = asr_runtime()
+    loop {
+        match std.hot.try_box_claim<AsrRuntime>(id) {
+            .Busy => continue,
+            .Invalid => return,
+            .Claimed(r) => { defer std.hot.box_put(id, move r); f(mut r); return },
+        }
+    }
+}
+
+priv fn AsrRuntime.signal(r: AsrRuntime) {
+    if r.wake is .Some(sink) { let _ = sink.try_send(true) }
+}
+
+pub fn transcribe_asr_state() -> LocalAsrState needs { AsrAccess } {
+    let state = LocalAsrState.Failed
+    with_asr() { mut r => state = r.state }
+    state
+}
+
+pub fn transcribe_asr_ready() -> bool needs { AsrAccess } { transcribe_asr_state() == .Ready }
+
+pub fn transcribe_asr_stamp() -> u64 needs { AsrAccess } {
+    let stamp = 0u64
+    with_asr() { mut r => stamp = r.q.current_stamp() }
+    stamp
+}
+
+pub fn transcribe_asr_preempt() needs { AsrAccess } {
+    with_asr() { mut r => if r.q.preempt() { transcribe_set_abort(r.abort_id, true) } }
+}
+
+pub fn transcribe_asr_submit_partial(stamp: u64, pcm: Vec<f32>, deadline_ms: u64) -> Option<u64> needs { AsrAccess } {
+    let job = fall.core.AsrJob { pcm: pcm.clone(), deadline_ms }
+    let ticket: Option<u64> = .None
+    with_asr() { mut r =>
+        if r.state != .Ready { return }
+        ticket = r.q.submit_partial(stamp, job)
+        if ticket.is_some() { r.signal() }
+    }
+    ticket
+}
+
+pub fn transcribe_asr_submit_commit(pcm: Vec<f32>, prompt: str, deadline_ms: u64) -> Option<u64> needs { AsrAccess } {
+    let job = fall.core.AsrJob { pcm: pcm.clone(), prompt: prompt.clone(), deadline_ms }
+    let ticket: Option<u64> = .None
+    with_asr() { mut r =>
+        if r.state != .Ready { return }
+        ticket = r.q.submit_commit(job)
+        if ticket.is_some() { r.signal() }
+    }
+    ticket
+}
+
+pub fn transcribe_asr_poll(ticket: u64) -> Option<fall.core.AsrResult> needs { AsrAccess } {
+    let result: Option<fall.core.AsrResult> = .None
+    with_asr() { mut r => result = r.q.take_result(ticket) }
+    result
+}
+
+pub fn transcribe_asr_cancel(ticket: u64) needs { AsrAccess } {
+    with_asr() { mut r => if r.q.cancel(ticket) { transcribe_set_abort(r.abort_id, true) } }
+}
+
+fn asr_wait_ready(deadline: u64, cancelled: () -> bool) -> bool needs { AsrAccess, std.sys.Clock } {
+    while transcribe_asr_state() == .Loading && std.sys.Clock.now() / 1_000_000 < deadline {
+        if cancelled() { return false }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    transcribe_asr_ready()
+}
+
+fn asr_wait(ticket: u64, deadline: u64, cancelled: () -> bool) -> Option<str> needs { AsrAccess, std.sys.Clock } {
+    while !cancelled() && std.sys.Clock.now() / 1_000_000 < deadline {
+        if transcribe_asr_poll(ticket) is .Some(result) {
+            if result.aborted || result.status != TRANSCRIBE_OK { return .None }
+            return .Some(result.text)
+        }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    transcribe_asr_cancel(ticket)
+    .None
+}
+
+priv fn asr_decode(mut engine: TranscribeAsrEngine, job: fall.core.AsrJob) -> fall.core.AsrResult needs { TranscribeSystem, std.Unsafe, std.sys.Clock } {
+    if std.sys.Clock.now() / 1_000_000 > job.deadline_ms { return fall.core.AsrResult { status: TRANSCRIBE_ERR_ABORTED, aborted: true } }
+    match engine.run(job.pcm, "en", job.prompt) {
+        .Ok(text) => fall.core.AsrResult { text },
+        .Err(status) => fall.core.AsrResult { status, aborted: status == TRANSCRIBE_ERR_ABORTED },
+    }
+}
+
+priv fn asr_loop(wake: std.sync.Channel<bool>) needs { TranscribeSystem, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let path = transcribe_asr_model_path()
+    let rt = ObjcRt.open()
+    let .Some(engine) = rt.with_pool() { TranscribeAsrEngine.open(path) } else {
+        let state = if dl_probe_file(path) { LocalAsrState.Failed } else { LocalAsrState.MissingModel }
+        with_asr() { mut r => if !r.q.closed { r.state = state } }
+        return
+    }
+    defer rt.with_pool() { engine.close() }
+    if !engine.lib.backend(engine.model).starts_with("MTL") {
+        with_asr() { mut r => if !r.q.closed { r.state = .Failed } }
+        return
+    }
+    with_asr() { mut r =>
+        if !r.q.closed { r.abort_id = engine.abort_box_id(); r.state = .Ready }
+    }
+    loop {
+        let next: Option<fall.core.AsrJob> = .None
+        let closed = true
+        with_asr() { mut r =>
+            closed = r.q.closed
+            if closed { r.abort_id = 0; return }
+            next = r.q.pop_next()
+            if next.is_some() { transcribe_set_abort(r.abort_id, false) }
+        }
+        if closed { break }
+        if move next is .Some(job) {
+            let result = rt.with_pool() { asr_decode(mut engine, job) }
+            with_asr() { mut r => r.q.finish(job.ticket, result) }
+        } else { let _ = wake.recv() ?? break }
+    }
+}
+
+// A fresh callback root grants the worker its own non-shareable FFI and environment services.
+shareable extern service AsrWorker {
+    @c_symbol("bf_hud_warm") fn warm() -> std.ffi.CFn<fn(u64) -> ()>
+    @indirect fn run(entry: u64, id: u64)
+}
+
+fn asr_worker(id: u64) needs { TranscribeSystem, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let wake = std.hot.box_into_inner<std.sync.Channel<bool>>(id)
+    defer std.sync.Channel.release(move wake)
+    asr_loop(wake)
+}
+
+pub fn transcribe_asr_warm() needs { AsrAccess, std.sys.Threads, AsrWorker } {
+    with_asr() { mut r =>
+        if r.state != .Unloaded || r.q.closed { return }
+        r.state = .Loading
+        let wake = std.sync.Channel.new<bool>(1)
+        let sink = wake.sink()
+        let slot = match std.hot.try_box_new_shared(move wake) {
+            .Ok(id) => id,
+            .Err(unused) => {
+                std.sync.Channel.release(move unused)
+                std.sync.Sink.release(move sink)
+                r.state = .Failed
+                return
+            },
+        }
+        match std.sys.Thread.spawn(slot, { move id => AsrWorker.run(std.ffi.CFn.raw(AsrWorker.warm()), id) }) {
+            .Ok(thread) => {
+                let old = std.mem.replace(mut r.worker, .Some(move thread))
+                if move old is .Some(previous) { std.sys.Thread.join(move previous) }
+                let prior = std.mem.replace(mut r.wake, .Some(move sink))
+                if move prior is .Some(previous) { std.sync.Sink.release(move previous) }
+            },
+            .Err(err) => {
+                std.sync.Channel.release(std.hot.box_into_inner<std.sync.Channel<bool>>(err.arg))
+                std.sync.Sink.release(move sink)
+                r.state = .Failed
+            },
+        }
+    }
+}
+
+pub fn transcribe_asr_shutdown() needs { AsrAccess, std.sys.Clock } {
+    let end = std.sys.Clock.now() + 1_500_000_000
+    with_asr() { mut r =>
+        let _ = r.q.close()
+        r.state = .Unloaded
+        if r.abort_id != 0 { transcribe_set_abort(r.abort_id, true) }
+        r.signal()
+    }
+    while std.sys.Clock.now() < end {
+        let done = true
+        with_asr() { mut r =>
+            if r.worker is .Some(worker) && !worker.is_finished() { done = false; return }
+            if move std.mem.replace(mut r.worker, .None) is .Some(thread) { std.sys.Thread.join(move thread) }
+            if move std.mem.replace(mut r.wake, .None) is .Some(sink) { std.sync.Sink.release(move sink) }
+        }
+        if done { return }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}

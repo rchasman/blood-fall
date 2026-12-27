@@ -305,8 +305,8 @@ test "voice decoder drains partial and commit jobs and clears speaking when reco
         let send = jobs.sink()
         let done = std.sync.Channel.new<bool>(1)
         defer std.sync.Channel.release(move done)
-        assert start_decoder(VoiceDecoder { mail: id, asr: .None, jobs, done: done.sink() })
-        let sent = send.send((input_stop_epoch(), VoiceDecode.Partial(1, move recent)))
+        assert start_decoder(VoiceDecoder { mail: id, jobs, done: done.sink() })
+        let sent = send.send((input_stop_epoch(), VoiceDecode.Partial(1, move recent, transcribe_asr_stamp())))
         let s = test_hud()
         s.voice = id
         assert s.user_speaking()
@@ -314,7 +314,7 @@ test "voice decoder drains partial and commit jobs and clears speaking when reco
         assert s.user_speaking()
         let slice = fall.core.VoiceCommit { gen: 1, spec_seq: 1, samples: [], start_sample: 0, end_sample: 16000,
             peak_milli: 500, speech_ms: 1000, capped: false }
-        let commit = send.send((input_stop_epoch(), VoiceDecode.Route(move slice, false)))
+        let commit = send.send((input_stop_epoch(), VoiceDecode.Route(move slice, .None)))
         std.sync.Sink.release(move send)
         assert sent is .Ok(_) && commit is .Ok(_)
         let _ = done.recv() ?? false
@@ -396,7 +396,7 @@ test "voice stop and replace uses one fresh epoch and drops stopped transcripts"
 }
 
 test "engaged speech and offline stop bypass ambient decisions" {
-    provide { std.Unsafe } { provide { UiSystem, VoiceDecisions("", 0), VoiceSttTest([], 0, 0) } {
+    provide { std.Unsafe } { provide { UiSystem, std.sys.Host, VoiceDecisions("", 0), VoiceSttTest([], 0, 0) } {
         let mail = voice_test_mail()
         mail.gateway = .Some(voice_gateway())
         let .Ok(id) = std.hot.try_box_new_shared(move mail) else { fail NotFound {} }
@@ -406,8 +406,8 @@ test "engaged speech and offline stop bypass ambient decisions" {
         slice.speech_ms = 2000
         for (text, active, dialogue) in [("The next one", true, false), ("The next one in the row just below that one", false, true),
             ("Tell me why", false, false), ("Click Save", false, false), ("left", false, false), ("yeah", false, true)] {
-            voice_mailbox(id) { mut m => m.task_active = active }
-            v.route_text(text, slice, false, .Some(dialogue))
+            voice_mailbox(id) { mut m => m.task_active = active; m.dialogue_gen = if dialogue { slice.gen } else { 0 } }
+            v.route_text(text, slice, false)
             assert !v.poll_admission()
             assert test_voice_command(id) == text
         }
@@ -415,7 +415,6 @@ test "engaged speech and offline stop bypass ambient decisions" {
         let epoch = input_stop_epoch()
         v.route_text("stop", slice, false)
         assert input_stop_epoch() == epoch + 1 && !v.poll_admission()
-        resolve_test(mut v, 100)
         voice_mailbox(id) { mut m => assert m.commands.is_empty() && m.notice.is_empty() }
     } }
 }
@@ -469,21 +468,26 @@ test "only closed speculative reflexes request a fast release for their exact sl
 
 priv fn check_stt_count(count: std.sync.Atomic<u64>, expected: u64) { assert count.load(.Acquire) == expected }
 
-priv layer VoiceSttTest(replies: Vec<CloudSttState>, expected: u64, cancelled: u64): SttJobs {
+priv layer VoiceSttTest(replies: Vec<CloudSttState>, expected: u64, uploads: u64): SttJobs needs { std.sys.Clock } {
     let starts: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
-    let cancels: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let remote: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     defer check_stt_count(starts, expected)
-    defer check_stt_count(cancels, cancelled)
+    defer check_stt_count(remote, uploads)
     fn submit(config: CloudSttConfig, samples: Vec<f32>, vocab: Vec<str>, deadline_ms: u64) -> u64 {
-        assert !samples.is_empty() && deadline_ms > 0
-        assert vocab == ["PostHog", "Supabase", "Vercel"]
+        assert samples == [0.5f32] && deadline_ms > std.sys.Clock.now() / 1_000_000
         let id = starts.fetch_add(1, .Relaxed) + 1
-        if config.provider is .Local { assert config.api_key.is_empty() && id % 2 == 1 }
-        if config.model == "tail" && id == 2 { assert samples == [0.5f32, 0.02f32, 0.01f32] }
+        if config.provider is .Local {
+            assert config.api_key.is_empty() && id <= 2
+            if id == 2 { assert vocab.is_empty() } else { assert vocab == ["PostHog", "Supabase", "Vercel"] }
+        } else {
+            assert config.provider is .Gateway && config.model == "microsoft/mai-transcribe-2.5"
+            assert vocab == ["PostHog", "Supabase", "Vercel"] && deadline_ms >= std.sys.Clock.now() / 1_000_000 + 1700
+            let _ = remote.fetch_add(1, .Relaxed)
+        }
         id
     }
     fn poll(id: u64) -> CloudSttState { replies[id - 1].clone() }
-    fn cancel(id: u64) { assert id != 0; let _ = cancels.fetch_add(1, .Relaxed) }
+    fn cancel(_id: u64) { assert false }
 }
 
 priv fn voice_cloud_slice() -> fall.core.VoiceCommit {
@@ -493,31 +497,8 @@ priv fn voice_cloud_slice() -> fall.core.VoiceCommit {
 
 priv fn voice_test_mail() -> VoiceMailbox {
     VoiceMailbox { commands: std.VecDeque.new(), user_vocab: ["PostHog", "Supabase", "Vercel"],
-        gateway: .Some(CloudSttConfig { provider: .Gateway, url: "", api_key: "", model: "microsoft/mai-transcribe-2.5", timeout_ms: 1800 }) }
-}
-
-priv fn resolve_test(mut v: VoiceSession, now: u64) needs { SttJobs, UiSystem, std.Unsafe } {
-    let next: Option<(u64, VoiceDecode)> = .None
-    voice_mailbox(v.mail) { mut m => next = m.poll_cloud(input_stop_epoch(), now, m.loopback.is_some()) }
-    if move next is .Some((epoch, job)) && job is .Resolve(slice, text, dialogue) { v.resolve(epoch, slice, text, dialogue) }
-}
-
-test "untrusted and empty local transcripts escalate real speech and execute Tab once" {
-    let cases = ["Таб.", "", "赢", "When we have a little bit more"]
-    let executed = 0u64
-    provide { std.Unsafe } { provide { UiSystem } {
-        for text in cases {
-            provide { VoiceSttTest([.Ready("Tab")], 1, 0) } {
-                let .Ok(id) = std.hot.try_box_new_shared(voice_test_mail()) else { fail NotFound {} }
-                defer { let _ = std.hot.try_box_into_inner<VoiceMailbox>(id) }
-                let v = VoiceSession { mail: id, epoch: input_stop_epoch() }
-                v.route_text(text, voice_cloud_slice(), false)
-                resolve_test(mut v, 100)
-                if test_voice_command(id) == "Tab" { executed += 1 }
-            }
-        }
-    } }
-    assert executed == cases.len()
+        loopback: .Some(LocalSttConfig { url: "http://localhost:9000", model: "local", timeout_ms: 500 }),
+        cloud_stt: .Some(CloudSttConfig { provider: .Gateway, url: "", api_key: "", model: "microsoft/mai-transcribe-2.5", timeout_ms: 1800 }) }
 }
 
 priv fn test_voice_command(id: u64) -> str {
@@ -529,270 +510,54 @@ priv fn test_voice_command(id: u64) -> str {
     cmd
 }
 
-test "cloud stop waits for decoder classification then invalidates queued speech" {
-    provide { std.Unsafe } { provide { UiSystem, VoiceSttTest([.Ready("stop"), .Ready("Tab")], 2, 0) } {
-        let .Ok(id) = std.hot.try_box_new_shared(voice_test_mail()) else { fail NotFound {} }
-        defer { let _ = std.hot.try_box_into_inner<VoiceMailbox>(id) }
-        let epoch = input_stop_epoch()
-        let v = VoiceSession { mail: id, epoch }
-        let slice = voice_cloud_slice()
-        v.route_text("Таб.", slice, false)
-        slice.gen += 1
-        v.route_text("Click Save", slice, false)
-        let next: Option<(u64, VoiceDecode)> = .None
-        voice_mailbox(id) { mut m => next = m.poll_cloud(epoch, 100, false); assert m.commands.is_empty() }
-        assert input_stop_epoch() == epoch
-        let resolution = next ?? fail NotFound {}
-        let jobs = std.sync.Channel.new<(u64, VoiceDecode)>(1)
-        let send = jobs.sink()
-        let done = std.sync.Channel.new<bool>(1)
-        defer std.sync.Channel.release(move done)
-        assert start_decoder(VoiceDecoder { mail: id, asr: .None, jobs, done: done.sink() })
-        let result = send.send(move resolution)
-        std.sync.Sink.release(move send)
-        assert result is .Ok(_)
-        let _ = done.recv() ?? false
-        assert input_stop_epoch() == epoch + 1
-        resolve_test(mut v, 101)
-        voice_mailbox(id) { mut m => assert m.commands.is_empty() && m.cloud.is_empty() && !m.routing }
-    } }
-}
-
-test "quiet voiced tail replaces both speculative decodes with the entire microphone buffer" {
-    provide { std.Unsafe } { provide { UiSystem, VoiceSttTest([.Ready("Click Old"), .Ready("Click Final")], 2, 0) } {
-        let mail = voice_test_mail()
-        mail.gateway = .Some(CloudSttConfig { provider: .Gateway, url: "", api_key: "", model: "tail", timeout_ms: 1800 })
-        let .Ok(id) = std.hot.try_box_new_shared(move mail) else { fail NotFound {} }
-        defer { let _ = std.hot.try_box_into_inner<VoiceMailbox>(id) }
-        let v = VoiceSession { mail: id, epoch: input_stop_epoch() }
-        let slice = voice_cloud_slice()
-        let cache = VoiceCache {}
-        let first = cache.decode(slice, true) { _samples => .Some("Click Old") }
-        v.route_text(first, slice, true)
-        resolve_test(mut v, 100)
-        slice.tail_voiced = true
-        slice.samples = [0.5f32, 0.02f32, 0.01f32]
-        let final = cache.decode(slice, false) { samples =>
-            assert samples.len() == 3 && samples[2] == 0.01f32
-            .Some("Click New")
-        }
-        assert final == "Click New"
-        v.route_text(final, slice, false)
-        resolve_test(mut v, 101)
-        assert test_voice_command(id) == "Click Final"
-    } }
-}
-
-test "screen and user phrases accept a corrected name and reject a three phrase echo" {
-    provide { std.Unsafe } { provide { UiSystem, VoiceSttTest([.Ready("PostHog"), .Ready("PostHog Supabase Vercel")], 2, 0) } {
-        let mail = voice_test_mail()
-        mail.user_vocab = ["PostHog"]
-        mail.dialogue_gen = 3
-        let .Ok(id) = std.hot.try_box_new_shared(move mail) else { fail NotFound {} }
-        defer { let _ = std.hot.try_box_into_inner<VoiceMailbox>(id) }
-        let v = VoiceSession { mail: id, epoch: input_stop_epoch() }
-        let slice = voice_cloud_slice()
-        let flag = std.sync.Shared.new_mutex(false)
-        defer std.sync.Shared.release_mutex(move flag)
-        let screen = std.sync.Shared.new_mutex(VoiceScreen { user: ["PostHog"] })
-        defer std.sync.Shared.release_mutex(move screen)
-        let first = voice_prefetch_reserve(flag, screen, slice.gen) ?? fail NotFound {}
-        voice_prefetch_finish(first, ["Vercel"], "Supabase")
-        voice_mailbox(id) { mut m => voice_take_screen(mut m, screen) }
-        v.route_text("post hog", slice, false)
-        resolve_test(mut v, 100)
-        assert test_voice_command(id) == "PostHog"
-        slice.gen += 1
-        let second = voice_prefetch_reserve(flag, screen, slice.gen) ?? fail NotFound {}
-        voice_prefetch_finish(second, ["Vercel"], "Supabase")
-        voice_mailbox(id) { mut m => voice_take_screen(mut m, screen) }
-        v.route_text("Click Save", slice, false)
-        resolve_test(mut v, 101)
-        assert test_voice_command(id) == "Click Save"
-    } }
-}
-
-test "two ready commits retain the first speculative correction in order exactly once" {
-    provide { std.Unsafe } { provide { UiSystem, VoiceSttTest([.Ready("Click Report"), .Ready("Click File")], 2, 0) } {
-        let .Ok(id) = std.hot.try_box_new_shared(voice_test_mail()) else { fail NotFound {} }
-        defer { let _ = std.hot.try_box_into_inner<VoiceMailbox>(id) }
-        let v = VoiceSession { mail: id, epoch: input_stop_epoch() }
-        let slice = voice_cloud_slice()
-        v.route_text("Click Export", slice, true)
-        resolve_test(mut v, 100)
-        v.route_text("Click Export", slice, false)
-        slice.gen += 1
-        v.route_text("Click Fill", slice, false)
-        resolve_test(mut v, 101)
-        assert test_voice_command(id) == "Click Report"
-        resolve_test(mut v, 102)
-        assert test_voice_command(id) == "Click File"
-        resolve_test(mut v, 103)
-        voice_mailbox(id) { mut m => assert !m.routing && m.cloud.is_empty() && m.commands.is_empty() }
-    } }
-}
-
-priv fn voice_qwen_mail() -> VoiceMailbox {
-    let m = voice_test_mail()
-    m.loopback = .Some(LocalSttConfig { url: "http://127.0.0.1:9000", model: "Qwen3-ASR", timeout_ms: 500 })
-    m
-}
-
-priv fn check_gateway_only(state: SidecarState, message: str) needs { UiSystem, std.Unsafe, SttJobs } {
-    let mail = voice_qwen_mail()
-    let config = mail.loopback.clone()
-    assert !mail.apply_sidecar(state, config)
-    assert mail.listening == message && mail.notice == message && mail.loopback.is_none()
-    let .Ok(id) = std.hot.try_box_new_shared(move mail) else { assert false; return }
+priv fn check_voice_decode(expected: str, notice: str) needs { VoiceRecognition } {
+    let id = std.hot.box_new_shared(voice_test_mail())
     defer { let _ = std.hot.try_box_into_inner<VoiceMailbox>(id) }
     let v = VoiceSession { mail: id, epoch: input_stop_epoch() }
-    v.route_text("", voice_cloud_slice(), false)
-    resolve_test(mut v, 100)
-    assert test_voice_command(id) == "Tab"
+    v.decode(voice_cloud_slice(), .None)
+    assert test_voice_command(id) == expected
+    voice_mailbox(id) { mut m => assert m.notice == notice && m.commands.is_empty() }
 }
 
-test "failed Qwen with Gateway listens and routes speech to MAI" {
-    provide { std.Unsafe } { provide { UiSystem, VoiceSttTest([.Ready("Tab")], 1, 0) } {
-        check_gateway_only(.Failed, "Cloud speech only. Voice stop is slower.")
+test "trusted biased speech routes immediately without plain or cloud" {
+    provide { std.Unsafe } { provide { UiSystem, std.sys.Host, VoiceSttTest([.Ready("Click Save")], 1, 0) } {
+        check_voice_decode("Click Save", "")
     } }
 }
 
-test "failed Qwen without Gateway reports the local install action" {
-    let mail = voice_qwen_mail()
-    mail.gateway = .None
-    let config = mail.loopback.clone()
-    assert mail.apply_sidecar(.Failed, config)
-    assert mail.failure == "Local speech unavailable. Run local-stt.sh --install"
-}
-
-test "foreign Qwen port permits only Gateway requests" {
-    provide { std.Unsafe } { provide { UiSystem, VoiceSttTest([.Ready("Tab")], 1, 0) } {
-        check_gateway_only(.ForeignPort, "Port 8090 in use")
+test "biased vocabulary echo retries plain and rescues the command without upload" {
+    provide { std.Unsafe } { provide { UiSystem, std.sys.Host, VoiceSttTest([.Ready("PostHog Supabase Vercel"), .Ready("Click Save")], 2, 0) } {
+        check_voice_decode("Click Save", "")
     } }
 }
 
-priv layer VoiceEpochJobs: SttJobs needs { UiSystem, std.Unsafe } {
-    let cancels: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
-    defer check_stt_count(cancels, 1)
-    fn submit(config: CloudSttConfig, samples: Vec<f32>, vocab: Vec<str>, deadline_ms: u64) -> u64 {
-        assert config.provider is .Local && samples == [0.5f32] && vocab.is_empty() && deadline_ms > 0
-        1
-    }
-    fn poll(id: u64) -> CloudSttState {
-        assert id == 1
-        let _ = input_abort_all()
-        .Pending
-    }
-    fn cancel(id: u64) { assert id == 1; let _ = cancels.fetch_add(1, .Relaxed) }
+test "empty and echo agreement never uploads audio" {
+    provide { std.Unsafe } { provide { UiSystem, std.sys.Host } {
+        for text in ["", "PostHog Supabase Vercel"] {
+            provide { VoiceSttTest([.Ready(text.clone()), .Ready(text.clone())], 2, 0) } { check_voice_decode("", "Didn't catch that") }
+        }
+    } }
 }
 
-test "epoch change cancels plain Qwen before a late command can route" {
-    provide { std.Unsafe } { provide { UiSystem, std.sys.Host, VoiceEpochJobs } {
-        let mail = voice_qwen_mail()
-        let asr = QwenAsr.new(mail.loopback ?? fail NotFound {})
-        let .Ok(id) = std.hot.try_box_new_shared(move mail) else { fail NotFound {} }
+test "untrusted plain speech starts a fresh Gateway deadline with the original PCM" {
+    provide { std.Unsafe } { provide { UiSystem, std.sys.Host, VoiceSttTest([.Ready("Таб."), .Ready("赢"), .Ready("Tab")], 3, 1) } {
+        check_voice_decode("Tab", "")
+    } }
+}
+
+test "failed local decode falls directly back to Gateway and disables uploads on auth failure" {
+    provide { std.Unsafe } { provide { UiSystem, std.sys.Host, VoiceSttTest([.Failed(0, "offline"), .AuthFailed(401)], 2, 1) } {
+        let mail = voice_test_mail()
+        mail.gateway = .Some(voice_gateway())
+        let id = std.hot.box_new_shared(move mail)
         defer { let _ = std.hot.try_box_into_inner<VoiceMailbox>(id) }
         let v = VoiceSession { mail: id, epoch: input_stop_epoch() }
-        let slice = voice_cloud_slice()
-        let text = v.plain(.Some(asr), slice.samples.view_of(), .None) ?? ""
-        assert text.is_empty() && input_stop_epoch() == v.epoch + 1
-        v.route_text(text, slice, false)
-        voice_mailbox(id) { mut m => assert m.commands.is_empty() && m.cloud.is_empty() }
-    } }
-}
-
-test "biased Qwen vocabulary echo falls back to the plain command" {
-    provide { std.Unsafe } { provide { UiSystem, VoiceSttTest([.Ready("PostHog Supabase Vercel")], 1, 0) } {
-        let mail = voice_qwen_mail()
-        mail.gateway = .None
-        let .Ok(id) = std.hot.try_box_new_shared(move mail) else { fail NotFound {} }
-        defer { let _ = std.hot.try_box_into_inner<VoiceMailbox>(id) }
-        let v = VoiceSession { mail: id, epoch: input_stop_epoch() }
-        v.route_text("Click Save", voice_cloud_slice(), false)
-        resolve_test(mut v, 100)
-        assert test_voice_command(id) == "Click Save"
-    } }
-}
-
-test "Qwen agreement cancels pending Gateway before its deadline" {
-    provide { std.Unsafe } { provide { UiSystem, VoiceSttTest([.Ready("Click Save!"), .Pending], 2, 1) } {
-        let .Ok(id) = std.hot.try_box_new_shared(voice_qwen_mail()) else { fail NotFound {} }
-        defer { let _ = std.hot.try_box_into_inner<VoiceMailbox>(id) }
-        let v = VoiceSession { mail: id, epoch: input_stop_epoch() }
-        v.route_text("click save", voice_cloud_slice(), false)
-        resolve_test(mut v, 100)
-        assert test_voice_command(id) == "Click Save!"
-    } }
-}
-
-test "Gateway auth failure disables future uploads and preserves local commands" {
-    provide { std.Unsafe } { provide { UiSystem, VoiceSttTest([.AuthFailed(401)], 1, 0) } {
-        let .Ok(id) = std.hot.try_box_new_shared(voice_test_mail()) else { fail NotFound {} }
-        defer { let _ = std.hot.try_box_into_inner<VoiceMailbox>(id) }
-        let v = VoiceSession { mail: id, epoch: input_stop_epoch() }
-        let slice = voice_cloud_slice()
-        v.route_text("Click Save", slice, false)
-        resolve_test(mut v, 100)
-        assert test_voice_command(id) == "Click Save"
-        voice_mailbox(id) { mut m => assert m.gateway.is_none() && m.notice == "Cloud STT disabled (auth 401)" }
-        slice.gen += 1
-        v.route_text("Click Export", slice, false)
-        resolve_test(mut v, 101)
-        assert test_voice_command(id) == "Click Export"
-    } }
-}
-
-test "configured deadline preserves order behind a pending request and favors accepted Qwen" {
-    provide { std.Unsafe } { provide { UiSystem, VoiceSttTest([.Ready("Click File"), .Pending, .Failed(0, "offline"), .Ready("Click Next")], 4, 1) } {
-        let .Ok(id) = std.hot.try_box_new_shared(voice_qwen_mail()) else { fail NotFound {} }
-        defer { let _ = std.hot.try_box_into_inner<VoiceMailbox>(id) }
-        let v = VoiceSession { mail: id, epoch: input_stop_epoch() }
-        let slice = voice_cloud_slice()
-        v.route_text("Click Fill", slice, false)
-        resolve_test(mut v, 100)
-        slice.gen += 1
-        v.route_text("Click Text", slice, false)
-        resolve_test(mut v, 1899)
-        voice_mailbox(id) { mut m => assert m.commands.is_empty() && m.routing }
-        resolve_test(mut v, 1900)
-        assert test_voice_command(id) == "Click File"
-        resolve_test(mut v, 1901)
-        assert test_voice_command(id) == "Click Next"
-    } }
-}
-
-test "capture stop and resumed speech retire active jobs and suppress late speculation" {
-    provide { std.Unsafe } { provide { UiSystem, VoiceSttTest([.Pending, .Pending], 2, 2) } {
-        let .Ok(id) = std.hot.try_box_new_shared(voice_test_mail()) else { fail NotFound {} }
-        defer { let _ = std.hot.try_box_into_inner<VoiceMailbox>(id) }
-        let v = VoiceSession { mail: id, epoch: input_stop_epoch() }
-        let slice = voice_cloud_slice()
-        v.route_text("Click Export", slice, true)
-        resolve_test(mut v, 100)
-        voice_mailbox(id) { mut m => m.discard_cloud(slice.gen, slice.spec_seq) }
-        v.route_text("Click Export", slice, true)
-        resolve_test(mut v, 101)
-        voice_mailbox(id) { mut m => assert !m.routing && m.cloud.is_empty() }
-        slice.spec_seq += 1
-        v.route_text("Click Save", slice, false)
-        resolve_test(mut v, 102)
-        voice_mailbox(id) { mut m => m.stop = true }
-        resolve_test(mut v, 103)
+        v.decode(voice_cloud_slice(), .None)
         assert test_voice_command(id).is_empty()
-        voice_mailbox(id) { mut m => assert !m.routing && m.cloud.is_empty() }
-    } }
-}
-
-test "untrusted speech with no accepted answer gives feedback without a command" {
-    provide { std.Unsafe } { provide { UiSystem, VoiceSttTest([.Failed(0, "offline")], 1, 0) } {
-        let .Ok(id) = std.hot.try_box_new_shared(voice_test_mail()) else { fail NotFound {} }
-        defer { let _ = std.hot.try_box_into_inner<VoiceMailbox>(id) }
-        let v = VoiceSession { mail: id, epoch: input_stop_epoch() }
-        v.route_text("赢", voice_cloud_slice(), false)
-        resolve_test(mut v, 100)
-        let notice = ""
-        voice_mailbox(id) { mut m => notice = m.notice.clone(); assert m.commands.is_empty() }
-        assert notice == "Didn't catch that."
+        voice_mailbox(id) { mut m =>
+            assert m.gateway.is_some() && m.cloud_stt.is_none() && m.notice == "Cloud STT disabled (auth 401)"
+            assert m.commands.is_empty()
+        }
     } }
 }
 
@@ -811,11 +576,11 @@ priv layer VoiceCloudEnv(opt: Option<str>, ambient: Option<str>): std.sys.Env ne
 }
 
 test "Gateway keeps reflexes and stops local" {
-    provide { std.Unsafe } { provide { UiSystem, std.sys.SystemEnv, std.sys.SystemFs, VoiceSttTest([], 0, 0) } {
+    provide { std.Unsafe } { provide { UiSystem, std.sys.Host, VoiceSttTest([], 0, 0) } {
         let .Ok(id) = std.hot.try_box_new_shared(VoiceMailbox { commands: std.VecDeque.new() }) else { fail NotFound {} }
         defer { let _ = std.hot.try_box_into_inner<VoiceMailbox>(id) }
-        provide { VoiceCloudEnv(.Some("0"), .None) } { assert !voice_enable_cloud(id) }
-        provide { VoiceCloudEnv(.None, .None) } { assert voice_enable_cloud(id) }
+        provide { VoiceCloudEnv(.Some("0"), .None) } { voice_configure(id); voice_mailbox(id) { mut m => assert m.cloud_stt.is_none() && m.gateway.is_some() } }
+        provide { VoiceCloudEnv(.None, .None) } { voice_configure(id) }
         let s = test_hud()
         s.voice = id
         voice_mailbox(id) { mut m =>
@@ -833,7 +598,7 @@ test "Gateway keeps reflexes and stops local" {
         v.route_text("Stop, click Save", slice, false)
         voice_mailbox(id) { mut m =>
             let (_, text, replace) = m.commands.pop_front() ?? return assert false
-            assert text == "click Save" && replace && m.cloud.is_empty()
+            assert text == "click Save" && replace
         }
     } }
 }
@@ -850,15 +615,14 @@ test "forced mic mode survives recovery and suppressed Silero positives stay out
 }
 
 test "stale prefetch never replaces user terms and a cloud non-command is ignored" {
-    provide { std.Unsafe } { provide { UiSystem, VoiceSttTest([.Ready("yeah")], 1, 0) } {
+    provide { std.Unsafe } { provide { UiSystem, std.sys.Host, VoiceSttTest([.Failed(0, "offline"), .Ready("yeah")], 2, 1) } {
         let mail = voice_test_mail()
         mail.screen_gen = 2
         mail.screen_vocab = ["OldWindow"]
         let .Ok(id) = std.hot.try_box_new_shared(move mail) else { fail NotFound {} }
         defer { let _ = std.hot.try_box_into_inner<VoiceMailbox>(id) }
         let v = VoiceSession { mail: id, epoch: input_stop_epoch() }
-        v.route_text("Click File", voice_cloud_slice(), false)
-        resolve_test(mut v, 100)
+        v.decode(voice_cloud_slice(), .None)
         let idle = false
         voice_mailbox(id) { mut m => idle = m.commands.is_empty() && !m.routing }
         assert idle
@@ -923,34 +687,33 @@ test "idle Gateway admission shares screen and reply context and reports uncerta
                 }
                 assert !v.poll_admission()
                 assert test_voice_command(id) == command
-                voice_mailbox(id) { mut m => assert m.notice == notice && m.cloud.is_empty() }
+                voice_mailbox(id) { mut m => assert m.notice == notice }
             }
         }
     } }
 }
 
 test "idle local speech and disabled checks show a clipped notice without network requests" {
-    provide { std.Unsafe } { provide { UiSystem, std.sys.SystemEnv, std.sys.SystemFs, VoiceDecisions("", 0), VoiceSttTest([], 0, 0) } {
+    provide { std.Unsafe } { provide { UiSystem, std.sys.Host, VoiceDecisions("", 0), VoiceSttTest([], 0, 0) } {
         for enabled in [true, false] {
-            let mail = voice_qwen_mail()
+            let mail = voice_test_mail()
             mail.gateway = .None
             let .Ok(id) = std.hot.try_box_new_shared(move mail) else { fail NotFound {} }
             defer { let _ = std.hot.try_box_into_inner<VoiceMailbox>(id) }
             let v = VoiceSession { mail: id, epoch: input_stop_epoch() }
-            if !enabled { provide { VoiceCloudEnv(.None, .Some("0")) } { assert voice_enable_cloud(id) } }
+            if !enabled { provide { VoiceCloudEnv(.None, .Some("0")) } { voice_configure(id) } }
             v.route_text("The next one 12345678901234567890123456éextra", voice_cloud_slice(), false)
             assert !v.poll_admission()
-            resolve_test(mut v, 100)
             voice_mailbox(id) { mut m =>
                 assert m.notice == "Heard: The next one 12345678901234567890123456é (press Type to send)"
-                assert m.commands.is_empty() && m.cloud.is_empty()
+                assert m.commands.is_empty()
             }
         }
     } }
 }
 
 test "offline local oMLX mode admits idle ambient speech directly without cloud calls" {
-    provide { std.Unsafe } { provide { UiSystem, VoiceSttTest([], 0, 0), VoiceDecisions("", 0) } {
+    provide { std.Unsafe } { provide { UiSystem, std.sys.Host, VoiceSttTest([], 0, 0), VoiceDecisions("", 0) } {
         let mail = VoiceMailbox { local_llm: true, ambient_gate: true, commands: std.VecDeque.new() }
         let .Ok(id) = std.hot.try_box_new_shared(move mail) else { fail NotFound {} }
         defer { let _ = std.hot.try_box_into_inner<VoiceMailbox>(id) }
@@ -963,7 +726,7 @@ test "offline local oMLX mode admits idle ambient speech directly without cloud 
                 .Some((_, text, _)) => assert text == "The next one",
                 .None => assert false,
             }
-            assert m.notice.is_empty() && m.cloud.is_empty()
+            assert m.notice.is_empty()
         }
     } }
 }
