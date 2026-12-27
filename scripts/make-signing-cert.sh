@@ -12,7 +12,7 @@ chmod 700 "$dir"
 if [[ -f $kc && -f $pass_file ]]; then
     pass=$(cat "$pass_file")
     security unlock-keychain -p "$pass" "$kc" >/dev/null 2>&1 || true
-    if security find-identity -p codesigning "$kc" 2>/dev/null | /usr/bin/grep -qF "\"$name\""; then
+    if /usr/bin/grep -qF "\"$name\"" <<< "$(security find-identity -p codesigning "$kc" 2>/dev/null || true)"; then
         echo "Using existing $name signing keychain at $kc."
         exit 0
     fi
