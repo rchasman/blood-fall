@@ -11,6 +11,7 @@ pub extern service StreamApi {
     @indirect fn attachments(f: u64, sample: u64, create: u8) -> u64
     @indirect fn lock(f: u64, buffer: u64, flags: u64) -> i32
     @indirect fn copy(f: u64, dst: u64, src: u64, length: u64) -> u64
+    @indirect fn asleep(f: u64, display: u32) -> u32
     @indirect fn timebase(f: u64, mut ratio: u64) -> i32
 }
 
@@ -36,25 +37,25 @@ priv struct StreamScan {
 @derive(Copy)
 priv struct StreamStamp { displayed_ms: u64, heartbeat: u64, generation: u64 }
 
-priv struct StreamHit { image: u64, displayed_ms: u64, masks: fall.core.SecretRects }
+priv struct StreamHit { image: u64, displayed_ms: u64, before: fall.core.SecretRects, after: fall.core.SecretRects, excluded: Vec<i32>, allowed: bool }
 
 priv fn stream_enabled(value: str) -> bool { value != "0" }
 
-priv fn stream_accept(frame: StreamStamp, scans: Vec<StreamScan>, after: StreamScan, last_input_ms: u64, now: u64) -> bool {
+priv fn stream_accept(frame: StreamStamp, scans: Vec<StreamScan>, after: StreamScan, last_input_ms: u64, now: u64) -> Option<fall.core.SecretRects> {
     if frame.generation != after.generation || !after.masks.complete || frame.displayed_ms <= last_input_ms ||
         frame.heartbeat < frame.displayed_ms || frame.heartbeat > now || now - frame.heartbeat > 350 ||
-        after.ended_ms <= frame.displayed_ms || after.ended_ms > now || now - after.ended_ms > 350 { return false }
+        after.ended_ms <= frame.displayed_ms || after.ended_ms > now || now - after.ended_ms > 350 { return .None }
     let latest = 0u64
-    let matches = false
+    let matches: Option<fall.core.SecretRects> = .None
     for scan in scans {
         if scan.ended_ms < latest { continue }
         let same = scan.generation == frame.generation && scan.epoch == after.epoch && scan.masks.complete && scan.masks.rects == after.masks.rects
         if scan.ended_ms >= frame.displayed_ms {
-            if !same { return false }
+            if !same { return .None }
             continue
         }
         latest = scan.ended_ms
-        matches = same
+        matches = if same { .Some(scan.masks.clone()) } else { .None }
     }
     matches
 }
@@ -104,7 +105,8 @@ priv fn stream_now(rt: ObjcRt, display: u32, bounds: CgRect, width: u32, deadlin
     let content = capture_request(rt, 0, 0, budget)
     if content == 0 { return .None }
     defer LibDl.call_ptr_void(rt.release, content)
-    let (filter, excluded) = capture_filter(rt, content, display, blocked)
+    let (filter, excluded, allowed) = capture_filter(rt, content, display, blocked)
+    if !allowed { stream_reject(rt) }
     if filter == 0 { return .None }
     defer LibDl.call_ptr_void(rt.release, filter)
     let config = rt.msg0(rt.cls("SCStreamConfiguration"), rt.sel("new"))
@@ -124,6 +126,7 @@ priv fn stream_now(rt: ObjcRt, display: u32, bounds: CgRect, width: u32, deadlin
         // An unchanged display may deliver only idle samples after the first complete frame.
         let prior_epoch = input_epoch()
         let prior = ax_secret_rects(key.bounds, 25)
+        if !prior.complete || !prior.rects.is_empty() { stream_reject(rt) }
         let ended = sys_now_ms()
         if ended >= budget || !stream_start(rt, key, filter, config, budget) { return .None }
         stream_with(rt) { mut state =>
@@ -137,17 +140,18 @@ priv fn stream_now(rt: ObjcRt, display: u32, bounds: CgRect, width: u32, deadlin
     let after = StreamScan { ended_ms: sys_now_ms(), generation: stamp.generation, epoch, masks }
     let valid = input_epoch() == epoch && capture_area(capture_bounds(display)) == key.bounds &&
         (ax_with_state() { _rt, mut state => state.blocked == blocked })
-    let accepted = stream_with(rt) { mut state =>
-        if !valid || state.failed || stamp.generation != state.generation || state.inputs != 0 { return false }
-        let ok = image != 0 && stream_accept(stamp, state.scans, after, state.last_input_ms, sys_now_ms())
+    let accepted: Option<fall.core.SecretRects> = stream_with(rt) { mut state =>
+        if !valid || state.failed || stamp.generation != state.generation || state.inputs != 0 { return .None }
+        let ok: Option<fall.core.SecretRects> = if image != 0 { stream_accept(stamp, state.scans, after, state.last_input_ms, sys_now_ms()) } else { .None }
         if state.scans.len() < 4 { state.scans.push(after.clone()) } else { state.scans[state.next_scan] = after.clone() }
         state.next_scan = (state.next_scan + 1) % 4
         ok
     }
-    if accepted {
+    if accepted is .Some(before) {
         let (w, h) = capture_size(image)
-        if w == key.width && h == key.height { return .Some(StreamHit { image, displayed_ms: stamp.displayed_ms, masks: move after.masks }) }
+        if w == key.width && h == key.height { return .Some(StreamHit { image, displayed_ms: stamp.displayed_ms, before, after: move after.masks, excluded, allowed }) }
     }
+    if !after.masks.complete || !after.masks.rects.is_empty() { stream_reject(rt) }
     capture_release_image(image)
     .None
 }
@@ -166,6 +170,9 @@ priv struct ScreenStreamState {
     last_input_ms: u64 = 0
     scans: Vec<StreamScan> = []
     next_scan: u64 = 0
+    history: fall.core.ScreenHistory = fall.core.ScreenHistory.new()
+    anchor: Option<HistoryAnchor> = .None
+    sampled_ms: u64 = 0
 }
 
 // The callback and reader share this box. Never wait for SCK or copy pixels under this lock.
@@ -184,6 +191,157 @@ priv fn stream_with<R>(rt: ObjcRt, work: (mut ScreenStreamState) -> R) -> R need
     let state = std.hot.box_take<ScreenStreamState>(slot)
     defer std.hot.box_put(slot, move state)
     work(mut state)
+}
+
+priv struct HistoryAnchor { now: fall.core.Frame, excluded: Vec<i32>, context: fall.core.HistoryAdmitContext }
+
+priv fn stream_history_enabled(rt: ObjcRt) -> bool needs { ObjcApi, std.Unsafe } {
+    let process = rt.msg0(rt.cls("NSProcessInfo"), rt.sel("processInfo"))
+    let env = rt.msg0(process, rt.sel("environment"))
+    rt.from_ns_string(rt.msg1(env, rt.sel("objectForKey:"), rt.ns_string("BLOODFALL_HISTORY"))) != "0"
+}
+
+pub fn stream_history_epoch() -> u64 needs { LibDl, ObjcApi, InputCgApi } {
+    let rt = ObjcRt.open()
+    rt.with_pool() { stream_with(rt) { mut state => state.history.epoch } }
+}
+
+pub fn stream_purge_history() needs { LibDl, ObjcApi, InputCgApi } {
+    let rt = ObjcRt.open()
+    rt.with_pool() {
+        stream_with(rt) { mut state =>
+            state.history.purge()
+            state.anchor = .None
+            state.sampled_ms = 0
+        }
+    }
+}
+
+priv fn stream_locked(rt: ObjcRt) -> bool needs { LibDl, ObjcApi } {
+    let session = LibDl.call_void_ptr(sys_sym("CGSessionCopyCurrentDictionary"))
+    if session == 0 { return true }
+    defer rt.cf_release_safe(session)
+    let locked = rt.msg1(session, rt.sel("objectForKey:"), rt.ns_string("CGSSessionScreenIsLocked"))
+    rt.msg0_u8(locked, rt.sel("boolValue")) != 0
+}
+
+priv fn stream_excluded(rt: ObjcRt, excluded: Vec<i32>, blocked: Vec<str>) -> bool needs { CaptureSystem, std.Unsafe } {
+    let apps = rt.msg0(ax_workspace(rt), rt.sel("runningApplications"))
+    if apps == 0 { return false }
+    for i in 0..rt.msg0(apps, rt.sel("count")) {
+        let app = ax_at(rt, apps, i)
+        let pid = rt.msg0_i32(app, rt.sel("processIdentifier"))
+        if excluded.contains(pid) { continue }
+        if capture_protected(rt, app) || fall.core.is_user_blocked(ax_text(rt, app, "bundleIdentifier"), "", blocked) { return false }
+    }
+    true
+}
+
+priv fn stream_windows(rt: ObjcRt, blocked: Vec<str>) -> (str, bool) needs { CaptureSystem, std.Unsafe } {
+    let front = ax_front(rt)
+    let active = ax_context(rt, front)
+    let allowed = ax_allowed(rt, front) && roster_place(active.bundle_id, active.app_name, "", blocked).is_some()
+    let list = InputCgApi.window_info(sys_sym("CGWindowListCopyWindowInfo"), 17, 0)
+    if list == 0 { return ("", false) }
+    defer rt.cf_release_safe(list)
+    let key = ""
+    let own = capture_pid(rt)
+    for i in 0..rt.msg0(list, rt.sel("count")) {
+        let info = ax_at(rt, list, i)
+        let pid = rt.msg0_i32(window_value(rt, info, "kCGWindowOwnerPID"), rt.sel("intValue"))
+        if pid == own { continue }
+        if pid == active.pid && key.is_empty() && rt.msg0_i32(window_value(rt, info, "kCGWindowLayer"), rt.sel("intValue")) == 0 {
+            let id = rt.msg0_u32(window_value(rt, info, "kCGWindowNumber"), rt.sel("unsignedIntValue"))
+            key = "$pid:$id"
+        }
+        let app = rt.msg1_i32(rt.cls("NSRunningApplication"), rt.sel("runningApplicationWithProcessIdentifier:"), pid)
+        let title = rt.from_ns_string(window_value(rt, info, "kCGWindowName"))
+        let name = rt.from_ns_string(window_value(rt, info, "kCGWindowOwnerName"))
+        if fall.core.context_place_with_blocked(ax_text(rt, app, "bundleIdentifier"), name, title, blocked).is_none() { allowed = false }
+    }
+    (key, allowed && !key.is_empty())
+}
+
+priv fn stream_guards(rt: ObjcRt, display: u32, excluded: Vec<i32>, mut ctx: fall.core.HistoryAdmitContext) needs { CaptureSystem, std.Unsafe } {
+    let blocked = ax_blocked_entries()
+    let (key, allowed) = stream_windows(rt, blocked)
+    ctx.window_key = move key
+    ctx.all_visible_windows_allowed = ctx.all_visible_windows_allowed && allowed
+    ctx.all_protected_apps_excluded = stream_excluded(rt, excluded, blocked)
+    ctx.locked = stream_locked(rt)
+    ctx.asleep = StreamApi.asleep(sys_sym("CGDisplayIsAsleep"), display) != 0
+    ctx.secure_input = InputCgApi.secure(sys_sym("IsSecureEventInputEnabled")) != 0
+    ctx.now_ms = sys_now_ms()
+}
+
+// A rejected stream sample can precede a clean one-shot fallback in the same capture.
+priv fn stream_reject(rt: ObjcRt) needs { CaptureSystem, std.Unsafe } {
+    let (window, _) = stream_windows(rt, ax_blocked_entries())
+    let now = sys_now_ms()
+    stream_with(rt) { mut state =>
+        stream_hold(mut state, now, window)
+        state.history.purge()
+    }
+}
+
+priv fn stream_hold(mut state: ScreenStreamState, now: u64, window: str) {
+    state.history.hold_until_ms = now + 10_000
+    state.history.hold_window = window.clone()
+    state.anchor = .None
+    state.sampled_ms = 0
+}
+
+priv fn stream_record(rt: ObjcRt, frame: fall.core.Frame, ctx: fall.core.HistoryAdmitContext, excluded: Vec<i32>, epoch: u64) needs { LibDl, ObjcApi, InputCgApi } {
+    // The anchor is metadata only. Keep JPEGs exclusively in the six ring slots.
+    let now = fall.core.Frame { id: frame.id, captured_ms: frame.captured_ms, display: frame.display, width: frame.width,
+        height: frame.height, jpeg: [], tiles: [], dirty_count: 0, capture_ms: frame.capture_ms,
+        redacted_count: frame.redacted_count, privacy_complete: frame.privacy_complete }
+    stream_with(rt) { mut state =>
+        let checked = ctx.clone()
+        if state.anchor is .Some(previous) {
+            for pid in excluded {
+                if !previous.excluded.contains(pid) { checked.all_protected_apps_excluded = false; break }
+            }
+        }
+        if !checked.enabled || !checked.pre_scan_complete || !checked.post_scan_complete || checked.pre_secrets != 0 || checked.post_secrets != 0 ||
+            checked.locked || checked.asleep || checked.secure_input || !checked.all_visible_windows_allowed || !checked.all_protected_apps_excluded ||
+            frame.redacted_count != 0 || !frame.privacy_complete {
+            stream_hold(mut state, checked.now_ms, checked.window_key)
+            let _ = state.history.admit(checked, now.clone())
+            return
+        }
+        if epoch != state.history.epoch { return }
+        if state.sampled_ms == 0 || frame.captured_ms >= state.sampled_ms + 330 {
+            if !state.history.admit(checked, frame.clone()) {
+                state.anchor = .None
+                state.sampled_ms = 0
+                return
+            }
+            state.sampled_ms = frame.captured_ms
+        }
+        state.anchor = .Some(HistoryAnchor { now: now.clone(), excluded: excluded.clone(), context: checked })
+    }
+}
+
+pub fn stream_recent_frames(max_frames: u64) -> Vec<fall.core.PriorFrame> needs { CaptureSystem, std.Unsafe } {
+    let rt = ObjcRt.open()
+    rt.with_pool() {
+        if !stream_history_enabled(rt) { stream_purge_history(); return [] }
+        let snapshot = stream_with(rt) { mut state => state.anchor.clone() }
+        let .Some(anchor) = snapshot else { return [] }
+        let ctx = anchor.context.clone()
+        stream_guards(rt, anchor.now.display.display_id, anchor.excluded, mut ctx)
+        stream_with(rt) { mut state =>
+            let .Some(current) = state.anchor else { return [] }
+            if current.now.id != anchor.now.id { return [] }
+            let prior = state.history.select_prior(ctx, anchor.now, true, 1)
+            if ctx.secure_input || ctx.locked || ctx.asleep || !ctx.all_visible_windows_allowed || !ctx.all_protected_apps_excluded {
+                stream_hold(mut state, ctx.now_ms, ctx.window_key)
+            }
+            if prior.len() > max_frames { return prior.slice(0, max_frames) }
+            move prior
+        }
+    }
 }
 
 priv fn stream_delegate(rt: ObjcRt) -> u64 needs { CaptureSystem } {
