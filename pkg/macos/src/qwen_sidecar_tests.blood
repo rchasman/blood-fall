@@ -1,0 +1,143 @@
+namespace fall.macos
+
+test "Qwen owned child starts, loads, becomes ready and belongs to the app" {
+    let sup = SidecarSupervisor {}
+    assert sup.state == .Stopped
+    assert sup.step(SidecarProbe { now_ms: 0, health: .Down }) == .Spawn && sup.state == .Starting
+    sup.pid = 42
+    assert sup.step(SidecarProbe { now_ms: 10, health: .Loading }) == .None && sup.state == .Loading
+    assert sup.step(SidecarProbe { now_ms: 20, health: .Ready }) == .None && sup.state == .Ready
+    assert sup.should_kill_on_quit()
+}
+
+test "Qwen adopts matching servers and relinquishes a lost server" {
+    for health in [SidecarHealth.Ready, .Loading] {
+        let sup = SidecarSupervisor {}
+        assert sup.step(SidecarProbe { now_ms: 0, health, has_venv: false }) == .None && sup.state == .Adopted
+        assert !sup.should_kill_on_quit()
+        assert sup.step(SidecarProbe { now_ms: 1, health: .Down }) == .None && sup.state == .Stopped
+        assert sup.step(SidecarProbe { now_ms: 2, health: .Down }) == .Spawn
+    }
+}
+
+test "Qwen refuses a foreign port and leaves unmanaged endpoints alone" {
+    let sup = SidecarSupervisor {}
+    assert sup.step(SidecarProbe { now_ms: 0, health: .Foreign }) == .None && sup.state == .ForeignPort
+    sup.managed = false
+    assert sup.step(SidecarProbe { now_ms: 1, health: .Down }) == .None && sup.state == .Unmanaged
+    assert !sup.should_kill_on_quit()
+}
+
+test "Qwen requires an installed venv before starting" {
+    let sup = SidecarSupervisor {}
+    assert sup.step(SidecarProbe { now_ms: 0, health: .Down, has_venv: false }) == .None && sup.state == .Failed
+    assert sup.step(SidecarProbe { now_ms: 1, health: .Down }) == .None
+}
+
+test "Qwen caps backoff and locks out five failures until manual reset" {
+    let sup = SidecarSupervisor { pid: 11 }
+    let now = 0u64
+    for delay in [1000u64, 2000, 4000, 4000] {
+        assert sup.step(SidecarProbe { now_ms: now, health: .Down, child_exited: true }) == .None && sup.state == .Backoff
+        assert sup.pid == 0 && sup.next_retry_ms == now + delay
+        now += delay
+        assert sup.step(SidecarProbe { now_ms: now - 1, health: .Down }) == .None
+        assert sup.step(SidecarProbe { now_ms: now, health: .Down }) == .Spawn
+        sup.pid = 11
+    }
+    assert sup.step(SidecarProbe { now_ms: now, health: .Down, child_exited: true }) == .None && sup.state == .Failed
+    assert sup.step(SidecarProbe { now_ms: 100_000, health: .Down }) == .None
+    sup.reset()
+    assert sup.step(SidecarProbe { now_ms: 100_001, health: .Down }) == .Spawn
+    assert sup.failure_times.is_empty() && sup.backoff_ms == 1000
+}
+
+test "Qwen expires old failures and resets backoff after readiness" {
+    let sup = SidecarSupervisor { pid: 12, failure_times: [0, 1, 2, 3], backoff_ms: 4000 }
+    assert sup.step(SidecarProbe { now_ms: 60_000, health: .Ready }) == .None
+    assert sup.step(SidecarProbe { now_ms: 60_001, health: .Down, child_exited: true }) == .None
+    assert sup.failure_times == [1, 2, 3, 60_001] && sup.next_retry_ms == 61_001
+}
+
+test "Qwen child environment removes credentials and forces offline mode" {
+    let env = sidecar_child_env([("HOME", "/home"), ("Ai_Gateway_Api_Key", "x"), ("OPENAI_API_KEY", "x"),
+        ("BLOODFALL_STT_API_KEY", "x"), ("ANTHROPIC_API_KEY", "x"), ("gemini_api_key", "x"), ("LIQUID_API_KEY", "x"),
+        ("VOYAGE_API_KEY", "x"), ("EXA_API_KEY", "x"), ("HF_HUB_OFFLINE", "0"), ("PATH", "/bin")])
+    assert env == ["HOME=/home", "PATH=/bin", "HF_HUB_OFFLINE=1"]
+    assert sidecar_child_env([]) == ["HF_HUB_OFFLINE=1"]
+}
+
+priv fn check_qwen_hud(state: SidecarState, gateway: bool, message: str, hold: bool) {
+    let hud = sidecar_hud_state(state, gateway)
+    assert hud.message == message && hud.hold_mic == hold
+}
+
+test "Qwen HUD covers each local state with and without the gateway" {
+    for gateway in [false, true] {
+        for state in [SidecarState.Ready, .Adopted, .Unmanaged] { check_qwen_hud(state, gateway, "Listening", false) }
+        check_qwen_hud(.ForeignPort, gateway, "Port 8090 in use", !gateway)
+    }
+    for state in [SidecarState.Starting, .Loading, .Backoff] {
+        check_qwen_hud(state, false, "Warming Qwen3-ASR...", true)
+        check_qwen_hud(state, true, "Listening", false)
+    }
+    for state in [SidecarState.Stopped, .Failed] {
+        check_qwen_hud(state, false, "Local speech unavailable. Run local-stt.sh --install", true)
+        check_qwen_hud(state, true, "Cloud speech only. Voice stop is slower.", false)
+    }
+}
+
+priv layer SidecarTestEnv(venv: str): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> { if name == "BLOODFALL_STT_VENV" { .Some(venv.clone()) } else { .None } }
+    ..
+}
+
+test "Qwen resolves bundled, working and installed launchers in order" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, SidecarTestEnv("") } {
+        let fallback = "/home/.local/share/blood-fall/scripts/local-stt.sh"
+        let checkout = "/repo/scripts/local-stt.sh"
+        let bundle = "/app/Contents/Resources/scripts/local-stt.sh"
+        for path in [fallback, checkout, bundle] {
+            std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+            std.sys.write_text(path, "")?
+            let (script, python) = sidecar_resolve_paths("/app", "/home", "/repo")
+            assert script == path && python == "/home/Library/Application Support/BloodFall/venv/qwen-asr/bin/python"
+        }
+        provide { SidecarTestEnv("/custom") } {
+            let (_, python) = sidecar_resolve_paths("/app", "/home", "/repo")
+            assert python == "/custom/bin/python"
+        }
+    }
+}
+
+test "Qwen app handle distinguishes adopted loading from ready and stops its own real child" {
+    provide { std.Unsafe } { provide { std.sys.Host, LibDl, ObjcApi, InputCgApi, std.sys.ProcSys } {
+        let temp = std.r#test.TempDir.new()?
+        defer temp.close_quiet()
+        let script = temp.join("local stt.sh")?
+        let marker = "$script.pid"
+        std.sys.write_text(script, "echo $$$$ > \"$$0.pid\"\nexec /bin/sleep 5\n")?
+        defer qwen_sidecar_shutdown()
+        assert qwen_sidecar_ensure(true, .Loading, script, script) == .Adopted
+        assert !qwen_sidecar_is_ready()
+        assert qwen_sidecar_ensure(true, .Ready, script, script) == .Adopted
+        assert qwen_sidecar_is_ready()
+        assert qwen_sidecar_ensure(true, .Down, script, script) == .Stopped
+        assert qwen_sidecar_ensure(true, .Down, script, script) == .Starting
+        assert qwen_sidecar_state() == .Starting
+        let sleep = dl_sym(DL_RTLD_DEFAULT, "usleep")
+        let pid = 0i32
+        for _ in 0..100 {
+            let value = std.sys.Fs.read_text(marker) ?? ""
+            pid = (std.num.parse_u64(value.trim()) ?? 0).to_i32()
+            if pid > 0 { break }
+            let _ = LibDl.sleep_us(sleep, 5000)
+        }
+        assert pid > 0 && !sidecar_reap_nonblocking(pid)
+        qwen_sidecar_shutdown()
+        assert qwen_sidecar_state() == .Stopped && !qwen_sidecar_is_ready()
+        let status = std.sys.SpawnStatus { value: 0 }
+        assert (std.sys.ProcSys.wait(pid, mut status, std.sys.WNOHANG) ?? -1) < 0
+        assert qwen_sidecar_ensure(true, .Down, script, script) == .Stopped
+    } }
+}
