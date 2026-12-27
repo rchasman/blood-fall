@@ -121,6 +121,7 @@ priv struct RunState {
     priv phase: Phase
     priv tier: Tier
     priv escalated_attempts: u64 = 0
+    priv quick: QuickClickState = QuickClickState.new()
     priv attempts: AttemptLedger = AttemptLedger {}
     priv misses: u64 = 0
     priv retries: u64
@@ -915,6 +916,7 @@ priv fn agent_poll(mut run: RunState, mut step: Step) -> StepOutcome needs { Age
     let .Some(utterance) = Ui.poll_barge_in() else { return .Continue }
     run.grants.revoke_all()
     run.request_id += 1
+    run.quick = QuickClickState.new()
     run.loops.reset()
     Trace.line("steer ${redact_utterance(utterance)}")
     run.result.steered.push(utterance.clone())
@@ -992,6 +994,7 @@ priv fn agent_trigger_check(frame: Frame, condition: str, config: AgentConfig, e
 priv fn agent_trigger_execute(mut run: RunState, config: AgentConfig, command: str) -> StepOutcome needs { AgentExecutor, Desktop, Model, Ui, Clock, Trace } {
     run.grants.revoke_all()
     run.request_id += 1
+    run.quick = QuickClickState.new()
     run.last_actions = []
     run.closeup = .None
     run.windows = []
@@ -1225,10 +1228,6 @@ priv fn agent_zoom(mut run: RunState, step: Step, at: Point, width: f64, height:
     .Look
 }
 
-priv fn agent_cancel_jev(jev_id: u64) needs { Model } {
-    if jev_id != 0 { Model.cancel_jev_race(jev_id) }
-}
-
 pub fn agent_single_click_prompt(prompt: str) -> bool {
     if prompt.contains(",") || prompt.contains(";") { return false }
     let words = agent_words(std.text.lower(prompt))
@@ -1251,6 +1250,31 @@ priv fn agent_start_race(run: RunState, step: Step, config: AgentConfig) -> u64 
     if config.jev_api_key.is_empty() && !single_click { return 0 }
     if single_click { return Model.start_jev_race(config, run.prompt, step.snap.app_name, step.snap.elements) }
     Model.start_jev_race(config, run.prompt, step.snap.app_name, [])
+}
+
+priv fn agent_start_quick(run: RunState, step: Step, config: AgentConfig, route: DeciderRoute) -> (u64, Vec<u64>) needs { Model } {
+    if route == .Off || !agent_can_race_click(run, step) || !run.result.steered.is_empty() { return (0, []) }
+    let .Some(frame) = step.frame else { return (0, []) }
+    if !frame.privacy_complete || frame.jpeg.is_empty() { return (0, []) }
+    let .Some((state, questions, ids)) = build_quick_click_questions(run.prompt, step.snap, run.quick) else { return (0, []) }
+    let id = Model.start_decide(DecideRequest {
+        route, endpoint: config.jev_base_url.clone(), api_key: config.jev_api_key.clone(), model: VISUAL_MODEL,
+        state, questions, images: [DecideImage { media_type: "image/jpeg", bytes: frame.jpeg.clone() }],
+    })
+    (id, ids)
+}
+
+priv fn agent_poll_quick(mut pending: bool, decide_id: u64, ids: Vec<u64>, mut step: Step) -> Option<u64> needs { Model } {
+    if !pending || step.previewed || !step.actions.is_empty() || step.event.action_count > 0 { return .None }
+    let poll = Model.poll_decide(decide_id)
+    if poll is .Pending { return .None }
+    pending = false
+    let .Done(resp) = poll else { return .None }
+    let .Click(id) = interpret_quick_click(resp, ids) else { return .None }
+    step.event.model = VISUAL_MODEL
+    step.event.ttft_ms = resp.latency_ms
+    step.event.model_ms = resp.latency_ms
+    .Some(id)
 }
 
 priv fn agent_race_poll(mut race: u64, step: Step) -> Option<JevRaceResult> needs { Model } {
@@ -1309,13 +1333,25 @@ priv fn agent_stream_messages(mut run: RunState, mut step: Step, config: AgentCo
 priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentConfig, messages: Vec<ModelMessage>) -> StepOutcome needs { AgentExecutor, Desktop, Model, Clock, Ui, Trace } fails { ModelError } {
     let started = Clock.now_ms()
     let id = Model.start_stream(config, messages, run.tier == .Planner)?
-    let race = agent_start_race(run, step, config)
-    defer agent_cancel_jev(race)
+    let route = resolve_decider_route(config, "", config.jev_base_url)
+    let race = if route == .Off { agent_start_race(run, step, config) } else { 0 }
+    defer { if race != 0 { Model.cancel_jev_race(race) } }
+    let (decide_id, candidates) = agent_start_quick(run, step, config, route)
+    defer { if decide_id != 0 { Model.cancel_decide(decide_id) } }
+    let pending = decide_id != 0
     defer { if !step.streamed_say.is_empty() { Ui.say("") } }
     let parser = DslStreamParser.new()
     loop {
         let polled = agent_poll(mut run, mut step)
         if !(polled is .Continue) { return agent_abort(id, move polled) }
+        if agent_poll_quick(mut pending, decide_id, candidates, mut step) is .Some(pick) {
+            let .Some(el) = step.snap.find_element(pick) else { continue }
+            Model.cancel_stream(id)
+            run.quick.clicked.push(quick_click_key(step.snap.bundle_id, step.snap.window_title, el))
+            run.quick.count += 1
+            Trace.line("quick_click hit=#$pick")
+            return agent_dispatch(mut run, mut step, [.Click(.Element(pick)), .Done], config)
+        }
         if agent_race_poll(mut race, step) is .Some(jev) {
             if jev.complex && jev.complexity_confidence >= 0.80 {
                 step.event.model_ms = jev.elapsed_ms
