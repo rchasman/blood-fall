@@ -61,6 +61,8 @@ struct UiState {
     placement: HudPlacement, last_reply: str = "",
     frame: OverlayState, sim: UiSim, dirty: bool = false, animated: bool = false, quit: bool = false,
     emblem: EmblemVisualState = EmblemVisualState {}, raster: BloodRaster = BloodRaster {}, tick_count: u64 = 0,
+    process: ProcessState = ProcessState {}, routing: bool = false, reply_until_ms: u64 = 0,
+    asr_ready_seen: bool = false, reduce_motion: bool = false,
     visual: fall.core.VoiceVisual = fall.core.VoiceVisual {}, visual_last_hops: u64 = 0, visual_hop_ms: u64 = 0,
     wave_bars: Vec<f64> = Vec.filled(12, 0.0), wave_onset_seq: u64 = 0, wave_onset_age: f64 = 1.0,
     wave_onset_strength: f64 = 0.0, wave_oxygen: f64 = 0.25, wave_last_ms: u64 = 0,
@@ -91,6 +93,34 @@ priv fn ui_with(f: (mut UiState) -> ()) needs { UiBase, std.Unsafe } {
 
 priv fn UiState.point(s: UiState, x: f64, y: f64) -> CgPoint {
     CgPoint { x: x + s.screen.x, y: s.screen.y + s.screen.h - y }
+}
+
+priv fn UiState.emblem_active(s: UiState) -> bool { s.hud.panel_visible && !s.locked && !s.asleep }
+
+priv fn UiState.emblem_center_local(s: UiState) -> CgPoint needs { ObjcApi } {
+    let rt = s.rt
+    let frame = rt.sel("frame")
+    emblem_center(rt.msg0_rect(s.panel, frame), rt.msg0_rect(rt.msg0(s.overlay, rt.sel("window")), frame))
+}
+
+fn UiState.signal(mut s: UiState, sig: fall.core.EmblemSignal, center: CgPoint, now: u64) {
+    let target: Option<CgPoint> = match sig {
+        .Look { closeup: true, x, y } => .Some(s.point(x, y)),
+        .Act { kind, x, y } => match kind {
+            .Point | .Drag | .Scroll => .Some(s.point(x, y)),
+            .Keys | .Other => .None,
+        },
+        _ => .None,
+    }
+    let active = s.emblem_active()
+    s.process.on_signal(sig, target, center, now, active)
+}
+
+pub fn ui_signal(sig: fall.core.EmblemSignal) needs { UiBase, std.Unsafe } {
+    ui_with() { mut s =>
+        let center = s.emblem_center_local()
+        s.signal(sig, center, sys_now_ms())
+    }
 }
 
 service InputFeedback {
@@ -126,6 +156,9 @@ priv fn ui_annotate(item: fall.core.Annotation) needs { UiSystem, std.Unsafe, st
         let p = s.point(item.x1, item.y1)
         let q = s.point(item.x2, item.y2)
         let now = sys_now_ms()
+        let center = s.emblem_center_local()
+        let active = s.emblem_active()
+        s.process.on_annotate(p, center, now, active)
         s.frame.add_mark(OverlayMark { kind: item.kind, x1: p.x, y1: p.y, x2: q.x, y2: q.y,
             radius: item.radius, label: item.label.clone(), created_ms: now, seed: (now % 65536).to_u32() })
         s.dirty = true
@@ -140,7 +173,12 @@ priv fn ui_annotate_path(points: Vec<fall.core.Point>, label: str) needs { UiSys
             let p = s.point(pt.x, pt.y)
             path.push((p.x, p.y))
         }
-        if !s.frame.add_path(path, label, sys_now_ms()) { return }
+        let now = sys_now_ms()
+        if !s.frame.add_path(path, label, now) { return }
+        let (x, y) = path[0]
+        let center = s.emblem_center_local()
+        let active = s.emblem_active()
+        s.process.on_annotate(draw_point(x, y), center, now, active)
         s.dirty = true
         s.sim.log("annot_drawn", "")
     }
@@ -192,6 +230,9 @@ priv fn ui_say(text: str) needs { UiSystem, std.Unsafe, std.sys.Fs } {
 fn UiState.sync_epoch(mut s: UiState) needs { UiSystem, std.Unsafe } {
     let epoch = input_stop_epoch()
     if epoch == s.queues.stop_epoch { return }
+    if s.queues.task != 0 { s.process.on_stop(sys_now_ms()) }
+    s.routing = false
+    s.reply_until_ms = 0
     s.queues.sync_epoch(epoch)
     if s.voice != 0 { voice_mailbox(s.voice) { mut m => m.clear_dialogue() } }
 }
@@ -229,6 +270,7 @@ fn UiState.cue(s: UiState, cue: SoundCue) needs { UiSystem, std.sys.Env } {
 priv fn ui_task_begin(task_id: u64, label: str) needs { UiSystem, std.Unsafe, std.sys.Fs, std.sys.Env } {
     ui_with() { mut s =>
         s.sync_epoch()
+        s.process.on_task_begin(sys_now_ms())
         s.task_stop_epoch = s.queues.stop_epoch
         s.queues.task = task_id
         s.queues.barge = std.VecDeque.new()
@@ -244,6 +286,11 @@ priv fn ui_task_end(task_id: u64, ok: bool, summary: str) needs { UiSystem, std.
         if s.queues.task != task_id { return }
         let now = sys_now_ms()
         s.sync_epoch()
+        if s.task_stop_epoch != s.queues.stop_epoch {
+            // Apply a pending Stop before task teardown clears the impulse queue.
+            s.step_process(now, false, draw_point(0.0, 0.0))
+        }
+        s.process.on_task_end(now)
         if s.task_stop_epoch == s.queues.stop_epoch {
             if ok { s.open_dialogue(now) } else { s.error_until = now + 1600 }
         }
@@ -385,7 +432,10 @@ fn UiState.event(mut s: UiState, event: fall.core.HudEvent) needs { UiSystem, st
     let was_typing = s.hud.typing
     let fx = s.hud.step(event)
     if s.voice != 0 && (event is .TaskBegin(_) || event is .TaskEnd(_)) {
-        voice_mailbox(s.voice) { mut m => m.task_active = s.queues.task != 0 }
+        voice_mailbox(s.voice) { mut m =>
+            m.task_active = s.queues.task != 0
+            if m.task_active { m.reply_until_ms = 0 }
+        }
     }
     let rt = s.rt
     if (fx & fall.core.HUD_FX_ABORT_INPUT) != 0 { let _ = input_abort_all() }
@@ -562,6 +612,25 @@ priv fn emblem_mood_from_signals(now: u64, confirmation: bool, error_until: u64,
     .Idle
 }
 
+fn UiState.step_process(mut s: UiState, now: u64, asr_loading: bool, center: CgPoint) {
+    let c = s.frame.confirmation
+    let aim: Option<f64> = if c.active && c.has_point { emblem_aim(CgPoint { x: c.x, y: c.y }, center) } else { .None }
+    let elapsed = draw_age(now, c.started_ms).to_f64() / std.num.max(1u64, c.timeout_ms).to_f64()
+    let tick = ProcessTick { now_ms: now, task_active: s.queues.task != 0, routing: s.routing,
+        asr_loading, reply_until_ms: s.reply_until_ms, reduce_motion: s.reduce_motion,
+        confirm_active: c.active, confirm_elapsed_frac: draw_limit(elapsed, 0.0, 1.0),
+        confirm_aim: aim ?? 0.0, confirm_aimed: aim.is_some() }
+    let (drive, impulses) = s.process.step(tick)
+    let prev_drive = s.emblem.drive
+    s.emblem.drive = drive
+    for imp in impulses { s.emblem.apply_impulse(imp) }
+    if !impulses.is_empty() || drive.phase != prev_drive.phase || drive.level != prev_drive.level
+        || drive.aim != prev_drive.aim || drive.aimed != prev_drive.aimed || drive.gulp != prev_drive.gulp
+        || drive.cool != prev_drive.cool || drive.sealed != prev_drive.sealed || drive.reduce_motion != prev_drive.reduce_motion {
+        s.dirty = true
+    }
+}
+
 fn UiState.step_hud(mut s: UiState, mood: EmblemMood, now: u64) {
     let active = s.voice != 0 && s.hud.capture == .On
     let visual = if active { s.visual.clone() } else { fall.core.VoiceVisual {} }
@@ -607,15 +676,24 @@ priv fn UiState.tick(mut s: UiState) needs { UiSystem, AxApi, AxCallbacks, std.U
         s.dirty = false
         s.animated = active
     }
-    if !s.hud.panel_visible || s.locked || s.asleep {
+    if !s.emblem_active() {
         s.emblem.last_ms = 0
         s.wave_last_ms = 0
         return
     }
+    let asr_loading = false
+    if !s.asr_ready_seen {
+        let st = transcribe_asr_state()
+        if st == .Ready { s.asr_ready_seen = true }
+        asr_loading = st == .Loading
+    }
+    let center = if s.frame.confirmation.active && s.frame.confirmation.has_point { s.emblem_center_local() } else { draw_point(0.0, 0.0) }
+    s.step_process(now, asr_loading, center)
     let mood = emblem_mood_from_signals(now, s.frame.confirmation.active, s.error_until,
         s.queues.task != 0, s.frame.has_cursor, s.frame.last_cursor_ms, s.hud.typing, s.voice, s.hud.capture)
     s.step_hud(mood, now)
-    if dirty || mood != .Idle || !s.emblem.settled() || s.tick_count % 3 == 0 {
+    if dirty || s.dirty || mood != .Idle || !s.emblem.settled() || s.tick_count % 3 == 0 {
+        s.dirty = false
         rt.msg1_u8_void(s.wave, rt.sel("setNeedsDisplay:"), 1)
         rt.msg1_u8_void(s.emblem_view, rt.sel("setNeedsDisplay:"), 1)
     }
@@ -882,7 +960,9 @@ priv fn ui_setup(rt: ObjcRt) needs { UiSystem, std.Unsafe, std.sys.Env, std.sys.
     let status = ui_menu(rt, panel, image)
     let hud = fall.core.HudState { sim_mode: testing }
     let lid_ctx = if testing { 0u64 } else { lid_watch_start() }
-    let state = UiState { lid_ctx, rt: ObjcRt.open(), cg: CgDraw.open(), panel, overlay, wave, emblem_view: emblem, label, field, status, mission, mic, keyboard, hide, stop,
+    let workspace = rt.msg0(rt.cls("NSWorkspace"), rt.sel("sharedWorkspace"))
+    let reduce_motion = rt.msg0_u8(workspace, rt.sel("accessibilityDisplayShouldReduceMotion")) != 0
+    let state = UiState { reduce_motion, lid_ctx, rt: ObjcRt.open(), cg: CgDraw.open(), panel, overlay, wave, emblem_view: emblem, label, field, status, mission, mic, keyboard, hide, stop,
         screen, hud, placement, queues: UiQueues.new(), frame: OverlayState.new(), sim: move sim }
     let id = match std.hot.try_box_new_shared(move state) { .Ok(slot) => slot, .Err(_) => return }
     let number = rt.msg1(rt.cls("NSNumber"), rt.sel("numberWithUnsignedLongLong:"), id)
