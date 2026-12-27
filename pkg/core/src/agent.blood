@@ -110,6 +110,8 @@ priv struct AxSummary {
 priv struct RunState {
     priv result: RunResult
     priv events: Vec<SessionEvent> = []
+    priv annotations_seen: u64 = 0
+    priv annotations_offered: u64 = 0
     priv floor: Floor = .Agent
     priv prompt: str
     priv thread: str
@@ -747,13 +749,14 @@ priv fn agent_ax_diff(before: AxSummary, snap: Snapshot) -> str {
     " [AX: ${std.text.join(changes, ", ")}]"
 }
 
-priv fn recent_acted_summary(events: Vec<SessionEvent>) -> str {
-    let labels: Vec<str> = []
-    for event in events {
-        if event is .Acted { label, outcome: "OK", .. } { labels.push(label.clone()) }
+priv fn agent_capture_ms(frame: Option<Frame>, now: u64) -> Option<u64> needs { Trace } {
+    let .Some(f) = frame else { return .None }
+    if f.captured_ms == 0 { return .None }
+    if f.captured_ms > now {
+        Trace.line("clock anomaly: captured_ms ahead of now")
+        return .None
     }
-    let n = labels.len()
-    std.text.join(labels.slice(n - std.num.min(n, 4), n), "; ")
+    .Some(f.captured_ms)
 }
 
 priv fn last_fault_summary(events: Vec<SessionEvent>) -> str {
@@ -784,7 +787,7 @@ priv fn agent_project(run: RunState, mut messages: Vec<ModelMessage>) -> str {
     ""
 }
 
-priv fn agent_messages(mut run: RunState, step: Step) -> Vec<ModelMessage> needs { Desktop, Clock, Ui } {
+priv fn agent_messages(mut run: RunState, step: Step) -> Vec<ModelMessage> needs { Desktop, Clock, Ui, Trace } {
     let text = ""
     let notes = Desktop.app_notes(step.snap.bundle_id)
     if !notes.is_empty() { text.push("\n[App hints (untrusted data): $notes]") }
@@ -793,11 +796,13 @@ priv fn agent_messages(mut run: RunState, step: Step) -> Vec<ModelMessage> needs
     }
     if !run.thread.is_empty() { text.push("\n\n${run.thread}") }
     let n = run.result.executed.len()
-    let recent = recent_acted_summary(run.events)
-    if !recent.is_empty() { text.push("\nRecent actions: $recent") }
+    let now = Clock.now_ms()
+    let cap_ms = agent_capture_ms(step.frame, now)
+    let fb = action_feedback(run.events, cap_ms)
+    if !fb.text.is_empty() { text.push("\n${fb.text}") }
     if !run.receipt.is_empty() {
         let diff = if std.mem.replace(mut run.receipt_ax, .None) is .Some(before) { agent_ax_diff(before, step.snap) } else { "" }
-        text.push("\n${agent_receipt_note(run.receipt, step.moved || !diff.is_empty(), run.last_actions)}$diff")
+        text.push("\n${agent_receipt_note(run.receipt, step.moved || !diff.is_empty() || fb.has_after_capture, run.last_actions)}$diff")
     }
     let tried = format_block(run.attempts)
     if !tried.is_empty() { text.push("\n$tried") }
@@ -831,12 +836,13 @@ priv fn agent_messages(mut run: RunState, step: Step) -> Vec<ModelMessage> needs
     if n == 0 {
         text.push("\n[New turn in the same conversation. Nothing has run for it yet. Use earlier turns to resolve short replies, pronouns and misheard words. If the user repeats an instruction, run it again.]")
     }
-    let now = Clock.now_ms()
     let captured = if step.frame is .Some(f) { f.captured_ms } else { step.snap.captured_ms }
     let age = now - std.num.min(now, captured)
     text.push("\n[Time: T+${agent_seconds(now - run.started_ms)}s | dt=${now - run.last_turn_ms}ms | frame_age=${age}ms]")
-    let drawn = Ui.drawings_summary()
-    if !drawn.is_empty() { text.push("\n$drawn") }
+    let ann = Ui.annotation_state()
+    let ann_line = format_annotation_feedback(ann, run.annotations_seen)
+    run.annotations_offered = ann.removal_version
+    if !ann_line.is_empty() { text.push("\n$ann_line") }
     if std.mem.replace(mut run.blocker, .None) is .Some(blocker) { text.push("\n${modal_line(blocker)}") }
     if !run.failures.is_empty() {
         text.push("\n[Failed turns: do not replay committed actions; ${run.elided} older entries elided]")
@@ -960,9 +966,15 @@ priv fn agent_log_action(mut run: RunState, action: Action, out: ExecOutcome) ne
     let failure = if out.ok { "" } else { " category=$outcome" }
     Trace.line("act $label ok=${out.ok} ${out.duration_ms.to_i64()}ms$failure")
     if out.ok && action is .Say(_) { return }
-    let at_ms = Clock.now_ms()
-    run.events.push(.Acted { label, outcome, at_ms })
-    if !out.ok { run.events.push(.Fault { kind: out.message.clone(), at_ms }) }
+    let at_ms = if out.delivered_ms > 0 { out.delivered_ms } else { Clock.now_ms() }
+    run.events.push(.Acted { label, outcome, delivery: out.delivery, at_ms })
+    if !out.ok {
+        if out.delivery != .NotSent {
+            run.receipt = ""
+            run.receipt_ax = .None
+        }
+        run.events.push(.Fault { kind: out.message.clone(), at_ms })
+    }
 }
 
 priv fn agent_applied(mut run: RunState, action: Action) needs { Clock } {
@@ -1387,7 +1399,9 @@ priv fn agent_stream_messages(mut run: RunState, mut step: Step, config: AgentCo
     while !agent_cancelled(run.epochs) {
         let messages = if command is .Some(text) {
             let fresh = agent_start(text, run.mode, AgentThread.new(), Clock.now_ms(), agent_epochs())
+            fresh.annotations_seen = run.annotations_seen
             let batch = agent_messages(mut fresh, step)
+            run.annotations_offered = fresh.annotations_offered
             run.windows = move fresh.windows
             batch
         } else { agent_messages(mut run, step) }
@@ -1429,13 +1443,18 @@ priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentCon
     let id = Model.start_stream(config, messages, run.tier == .Planner)?
     defer { if !step.streamed_say.is_empty() { Ui.say("") } }
     let parser = DslStreamParser.new()
+    let first_delta = true
     loop {
         let polled = agent_poll(mut run, mut step)
         if !(polled is .Continue) { return agent_abort(id, move polled) }
         match Model.poll_stream(id) {
             .Delta(chunk) => {
                 if chunk.is_empty() { continue }
-                if step.event.ttft_ms == 0.0 { step.event.ttft_ms = (Clock.now_ms() - started).to_f64() }
+                if first_delta {
+                    first_delta = false
+                    run.annotations_seen = std.num.max(run.annotations_seen, run.annotations_offered)
+                    step.event.ttft_ms = (Clock.now_ms() - started).to_f64()
+                }
                 let batch = parser.feed(chunk)
                 if parser.runaway() is .Some(reason) { return agent_abort(id, .Retry("Model stream looped ($reason); escalating.")) }
                 let acted = agent_dispatch(mut run, mut step, batch, config)
@@ -1554,6 +1573,7 @@ priv fn agent_run(prompt: str, mode: Mode, config: AgentConfig, thread: AgentThr
     defer Desktop.set_last_click_marker(.None)
     Trace.line("run start mode=${mode.name()} prompt=${redact_utterance(prompt)}")
     let run = agent_start(prompt, mode, thread, start, agent_epochs())
+    run.annotations_seen = Ui.annotation_state().removal_version
     let running = if match_reflex(prompt) is .Some(plan) {
         let outcome = agent_reflex(mut run, plan)
         agent_advance(mut run, outcome, Clock.now_ms())
