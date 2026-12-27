@@ -106,7 +106,7 @@ Measured on Apple M5 Max (128 GB, macOS 27.3) with zero desktop input posted:
 
 ## Project checks
 
-On the M5 Max, **855 native tests** passed with `BLOOD_RT_SCRUB=1`. All **29/29 VM proofs** passed across 9 `pkg/verify` suites. AddressSanitizer (ASan) draw, raster, and speaker tests passed. `blood lint` reported 0 findings. The signed app passed strict `codesign` verification. All **33/33** live [streaming voice scenarios](scripts/voice-stream-test.sh) passed on Metal.
+On the M5 Max, **861 native tests** passed with `BLOOD_RT_SCRUB=1`. All **29/29 VM proofs** passed across 9 `pkg/verify` suites. AddressSanitizer (ASan) draw, raster, and speaker tests passed. `blood lint` reported 0 findings. The signed app passed strict `codesign` verification. All **33/33** live [streaming voice scenarios](scripts/voice-stream-test.sh) passed on Metal.
 
 Three stateful multi-step simulations plus a wrong-click positive control in `pkg/sim` (`sim_dense`, `sim_canvas`, `sim_long`, `sim_control_wrong_click`) exercise the live `run_live` path with a mutable world and ground-truth scorer (**24/24 deterministic digests**, **0/158 wrong actions** across conformance trials, **6/6 anti-vacuous mutations caught**). See [docs/eval.md](docs/eval.md).
 
