@@ -36,6 +36,12 @@ pub layer Desktop.Live: fall.core.Desktop needs { InputFeedback, UiApi, AxSystem
         }
         move frame
     }
+    fn capture_frame_clean(max_width: u32, jpeg_quality: f64) -> fall.core.Frame fails { fall.core.DesktopError } {
+        let .Some(frame) = capture_frame_live(max_width, jpeg_quality, .None) else {
+            fail fall.core.DesktopError { code: -1, message: "Screen capture failed" }
+        }
+        move frame
+    }
     fn capture_crop(rect: fall.core.Rect, max_width: u32, jpeg_quality: f64) -> fall.core.Frame fails { fall.core.DesktopError } {
         let .Some(frame) = capture_crop_live(rect, max_width, jpeg_quality) else {
             fail fall.core.DesktopError { code: -1, message: "Screen capture failed" }
@@ -154,6 +160,7 @@ pub layer Input.Live: fall.core.Input needs { InputFeedback, UiApi, AxSystem, Fo
             .Hover(_) => input_hover(rx, ry, epoch),
             .LongPress { ms, .. } => input_long_press(rx, ry, ms, epoch),
             .Drag { .. } => input_drag(rx, ry, rx2, ry2, epoch),
+            .Stroke { points, pace_ms } => input_stroke_path(points, pace_ms, epoch),
             .Scroll { dx, dy, at } => input_scroll(dx, dy, rx, ry, at.is_some(), epoch),
             .Type(text) => perform_type(text, epoch),
             .Key(spec) => input_key(spec, epoch),
@@ -168,6 +175,7 @@ pub layer Input.Live: fall.core.Input needs { InputFeedback, UiApi, AxSystem, Fo
                 -4 => "Blocked by macOS Secure Keyboard Input",
                 -5 => "Accessibility event tap unavailable",
                 -6 => "Target control no longer available ($desc)",
+                -7 => "Stroke stopped part-way; part of it is on the canvas",
                 _ => "Native input failed ($code) on $desc",
             }
             fail fall.core.InputError { code, message: reason }
@@ -196,6 +204,7 @@ pub layer Ui.Live: fall.core.Ui needs { UiSystem, std.Unsafe, std.sys.Fs, std.sy
         ui_annotate(item)
     }
     fn annotate_path(points: Vec<fall.core.Point>, label: str) { ui_annotate_path(points, label) }
+    fn annotate_style(color: str, width_delta: i32, explicit_width: f64) { ui_annotate_style(color, width_delta, explicit_width) }
     fn drawings_summary() -> str { ui_drawings_summary() }
     fn clear_annotations() { ui_clear_annotations() }
     fn telemetry(t: fall.core.Telemetry) { ui_telemetry(t.badge()) }
@@ -576,7 +585,13 @@ priv fn complete_stream(move s: StreamState, now: u64) -> fall.core.StreamPoll {
 
 priv const ANE_RACE_BASE_ID: u64 = 4611686018427387904
 
+priv struct DecideMeta {
+    route: fall.core.DeciderRoute
+    questions: Vec<fall.core.DecideQuestion>
+}
+
 priv struct Streams {
+    priv decisions: Map<u64, DecideMeta>
     priv active: Map<u64, StreamState>
     priv races: Map<u64, JevRace>
     priv ane_results: Map<u64, fall.core.JevRaceResult>
@@ -638,13 +653,14 @@ priv fn process_chunk(mut streams: Streams, id: u64, read: NetReadResult, now: u
     .Some(.Delta(move text))
 }
 
-priv fn open_streams() -> std.sync.Shared<std.sync.Mutex<Streams>> {
-    std.sync.Shared.new_mutex(Streams {
+priv fn new_streams() -> Streams {
+    Streams {
+        decisions: Map.new(),
         active: Map.new(),
         races: Map.new(),
         ane_results: Map.new(),
         next_ane_id: ANE_RACE_BASE_ID,
-    })
+    }
 }
 
 priv fn release_ane_streams(move state: std.sync.Shared<std.sync.Mutex<Map<u64, u64>>>) needs { LibDl } {
@@ -653,11 +669,41 @@ priv fn release_ane_streams(move state: std.sync.Shared<std.sync.Mutex<Map<u64, 
     std.sync.Shared.release_mutex(move state)
 }
 
-pub layer Model.Live: fall.core.Model needs { UiSystem, fall.core.Clock, std.sys.Fs, std.sys.Env, std.Unsafe, std.sys.Clock, NetWorker } {
+pub layer Model.Live: fall.core.Model needs { UiSystem, fall.core.Clock, std.sys.Fs, std.sys.Env, std.Unsafe, std.sys.Clock, NetWorker, DeciderNet } {
     let generations: std.sync.Shared<std.sync.Mutex<Map<u64, u64>>> = std.sync.Shared.new_mutex(Map.new<u64, u64>())
     defer release_ane_streams(move generations)
-    let state: std.sync.Shared<std.sync.Mutex<Streams>> = open_streams()
+    let state: std.sync.Shared<std.sync.Mutex<Streams>> = std.sync.Shared.new_mutex(new_streams())
     defer release_streams(move state)
+    fn start_decide(req: fall.core.DecideRequest) -> u64 {
+        let .Ok(body) = fall.core.encode_decide_request(req) else { return 0 }
+        let id = DeciderNet.start(DecideJobSpec { route: req.route, url: req.endpoint.clone(),
+            api_key: req.api_key.clone(), body, timeout_ms: req.timeout_ms })
+        if id == 0 { return 0 }
+        std.sync.Shared.with_mutex(state) { mut streams =>
+            streams.decisions.insert(id, DecideMeta { route: req.route, questions: req.questions.clone() })
+        }
+        id
+    }
+    fn poll_decide(id: u64) -> fall.core.DecidePoll {
+        let (body, latency_ms) = match DeciderNet.poll(id) {
+            .Pending => return .Pending,
+            .Failed(err) => {
+                std.sync.Shared.with_mutex(state) { mut streams => let _ = streams.decisions.remove(id) }
+                return .Failed(err)
+            },
+            .Done { body, latency_ms } => (body, latency_ms),
+        }
+        let request = std.sync.Shared.with_mutex(state) { mut streams => streams.decisions.remove(id) }
+        let .Some(meta) = request else { return .Failed("Inactive Decider request") }
+        match fall.core.decode_decide_response(meta.route, meta.questions, body, latency_ms) {
+            .Ok(resp) => .Done(resp),
+            .Err(err) => .Failed(err),
+        }
+    }
+    fn cancel_decide(id: u64) {
+        std.sync.Shared.with_mutex(state) { mut streams => let _ = streams.decisions.remove(id) }
+        DeciderNet.cancel(id)
+    }
     fn start_jev_race(config: fall.core.AgentConfig, prompt: str, app_name: str, candidates: Vec<fall.core.Element>) -> u64 {
         let started_ms = fall.core.Clock.now_ms()
         if try_ane_race(prompt, candidates, started_ms) is .Some(result) {
@@ -761,4 +807,4 @@ pub layer Model.Live: fall.core.Model needs { UiSystem, fall.core.Clock, std.sys
     }
 }
 
-pub bundle Live = { LibDl, CoreSysApi, ObjcApi, InputCgApi, InputHooks, AxApi, AxCallbacks, FocusRangeApi, CaptureApi, CaptureHooks, UiApi, http.DnsLookup, NetWorker.Live, InputFeedback.Live, Clock.Live, Desktop.Live, Input.Live, Model.Live, Confirm.Live, Ui.Live, HostBridge.Live }
+pub bundle Live = { LibDl, CoreSysApi, ObjcApi, InputCgApi, InputHooks, AxApi, AxCallbacks, FocusRangeApi, CaptureApi, CaptureHooks, UiApi, http.DnsLookup, NetWorker.Live, DeciderNet.Live, InputFeedback.Live, Clock.Live, Desktop.Live, Input.Live, Model.Live, Confirm.Live, Ui.Live, HostBridge.Live }
