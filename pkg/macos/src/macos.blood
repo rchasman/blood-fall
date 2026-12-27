@@ -387,6 +387,41 @@ pub fn select_endpoint(config: fall.core.AgentConfig, use_planner: bool) -> Resu
     .Ok(EndpointChoice { local: false, base_url: config.base_url.clone(), model, protocol: config.protocol.clone() })
 }
 
+priv fn model_token_limit(use_planner: bool) -> i32 {
+    if use_planner { 2000 } else { 450 }
+}
+
+priv fn gateway_fallback_models(model: str) -> Vec<str> {
+    match model {
+        "anthropic/claude-haiku-5.5" => ["anthropic/claude-sonnet-5.6"],
+        "anthropic/claude-sonnet-5.6" => ["anthropic/claude-opus-5.5-fast"],
+        "anthropic/claude-opus-5.5-fast" => ["anthropic/claude-sonnet-5.6"],
+        "openai/gpt-6.2-sol-fast" => ["openai/gpt-6.3-astra-fast"],
+        "openai/gpt-6.3-astra-fast" => ["openai/gpt-6.2-sol-fast"],
+        "google/gemini-4-neon-fast" => ["google/gemini-4-neon"],
+        _ => [],
+    }
+}
+
+priv fn write_gateway_options(mut body: std.json.Writer, raw_url: str, model: str) {
+    let .Ok(url) = try http.parse_url(raw_url) else { return }
+    if url.host != "ai-gateway.vercel.sh" { return }
+    body.key("providerOptions")
+    body.begin_object()
+    body.key("gateway")
+    body.begin_object()
+    body.field_bool("zeroDataRetention", true)
+    let models = gateway_fallback_models(model)
+    if !models.is_empty() {
+        body.key("models")
+        body.begin_array()
+        for fallback in models { body.str(fallback) }
+        body.end_array()
+    }
+    body.end_object()
+    body.end_object()
+}
+
 priv fn build_request(config: fall.core.AgentConfig, messages: Vec<fall.core.ModelMessage>, use_planner: bool) -> ModelRequest fails { fall.core.ModelError } {
     let endpoint = match select_endpoint(config, use_planner) {
         .Ok(choice) => choice,
@@ -400,7 +435,7 @@ priv fn build_request(config: fall.core.AgentConfig, messages: Vec<fall.core.Mod
     let headers: Vec<(str, str)> = [("Content-Type", "application/json"), ("Accept", "text/event-stream")]
     let body = std.json.Writer.new()
     body.begin_object()
-    let max_tokens: u64 = 450
+    let max_tokens = model_token_limit(use_planner).to_u64()
     if protocol == "gemini" {
         url.push("models/")
         std.enc.push_percent(mut url, model, .Component)
@@ -420,6 +455,7 @@ priv fn build_request(config: fall.core.AgentConfig, messages: Vec<fall.core.Mod
         body.field_u64("max_tokens", max_tokens)
         if protocol == "openai" {
             url.push("chat/completions")
+            write_gateway_options(mut body, url, model)
             let key = if local { config.local_api_key } else { config.api_key }
             if !key.is_empty() { headers.push(("Authorization", "Bearer $key")) }
             if local {
@@ -559,6 +595,12 @@ priv fn feed_stream(mut s: StreamState, chunk: [u8], eof: bool, now: u64) -> str
     let events = if eof { s.parser.finish() } else { s.parser.feed(chunk) }
     let text = ""
     for event in events {
+        if s.protocol == "openai" {
+            let served = std.json.Cursor.new(event.data).opt_str("model") ?? .None
+            if served is .Some(model) {
+                if !model.is_empty() && model != s.model { s.model = move model }
+            }
+        }
         let .Some(delta) = fall.core.extract_model_delta(s.protocol, event) else { continue }
         text.push(delta.text)
         if delta.done {
@@ -634,6 +676,10 @@ priv fn begin_poll(mut streams: Streams, id: u64, now: u64) -> Option<fall.core.
     .None
 }
 
+priv fn model_racing(streams: Streams) -> bool {
+    streams.races.len() > 0 || streams.decisions.len() > 0
+}
+
 priv fn poll_remaining_ms(start: u64, now: u64, racing: bool) -> u64 {
     let budget: u64 = if racing { 8 } else { 25 }
     budget - std.num.min(budget, now - start)
@@ -646,7 +692,7 @@ priv fn process_chunk(mut streams: Streams, id: u64, read: NetReadResult, now: u
     if !read.data.is_empty() { s.last_activity_ms = now }
     let text = if read.code == -2 || read.status >= 300 { "" } else { feed_stream(mut s, read.data, read.code == 0, now) }
     if s.finished && text.is_empty() { return .Some(complete_stream(move s, now)) }
-    let keep_polling = !yield_now && read.code != -2 && text.is_empty() && streams.races.len() == 0
+    let keep_polling = !yield_now && read.code != -2 && text.is_empty() && !model_racing(streams)
     s.polling = keep_polling
     streams.active.insert(id, move s)
     if keep_polling { return .None }
@@ -745,7 +791,7 @@ pub layer Model.Live: fall.core.Model needs { UiSystem, fall.core.Clock, std.sys
     }
     fn start_stream(config: fall.core.AgentConfig, messages: Vec<fall.core.ModelMessage>, use_planner: bool) -> u64 fails { fall.core.ModelError } {
         if (std.sys.Env.var("BLOODFALL_LOCAL_ANE") ?? "") == "1" || (config.local_base_url.is_empty() && config.api_key.is_empty()) {
-            let handle = ane_stream_start(messages, 450, fall.core.Clock.now_ms()) ?? fail fall.core.ModelError { code: -1, message: "Cannot start local ANE generation" }
+            let handle = ane_stream_start(messages, model_token_limit(use_planner), fall.core.Clock.now_ms()) ?? fail fall.core.ModelError { code: -1, message: "Cannot start local ANE generation" }
             let id = std.sync.Shared.with_mutex(state) { mut streams =>
                 let next = streams.next_ane_id
                 streams.next_ane_id += 1
@@ -780,8 +826,7 @@ pub layer Model.Live: fall.core.Model needs { UiSystem, fall.core.Clock, std.sys
             if result is .Done(_) { net_stream_cancel(stream_id) }
             return result
         }
-        // Yield frequently so agent_stream can check cancellation, barge-in, and Jev races immediately.
-        let racing = std.sync.Shared.with_mutex(state) { mut streams => streams.races.len() > 0 }
+        let racing = std.sync.Shared.with_mutex(state) { mut streams => model_racing(streams) }
         loop {
             ui_pump()
             let read = net_stream_read(stream_id, poll_remaining_ms(now, fall.core.Clock.now_ms(), racing))
