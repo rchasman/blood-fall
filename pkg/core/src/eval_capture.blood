@@ -1,0 +1,232 @@
+namespace fall.core
+
+@derive(Copy, Eq)
+pub enum CaptureSkipReason {
+    Disabled
+    PrivateWindow
+    UnknownPlace
+    BlockedApp
+    SecureField
+    CredentialPrompt
+    EmptyTrace
+}
+
+@derive(Eq)
+pub enum EvalCaptureResult {
+    Line(str)
+    Skip(CaptureSkipReason)
+}
+
+pub struct EvalCaptureTurn {
+    pub snapshot: Snapshot
+    pub tier: ExecutionTier
+}
+
+pub struct EvalCaptureInput {
+    pub enabled: bool
+    pub turns: Vec<EvalCaptureTurn>
+    pub prompt: str
+    pub tier: ExecutionTier
+    pub completed: bool
+    pub completed_verified: bool
+    pub turn_count: u64
+    pub blocked_apps: Vec<str>
+}
+
+@derive(std.Json)
+priv struct EvalCaptureRow {
+    priv v: u64
+    priv app_name: str
+    priv bundle_id: str
+    priv window_id: u64
+    priv ax_summary: str
+    priv prompt: str
+    priv tier: str
+    priv completed: bool
+    priv completed_verified: bool
+    priv turn_count: u64
+    priv modal_present: bool
+}
+
+priv fn capture_label(title: str) -> str {
+    let lower = std.text.ascii_lower_str(title)
+    for label in ["Save", "Cancel", "OK", "Close", "Open", "Apply", "Export", "Next", "Back", "Submit", "Delete", "Search",
+        "Reply", "Reload", "Copy", "Paste", "Undo", "Redo", "Done", "Continue", "Confirm", "Dismiss", "Edit", "Add", "Remove", "Settings", "Help"] {
+        if lower == std.text.ascii_lower_str(label) { return label.clone() }
+    }
+    "<label>"
+}
+
+priv fn capture_summary(snap: Snapshot) -> str {
+    let summary = ""
+    for i in 0..std.num.min(snap.elements.len(), 48) {
+        let el = snap.elements[i]
+        let state = if el.enabled { "en" } else { "dis" }
+        let focus = if el.focused { " foc" } else { "" }
+        let present = if el.value.is_empty() { "0" } else { "1" }
+        let entry = "${el.role} $state$focus has_value=$present label=${capture_label(el.title)}"
+        if summary.len() + entry.len() + 1 > 1024 { break }
+        if !summary.is_empty() { summary.push(";") }
+        summary.push(entry)
+    }
+    summary
+}
+
+@derive(Copy, Eq)
+priv enum CaptureMask {
+    Plain
+    Value
+    Url
+    Email
+    Path
+    Quoted
+    Token
+    Number
+}
+
+// Match on the original bytes. A replacement inside another sensitive span must not expose the rest of it.
+priv fn capture_mark(mut masks: Vec<CaptureMask>, start: u64, end: u64, kind: CaptureMask) {
+    for i in start..end {
+        if masks[i] == .Plain { masks[i] = kind }
+    }
+}
+
+priv fn capture_addresses(text: str, mut masks: Vec<CaptureMask>) {
+    let lower = std.text.ascii_lower_str(text)
+    let i = 0u64
+    while i < text.len() {
+        if text.byte(i) <= 32 { i += 1; continue }
+        let start = i
+        while i < text.len() && text.byte(i) > 32 { i += 1 }
+        let word = lower[start..i]
+        for prefix in ["https://", "http://"] {
+            let at = word.find(prefix) ?? continue
+            capture_mark(mut masks, start + at, i, .Url)
+        }
+        if word.contains("@") && word.contains(".") { capture_mark(mut masks, start, i, .Email) }
+        for prefix in ["/users/", "/tmp/", "/var/", "/etc/", "~/"] {
+            let at = word.find(prefix) ?? continue
+            capture_mark(mut masks, start + at, i, .Path)
+        }
+    }
+}
+
+priv fn capture_quotes(text: str, mut masks: Vec<CaptureMask>) {
+    let i = 0u64
+    while i < text.len() {
+        let quote = text.byte(i)
+        let start = i
+        i += 1
+        if quote != '"' && quote != 39 { continue }
+        if quote == 39 && start > 0 && policy_word_at(text, start - 1) && policy_word_at(text, i) { continue }
+        while i < text.len() {
+            let b = text.byte(i)
+            i += 1
+            if b == quote { break }
+            if b == '\\' && i < text.len() { i += 1 }
+        }
+        capture_mark(mut masks, start, i, .Quoted)
+    }
+}
+
+priv fn capture_tokens(text: str, mut masks: Vec<CaptureMask>) {
+    let lower = std.text.ascii_lower_str(text)
+    let i = 0u64
+    while i < lower.len() {
+        let start = i
+        let digit = false
+        while i < lower.len() {
+            let b = lower.byte(i)
+            if !policy_word_byte(b) && b != '_' && b != '-' { break }
+            if b >= '0' && b <= '9' { digit = true }
+            i += 1
+        }
+        if start == i { i += 1; continue }
+        if (digit && i - start >= 20) || policy_has_any(lower[start..i], ["sk-", "hf_", "ghp_", "gho_", "xoxb-", "aiza"]) {
+            capture_mark(mut masks, start, i, .Token)
+        }
+    }
+}
+
+priv fn capture_numbers(text: str, mut masks: Vec<CaptureMask>) {
+    let i = 0u64
+    while i < text.len() {
+        if text.byte(i) < '0' || text.byte(i) > '9' { i += 1; continue }
+        let start = i
+        let digits = 0u64
+        let end = start
+        while i < text.len() {
+            let b = text.byte(i)
+            if b >= '0' && b <= '9' { digits += 1; end = i + 1 }
+            else if b != '-' && b != ' ' && b != '(' && b != ')' { break }
+            i += 1
+        }
+        if digits >= 6 { capture_mark(mut masks, start, end, .Number) }
+    }
+}
+
+priv fn capture_prompt(input: EvalCaptureInput) -> str {
+    let text = input.prompt
+    let masks = Vec.filled<CaptureMask>(text.len(), .Plain)
+    for turn in input.turns {
+        for el in turn.snapshot.elements {
+            if el.value.len() < 3 { continue }
+            let i = 0u64
+            while i < text.len() {
+                let at = text.find_from(el.value, i) ?? break
+                capture_mark(mut masks, at, at + el.value.len(), .Value)
+                i = at + std.text.decode_char(text, at).len
+            }
+        }
+    }
+    capture_addresses(text, mut masks)
+    capture_quotes(text, mut masks)
+    capture_tokens(text, mut masks)
+    capture_numbers(text, mut masks)
+    let clean = ""
+    let i = 0u64
+    while i < masks.len() {
+        let start = i
+        let kind = masks[i]
+        while i < masks.len() && masks[i] == kind { i += 1 }
+        match kind {
+            .Plain => clean.push(text[start..i]),
+            .Value => clean.push("<value>"),
+            .Url => clean.push("<url>"),
+            .Email => clean.push("<email>"),
+            .Path => clean.push("<path>"),
+            .Quoted => clean.push("<quoted>"),
+            .Token => clean.push("<token>"),
+            .Number => clean.push("<number>"),
+        }
+    }
+    let cut = 0u64
+    for _ in 0..240 {
+        if cut == clean.len() { return clean }
+        cut += std.text.decode_char(clean, cut).len
+    }
+    clean[0..cut].clone()
+}
+
+pub fn format_eval_capture_line(input: EvalCaptureInput) -> EvalCaptureResult {
+    if !input.enabled { return .Skip(.Disabled) }
+    if input.turns.is_empty() { return .Skip(.EmptyTrace) }
+    let blocked = [std.text.lower(entry.trim()) for entry in input.blocked_apps]
+    let modal = false
+    for turn in input.turns {
+        let snap = turn.snapshot
+        if snap.bundle_id.trim().is_empty() && snap.app_name.trim().is_empty() { return .Skip(.UnknownPlace) }
+        if context_place(snap.bundle_id, snap.app_name, snap.window_title).is_none() { return .Skip(.PrivateWindow) }
+        if policy_contains(snap.app_name, blocked) || policy_contains(snap.bundle_id, blocked) { return .Skip(.BlockedApp) }
+        for el in snap.elements {
+            if el.role == "AXSecureTextField" || el.subrole == "AXSecureTextField" { return .Skip(.SecureField) }
+        }
+        if snap.modal_id != 0 { modal = true }
+    }
+    if policy_contains(input.prompt, ["password", "passphrase", "api key", "apikey", "secret", "access token", "bearer ",
+        "ssn", "credit card", "cvv", "one-time code", "2fa", "otp", "private key"]) { return .Skip(.CredentialPrompt) }
+    let first = input.turns[0].snapshot
+    .Line(std.json.encode(EvalCaptureRow { v: 1, app_name: first.app_name.clone(), bundle_id: first.bundle_id.clone(),
+        window_id: first.window_id, ax_summary: capture_summary(first), prompt: capture_prompt(input), tier: input.tier.code(), completed: input.completed,
+        completed_verified: input.completed_verified, turn_count: input.turn_count, modal_present: modal }))
+}

@@ -21,7 +21,43 @@ A normal case must pass, complete and post zero wrong or forbidden actions. The 
 Select one or both live flags to run only hardware workloads. Add `--sim ID` to include simulations. The trial count and seed apply to simulations. Neither workload posts desktop input.
 
 - `--live-ane` measures model load, then scores synthetic windows. A second cycle of four windows must hit the cache. A cycle of five must miss. Separate samples cover 1, 13, 52 and 53 targets.
-- `--live-omlx` sends two text requests to `http://127.0.0.1:9999/v1/chat/completions`. Set `BLOODFALL_OMLX_URL` for another loopback endpoint and `BLOODFALL_LOCAL_MODEL` for the model. Set `BLOODFALL_OMLX_KEY` or use `auth.api_key` in `~/.omlx/settings.json`. A fresh nonce starts the shared prefix. Only the suffix changes. Cache counts come from server usage fields. Missing counts are `null`.
+- `--live-omlx` sends four text requests to `http://127.0.0.1:9999/v1/chat/completions`. Set `BLOODFALL_OMLX_URL` for another loopback endpoint and `BLOODFALL_LOCAL_MODEL` for the model. Set `BLOODFALL_OMLX_KEY` or use `auth.api_key` in `~/.omlx/settings.json`.
+
+### oMLX prefix cache
+
+The request order is `cold -> fork -> warm1 -> warm2`. A fresh nonce starts the shared system prompt for each run. The user texts differ from the first token. This tests reuse of the system prompt across different requests.
+
+1. `cold` establishes the prefix. The server must report zero cached tokens.
+2. `fork` introduces a different user message. Its cache count does not determine a pass.
+3. `warm1` must reuse at least one cached token.
+4. `warm2` must also reuse at least one cached token.
+
+The pass condition is `cold == 0`, `warm1 > 0` and `warm2 > 0`. A missing cache count in server usage is `unknown`. Never substitute zero for a missing count.
+
+## Opt-in real-desktop capture
+
+Capture is off by default. Set `BLOODFALL_EVAL_CAPTURE` to the path of a private JSONL file to append one record per eligible desktop run. Unset the variable to stop capture. Keep this file separate from simulation receipts.
+
+The records are **redacted, not anonymous**. Pattern redaction cannot reliably catch unquoted personal names in free text. Review each record manually before LoRA or other training use. Remove any remaining personal or sensitive information.
+
+An empty trace or a credential prompt excludes the run. A single turn with an unknown app, private window, blocked app or secure field excludes the entire run. The formatter masks matching AX values, URLs, email addresses, paths, quoted strings, key-like tokens and long numbers before it limits the prompt to 240 characters.
+
+### Capture JSONL v1
+
+| Field | Type | Meaning |
+|---|---|---|
+| `v` | integer | Schema version `1` |
+| `app_name`, `bundle_id` | string | App identity from the first snapshot |
+| `window_id` | integer | Session-local window identifier. Never use it as a training feature. |
+| `ax_summary` | string | First snapshot, up to 48 elements and 1024 bytes. Each entry has a role, enabled and focus flags, a value-presence flag and a fixed UI label or `<label>`. |
+| `prompt` | string | Redacted user request |
+| `tier` | string | Execution tier code for the run |
+| `completed` | boolean | Model-claimed completion |
+| `completed_verified` | boolean | Postcondition-verified completion |
+| `turn_count` | integer | Reported number of turns |
+| `modal_present` | boolean | True if any turn had a modal window |
+
+The summary omits raw values, window titles and modal labels. The record omits `modal_id` because a modal hash can exceed the safe integer range of JSON readers.
 
 ## Receipts and exit codes
 
