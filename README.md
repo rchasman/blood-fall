@@ -22,7 +22,7 @@
   </p>
 </div>
 
-Use voice or text to control macOS apps. Press **Option+Shift+Space**, then say or type a request. For example, point at a button and say `click this`, or ask where to find Export to see a circle around the control.
+Use voice or text to control macOS apps. Press **⌘⇧Space** to show the HUD, then say or type a request. For example, point at a button and say `click this`, or ask where to find Export to see a circle around the control.
 
 ## Local vs Hybrid
 
@@ -56,13 +56,23 @@ Ask “Where is Export?” Then ask “What does it do?” Both turns appear in 
 - **Point and ask:** Point at a control and ask “What does this do?” The request includes a close-up around the pointer. A persistent ScreenCaptureKit `SCStream` records 10 fps to a RAM-only ring buffer. A six-frame storyboard shows recent changes. Warm reuse took **11 ms or less** on the M5 Max.
 - **Take turns:** Use `await human` to pause for your input or `await screen` to wait for a screen change. Use `combo` for timed key sequences. Drag paths avoid gaps between displays.
 - **Local vision:** For non-private requests, the model context includes a screenshot and macOS Accessibility (AX) controls. Use screenshot coordinates for `zoom` on Retina displays. With oMLX, two startup requests cache the static prompt before the first turn.
-- **HUD:** Drag the two-tier HUD to reposition it. It stays below the display notch. Click the 18 x 18 logo in the menu bar for **Show Last Reply**, **Copy Last Reply** or **Snap HUD to Top Center**.
+- **HUD:** Drag the two-tier HUD to reposition it. It stays below the display notch.
 - **Callouts:** Each line has 18 pt text on a translucent background. `ReadingTime` sets the display time from 4.5 s to 45 s. Hover over a callout to pause the timer.
 - **Guide mode:** Ask for a circle, box, arrow or freehand drawing. Three or more strokes stay visible for 30 s. Each annotation has a version so an old visibility update cannot hide a newer mark.
 - **Windows:** Use `arrange left`, `arrange right`, `arrange full` or `arrange top_left` with any app that supports window positioning through macOS Accessibility (AX). `WindowArranger` uses AX for placement. `DialogReader` adds modal sheets and alerts to the context.
 - **Conversation:** The thread is in `~/.config/blood-fall/session.json` (mode `0600`). Older exchanges are summarized on your Mac while the HUD is idle. The timeline includes the active app and window title. Set `BLOODFALL_TIMELINE_OFF=1` to disable sampling.
-- **Durable user preferences:** Say `remember` to save a preference or `forget` to remove it. A deterministic check compares each proposed preference with your spoken words so hidden screen text cannot add preferences. Writes to `~/.config/blood-fall/preferences.json` are atomic (mode `0o600`). In the menu bar, choose **Preferences (N)**, then **Open** or **Clear**.
+- **Durable user preferences:** Say `remember` to save a preference or `forget` to remove it. A deterministic check compares each proposed preference with your spoken words so hidden screen text cannot add preferences. Writes to `~/.config/blood-fall/preferences.json` are atomic (mode `0o600`). In the menu bar, choose **Memory (N)**, then **Open preferences.json** or **Clear Memory**.
 - **Provider privacy:** Cloud requests can include conversation context, control text and screenshots. A local fast model can run alongside a cloud planner. Check `blood-fall status` before you use sensitive data.
+
+## Global shortcut and menu bar
+
+The default shortcut is **⌘⇧Space** (Command + Shift + Space). It requires **Accessibility** permission and does not work in password fields that use macOS Secure Input. This is also the default shortcut for 1Password Quick Access. To avoid a conflict, open **Shortcut** in the BloodFall menu bar and select a different preset or **Record Custom Shortcut…**. Press a key with Command, Control or Option. BloodFall saves a valid shortcut immediately. Choose **Cancel** to keep the current shortcut.
+
+- **Ambient (Always Listening):** Press the shortcut to show the HUD and start listening, or to resume a stopped microphone. Press it again while listening to hide the HUD. An active task continues.
+- **Push-to-Talk (Hold Shortcut):** Hold the shortcut while you speak. Release it to submit the request. The microphone stays ready and buffers a short lead-in. Voice learning works without holding the shortcut. If Accessibility is unavailable, choose **Shortcut: Needs Accessibility** to open Permissions.
+- **Off:** Disable the global shortcut and return to Ambient mode.
+
+Click the menu bar icon for **Show / Hide HUD**, **Brain**, **Shortcut**, **Learn My Voice**, **Memory**, **Recent Activity**, **Permissions…** and **Quit BloodFall**. After enrollment, use **Voiceprint: Enrolled** to learn your voice again or forget it. **Recent Activity** shows the last ten receipts, **Copy Last Reply** and **Clear Recent**.
 
 ## Voice
 
@@ -87,7 +97,7 @@ With the lid open, use the built-in mic and play audio through AirPods. For ster
 
 For optional cloud fallback, set `AI_GATEWAY_API_KEY`. Audio can then go to `microsoft/mai-transcribe-2.5` through Vercel AI Gateway with zero data retention (ZDR). Set `BLOODFALL_CLOUD_STT=0` to keep transcription local.
 
-Explicit commands and follow-ups skip the speech check. When idle, Blood Fall can send the transcript, active app, redacted window title and a short excerpt of the last reply to Jev through AI Gateway with ZDR. Set `BLOODFALL_AMBIENT_GATE=0` to disable this check. Without a Gateway key or a confident answer, the HUD shows what it heard. Press **Type** to send it.
+Push-to-Talk skips ambient speech and speaker checks for ordinary requests. Voice approvals still require a match if you enrolled a voiceprint. In Ambient mode, explicit commands and follow-ups skip the addressing check. When idle, Blood Fall can send the transcript, active app, redacted window title and a short excerpt of the last reply to Jev through AI Gateway with ZDR. Set `BLOODFALL_AMBIENT_GATE=0` to disable this check. Check **Recent Activity** for ignored speech. Use **Type** to enter the request yourself.
 
 Say “stop” to interrupt a task, even mid-speech. Replies appear as text. Set `BLOODFALL_SOUNDS=0` to mute the glass cues.
 
