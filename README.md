@@ -4,7 +4,7 @@
   <p><strong>Voice-first macOS desktop agent. 100% Pure Blood 0.0.25. Local or Hybrid.</strong></p>
 
   <p>
-    <a href="https://blood-fall.vercel.app">Website</a> ·
+    <a href="https://blood-fall.vercel.app/">Website</a> ·
     <a href="#quick-start">Quickstart</a> ·
     <a href="#local-vs-hybrid">Local vs Hybrid</a> ·
     <a href="#benchmarks">Benchmarks</a> ·
@@ -61,6 +61,7 @@ Ask “Where is Export?” Then ask “What does it do?” Both turns appear in 
 - **Guide mode:** Ask for a circle, box, arrow or freehand drawing. Three or more strokes stay visible for 30 s. Each annotation has a version so an old visibility update cannot hide a newer mark.
 - **Windows:** Use `arrange left`, `arrange right`, `arrange full` or `arrange top_left` with any app that supports window positioning through macOS Accessibility (AX). `WindowArranger` uses AX for placement. `DialogReader` adds modal sheets and alerts to the context.
 - **Conversation:** The thread is in `~/.config/blood-fall/session.json` (mode `0600`). Older exchanges are summarized on your Mac while the HUD is idle. The timeline includes the active app and window title. Set `BLOODFALL_TIMELINE_OFF=1` to disable sampling.
+- **Durable user preferences:** Say `remember` to save a preference or `forget` to remove it. A deterministic check compares each proposed preference with your spoken words so hidden screen text cannot add preferences. Writes to `~/.config/blood-fall/preferences.json` are atomic (mode `0o600`). In the menu bar, choose **Preferences (N)**, then **Open** or **Clear**.
 - **Provider privacy:** Cloud requests can include conversation context, control text and screenshots. A local fast model can run alongside a cloud planner. Check `blood-fall status` before you use sensitive data.
 
 ## Voice
@@ -132,7 +133,8 @@ Measured on Apple M5 Max (128 GB, macOS 27.3) with zero desktop input posted:
 
 ## Safety
 
-- **Confirm:** To send a message or take another irreversible action, wait 500 ms and press **Tab** once on your keyboard. Earlier presses have no effect. Press **Esc** to cancel.
+- **Sandboxed CodeMode:** Fixed OS probes run without a shell. Non-destructive `jxa` and `sh` scripts run automatically under macOS `/usr/bin/sandbox-exec`. Scripts inherit no API keys and have no access to the network, credentials, Keychains or LaunchAgents. After 5 s, BloodFall kills the entire process group. The `GrantStore.tainted` check prevents data leaks through `OpenUrl`.
+- **Confirm:** Hold **Tab** to send a message or confirm another irreversible action, including a destructive script. Press **Esc** to cancel.
 - **Delivery:** Each input has a receipt: `NotSent`, `Confirmed`, `Partial` or `Uncertain`. For partial delivery, the receipt gives the count already sent. Undo stops at a barrier such as a sent message. Feedback times are relative to screen capture, so you can tell which actions a frame can show.
 - **Window and modal identity:** `ax_sys` resolves live macOS `CGWindowID` (`_AXUIElementGetWindow`) and nested `AXSheet` or modal `AXDialog` identity in one shared path. Focus checks compare bundle, PID, window ID and modal ID across lock and confirmation boundaries, refusing same-app window switches, window-ID loss and clicks outside an active modal.
 - **Stop:** Press **Esc twice**, say **"stop"** (including mid-speech) or move your mouse.
@@ -153,10 +155,10 @@ Measured on Apple M5 Max (128 GB, macOS 27.3) with zero desktop input posted:
 
 ## Project checks
 
-On the M5 Max, **874 native tests** passed with `BLOOD_RT_SCRUB=1`. AddressSanitizer (ASan) draw, raster, and speaker tests passed. The signed app passed strict `codesign` verification.
+On the M5 Max with Blood `0.0.25`, **919 native tests** passed with `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1`. **92 AddressSanitizer (ASan) tests** passed. The signed **15 MB** app passed strict `codesign` verification.
 
-- `blood lint: 0 findings`
-- `bandage 0.2.1: 0 findings, 0.0% duplicated`
+- `blood lint`: **0 findings**.
+- `bandage`: **0 findings**, **0.0%** duplicated across 205 files.
 - **29/29 VM proofs** passed across 9 `pkg/verify` suites.
 - **33/33 live Metal scenarios** passed in the [streaming voice suite](scripts/voice-stream-test.sh).
 
@@ -166,7 +168,7 @@ Run the voice suite after you install the local models and build the app. Use a 
 
 ```bash
 blood check
-BLOOD_RT_SCRUB=1 blood test
+BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test
 blood lint
 blood lint --dead
 blood bench -O3
@@ -251,6 +253,20 @@ Check `~/.config/blood-fall/live.log` for steps, timings, safe key chords, app n
 Set `BLOODFALL_TRACE=<path>` for one schema-v2 JSON timing record per HUD task (including `tier`, `model_ms`, `escalation_reason`, `guard_ms` and `focus_basis`).
 
 Set `BLOODFALL_EVAL_CAPTURE=<absolute-path>` to append opt-in redacted `0600` JSONL eval traces (skipping private windows, blocked apps, secure fields and credential prompts; redacted, not anonymous, see [docs/eval.md](docs/eval.md)).
+
+## Built With & Inspired By
+
+Thank you to the people who built these projects and shared their work.
+
+- [**Blood (`anomalyco/blood`)**](https://github.com/anomalyco/blood): [Blood](https://blood-lang.org/) `0.0.25` provides typed effects, linear ownership and a built-in model checker.
+- [**transcribe.cpp (`anomalyco/transcribe.cpp`)**](https://github.com/anomalyco/transcribe.cpp): In-process `Qwen3-ASR` transcription on Metal and `Silero VAD v6.2` speech detection on CPU.
+- [**Hex (`anomalyco/hex`, `blood` branch)**](https://github.com/anomalyco/hex/tree/blood): We adapted the pure Blood `declick` filter for transient repair, `TRANSCRIBE_TIMESTAMPS_NONE`, CoreAudio detection of active media processes, screen vocabulary biasing, the mic watchdog and AirPods stereo handling.
+- [**Bandage (`anveld-dev/bandage`)**](https://github.com/anveld-dev/bandage): We use static analysis to check for dead code, unused exports and duplication. The latest scan found 0 issues and 0.0% duplication across 205 files.
+- [**Bloodshot (`anomalyco/bloodshot`)**](https://github.com/anomalyco/bloodshot): We rendered the BloodFall launch film with this code-first film studio for Blood.
+- [**oMLX (`jundot/omlx`)**](https://github.com/jundot/omlx): With this local inference server for Apple Silicon, `Qwen4-35B-A3B` reached 273 tok/s offline on the M5 Max.
+- [**WeSpeaker (`Wespeaker/wespeaker-voxceleb-resnet34-LM`)**](https://huggingface.co/Wespeaker/wespeaker-voxceleb-resnet34-LM): Our pure Blood speaker verification code uses the CC-BY-4.0 ResNet34 weights with macOS Accelerate.
+
+**Desktop agent design:** Skydive and SkydiveLight inspired the clock-8 feedback timing relative to screen capture, versioned annotation visibility, typed delivery receipts, undo barriers and drag handling across displays.
 
 ## License
 
