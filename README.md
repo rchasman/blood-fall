@@ -41,7 +41,7 @@ After setup, you can run speech recognition and planning on your Mac without an 
 
 Set `AI_GATEWAY_API_KEY` and `BLOODFALL_LOCAL=1` to use local oMLX with the AI Gateway planner. Routine clicks, typing and menu selections stay on the fast path. On the M5 Max, a reflex match took **33.8 ns**, local transcription took **69.3 ms** at p50, and a warm fast turn took as little as **222 ms**.
 
-Hard multi-step tasks can escalate automatically to the frontier planner, `google/gemini-4-neon-fast`. This keeps routine actions fast and adds cloud reasoning for complex tasks. Cloud requests can include screen content. See [provider selection](#provider-selection) and [voice privacy settings](#voice).
+Hard multi-step tasks can escalate automatically to the frontier planner, `google/gemini-4-neon-fast`. This keeps routine actions fast and adds cloud reasoning for complex tasks. Cloud requests can include screen content. See [Any Brain](#any-brain-byob) and [voice privacy settings](#voice).
 
 ## Architecture
 
@@ -211,21 +211,28 @@ blood-fall eval --live-omlx
 blood-fall mcp
 ```
 
-### Provider selection
+### Any Brain (BYOB)
 
-Set variables in the process environment or in `~/.config/blood-fall/env`, `~/.zshenv` or `~/.zshrc`, in that order. The provider order in [main.blood](app/blood-fall/src/main.blood) is:
+In the menu bar, open **Brain: `<model>`** and choose **Configure Brain...**. Select Vercel AI Gateway, OpenAI, Anthropic, Google Gemini, OpenRouter, Local oMLX, Local Ollama or Local LM Studio. For a compatible endpoint, choose Custom OpenAI, Custom Anthropic or Custom Gemini.
 
-| Provider | Key | Fast model / planner |
-| --- | --- | --- |
-| 1. AI Gateway | `AI_GATEWAY_API_KEY` | `openai/gpt-6.2-sol-fast` / `google/gemini-4-neon-fast` |
-| 2. OpenAI | `OPENAI_API_KEY` | `gpt-6-luna-fast` / `gpt-6.2-sol-fast` |
-| 3. Anthropic | `ANTHROPIC_API_KEY` or `FX_FABLE_ANTHROPIC_API_KEY` | `claude-haiku-5.5` / `claude-sonnet-5.6` |
-| 4. Gemini | `GEMINI_API_KEY` or `GOOGLE_AI_API_KEY` | `gemini-2.5-flash` / `gemini-2.5-pro` |
-| 5. Ollama | No provider key, `http://127.0.0.1:11434/v1` | `qwen3-vl:8b` for both |
+Enter the fast model, planner model and API key if required. **Test Connection** sends a short text prompt to the fast model and a synthetic JPEG to the planner. It does not capture your screen or save your changes. Choose **Save** to switch providers without restarting the HUD. A running task keeps its original settings. The next task uses the saved settings, including changes made from the CLI. If you switch from local to cloud, earlier conversation can go to the new provider.
 
-- **Provider overrides:** `BLOODFALL_BASE_URL`, `BLOODFALL_API_KEY`, `BLOODFALL_MODEL`, `BLOODFALL_PLANNER_MODEL`.
-- **Local fast model:** Automatic oMLX detection uses `~/.omlx/settings.json` and scans `~/.omlx/models/` (including nested `<org>/<model>` directories with `config.json`). Set `BLOODFALL_LOCAL_BASE_URL`, `BLOODFALL_LOCAL_API_KEY` or `BLOODFALL_LOCAL_MODEL` to override the defaults. Set `BLOODFALL_LOCAL_OFF=1` to disable this path.
-- **Visual decisions:** AI Gateway handles visual `expect`, `when` and `whenever` checks. Set `BLOODFALL_DISABLE_JEV=1` to disable the gateway key for these checks or `BLOODFALL_JEV_URL` to change the endpoint.
+```bash
+blood-fall brain show
+pbpaste | blood-fall brain set --provider ai-gateway --model google/gemini-4-neon-fast --api-key-stdin
+blood-fall run "Find Export" --provider openai --model gpt-6-luna-fast --planner gpt-6.2-sol-fast --mode guide
+blood-fall brain reset
+```
+
+`brain show` and `status` display the provider, protocol, URL origin, model IDs and key source. Use `--api-key-stdin` to keep the key out of shell history. Saved settings and keys are in `~/.config/blood-fall/brain.json` (mode `0600`). The `run` flags apply to one task. `brain reset` removes the saved file and restores environment defaults. Use it to clear a corrupt file.
+
+**Release note:** Plain HTTP is restricted to loopback (`127.0.0.1`, `localhost`, `::1`). Remote endpoints require HTTPS.
+
+Without a saved selection, Blood Fall reads the process environment, then `~/.config/blood-fall/env`, `~/.zshenv` and `~/.zshrc`. It checks `AI_GATEWAY_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` (or `FX_FABLE_ANTHROPIC_API_KEY`), then `GEMINI_API_KEY` (or `GOOGLE_AI_API_KEY`). Without a cloud key, it uses a detected oMLX model or local Ollama. Select OpenRouter explicitly to use `OPENROUTER_API_KEY`.
+
+- **Environment overrides:** `BLOODFALL_BASE_URL`, `BLOODFALL_API_KEY`, `BLOODFALL_MODEL`, `BLOODFALL_FAST_MODEL`, `BLOODFALL_PLANNER_MODEL`.
+- **Local fast model:** Automatic oMLX detection uses `~/.omlx/settings.json` and `~/.omlx/models/`. Set `BLOODFALL_LOCAL_BASE_URL`, `BLOODFALL_LOCAL_API_KEY` or `BLOODFALL_LOCAL_MODEL` to override the defaults. Set `BLOODFALL_LOCAL_OFF=1` to disable automatic detection.
+- **Visual decisions:** AI Gateway handles visual `expect`, `when` and `whenever` checks. Set `BLOODFALL_DISABLE_JEV=1` to disable the gateway key for these checks.
 
 ### MCP over stdio
 
