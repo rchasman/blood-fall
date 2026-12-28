@@ -1,0 +1,215 @@
+namespace fall.macos
+
+pub bundle ScriptSystem = { InputSystem, CoreSysApi, AxApi, ScriptApi, std.os.Libc }
+
+pub extern service ScriptApi {
+    @indirect fn pipe(f: u64, @ptr mut pair: [i32]) -> i32
+    @indirect fn setup(f: u64, mut handle: u64) -> i32
+    @indirect fn flags(f: u64, mut attr: u64, flags: i16) -> i32
+    @indirect fn group(f: u64, mut attr: u64, group: i32) -> i32
+    @indirect fn redirect(f: u64, mut actions: u64, from: i32, to: i32) -> i32
+    @indirect fn open_input(f: u64, mut actions: u64, fd: i32, @ptr path: [u8], flags: i32, mode: u16) -> i32
+    @indirect fn spawn(f: u64, mut pid: i32, path: u64, mut actions: u64, mut attr: u64, @ptr argv: [u64], @ptr envp: [u64]) -> i32
+    @indirect fn wait(f: u64, pid: i32, mut status: i32, options: i32) -> i32 fails { std.os.Errno }
+}
+
+priv fn script_close(fd: i32) needs { std.os.Libc } {
+    let owned = std.os.from_raw(fd)
+    std.os.close(move owned) ?? ()
+}
+
+priv fn script_pipe() -> Option<(i32, i32)> needs { ScriptApi, LibDl, std.os.Libc } {
+    let pair: Vec<i32> = [-1, -1]
+    if ScriptApi.pipe(sys_sym("pipe"), mut pair.slice_mut(0, 2)) != 0 { return .None }
+    if pair[0] > 2 && (std.os.Libc.fcntl(pair[0], std.os.F_SETFL, std.os.O_NONBLOCK) ?? -1) == 0 {
+        return .Some((pair[0], pair[1]))
+    }
+    script_close(pair[0])
+    script_close(pair[1])
+    .None
+}
+
+// The pointers in argv and envp borrow their storage until posix_spawn returns.
+priv fn script_keep_strings(_strings: [std.bytes.Bytes]) {}
+
+priv fn script_vector(strings: [std.bytes.Bytes]) -> Vec<u64> needs { LibDl } {
+    let pointers = [bytes_addr(s.view_of()) for s in strings]
+    pointers.push(0)
+    pointers
+}
+
+priv fn script_spawn(args: [str], home: str, out: i32, err: i32, epoch: u64) -> i32 needs { ScriptApi, InputSystem, std.Unsafe } {
+    let actions = 0u64
+    let attr = 0u64
+    if ScriptApi.setup(sys_sym("posix_spawn_file_actions_init"), mut actions) != 0 { return -1 }
+    defer { let _ = ScriptApi.setup(sys_sym("posix_spawn_file_actions_destroy"), mut actions) }
+    if ScriptApi.setup(sys_sym("posix_spawnattr_init"), mut attr) != 0 { return -1 }
+    defer { let _ = ScriptApi.setup(sys_sym("posix_spawnattr_destroy"), mut attr) }
+    // Darwin POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETPGROUP.
+    if ScriptApi.flags(sys_sym("posix_spawnattr_setflags"), mut attr, 0x4002) != 0 { return -1 }
+    if ScriptApi.group(sys_sym("posix_spawnattr_setpgroup"), mut attr, 0) != 0 { return -1 }
+    if ScriptApi.open_input(sys_sym("posix_spawn_file_actions_addopen"), mut actions, 0, nul_bytes("/dev/null").view_of(), 0, 0) != 0 { return -1 }
+    let dup = sys_sym("posix_spawn_file_actions_adddup2")
+    if ScriptApi.redirect(dup, mut actions, out, 1) != 0 || ScriptApi.redirect(dup, mut actions, err, 2) != 0 { return -1 }
+    let env: Vec<str> = ["PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=$home", "LANG=en_US.UTF-8", "TMPDIR=/tmp"]
+    let command = [nul_bytes(s) for s in args]
+    let environment = [nul_bytes(s) for s in env]
+    defer script_keep_strings(command)
+    defer script_keep_strings(environment)
+    let argv = script_vector(command)
+    let envp = script_vector(environment)
+    let pid = 0i32
+    if input_stop_epoch() != epoch { return 0 }
+    let code = ScriptApi.spawn(sys_sym("posix_spawn"), mut pid, argv[0], mut actions, mut attr, argv, envp)
+    if code == 0 { pid } else { -1 }
+}
+
+priv fn script_wait(pid: i32, mut status: i32, options: i32) -> i32 needs { ScriptApi, LibDl } {
+    loop {
+        return ScriptApi.wait(sys_sym("waitpid"), pid, mut status, options) catch {
+            std.os.Errno { code } => { if code == std.os.EINTR { continue }; return -1 },
+        }
+    }
+}
+
+priv fn script_drain(fd: i32, mut data: std.bytes.Bytes, mut spare: u64, mut scratch: std.bytes.Bytes) needs { std.os.Libc } {
+    // Bound each turn so a continuous writer cannot starve the other pipe or stop checks.
+    for _ in 0..16 {
+        let n = std.os.Libc.read(fd, mut scratch.slice_mut(0, 16384)) ?? break
+        if n == 0 { break }
+        let keep = std.num.min(n.to_u64(), spare)
+        data.push_bytes(scratch.view_of()[0..keep])
+        spare -= keep
+    }
+}
+
+priv fn script_escape_end(raw: std.bytes.Bytes, at: u64) -> u64 {
+    if at >= raw.len() { return at }
+    let kind = raw.byte(at)
+    let i = at + 1
+    if kind == '[' {
+        while i < raw.len() {
+            let b = raw.byte(i)
+            i += 1
+            if b >= 64 && b <= 126 { break }
+        }
+    } else if kind == ']' || kind == 'P' || kind == 'X' || kind == '^' || kind == '_' {
+        while i < raw.len() {
+            let b = raw.byte(i)
+            i += 1
+            if b == 7 { break }
+            if b == 27 && i < raw.len() && raw.byte(i) == 92 { return i + 1 }
+        }
+    } else if kind >= 32 && kind < 48 {
+        while i < raw.len() && raw.byte(i) >= 32 && raw.byte(i) < 48 { i += 1 }
+        if i < raw.len() { i += 1 }
+    }
+    i
+}
+
+priv fn script_output(raw: std.bytes.Bytes, capped: bool, limit: u64) -> str {
+    let clean = std.bytes.Bytes.new()
+    let i = 0u64
+    let boundary = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        i += 1
+        if b == 27 { i = script_escape_end(raw, i); continue }
+        if b == 194 && i < raw.len() && raw.byte(i) >= 128 && raw.byte(i) <= 159 { i += 1; continue }
+        if b == 9 || b == 10 || (b >= 32 && b != 127) { clean.push_byte(b) }
+        if b == 9 || b == 10 || b == 32 { boundary = clean.len() }
+    }
+    if capped { clean.resize(boundary, 0) }
+    let text = clean.into_str_lossy()
+    let safe = fall.core.safe_excerpt(text, text.len()).text
+    if safe.len() <= limit { return safe }
+    safe[0..safe.floor_char_boundary(limit)].clone()
+}
+
+priv fn script_run(args: [str], home: str, epoch: u64, timeout_ms: u64, probe: bool) -> fall.core.ScriptReport needs { ScriptSystem, std.Unsafe } {
+    let failure = fall.core.ScriptReport { message: "Could not start command" }
+    let (out, writer) = script_pipe() ?? return failure
+    defer script_close(out)
+    let (err, errors) = script_pipe() ?? { script_close(writer); return failure }
+    defer script_close(err)
+    let pid = script_spawn(args, home, writer, errors, epoch)
+    script_close(writer)
+    script_close(errors)
+    if pid == 0 { return fall.core.ScriptReport { stopped: true } }
+    if pid < 0 { return failure }
+    let start = sys_now_ms()
+    let limit = if timeout_ms == 0 { 5000u64 } else { std.num.clamp(timeout_ms, 100, 5000) }
+    let stdout = std.bytes.Bytes.new()
+    let stderr = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.new()
+    scratch.resize(16384, 0)
+    let spare = 16384u64
+    let status = 0i32
+    let stopped = false
+    let timed_out = false
+    let waited = 0i32
+    loop {
+        script_drain(out, mut stdout, mut spare, mut scratch)
+        script_drain(err, mut stderr, mut spare, mut scratch)
+        stopped = input_stop_epoch() != epoch
+        timed_out = !stopped && sys_now_ms() - start >= limit
+        if stopped || timed_out { break }
+        waited = script_wait(pid, mut status, 1)
+        if waited != 0 { break }
+        sys_sleep_ms(10)
+    }
+    let _ = AxApi.signal(sys_sym("kill"), -pid, 9)
+    if waited == 0 { waited = script_wait(pid, mut status, 0) }
+    script_drain(out, mut stdout, mut spare, mut scratch)
+    script_drain(err, mut stderr, mut spare, mut scratch)
+    let normal = waited == pid && (status & 127) == 0 && !timed_out && !stopped
+    let exit = if normal { (status >> 8) & 255 } else { -1i32 }
+    let delivery: fall.core.Delivery = .NotSent
+    if !probe { delivery = if normal { .Confirmed } else { .Uncertain } }
+    fall.core.ScriptReport {
+        ok: if probe { exit == 0 } else { normal || timed_out }, exit_code: exit, delivery: delivery,
+        timed_out: timed_out, stopped: stopped, stdout: script_output(stdout, spare == 0, 3072), stderr: script_output(stderr, spare == 0, 1024),
+    }
+}
+
+pub fn script_exec_constant_probe(probe_name: str, stop_epoch: u64, timeout_ms: u64) -> fall.core.ScriptReport needs { ScriptSystem, std.Unsafe, std.sys.Env } {
+    let args: Vec<str> = match probe_name {
+        "date" => ["/bin/date"],
+        "uptime" => ["/usr/bin/uptime"],
+        "sw_vers" => ["/usr/bin/sw_vers"],
+        "pmset -g batt" => ["/usr/bin/pmset", "-g", "batt"],
+        "df -h /" => ["/bin/df", "-h", "/"],
+        _ => return fall.core.ScriptReport { message: "Unknown probe" },
+    }
+    script_run(args, std.sys.Env.var("HOME") ?? "", stop_epoch, timeout_ms, true)
+}
+
+priv fn script_profile(kind: fall.core.ScriptKind, home: str) -> str {
+    let profile = "(version 1)(allow default)(deny network*)"
+    for path in [".config/blood-fall", ".ssh", ".aws", ".gnupg", "Library/Keychains", ".fx", ".claude"] {
+        profile.push("(deny file-read* file-write* (subpath \"$home/$path\"))")
+    }
+    for path in ["Library/LaunchAgents", ".zshrc", ".zprofile", ".bashrc", ".bash_profile"] {
+        profile.push("(deny file-write* (subpath \"$home/$path\"))")
+    }
+    if kind == .Sh { profile.push("(deny appleevent-send)(deny lsopen)") }
+    else {
+        for app in ["com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty", "com.apple.systemevents"] {
+            profile.push("(deny appleevent-send (appleevent-destination \"$app\"))")
+        }
+    }
+    profile
+}
+
+pub fn script_exec_sandboxed(kind: fall.core.ScriptKind, text: str, stop_epoch: u64, timeout_ms: u64) -> fall.core.ScriptReport needs { ScriptSystem, std.Unsafe, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.starts_with("/") || home.contains("\"") || home.contains("\\") || home.contains("\n") || home.contains("\r") || home.contains("\0") || text.contains("\0") {
+        return fall.core.ScriptReport { message: "Invalid sandbox path or command" }
+    }
+    let profile = script_profile(kind, home)
+    let args: Vec<str> = match kind {
+        .Sh => ["/usr/bin/sandbox-exec", "-p", profile, "/bin/zsh", "-f", "-c", text.clone()],
+        .Jxa => ["/usr/bin/sandbox-exec", "-p", profile, "/usr/bin/osascript", "-l", "JavaScript", "-e", text.clone()],
+    }
+    script_run(args, home, stop_epoch, timeout_ms, false)
+}
