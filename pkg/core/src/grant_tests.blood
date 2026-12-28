@@ -35,3 +35,127 @@ test "standing grants renew without stacking and reuse only inactive slots" {
     key.run_id = 17
     assert !store.consume_if_valid(key, 300_011)
 }
+
+priv layer Input.ScriptFixture(report: ScriptReport): Input needs { Input, Clock } {
+    fn run_script(move approval: Approval, live_fingerprint: str, stop_epoch: u64) -> ScriptReport fails { ApprovalError } {
+        let permit = Approval.consume(move approval, live_fingerprint, Input.current_epoch(), Clock.now_ms())?
+        if !(permit.action is .Script { .. }) || stop_epoch != Input.stop_epoch() { fail ApprovalError.Stale }
+        report.clone()
+    }
+    ..
+}
+
+priv layer Input.ScriptTripwire: Input needs { Input } {
+    fn run_script(move approval: Approval, _live_fingerprint: str, _stop_epoch: u64) -> ScriptReport fails { ApprovalError } {
+        Approval.cancel(move approval)
+        Input.abort_all()
+        fail ApprovalError.Stale
+    }
+    ..
+}
+
+priv fn grant_execute(move action: Action, mut grants: GrantStore, mut journal: UndoJournal, mode: Mode = .Drive, origin: Origin = .Agent) -> ExecOutcome needs { Desktop, Input, Confirm, Clock, Ui } {
+    let epochs = RunEpochs { input_epoch: Input.current_epoch(), stop_epoch: Input.stop_epoch(), ui_epoch: Ui.cancel_epoch() }
+    gate_checked(move action, Snapshot.empty(), .None, mode, origin, Clock.now_ms(), epochs, mut grants, 1, .None, .None, mut journal, .Some(1))
+}
+
+test "sandboxed sh and jxa run without confirmation and block undo" {
+    let report = ScriptReport { ok: true, exit_code: 0, delivery: .Confirmed }
+    provide { Desktop.Fake, Clock.Fake, Input.Fake, Input.ScriptFixture(report), Ui.Fake, Confirm.Fake } {
+        Input.FakeControl.set_stop_epoch(42)
+        let grants = GrantStore.new()
+        let journal = UndoJournal.new()
+        let sh = grant_execute(.Script { kind: .Sh, text: "git status -s" }, mut grants, mut journal)
+        assert sh.ok && sh.script.is_some() && sh.message == "sh -> exit 0"
+        assert sh.delivery == .Confirmed && sh.ui_changed && !grants.tainted
+        let steps = journal.pop_request_steps(Clock.now_ms())
+        assert steps.len() == 1 && steps[0].change is .Barrier(_)
+        let jxa = grant_execute(.Script { kind: .Jxa, text: "1+2" }, mut grants, mut journal, .Background)
+        assert jxa.ok && jxa.script.is_some() && jxa.message == "jxa -> exit 0"
+        assert Confirm.FakeControl.requests().is_empty()
+    }
+}
+
+test "destructive scripts require a separate confirmation with source every time" {
+    let report = ScriptReport { ok: true, exit_code: 0, delivery: .Confirmed }
+    provide { Desktop.Fake, Clock.Fake, Input.Fake, Input.ScriptFixture(report), Ui.Fake, Confirm.Fake } {
+        Confirm.FakeControl.set_standing(true)
+        let grants = GrantStore.new()
+        let journal = UndoJournal.new()
+        for _ in 0..2 {
+            let out = grant_execute(.Script { kind: .Sh, text: "rm foo.txt" }, mut grants, mut journal)
+            assert out.ok && out.script.is_some()
+        }
+        let requests = Confirm.FakeControl.requests()
+        assert requests.len() == 2
+        for request in requests {
+            assert !request.allow_standing && request.script == "rm foo.txt"
+            assert !request.action_desc.contains("rm foo.txt") && request.reason == "Run destructive script?"
+        }
+    }
+}
+
+test "probe stdout and failed script stderr require URL confirmation even after revocation" {
+    let reports: Vec<ScriptReport> = [ScriptReport { ok: true, exit_code: 0, stdout: "Monday" },
+        ScriptReport { stderr: "private error", timed_out: true, delivery: .Uncertain }]
+    for report in reports {
+        provide { Desktop.Fake, Clock.Fake, Input.Fake, Input.ScriptFixture(report), Ui.Fake, Confirm.Fake } {
+            let grants = GrantStore.new()
+            let journal = UndoJournal.new()
+            let url = Action.OpenUrl("https://example.com/?x=1")
+            assert grant_execute(url.clone(), mut grants, mut journal).ok
+            let _ = journal.pop_request_steps(Clock.now_ms())
+            let text = if report.ok { "date" } else { "git status -s" }
+            let out = grant_execute(.Script { kind: .Sh, text }, mut grants, mut journal)
+            assert out.ok == report.ok && out.delivery == report.delivery && !out.denied
+            let steps = journal.pop_request_steps(Clock.now_ms())
+            if report.ok { assert !out.ui_changed && steps.is_empty() }
+            else { assert out.ui_changed && out.message == "sh -> timed out" && steps.len() == 1 && steps[0].change is .Barrier(_) }
+            assert grants.tainted && Confirm.FakeControl.requests().is_empty()
+            grants.revoke_all()
+            assert grants.tainted
+            assert grant_execute(.OpenUrl("javascript:alert(1)"), mut grants, mut journal).denied
+            assert grant_execute(move url, mut grants, mut journal).ok
+            let requests = Confirm.FakeControl.requests()
+            assert requests.len() == 1 && !requests[0].allow_standing
+            assert requests[0].reason == "Open URL after script output: https://example.com/?x=1"
+        }
+    }
+}
+
+test "stopped scripts deny retry and preserve earlier output taint" {
+    let report = ScriptReport { stopped: true, delivery: .Uncertain }
+    provide { Desktop.Fake, Clock.Fake, Input.Fake, Input.ScriptFixture(report), Ui.Fake, Confirm.Fake } {
+        let grants = GrantStore.new()
+        grants.tainted = true
+        let journal = UndoJournal.new()
+        let out = grant_execute(.Script { kind: .Jxa, text: "1+2" }, mut grants, mut journal)
+        assert !out.ok && out.denied && out.message == "jxa -> stopped" && grants.tainted
+        assert out.script is .Some(saved) && saved.stopped && out.ui_changed
+    }
+}
+
+test "script mode, origin and focus checks precede input and stale approvals miss" {
+    provide { Desktop.Fake, Clock.Fake, Input.Fake, Input.ScriptTripwire, Ui.Fake, Confirm.Fake } {
+        let grants = GrantStore.new()
+        let journal = UndoJournal.new()
+        let script = Action.Script { kind: .Sh, text: "date" }
+        let epoch = Input.current_epoch()
+        let modes: Vec<Mode> = [.Guide, .DryRun]
+        for mode in modes {
+            let out = grant_execute(script.clone(), mut grants, mut journal, mode)
+            assert out.denied && out.message == "Scripts are disabled in Guide and DryRun modes"
+        }
+        let origins: Vec<Origin> = [.Reflex, .Mcp, .User]
+        for origin in origins { assert grant_execute(script.clone(), mut grants, mut journal, .Drive, origin).denied }
+        let context = Snapshot.empty()
+        context.app_name = "Passwords"
+        Desktop.FakeControl.set_focused_context(.Some(context))
+        assert grant_execute(script.clone(), mut grants, mut journal).denied
+        Desktop.FakeControl.set_focused_context(.None)
+        assert grant_execute(.Script { kind: .Sh, text: "sudo date" }, mut grants, mut journal).denied
+        assert Input.current_epoch() == epoch && Confirm.FakeControl.requests().is_empty()
+        let stale = grant_execute(move script, mut grants, mut journal)
+        assert Input.current_epoch() != epoch && !stale.denied && !stale.ok && stale.delivery == .NotSent
+    }
+}
