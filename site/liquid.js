@@ -813,18 +813,18 @@ function step() {
 }
 function voiceForce(p, q) {
   const [low, lowMid, hiMid, high] = voice;
-  const a = Math.atan2(q.y, q.x), edge = smooth((Math.hypot(q.x, q.y) - 9) / 20);
-  const lobe = Math.exp(6 * (Math.cos(a - time * 3) - 1));
-  const surge = low * (1.5 * lobe - .25) + edge * high * .4 * Math.sin(11*a + time*23);
-  const shear = edge * (lowMid * Math.sin(2*a - time*5) - hiMid * Math.cos(5*a + time*8));
-  p.ax += 190 * U * (surge*q.x - shear*q.y);
-  p.ay += 190 * U * (surge*q.y + shear*q.x);
+  const a = Math.atan2(q.y, q.x), edge = smooth((Math.hypot(q.x, q.y) - 6) / 18);
+  const lobe = Math.exp(4.5 * (Math.cos(a - time * 3.6) - 1)) + .7 * Math.exp(5.5 * (Math.cos(a + time * 2.4 + 2.1) - 1));
+  const surge = low * (2.6 * lobe - .45) + edge * high * .95 * Math.sin(9*a + time*21);
+  const shear = edge * (1.85 * lowMid * Math.sin(2*a - time*5.4) - 1.65 * hiMid * Math.cos(5*a + time*8.2));
+  p.ax += 780 * U * (surge*q.x - shear*q.y);
+  p.ay += 780 * U * (surge*q.y + shear*q.x);
 }
 function substep() {
   age += h;
   const talking = voice.some(Boolean);
   const finish = smooth((age - .9) / .25), polish = smooth((age - 1.6) / .2);
-  const omega = talking ? 11 : 10.5 + 12.5 * finish;
+  const omega = talking ? 7.4 : 10.5 + 12.5 * finish;
   if (!hand.held) keep = mix(keep, talking ? 1 : 1 - finish, 1 - Math.exp(-h / .05));
   pairForces();
   for (const p of body) {

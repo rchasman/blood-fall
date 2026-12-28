@@ -88,11 +88,6 @@ function initPage() {
     select(list.querySelector('[aria-selected=true]'));
   }
 
-  byId('splash-hero').onclick = () => {
-    byId('poke').scrollIntoView({ block: 'center', behavior: 'instant' });
-    requestAnimationFrame(() => window.bloodfallFluid?.splash(2));
-  };
-
   const BAYER4 = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
   const palette = ['#0a0a0a', '#20060a', '#4a0912', '#8f0f20', '#dc1f3a', '#f2efe9'];
   const motion = matchMedia('(prefers-reduced-motion: reduce)');
@@ -447,45 +442,6 @@ function initPage() {
   byId('replay').onclick = replay;
   replay();
 
-  const extensions = [...document.querySelectorAll('.extensions button')];
-  const stats = byId('purged').textContent;
-  let batch = [];
-  const shred = stage('pure', ({ rect, plate, sparks }, ms) => {
-    for (let y = 0; y < 130; y++) {
-      const offset = Math.round(18 * Math.sin(y * .03));
-      rect(0, y, 75 + offset, 1, 2 + Math.sin(y / 43) * 1.5);
-      rect(78 + offset, y, 3, 1, 4);
-      rect(84 + offset, y, 9, 1, 2.5);
-    }
-    let remaining = 0;
-    for (const [i, button] of extensions.entries()) {
-      const x = 115 + 67 * (i % 3);
-      const y = 13 + 57 * Math.floor(i / 3);
-      const index = batch.indexOf(button);
-      const time = ms - index * 90;
-      const sliced = index >= 0 && time >= 140;
-      if (index >= 0 && !sliced) remaining++;
-      if (index >= 0) button.classList.toggle('cut', sliced);
-      plate(x, y, 58, 47, button.classList.contains('cut') ? 2 : 3.75);
-      if (index < 0 || time < 0) continue;
-      const tip = 58 * progress(time, 0, 140);
-      for (let k = 0; k < tip; k++) {
-        const row = y + 41 - Math.floor(k * .64);
-        rect(x + k, row - 3, 1, 7, 3.5);
-        rect(x + k, row, 1, 2, time < 190 ? 5 : 4);
-      }
-      sparks(x + 42, y + 19, progress(time, 100, 440));
-    }
-    if (byId('count').textContent !== String(remaining)) byId('count').textContent = remaining;
-    if (batch.length) report(byId('purged'), remaining ? `shredding ${batch.map(item => item.textContent).join(' ')}` : stats);
-  });
-  function purge(items) {
-    batch = items;
-    shred(540 + (items.length - 1) * 90);
-  }
-  for (const button of extensions) button.onclick = () => purge([button]);
-  byId('purge').onclick = () => purge(extensions);
-
   const toggle = byId('mic');
   const pill = byId('bf-hud-pill');
   const status = byId('bf-mission');
@@ -520,6 +476,7 @@ function initPage() {
     if (!current) return;
     cancelAnimationFrame(current.frame);
     clearTimeout(current.restart);
+    clearTimeout(current.interimTimer);
     current.recognition?.stop();
     for (const track of current.stream?.getTracks() ?? []) track.stop();
     current.context?.close();
@@ -529,16 +486,30 @@ function initPage() {
 
   function listen(current) {
     const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-    function fallback() {
+    function fallback(reason = audioOnly) {
       current.recognition = null;
-      if (session === current) showStatus(audioOnly);
+      clearTimeout(current.interimTimer);
+      if (session === current) showStatus(reason);
     }
     if (!Recognition) return fallback();
+    let retries = 0;
+    let lastHandled = '';
+    let lastHandledAt = 0;
+    function dispatch(text) {
+      const norm = text.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+      if (!norm) return;
+      if (norm === lastHandled && performance.now() - lastHandledAt < 1800) return;
+      if (runVoiceCommand(text)) {
+        lastHandled = norm;
+        lastHandledAt = performance.now();
+      }
+    }
     function start() {
-      if (session !== current) return;
+      if (session !== current || !current.recognition) return;
       try {
         current.recognition.start();
-      } catch {
+      } catch (err) {
+        if (err && err.name === 'InvalidStateError') return;
         fallback();
       }
     }
@@ -551,17 +522,38 @@ function initPage() {
     recognition.continuous = true;
     recognition.interimResults = true;
     recognition.lang = 'en-US';
+    recognition.onstart = () => { retries = 0; };
     recognition.onresult = event => {
+      if (session !== current || !current.recognition) return;
+      let interim = '';
       for (let i = event.resultIndex; i < event.results.length; i++) {
-        if (session !== current || !current.recognition) return;
-        if (event.results[i].isFinal) runVoiceCommand(event.results[i][0].transcript);
+        const chunk = event.results[i][0].transcript;
+        if (event.results[i].isFinal) {
+          clearTimeout(current.interimTimer);
+          dispatch(chunk);
+        } else {
+          interim += chunk;
+        }
+      }
+      const clean = interim.trim();
+      if (clean) {
+        showStatus(`"${clean.slice(-34)}"`);
+        clearTimeout(current.interimTimer);
+        current.interimTimer = setTimeout(() => {
+          if (session === current) dispatch(clean);
+        }, 420);
       }
     };
     recognition.onerror = event => {
-      if (event.error !== 'no-speech') fallback();
+      if (event.error === 'no-speech') return;
+      if (event.error === 'aborted' || event.error === 'audio-capture') {
+        if (++retries <= 3) return;
+      }
+      if (event.error === 'network') return fallback('Speech API blocked (mic FFT live)');
+      fallback();
     };
     recognition.onend = () => {
-      if (session === current && current.recognition) current.restart = setTimeout(start, 300);
+      if (session === current && current.recognition) current.restart = setTimeout(start, 320);
     };
     start();
   }
@@ -570,7 +562,7 @@ function initPage() {
     const { context, stream } = current;
     const analyser = context.createAnalyser();
     analyser.fftSize = 512;
-    analyser.smoothingTimeConstant = 0.65;
+    analyser.smoothingTimeConstant = 0.55;
     context.createMediaStreamSource(stream).connect(analyser);
     const spectrum = new Uint8Array(analyser.frequencyBinCount);
     const samples = new Float32Array(analyser.fftSize);
@@ -592,11 +584,14 @@ function initPage() {
       analyser.getByteFrequencyData(spectrum);
       analyser.getFloatTimeDomainData(samples);
       const rms = Math.sqrt(samples.reduce((sum, sample) => sum + sample * sample, 0) / samples.length);
-      const level = clamp01(rms * 4);
-      const speaking = level > 0.045;
-      window.bloodfallFluid?.setVoiceBands(low(), lowMid(), hiMid(), high(), level, speaking);
+      const b0 = low(), b1 = lowMid(), b2 = hiMid(), b3 = high();
+      const peak = Math.max(b0, b1, b2, b3);
+      const level = clamp01(Math.max(rms * 14, peak * 1.15));
+      const speaking = level > 0.035;
+      window.bloodfallFluid?.setVoiceBands(b0, b1, b2, b3, level, speaking);
       for (const [i, bar] of capsules.entries()) {
-        const height = speaking ? 23 * channels[i]() : 0;
+        const energy = channels[i]();
+        const height = speaking ? Math.min(24, 28 * energy) : Math.min(5, 8 * energy);
         bar.style.height = `${3 + height}px`;
       }
       current.frame = requestAnimationFrame(update);
@@ -699,7 +694,7 @@ function initPage() {
     [/\b(?:code ?mode|race|sandbox)\b/, '#race', 'Running CodeMode race', '24 files. Zero clicks.'],
     [/\bbug\b/, '#bug-tab', 'Replaying stale click', 'One click too late.'],
     [/\b(?:model check(?:ing)?|verify|proof|proved)\b/, '#proved-tab', 'Checking the proof', 'Stale click denied.'],
-    [/\b(?:pure ?blood|purge|shred)\b/, '#purge', 'Purging foreign code', 'Six clean cuts.'],
+    [/\b(?:pure ?blood)\b/, '#pure .pure-proof', 'Showing 100% PureBlood proof', 'Zero C, Obj-C, Swift, or Python.', null],
     [/\b(?:splash|explode|splatter|poke)\b/, 'h1', 'Splattering the hero', 'Mind the spray.', () => window.bloodfallFluid?.splash(3)],
     [/\b(?:clone|copy|install)\b/, '#close .copy', 'Copying clone command', 'One fresh clone.'],
     [/\bfavou?rite colou?r\b/, '#mic', 'Picking a color', 'Sanguine. Blood type O-.', null],
@@ -711,10 +706,10 @@ function initPage() {
 
   function runVoiceCommand(transcript) {
     const command = transcript.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
-    if (/^(?:please )?stop(?: listening)?(?: please)?$/.test(command)) return stopMic();
-    const scroll = command.match(/\b(?:scroll (down|up)|go to (?:the )?(top|bottom))\b/);
+    if (/^(?:please )?stop(?: listening)?(?: please)?$/.test(command)) { stopMic(); return true; }
+    const scroll = command.match(/\b(?:(?:scroll|go) (down|up)|go to (?:the )?(top|bottom))\b/);
     const route = routes.find(([pattern]) => pattern.test(command));
-    if (!route && !scroll) return;
+    if (!route && !scroll) return false;
     clearMission();
     window.bloodfallFluid?.setMissionState('think');
     const behavior = motion.matches ? 'instant' : 'smooth';
@@ -763,6 +758,7 @@ function initPage() {
       missionFrame = requestAnimationFrame(frame);
     }
     missionFrame = requestAnimationFrame(frame);
+    return true;
   }
   if (new URLSearchParams(location.search).has('qa')) window.__bfVoiceQa = { run: runVoiceCommand };
 }
