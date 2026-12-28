@@ -81,6 +81,7 @@ pub extern service InputCgApi {
     @indirect fn set_field(f: u64, ev: u64, field_id: u32, value: i64)
     @indirect fn post(f: u64, location: u32, ev: u64)
     @indirect fn key(f: u64, source: u64, code: u16, down: u8) -> u64
+    @indirect fn key_state(f: u64, source: i32, code: u16) -> u8
     @indirect fn secure(f: u64) -> u8
     @indirect fn unicode(f: u64, ev: u64, count: u64, @ptr chars: [u16])
     @indirect fn chars(f: u64, text: u64, move range: NsRange, @ptr mut buf: [u16])
@@ -109,7 +110,7 @@ priv struct InputFns {
 
 @repr(C) @derive(Copy)
 priv struct InputEvents {
-    flags: u64, post: u64, release: u64, enable: u64, enabled: u64, set_location: u64,
+    flags: u64, post: u64, release: u64, enable: u64, enabled: u64, set_location: u64, key_state: u64,
 }
 
 @repr(C) @derive(Copy)
@@ -130,9 +131,67 @@ struct InputPrompt {
     swallow_tab: u64, swallow_escape: u64,
 }
 
+priv const SHORTCUT_MODS: u64 = KEY_CMD | KEY_SHIFT | KEY_ALT | KEY_CTRL
+
+@repr(C) @derive(Copy, Eq)
+struct InputShortcut {
+    held_since_ms: u64, press_seq: u64, release_seq: u64,
+    rec_deadline_ms: u64, rec_seq: u64,
+    mods: u32, rec_mods: u32,
+    code: u16, swallow: u16, rec_code: u16, pad16: u16,
+    enabled: u8, held: u8, recording: u8, up_polls: u8,
+    pad32: u32,
+}
+
+priv fn InputShortcut.end_hold(mut sc: InputShortcut) {
+    if sc.held == 0 { return }
+    sc.held = 0
+    sc.up_polls = 0
+    sc.release_seq += 1
+}
+
+priv fn shortcut_decision(mut sc: InputShortcut, now: u64, kind: u32, key: u64, repeated: bool, flags: u64) -> bool {
+    let mods = (flags & SHORTCUT_MODS).to_u32()
+    if kind == 12 {
+        if sc.held != 0 && (mods & sc.mods) != sc.mods { sc.end_hold() }
+        return false
+    }
+    let key16 = key.to_u16()
+    // A modifier release ends the hold. Keep consuming the original key until its up event.
+    if sc.swallow == key16 + 1 {
+        if kind == 11 {
+            sc.swallow = 0
+            sc.end_hold()
+            return true
+        }
+        if repeated { return true }
+        sc.swallow = 0
+        sc.end_hold()
+    }
+    if kind != 10 || repeated || key == 48 || key == 53 { return false }
+    if sc.recording != 0 {
+        if now < sc.rec_deadline_ms {
+            sc.rec_code = key16
+            sc.rec_mods = mods
+            sc.rec_seq += 1
+            sc.swallow = key16 + 1
+            return true
+        }
+        sc.recording = 0
+    }
+    if sc.enabled == 0 || key16 != sc.code || mods != sc.mods { return false }
+    sc.swallow = key16 + 1
+    sc.held = 1
+    sc.held_since_ms = now
+    sc.up_polls = 0
+    sc.press_seq += 1
+    true
+}
+
 struct InputContext {
     addr: u64, api: InputFns, events: InputEvents, state: std.ffi.MutPtr<InputState>,
-    mouse: std.ffi.MutPtr<InputMouse>, prompt: std.ffi.MutPtr<InputPrompt>, held_keys: std.ffi.MutPtr<u64>,
+    mouse: std.ffi.MutPtr<InputMouse>, prompt: std.ffi.MutPtr<InputPrompt>,
+    shortcut: std.ffi.MutPtr<InputShortcut>, held_keys: std.ffi.MutPtr<u64>,
 }
 
 priv fn input_functions() -> InputFns needs { LibDl } {
@@ -147,7 +206,7 @@ priv fn input_events() -> InputEvents needs { LibDl } {
     InputEvents {
         flags: sys_sym("CGEventGetFlags"), post: sys_sym("CGEventPost"), release: sys_sym("CFRelease"),
         enable: sys_sym("CGEventTapEnable"), enabled: sys_sym("CGEventTapIsEnabled"),
-        set_location: sys_sym("CGEventSetLocation"),
+        set_location: sys_sym("CGEventSetLocation"), key_state: sys_sym("CGEventSourceKeyState"),
     }
 }
 
@@ -158,9 +217,10 @@ priv fn input_context(addr: u64) -> InputContext needs { std.Unsafe } {
     let state = addr + 8 + std.mem.size_of<InputFns>() + std.mem.size_of<InputEvents>()
     let mouse = state + std.mem.size_of<InputState>()
     let prompt = mouse + std.mem.size_of<InputMouse>()
+    let shortcut = prompt + std.mem.size_of<InputPrompt>()
     InputContext { addr: addr, api: std.ffi.Ptr.read(api), events: std.ffi.Ptr.read(events),
         mouse: std.ffi.MutPtr.from_raw(mouse), prompt: std.ffi.MutPtr.from_raw(prompt), state: std.ffi.MutPtr.from_raw(state),
-        held_keys: std.ffi.MutPtr.from_raw(prompt + std.mem.size_of<InputPrompt>()) }
+        shortcut: std.ffi.MutPtr.from_raw(shortcut), held_keys: std.ffi.MutPtr.from_raw(shortcut + std.mem.size_of<InputShortcut>()) }
 }
 
 // Associate the storage with a process-lifetime class. The ANE registry already uses the single process seed.
@@ -179,7 +239,8 @@ priv fn input_shared() -> InputContext needs { InputSystem, std.Unsafe } {
     let current = InputCgApi.associated(getter, owner, key)
     if current != 0 { return input_context(ObjcApi.msg0(send, current, bytes)) }
     let size = 8 + std.mem.size_of<InputFns>() + std.mem.size_of<InputEvents>()
-        + std.mem.size_of<InputState>() + std.mem.size_of<InputMouse>() + std.mem.size_of<InputPrompt>() + NO_KEY * 8
+        + std.mem.size_of<InputState>() + std.mem.size_of<InputMouse>() + std.mem.size_of<InputPrompt>()
+        + std.mem.size_of<InputShortcut>() + NO_KEY * 8
     let data = rt.msg1(rt.msg0(owner, rt.sel("alloc")), rt.sel("initWithLength:"), size)
     let addr = rt.msg0(data, bytes)
     assert addr != 0
@@ -221,6 +282,51 @@ priv fn InputContext.sleep(ctx: InputContext, ms: u64) needs { LibDl } {
 
 fn InputContext.release(ctx: InputContext, ev: u64) needs { LibDl } {
     if ev != 0 { LibDl.call_ptr_void(ctx.events.release, ev) }
+}
+
+@derive(Copy)
+pub struct ShortcutEdges {
+    pub held: bool, pub press_seq: u64, pub release_seq: u64,
+}
+
+pub fn input_shortcut_configure(enabled: bool, code: u64, mods: u64) needs { InputSystem, std.Unsafe } {
+    let ctx = input_shared()
+    let state = ctx.lock()
+    let sc = std.ffi.MutPtr.read(ctx.shortcut)
+    sc.end_hold()
+    sc.enabled = if enabled { 1 } else { 0 }
+    sc.code = code.to_u16()
+    sc.mods = (mods & SHORTCUT_MODS).to_u32()
+    std.ffi.MutPtr.write(ctx.shortcut, sc)
+    ctx.unlock(state)
+}
+
+priv fn InputContext.shortcut_snapshot(ctx: InputContext) -> InputShortcut needs { LibDl, std.Unsafe } {
+    let state = ctx.lock()
+    let sc = std.ffi.MutPtr.read(ctx.shortcut)
+    ctx.unlock(state)
+    sc
+}
+
+pub fn input_shortcut_edges() -> ShortcutEdges needs { InputSystem, std.Unsafe } {
+    let sc = input_shared().shortcut_snapshot()
+    ShortcutEdges { held: sc.held != 0, press_seq: sc.press_seq, release_seq: sc.release_seq }
+}
+
+pub fn input_shortcut_record(on: bool) needs { InputSystem, std.Unsafe } {
+    let ctx = input_shared()
+    let state = ctx.lock()
+    let sc = std.ffi.MutPtr.read(ctx.shortcut)
+    sc.end_hold()
+    sc.recording = if on { 1 } else { 0 }
+    sc.rec_deadline_ms = if on { ctx.now() + 30_000 } else { 0 }
+    std.ffi.MutPtr.write(ctx.shortcut, sc)
+    ctx.unlock(state)
+}
+
+pub fn input_shortcut_recorded() -> (u64, u64, u64) needs { InputSystem, std.Unsafe } {
+    let sc = input_shared().shortcut_snapshot()
+    (sc.rec_seq, sc.rec_code.to_u64(), sc.rec_mods.to_u64())
 }
 
 pub fn input_epoch() -> u64 needs { InputSystem, std.Unsafe } { input_shared().snapshot().epoch }
@@ -365,11 +471,18 @@ fn InputContext.handle(ctx: InputContext, kind: u32, ev: u64) -> u64 needs { Lib
     if ev == 0 || InputCgApi.field(get, ev, 42) == SYNTHETIC_TAG || InputCgApi.field(get, ev, 41) != 0 { return ev }
     let state = ctx.lock()
     let now = ctx.now()
-    let (consume, abort) = if kind == 10 || kind == 11 {
-        let prompt = std.ffi.MutPtr.read(ctx.prompt)
+    let (consume, abort) = if kind == 10 || kind == 11 || kind == 12 {
         let key = InputCgApi.field(get, ev, 9)
         let repeated = InputCgApi.field(get, ev, 8) != 0
-        let flags = if key == 48 { LibDl.call_ptr_ptr(ctx.events.flags, ev) } else { 0u64 }
+        let flags = LibDl.call_ptr_ptr(ctx.events.flags, ev)
+        let sc = std.ffi.MutPtr.read(ctx.shortcut)
+        let claimed = shortcut_decision(mut sc, now, kind, key.to_u64(), repeated, flags)
+        std.ffi.MutPtr.write(ctx.shortcut, sc)
+        if claimed || kind == 12 {
+            ctx.unlock(state)
+            return if claimed { 0 } else { ev }
+        }
+        let prompt = std.ffi.MutPtr.read(ctx.prompt)
         let decision = input_key_decision(mut state, mut prompt, now, kind, key, repeated, flags)
         std.ffi.MutPtr.write(ctx.prompt, prompt)
         decision
@@ -394,8 +507,20 @@ pub fn bf_input_tap_cb(_proxy: u64, event_type: u32, event: u64, context: u64) -
     }
 }
 
+priv fn shortcut_watchdog_step(mut sc: InputShortcut, now: u64, hid_down: bool) {
+    if sc.held == 0 { return }
+    if hid_down { sc.up_polls = 0 } else { sc.up_polls += 1 }
+    if sc.up_polls >= 2 || now >= sc.held_since_ms + 60_000 { sc.end_hold() }
+}
+
 fn InputContext.watchdog(ctx: InputContext) needs { LibDl, InputCgApi, std.Unsafe } {
     let state = ctx.lock()
+    let sc = std.ffi.MutPtr.read(ctx.shortcut)
+    if sc.held != 0 {
+        let down = InputCgApi.key_state(ctx.events.key_state, 1, sc.code) != 0
+        shortcut_watchdog_step(mut sc, ctx.now(), down)
+        std.ffi.MutPtr.write(ctx.shortcut, sc)
+    }
     let deadline = std.ffi.MutPtr.read(ctx.mouse).held_deadline_ms
     if deadline != 0 && ctx.now() >= deadline { ctx.yield_locked(mut state) }
     ctx.unlock(state)
@@ -403,7 +528,7 @@ fn InputContext.watchdog(ctx: InputContext) needs { LibDl, InputCgApi, std.Unsaf
 
 priv fn input_loop(ctx: InputContext) needs { InputSystem, std.Unsafe } {
     let mask: u64 = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 10) | (1 << 11)
-        | (1 << 22) | (1 << 25) | (1 << 26) | (1 << 27)
+        | (1 << 12) | (1 << 22) | (1 << 25) | (1 << 26) | (1 << 27)
     let cb = std.ffi.CFn.raw(InputHooks.callback())
     let port = InputCgApi.tap(sys_sym("CGEventTapCreate"), 1, 0, 0, mask, cb, ctx.addr)
     defer ctx.release(port)
@@ -455,8 +580,12 @@ pub fn input_init_tap() -> i32 needs { InputSystem, std.Unsafe } {
     let state = ctx.lock()
     if state.tap != 0 {
         if InputCgApi.enabled(ctx.events.enabled, state.tap) == 0 { ctx.reenable(mut state) }
-        ctx.unlock(state)
-        return if input_tap_operational() { 0 } else { -5 }
+        let enabled = InputCgApi.enabled(ctx.events.enabled, state.tap) != 0
+        if enabled || state.driving != 0 {
+            ctx.unlock(state)
+            return if enabled { 0 } else { -5 }
+        }
+        ctx.stop_tap_locked(mut state)
     }
     if state.starting == 0 {
         let thread: u64 = 0
@@ -483,10 +612,13 @@ pub fn input_init_tap() -> i32 needs { InputSystem, std.Unsafe } {
     if input_tap_operational() { 0 } else { -5 }
 }
 
-pub fn input_stop_tap() needs { InputSystem, std.Unsafe } {
-    let ctx = input_shared()
-    let state = ctx.lock()
+priv fn InputContext.stop_tap_locked(ctx: InputContext, mut state: InputState) needs { InputSystem, std.Unsafe } {
     ctx.abort_locked(mut state)
+    let sc = std.ffi.MutPtr.read(ctx.shortcut)
+    sc.end_hold()
+    sc.swallow = 0
+    sc.recording = 0
+    std.ffi.MutPtr.write(ctx.shortcut, sc)
     if state.starting != 0 { state.starting = 2 }
     if state.tap != 0 { InputCgApi.enable(ctx.events.enable, state.tap, 0) }
     if state.tap_loop != 0 { LibDl.call_ptr_void(sys_sym("CFRunLoopStop"), state.tap_loop) }
@@ -494,6 +626,12 @@ pub fn input_stop_tap() needs { InputSystem, std.Unsafe } {
     state.tap_loop = 0
     state.last_escape = 0
     ctx.clear_swallowed_keys()
+}
+
+pub fn input_stop_tap() needs { InputSystem, std.Unsafe } {
+    let ctx = input_shared()
+    let state = ctx.lock()
+    ctx.stop_tap_locked(mut state)
     ctx.unlock(state)
 }
 
