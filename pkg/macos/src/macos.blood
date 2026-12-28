@@ -594,29 +594,40 @@ priv struct StreamState {
     priv parser: fall.core.SseParser
     priv protocol: str
     priv model: str
+    priv served_model: str
+    priv use_planner: bool
     priv started_ms: u64
     priv last_activity_ms: u64
     priv first_token_ms: f64
-    priv has_first: bool
+    priv got_delta: bool
     priv full_text: str
     priv finished_normal: bool
     priv finished: bool
     priv polling: bool
 }
 
-priv fn new_stream(protocol: str, model: str, started_ms: u64) -> StreamState {
-    StreamState { parser: fall.core.SseParser.new(), protocol: protocol.clone(), model: model.clone(), started_ms,
-        last_activity_ms: started_ms, first_token_ms: 0.0, has_first: false, full_text: "", finished_normal: false, finished: false, polling: false }
+priv fn new_stream(protocol: str, model: str, started_ms: u64, use_planner: bool) -> StreamState {
+    StreamState { parser: fall.core.SseParser.new(), protocol: protocol.clone(), model: model.clone(), served_model: "", started_ms, use_planner,
+        last_activity_ms: started_ms, first_token_ms: 0.0, got_delta: false, full_text: "", finished_normal: false, finished: false, polling: false }
+}
+
+priv fn stream_model(protocol: str, data: str) -> str {
+    let root = std.json.Cursor.new(data)
+    if protocol == "gemini" {
+        if (root.opt_str("modelVersion") ?? .None) is .Some(version) && !version.is_empty() { return move version }
+    }
+    if (root.opt_str("model") ?? .None) is .Some(model) && !model.is_empty() { return move model }
+    if protocol == "anthropic" && (root.get_field("message") ?? .None) is .Some(message) {
+        return (message.opt_str("model") ?? .None) ?? ""
+    }
+    ""
 }
 
 priv fn feed_stream(mut s: StreamState, chunk: [u8], eof: bool, now: u64) -> str {
     let events = if eof { s.parser.finish() } else { s.parser.feed(chunk) }
     let text = ""
     for event in events {
-        let served = std.json.Cursor.new(event.data).opt_str("model") ?? .None
-        if served is .Some(model) {
-            if !model.is_empty() && model != s.model { s.model = move model }
-        }
+        if s.served_model.is_empty() { s.served_model = stream_model(s.protocol, event.data) }
         let .Some(delta) = fall.core.extract_model_delta(s.protocol, event) else { continue }
         text.push(delta.text)
         if delta.done {
@@ -627,9 +638,9 @@ priv fn feed_stream(mut s: StreamState, chunk: [u8], eof: bool, now: u64) -> str
     }
     if eof { s.finished = true }
     if !text.is_empty() {
-        if !s.has_first {
+        if !s.got_delta {
             s.first_token_ms = (now - s.started_ms).to_f64()
-            s.has_first = true
+            s.got_delta = true
         }
         s.full_text.push(text)
     }
@@ -638,7 +649,7 @@ priv fn feed_stream(mut s: StreamState, chunk: [u8], eof: bool, now: u64) -> str
 
 priv fn complete_stream(move s: StreamState, now: u64) -> fall.core.StreamPoll {
     .Done(fall.core.ModelStreamResult { full_text: move s.full_text, ttft_ms: s.first_token_ms,
-        total_ms: (now - s.started_ms).to_f64(), normal_stop: s.finished_normal, model: move s.model })
+        total_ms: (now - s.started_ms).to_f64(), normal_stop: s.finished_normal, model: if s.served_model.is_empty() { move s.model } else { move s.served_model } })
 }
 
 priv struct DecideMeta {
@@ -678,11 +689,24 @@ priv fn poll_remaining_ms(start: u64, now: u64, deciding: bool) -> u64 {
     budget - std.num.min(budget, now - start)
 }
 
+priv fn stream_deadline_error(started_ms: u64, last_activity_ms: u64, now: u64, got_delta: bool, had_bytes: bool, use_planner: bool) -> Option<str> {
+    let elapsed = now - started_ms
+    let first_limit: u64 = if use_planner { 30_000 } else { 15_000 }
+    let total_limit: u64 = if use_planner { 90_000 } else { 45_000 }
+    if elapsed >= total_limit { return .Some("Model stream exceeded total time limit") }
+    if !got_delta && elapsed >= first_limit { return .Some("Model stream timed out waiting for first delta") }
+    if !had_bytes && now - last_activity_ms >= 20_000 { return .Some("Model stream timed out") }
+    .None
+}
+
 priv fn process_chunk(mut streams: Streams, id: u64, read: NetReadResult, now: u64, yield_now: bool) -> Option<fall.core.StreamPoll> {
     let .Some(s) = streams.active.remove(id) else { return .Some(.Failed("Stream cancelled")) }
     if read.code == -1 { return .Some(.Failed("Model stream failed (${net_stream_error(id)})")) }
-    if now - s.last_activity_ms >= 20_000 { return .Some(.Failed("Model stream timed out")) }
-    if !read.data.is_empty() { s.last_activity_ms = now }
+    let had_bytes = !read.data.is_empty()
+    if had_bytes { s.last_activity_ms = now }
+    if stream_deadline_error(s.started_ms, s.last_activity_ms, now, s.got_delta, had_bytes, s.use_planner) is .Some(error) {
+        return .Some(.Failed(move error))
+    }
     let text = if read.code == -2 || read.status >= 300 { "" } else { feed_stream(mut s, read.data, read.code == 0, now) }
     if s.finished && text.is_empty() { return .Some(complete_stream(move s, now)) }
     let keep_polling = !yield_now && read.code != -2 && text.is_empty() && !has_pending_decision(streams)
@@ -738,7 +762,7 @@ pub layer Model.Live: fall.core.Model needs { UiSystem, fall.core.Clock, std.sys
         let id = NetWorker.start(request.url, request.headers, request.body)
         if id == 0 { fail fall.core.ModelError { code: -1, message: "Cannot start model request" } }
         std.sync.Shared.with_mutex(state) { mut streams =>
-            streams.active.insert(id, new_stream(request.protocol, request.model, started))
+            streams.active.insert(id, new_stream(request.protocol, request.model, started, use_planner))
         }
         id
     }
