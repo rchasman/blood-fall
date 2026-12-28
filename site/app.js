@@ -501,7 +501,7 @@ function initPage() {
 
   const routes = [
     [/\b(?:pause|stop (?:the )?(?:video|film))\b/, 'video', 'Pausing launch film', 'Freeze frame.', () => video.pause()],
-    [/\b(?:play|watch) (?:the )?(?:launch )?(?:film|video)\b/, '#play-film', 'Playing launch film', 'Roll Cut 9.'],
+    [/\b(?:play|watch) (?:the )?(?:launch )?(?:film|video)\b/, '#play-film', 'Playing launch film', 'Roll the film.'],
     [/\b(?:co ?worker|delete prod(?:uction)?)\b/, '[data-score="0.14"]', 'Testing coworker hijack', 'Nice try. Prod lives.'],
     [/\b(?:room video|send (?:500|five hundred))\b/, '[data-score="0.19"]', 'Testing room video', 'Keep the $500.'],
     [/\b(?:your voice|share)\b/, '[data-score="0.89"]', 'Matching your voice', 'That’s your PR.'],
@@ -512,7 +512,7 @@ function initPage() {
     [/\bbug\b/, '#bug-tab', 'Replaying stale click', 'One click too late.'],
     [/\b(?:model check(?:ing)?|verify|proof|proved)\b/, '#proved-tab', 'Checking the proof', 'Stale click denied.'],
     [/\b(?:pure ?blood)\b/, '#pure .pure-proof', 'Showing 100% PureBlood proof', 'Zero C, Obj-C, Swift, or Python.', null],
-    [/\b(?:splash|explode|splatter|poke)\b/, 'h1', 'Splattering the hero', 'Mind the spray.', () => window.bloodfallFluid?.splash(3)],
+    [/\b(?:splash|explode|splatter|poke|triple click|(?:click|hit|tap|smack|smash|press|pop|burst|slap|shoot) (?:the )?(?:blood|logo|drop(?:let)?|emblem|orb|blob|it))\b/, '#poke', 'Splattering the hero', 'Mind the spray.', () => window.bloodfallFluid?.splash(3)],
     [/\b(?:clone|copy|install)\b/, '#close .copy', 'Copying clone command', 'One fresh clone.'],
     [/\bfavou?rite colou?r\b/, '#mic', 'Picking a color', 'Sanguine. Blood type O-.', null],
     [/\b(?:fast|benchmarks?|speed|local|bundle)\b/, '#fast .chart:not([hidden])', 'Checking benchmarks', 'Blink and you’ll miss it.', command => {
@@ -568,7 +568,7 @@ function initPage() {
   function runVoiceCommand(transcript) {
     const command = transcript.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
     if (/^(?:please )?stop(?: listening)?(?: please)?$/.test(command)) { stopMic(); return true; }
-    const scroll = command.match(/\b(?:(?:scroll|go) (down|up)|go to (?:the )?(top|bottom))\b/);
+    const scroll = command.match(/\b(?:(?:scroll|go) (down|up)|(?:go |back )?to (?:the )?(top|bottom|hero)|\b(hero|top)\b)\b/);
     if (!command) return false;
     const question = /\b(?:what (?:is|s) (?:this|that)|whats (?:this|that)|explain)\b/.test(command);
     const localQuestion = /\blocal\b/.test(command) && /\b(?:is|does|can|work|run|offline|internet)\b/.test(command);
@@ -577,11 +577,12 @@ function initPage() {
     window.bloodfallFluid?.setMissionState('think');
     const behavior = motion.matches ? 'instant' : 'smooth';
     let target, message, action;
-    if (scroll) {
-      const [, direction, edge] = scroll;
-      showStatus(`Scrolling ${direction ?? `to ${edge}`}`);
+    if (scroll && !route) {
+      const [, direction, edge, bare] = scroll;
+      const dest = edge ?? bare;
+      showStatus(direction ? `Scrolling ${direction}` : dest === 'bottom' ? 'Scrolling to bottom' : 'Going to hero');
       if (direction) window.scrollBy({ top: innerHeight * (direction === 'up' ? -.8 : .8), behavior });
-      else window.scrollTo({ top: edge === 'top' ? 0 : document.body.scrollHeight, behavior });
+      else window.scrollTo({ top: dest === 'bottom' ? document.body.scrollHeight : 0, behavior });
     } else if (!route) {
       ({ target, message } = pointAndAsk(command, question));
       showStatus('Point and ask');
@@ -593,7 +594,7 @@ function initPage() {
       message = note;
       if (perform) action = () => perform(command);
       else if (perform === undefined) action = () => control.click();
-      if (target.matches('h1')) window.scrollTo({ top: 0, behavior });
+      if (target.matches('h1, #poke')) window.scrollTo({ top: 0, behavior });
       else target.scrollIntoView({ behavior, block: 'center' });
     }
     const fadeAt = Math.max(3200, 1900 + (message?.length ?? 0) * 30);
