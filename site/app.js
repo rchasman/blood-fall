@@ -520,8 +520,8 @@ function initPage() {
     [/\b(?:splash|explode|splatter|poke|triple click|(?:click|hit|tap|smack|smash|press|pop|burst|slap|shoot) (?:the )?(?:blood|logo|drop(?:let)?|emblem|orb|blob|it))\b/, '#poke', 'Splattering the hero', 'Mind the spray.', () => window.bloodfallFluid?.splash(3)],
     [/\b(?:clone|copy|install)\b/, '#close .copy', 'Copying clone command', 'One fresh clone.'],
     [/\bfavou?rite colou?r\b/, '#mic', 'Picking a color', 'Sanguine. Blood type O-.', null],
-    [/\b(?:fast|benchmarks?|speed|local|bundle)\b/, '#fast .chart:not([hidden])', 'Checking benchmarks', 'Blink and you’ll miss it.', command => {
-      const tab = command.match(/\b(local|bundle)\b/)?.[0] ?? 'speech';
+    [/\b(?:fast|benchmarks?|speed|local)\b/, '#fast .chart:not([hidden])', 'Checking benchmarks', 'Blink and you’ll miss it.', command => {
+      const tab = command.match(/\b(local)\b/)?.[0] ?? 'speech';
       byId(`${tab}-tab`).click();
     }],
   ];
