@@ -817,14 +817,14 @@ function voiceForce(p, q) {
   const lobe = Math.exp(4.5 * (Math.cos(a - time * 3.6) - 1)) + .7 * Math.exp(5.5 * (Math.cos(a + time * 2.4 + 2.1) - 1));
   const surge = low * (2.6 * lobe - .45) + edge * high * .95 * Math.sin(9*a + time*21);
   const shear = edge * (1.85 * lowMid * Math.sin(2*a - time*5.4) - 1.65 * hiMid * Math.cos(5*a + time*8.2));
-  p.ax += 780 * U * (surge*q.x - shear*q.y);
-  p.ay += 780 * U * (surge*q.y + shear*q.x);
+  p.ax += 320 * U * (surge*q.x - shear*q.y);
+  p.ay += 320 * U * (surge*q.y + shear*q.x);
 }
 function substep() {
   age += h;
   const talking = voice.some(Boolean);
   const finish = smooth((age - .9) / .25), polish = smooth((age - 1.6) / .2);
-  const omega = talking ? 7.4 : 10.5 + 12.5 * finish;
+  const omega = talking ? 9.6 : 10.5 + 12.5 * finish;
   if (!hand.held) keep = mix(keep, talking ? 1 : 1 - finish, 1 - Math.exp(-h / .05));
   pairForces();
   for (const p of body) {
@@ -987,7 +987,7 @@ window.bloodfallFluid = {
   splash(level = 1) { pokeLiquid(0, 0, clamp(level, 1, 3)); },
   setVoiceBands(low, lowMid, hiMid, high, level, speaking) {
     const voiceActive = voice.some(Boolean);
-    voice = [low, lowMid, hiMid, high].map(v => speaking ? clamp(v, 0, 1) * Math.sqrt(clamp(level * 3, 0, 1)) : 0);
+    voice = [low, lowMid, hiMid, high].map(v => speaking ? clamp(v, 0, 1) * clamp(level, 0, 1) : 0);
     if (speaking || voiceActive) age = Math.min(age, 1.2);
   },
   setMissionState(mode) {

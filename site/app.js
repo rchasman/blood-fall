@@ -380,18 +380,23 @@ function initPage() {
     const hiMid = band(700, 2200), high = band(2200, 6000);
     const edge = i => 80 + 5920 * (i / capsules.length) ** 1.65;
     const channels = capsules.map((_, i) => band(edge(i), edge(i + 1)));
+    let noiseFloor = 0.014;
     function update() {
       analyser.getByteFrequencyData(spectrum);
       analyser.getFloatTimeDomainData(samples);
       const rms = Math.sqrt(samples.reduce((sum, sample) => sum + sample * sample, 0) / samples.length);
       const b0 = low(), b1 = lowMid(), b2 = hiMid(), b3 = high();
-      const peak = Math.max(b0, b1, b2, b3);
-      const level = clamp01(Math.max(rms * 14, peak * 1.15));
-      const speaking = level > 0.035;
+      if (rms < noiseFloor * 1.6) {
+        noiseFloor = Math.max(0.008, Math.min(0.045, noiseFloor * 0.96 + rms * 0.04));
+      }
+      const gate = Math.max(0.020, noiseFloor * 2.6);
+      const excess = Math.max(0, rms - gate);
+      const level = clamp01((excess * 9.5) ** 1.45);
+      const speaking = level > 0.03;
       window.bloodfallFluid?.setVoiceBands(b0, b1, b2, b3, level, speaking);
       for (const [i, bar] of capsules.entries()) {
         const energy = channels[i]();
-        const height = speaking ? Math.min(24, 28 * energy) : Math.min(5, 8 * energy);
+        const height = level * Math.min(24, 28 * energy);
         bar.style.height = `${3 + height}px`;
       }
       current.frame = requestAnimationFrame(update);
