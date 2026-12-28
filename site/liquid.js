@@ -1,1346 +1,628 @@
-const $ = selector => document.querySelector(selector);
-const all = selector => [...document.querySelectorAll(selector)];
+'use strict';
+
+const hero = document.querySelector('#hero');
+const splash = document.querySelector('#splash');
+const blood = document.querySelector('#blood-canvas');
+const poke = document.querySelector('#poke');
+const mic = document.querySelector('#mic');
+const logo = document.querySelector('.brand img');
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
-const tau = Math.PI * 2;
-const red = '#ff2a3d';
-const bone = '#f2efe9';
-const ash = '#8d8d99';
-const toggle = (button, active) => button.setAttribute('aria-pressed', String(active));
-const circle = (ctx, x, y, r, color) => {
-  ctx.fillStyle = color;
-  ctx.beginPath();
-  ctx.arc(x, y, r, 0, tau);
-  ctx.fill();
-};
-
-const dots = document.createElement('canvas');
-dots.width = dots.height = 24;
-const bayer = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
-for (const [i, level] of bayer.entries()) {
-  circle(dots.getContext('2d'), i % 4 * 6 + 3, Math.floor(i / 4) * 6 + 3, 2 - level / 9, red);
-}
-document.documentElement.style.setProperty('--bayer', `url(${dots.toDataURL()})`);
-
-const blood = $('#blood-canvas');
-const ctx = blood.getContext('2d');
-const mic = $('#mic');
 const clamp = (x, low, high) => Math.max(low, Math.min(high, x));
-const unit = x => clamp(x, 0, 1);
+const mix = (a, b, t) => a + (b - a) * t;
+const random = (a, b) => mix(a, b, Math.random());
 function smooth(x) {
-  const t = unit(x);
+  const t = clamp(x, 0, 1);
   return t * t * (3 - 2 * t);
 }
 
-// BloodLiquid works in world units, with positive Y pointing up.
-const radii = new Float64Array(512);
-const particles = Array.from({ length: 64 }, () => ({
-  x: 0, y: 0, vx: 0, vy: 0, r: 0, area: 0, mass: 0, qx: 0, qy: 0,
-  mx: 0, my: 0, ax: 0, ay: 0, bx: 0, by: 0, s: 1, delay: 0, u: 0, link: null,
-}));
-let active = false, age = 0, keep = 1, seedIndex = 0;
-const cellRadius = 31;
-function liquidContour(angle) {
-  const index = (1 + angle / tau) * 512;
-  const i = Math.floor(index);
-  return radii[i % 512] + (index - i) * (radii[(i + 1) % 512] - radii[i % 512]);
+const vertex = `#version 300 es
+uniform vec4 uView, uBox;
+out vec2 vP;
+void main() {
+  vec2 corner = vec2(gl_VertexID & 1, gl_VertexID >> 1);
+  vP = mix(uBox.xy, uBox.zw, corner);
+  gl_Position = vec4(vP * uView.xy + uView.zw, 0., 1.);
+}`;
+
+const fragment = `#version 300 es
+precision highp float;
+precision highp int;
+layout(std140) uniform Particles { vec4 uA[96]; vec4 uB[96]; };
+uniform ivec2 uRange;
+uniform vec4 uCursor;
+uniform float uDpr, uRadius, uTime;
+uniform sampler2D uLogo;
+in vec2 vP;
+out vec4 color;
+
+float sdCursor(vec2 p) {
+  const vec2 path[7] = vec2[7](vec2(-35,54), vec2(35,-5), vec2(6,-9),
+    vec2(25,-45), vec2(6,-54), vec2(-13,-17), vec2(-35,-33));
+  float d = 1e6, signD = 1.;
+  for (int i=0, j=6; i<7; j=i++) {
+    vec2 a = path[i], e = path[j]-a, v = p-a;
+    vec2 b = v - e*clamp(dot(v,e)/dot(e,e),0.,1.);
+    d = min(d,dot(b,b));
+    bvec3 side = bvec3(p.y >= a.y, p.y < path[j].y, e.x*v.y > e.y*v.x);
+    if (all(side) || all(not(side))) signD = -signD;
+  }
+  return signD*sqrt(d);
+}
+vec3 encode(vec3 x) {
+  x = clamp((x*(2.51*x+.03))/(x*(2.43*x+.59)+.14),0.,1.);
+  return mix(12.92*x,1.055*pow(x,vec3(1./2.4))-.055,step(vec3(.0031308),x));
+}
+void main() {
+  const float T = .421875;
+  float phi = 0., radius = 0.;
+  vec2 g = vec2(0.), disp = vec2(0.), vel = vec2(0.);
+  for (int i=uRange.x; i<uRange.x+uRange.y; ++i) {
+    vec4 a = uA[i];
+    vec2 d = vP-a.xy;
+    float iR2 = .25/(a.z*a.z);
+    float m = 1.-dot(d,d)*iR2;
+    if (m <= 0.) continue;
+    float w = m*m*m*a.w;
+    phi += w;
+    g -= 6.*m*m*iR2*d*a.w;
+    disp += w*uB[i].xy;
+    vel += w*uB[i].zw;
+    radius += w*a.z;
+  }
+  float psi = (phi-T)/max(length(g),1e-3);
+  float alpha = smoothstep(-.5,.5,psi*uDpr);
+  if (alpha <= 0.) discard;
+  vec2 q = vP + disp/phi;
+  vec2 flow = q/uRadius;
+  q += .034*uRadius*vec2(sin(flow.y*4.+uTime*.71),cos(flow.x*4.-uTime*.57));
+  q -= clamp(vel/phi*.018,vec2(-12.),vec2(12.));
+  vec2 uv = .5 + q*(215./1024.)/uRadius;
+  vec3 material = textureLod(uLogo,uv,0.).rgb;
+  float K = 2.25;
+  float H = 1.55*radius/phi;
+  float t = clamp((phi-T)/K,0.,1.);
+  float s = sqrt(max(0.,1.-pow(1.-t,3.)));
+  vec3 n = normalize(vec3(-g*H*(1.-t)*(1.-t)/K,s+1e-3));
+  vec2 dome = (vP+disp/phi-vec2(-.04,.24)*uRadius)/uRadius;
+  float body = smoothstep(1.2,2.05,phi);
+  n = normalize(mix(n,vec3(dome*.85,1.),body));
+  vec3 light = normalize(vec3(-.63,.72,.48));
+  float diffuse = max(dot(n,light),0.);
+  float thick = .43+1.23*s+.25*(1.-diffuse);
+  vec3 transmission = exp(-vec3(.45,2.8,3.2)*thick);
+  vec3 col = material*(.54+diffuse*.54)+transmission*vec3(.048,.003,.004);
+  float fresnel = pow(1.-n.z,4.);
+  col += vec3(.65,.012,.018)*fresnel + vec3(.22,.002,.001)*pow(1.-n.z,1.5);
+  vec2 h = n.xy-mix(vec2(-.39,.46),vec2(-.325,.425),body);
+  vec2 box = vec2(dot(h,vec2(.72,.694)),dot(h,vec2(-.694,.72)));
+  box.y += 1.3*box.x*box.x;
+  float panel = length(box/mix(vec2(.26,.061),vec2(.156,.032),body));
+  float glint = length((h-vec2(.205,.1))/vec2(.034,.029));
+  col += vec3(1.)*(6.*(1.-smoothstep(.68,1.,panel))+9.*(1.-smoothstep(.4,1.,glint)));
+  col += vec3(.53,.31,.34)*exp(-panel*panel*.28);
+  col += vec3(.95,.51,.48)*pow(max(dot(n,normalize(vec3(.74,-.59,.32))),0.),55.);
+  if (uCursor.w > 0.) {
+    float cursor = sdCursor((vP-uCursor.xy)/uCursor.z)*uCursor.z;
+    float line = abs(cursor);
+    col *= 1.-.76*uCursor.w*(1.-smoothstep(-1.,0.,cursor));
+    col += uCursor.w*(vec3(1.5,.008,.001)*exp(-line*.41)
+      +vec3(4.,.48,.23)*(1.-smoothstep(.32,.32+1./uDpr,line)));
+  }
+  col = encode(col);
+  color = vec4(col*alpha,alpha);
+}`;
+
+function prepareLogo() {
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 256;
+  const ctx = canvas.getContext('2d');
+  ctx.drawImage(logo, 0, 0, 256, 256);
+  const image = ctx.getImageData(0, 0, 256, 256);
+  const data = image.data;
+  for (let i = 0; i < data.length; i += 4) {
+    const x = i / 4 % 256, y = Math.floor(i / 1024);
+    const fill = smooth((1.25 - Math.max(Math.abs(x - 127) / 11, Math.abs(y - 121) / 16)) * 4);
+    const red = mix(data[i], 77 + 13 * Math.sin(x * .24 + y * .31), fill);
+    const white = smooth((data[i + 1] - 45) / 95);
+    const coverage = smooth((red - data[i + 1] * (1 - fill) - 7) / 20) + white;
+    data[i] = mix(68, mix(red, 121, white), Math.min(coverage, 1));
+    data[i + 1] = mix(data[i + 1], 3, Math.max(white, fill));
+    data[i + 2] = mix(data[i + 2], 7, Math.max(white, fill));
+    data[i + 3] = 255;
+  }
+  ctx.putImageData(image, 0, 0);
+  return canvas;
 }
 
-function seed() {
-  let rawArea = 0;
-  for (let i = 0; i < 64; i++) {
-    const jitter = .5 + .5 * Math.sin(i * 2.399963 + .7);
-    const r = cellRadius / 31 * (i < 32 ? 2.15 + 1.75 * jitter : 3.35 + 2.45 * jitter);
-    particles[i].r = r;
-    rawArea += Math.PI * r * r;
+const packed = new Float32Array(96 * 8);
+function createRenderer(gl) {
+  const program = gl.createProgram();
+  for (const [type, source] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]]) {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(shader));
+    gl.attachShader(program, shader);
+    gl.deleteShader(shader);
   }
-  const norm = Math.sqrt(Math.PI * cellRadius * cellRadius / rawArea);
-  for (let i = 0; i < 64; i++) {
-    const p = particles[i], k = i % 32;
-    const angle = i < 32 ? tau * (k + .5) / 32 : 2.399963 * k;
-    const rho = liquidContour(angle) * (i < 32 ? .92 : .835 * Math.sqrt((k + .5) / 32));
-    p.x = rho * Math.cos(angle);
-    p.y = rho * Math.sin(angle);
-    p.vx = p.vy = 0;
-    p.s = 1; p.delay = 0; p.link = null;
-    p.r *= norm;
-    p.area = Math.PI * p.r * p.r;
-    p.mass = p.area / 47.17;
-  }
-  keep = 1;
-  for (let pass = 0; pass < 48; pass++) {
-    for (let i = 0; i < 63; i++) {
-      const a = particles[i];
-      for (let j = i + 1; j < 64; j++) {
-        const b = particles[j], dx = b.x - a.x, dy = b.y - a.y;
-        const length = .98 * (a.r + b.r), d2 = dx * dx + dy * dy;
-        if (d2 >= length * length) continue;
-        const move = .75 * (length / Math.sqrt(d2) - 1);
-        a.x -= move * dx; a.y -= move * dy;
-        b.x += move * dx; b.y += move * dy;
-      }
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(program));
+  gl.useProgram(program);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  gl.clearColor(0, 0, 0, 0);
+  gl.uniformBlockBinding(program, gl.getUniformBlockIndex(program, 'Particles'), 0);
+  const buffer = gl.createBuffer();
+  gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, buffer);
+  gl.bufferData(gl.UNIFORM_BUFFER, packed.byteLength, gl.DYNAMIC_DRAW);
+  gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.SRGB8_ALPHA8, gl.RGBA, gl.UNSIGNED_BYTE, prepareLogo());
+  for (const param of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, param, gl.LINEAR);
+  for (const param of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, param, gl.CLAMP_TO_EDGE);
+  const uniform = name => gl.getUniformLocation(program, name);
+  const view = uniform('uView'), box = uniform('uBox'), range = uniform('uRange');
+  const cursor = uniform('uCursor'), scale = uniform('uRadius'), clock = uniform('uTime'), pixel = uniform('uDpr');
+  return () => {
+    gl.viewport(0, 0, splash.width, splash.height);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.uniform4f(view, 2 / width, 2 / height, 2 * cx / width - 1, 1 - 2 * cy / height);
+    gl.uniform1f(pixel, dpr);
+    gl.uniform1f(scale, radius);
+    gl.uniform1f(clock, time);
+    const boxes = clusters();
+    gl.bufferSubData(gl.UNIFORM_BUFFER, 0, packed);
+    for (const b of boxes) {
+      const pad = 2 * b.r + 2 + (b.core ? 26 : 0);
+      gl.uniform4f(box, b.left - pad, b.bottom - pad, b.right + pad, b.top + pad);
+      gl.uniform2i(range, b.start, b.count);
+      gl.uniform4f(cursor, leanX - radius * .02, leanY + radius * .12 - recoil * 12,
+        radius / 215 * (1 - .17 * recoil), b.core ? 1 - recoil : 0);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     }
-    for (let i = 0; i < 64; i++) {
-      const p = particles[i], angle = Math.atan2(p.y, p.x);
-      const limit = liquidContour(angle), d2 = p.x * p.x + p.y * p.y;
-      if (d2 <= limit * limit) continue;
-      const distance = Math.sqrt(d2);
-      const slope = (liquidContour(angle + .001) - limit) / (.001 * distance);
-      const shift = (distance - limit) * slope / (distance * (1 + slope * slope));
-      const radius = Math.min(distance, liquidContour(angle + shift));
-      p.x = radius * Math.cos(angle + shift);
-      p.y = radius * Math.sin(angle + shift);
-    }
-  }
-  pairForces();
-  for (let i = 0; i < 64; i++) {
-    const p = particles[i];
-    p.restX = p.qx = p.mx = p.x; p.restY = p.qy = p.my = p.y;
-    p.bx = p.ax; p.by = p.ay;
-  }
-  active = true;
-  age = 0;
-  restFields();
-}
-function restFields() {
-  stampLiquid(true);
-  restPhi.set(phi);
-  for (let i = 0; i < pixels; i++) restD[i] = liquidDistance(i);
+    stats.frames++;
+  };
 }
 
-function pairForces() {
-  const thin = .30 + .70 * smooth((age - .08) / .22);
-  for (let i = 0; i < 64; i++) particles[i].ax = particles[i].ay = 0;
-  for (let i = 0; i < 63; i++) {
-    const a = particles[i];
-    for (let j = i + 1; j < 64; j++) {
-      const b = particles[j], dx = b.x - a.x, dy = b.y - a.y;
-      const length = .95 * (a.r + b.r), d2 = dx * dx + dy * dy;
-      if (d2 >= 2.89 * length * length) continue;
-      const dist = Math.sqrt(d2), u = dist / length, t = (u - 1) / .70;
-      const nx = dist < .01 ? Math.cos(i + j) : dx / dist;
-      const ny = dist < .01 ? Math.sin(i + j) : dy / dist;
-      const f = u < 1 ? -24000 * (1 - u) : 1400 * t * (1 - t);
-      const dvx = b.vx - a.vx, dvy = b.vy - a.vy;
-      const rate = Math.sqrt(dvx * dvx + dvy * dvy) / length;
-      const nu = thin * (3 + 21 / (1 + rate / 8));
-      const c = nu * (1 - u / 1.70) * (a.mass * b.mass / (a.mass + b.mass));
-      const fx = keep * (f * nx + c * dvx), fy = keep * (f * ny + c * dvy);
-      a.ax += fx / a.mass; a.ay += fy / a.mass;
-      b.ax -= fx / b.mass; b.ay -= fy / b.mass;
-    }
-  }
-}
+const stats = { frames: 0, visible: true, videoPlaying: false, hits: {}, breaks: 0 };
+const hand = { id: null, held: false, strand: [] };
+let width, height, cx, cy, radius, dpr, mask, targets;
+let time = 0, leanX = 0, leanY = 0, aimX = 0, aimY = 0, recoil = 0, beat = Infinity;
+const dt = 1 / 120;
+const gravity = 940;
 
-function capSpeed(p) {
-  const speed2 = p.vx * p.vx + p.vy * p.vy;
-  if (speed2 <= 920 * 920) return;
-  const ratio = 920 / Math.sqrt(speed2);
-  p.vx *= ratio; p.vy *= ratio;
-}
-
-const inCore = p => 1 - smooth((Math.hypot(p.x, p.y) - 46) / 10);
-const hand = { id: null, held: false, strand: [], pinch: 0, x: 0, y: 0, vx: 0, vy: 0 };
-function launchParticle(p) {
-  capSpeed(p);
-  p.delay = .45 * unit((Math.hypot(p.vx, p.vy) - 300) / 560);
-}
-function poke(x, y, level, reduceMotion) {
-  if (!active) seed();
-  const scale = 54 / Math.max(54, Math.hypot(x, y));
-  const cx = x * scale, cy = y * scale;
-  const speed = (510 + 80 * clamp(level, 1, 3)) * (reduceMotion ? .16 : 1);
-  const m = 4 + seedIndex % 3, phase = 4.63 + .73 * seedIndex;
-  let sumX = 0, sumY = 0;
-  for (let i = 0; i < 64; i++) {
-    const p = particles[i], dx = p.x - cx, dy = p.y - cy;
-    const d2 = dx * dx + dy * dy;
-    const lobes = (1 + .62 * Math.cos(m * Math.atan2(dy, dx) + phase)) * (1 - .35 * dx / Math.max(1, Math.sqrt(d2)));
-    const gain = speed * 484 / (d2 + 484) * lobes / Math.max(1, Math.sqrt(d2));
-    p.vx += gain * dx; p.vy += gain * dy;
-    sumX += p.mass * gain * dx; sumY += p.mass * gain * dy;
-  }
-  for (let i = 0; i < 64; i++) {
-    const p = particles[i];
-    p.vx -= .60 * sumX / 64; p.vy -= .60 * sumY / 64;
-    launchParticle(p);
-    p.link = null;
-  }
-  if (!reduceMotion && overlay) {
-    for (const p of particles) {
-      if (!p.delay) continue;
-      let nearest = Infinity;
-      for (const q of particles) {
-        if (q.delay >= p.delay) continue;
-        const d = (q.x - p.x) ** 2 + (q.y - p.y) ** 2;
-        if (d < nearest) { nearest = d; p.link = q; }
-      }
-    }
-    emit(cx, cy, level);
-  }
-  age = 0;
-  seedIndex++;
-}
-
-function assignTargets() {
-  for (let i = 0; i < 63; i++) {
-    const a = particles[i], end = i < 32 ? 32 : 64;
-    for (let j = i + 1; j < end; j++) {
-      const b = particles[j];
-      if (Math.abs(a.r - b.r) > .5) continue;
-      if ((a.x - b.x) * (a.qx - b.qx) + (a.y - b.y) * (a.qy - b.qy) >= 0) continue;
-      const qx = a.qx, qy = a.qy, bx = a.bx, by = a.by;
-      a.qx = b.qx; a.qy = b.qy; a.bx = b.bx; a.by = b.by;
-      b.qx = qx; b.qy = qy; b.bx = bx; b.by = by;
-    }
-  }
-}
-
-function substep(dt) {
-  age += dt;
-  const finish = smooth((age - 1.35) / .25), omega = 10.5 + 12.5 * finish;
-  const coast = smooth((age - .06) / .12);
-  const length = Math.hypot(hand.x, hand.y);
-  const reach = 420 * (1 - Math.exp(-length / 420));
-  const fall = 1 - Math.exp(-dt / .012), rise = 1 - Math.exp(-dt / .070);
-  const relax = age > .35 ? 1 - Math.exp(-dt / .12) : 0;
-  const polish = smooth((age - 2.05) / .20), blend = Math.max(relax, polish);
-  keep += (1 - finish - keep) * (1 - Math.exp(-dt / .05));
-  pairForces();
-  let done = !hand.held && finish === 1;
-  for (let i = 0; i < 64; i++) {
-    const p = particles[i], bias = keep * p.s;
-    const k = inCore(p), g = smooth((age - .35 - p.delay) / .26);
-    const coreDrag = 1.5 + 5 * coast * (1 - .7 * g);
-    const drag = Math.exp(-(2.4 + k * (coreDrag - 2.4)) * dt);
-    const spring = g * omega * omega, damping = 2 * g * (.90 + .10 * finish) * omega;
-    let ax = p.ax - bias * p.bx - spring * (p.x - p.qx) - damping * p.vx;
-    let ay = p.ay - bias * p.by - spring * (p.y - p.qy) - damping * p.vy;
-    if (p.u) {
-      const along = 26 + (reach - 26) * p.u ** 1.15;
-      ax = 196 * (hand.dx * along - p.x) - 25.2 * p.vx;
-      ay = 196 * (hand.dy * along - p.y) - 25.2 * p.vy;
-    }
-    p.vx = (p.vx + dt * ax) * drag;
-    p.vy = (p.vy + dt * ay) * drag;
-    capSpeed(p);
-    p.x += dt * p.vx; p.y += dt * p.vy;
-    const dx = p.x - p.qx, dy = p.y - p.qy, distance = Math.sqrt(dx * dx + dy * dy);
-    const target = 1 - smooth((distance - .25) / 3);
-    p.s += (target - p.s) * (target < p.s ? fall : Math.max(rise, polish));
-    p.mx += (p.x - p.mx) * blend; p.my += (p.y - p.my) * blend;
-    const mx = p.x - p.mx, my = p.y - p.my;
-    done = done && distance < .05 && p.vx * p.vx + p.vy * p.vy < 1 && p.s > .999 && mx * mx + my * my < .0025;
-  }
-  return done;
-}
-
-function stepLiquid(elapsed) {
-  if (!active || elapsed <= 0) return;
-  const steps = Math.max(1, Math.ceil(elapsed * 240 - .000001));
-  if (!hand.held && age + elapsed > .35) assignTargets();
-  for (let i = 0; i < steps; i++) {
-    if (substep(elapsed / steps)) { active = false; return; }
-  }
-}
-
-// The site supplies a synthetic voiced signal in place of microphone input.
-const spectrum = new Float32Array(256);
-const imaginary = new Float32Array(256);
-const sine = new Float32Array(256);
-const reverse = new Uint8Array(256);
-for (let i = 0; i < 256; i++) {
-  sine[i] = Math.sin(tau * i / 256);
-  reverse[i] = (reverse[i >> 1] >> 1) | ((i & 1) << 7);
-}
-function band(start, end) {
-  let power = 0;
-  for (let i = start; i < end; i++) power += spectrum[i] ** 2 + imaginary[i] ** 2;
-  return unit(Math.sqrt(power / 6144));
-}
-
-function voiceLift(value) {
-  const u = unit(value);
-  return u * (1.9 - .9 * u);
-}
-class Spring {
-  constructor(x = 0) { this.x = x; this.v = 0; }
-  follow(target, omega, dt, damping = 1.6) {
-    const h = omega * dt;
-    this.v = (this.v + omega * h * (target - this.x)) / (1 + damping * h + h * h);
-    this.x += dt * this.v;
-  }
-}
-const a2 = new Spring(), a3 = new Spring(.028);
-const a5 = new Spring(.008), a7 = new Spring(), gather = new Spring(.35);
-const clot = new Spring(.40), heat = new Spring(.20), drip = new Spring(1);
-const rips = [.62, 2.95].map(aim => ({ aim, angle: new Spring(aim), pull: new Spring(), bend: 0, tip: 24 }));
-const waves = Array.from({ length: 4 }, () => ({ age: .55, strength: 0, aim: 0, radial: false }));
-let speaking = false, voiceTime = 0, syllable = -1;
-let lead = 1, onsets = 0, onsetAge = 1, nextWave = 0, tearAge = 2, tearAngle = 0, tearDistance = 0, twin = false;
-let voice = 0, pressure = 0, presence = 0, air = 0, structure = 1, oxygen = .12;
-let membranePhase = 0, membraneAmp = 0, tempo = 0, baseFlow = 1.35, baseSwirl = .33;
-let flowPhase = 0, swirlPhase = 0, dripPhase = 0, coreScale = 1, flare = 0;
-const leanX = new Spring(), leanY = new Spring();
-let aimX = 0, aimY = 0, idleTime = 0, beatAge = 2;
-function pushWave(strength, radial) {
-  const wave = waves[nextWave];
-  wave.age = 0; wave.strength = strength; wave.aim = rips[lead].aim; wave.radial = radial;
-  nextWave = (nextWave + 1) % 4;
-}
-function launch(strength) {
-  if (onsetAge >= .24) {
-    lead = 1 - lead;
-    const r = rips[lead], d = .62 + tau * .618034 * onsets - r.angle.x;
-    const turn = Math.atan2(Math.sin(d), Math.cos(d));
-    r.aim = r.angle.x + (r.pull.x > .25 ? clamp(turn, -.9, .9) : turn);
-    onsets++;
-    onsetAge = 0;
-  }
-  pushWave(strength, false);
-}
-function stepRips(dt) {
-  onsetAge += dt; tearAge += dt;
-  let transient = false;
-  for (let i = 0; i < 4; i++) {
-    const w = waves[i];
-    if (w.age >= .55) continue;
-    w.age += dt * (w.radial ? .55 / .45 : 1);
-    if (!w.radial && w.age < .30 && w.strength > .8) transient = true;
-  }
-  const drive = voiceLift(pressure), counter = .42 * drive * smooth((drive - .35) / .40);
-  for (let i = 0; i < 2; i++) {
-    const r = rips[i], target = lead === i ? drive : counter;
-    r.angle.follow(r.aim, 9, dt);
-    if (target < r.pull.x) r.pull.follow(target, 10.5, dt, .8 + structure);
-    else r.pull.follow(target, 12 + 10 * (1 - structure), dt, .95 + .20 * structure);
-    r.bend = (i === 0 ? .19 : -.19) * smooth(r.pull.x);
-    r.tip = 24 + 28 * smooth(r.pull.x);
-  }
-  const r = rips[lead];
-  if (transient && r.pull.x > .92 && r.pull.v > 0 && pressure > .85 && tearAge >= 1.1) {
-    tearAngle = r.angle.x + r.bend;
-    tearDistance = r.tip;
-    twin = drive > .90;
-    tearAge = 0;
-    r.pull.v = -4;
-  }
-}
-
-// Hann-windowed 16 kHz, 256-sample FFT. The four slosh modes use six spectral ranges.
-function sampleVoice(t, envelope) {
-  const pitch = tau * (145 + 22 * Math.sin(4.1 * t)) / 16000;
-  const vowel = .5 + .5 * Math.sin(7 * t), hiss = .5 + .5 * Math.sin(17 * t);
-  imaginary.fill(0);
-  for (let i = 0; i < 256; i++) {
-    const a = pitch * i;
-    const sample = .88 * Math.sin(a) + (.3 + .5 * vowel) * Math.sin(3 * a) +
-      (.8 - .5 * vowel) * Math.sin(8 * a) + .64 * hiss * Math.sin(22 * a) + .36 * hiss * Math.sin(44 * a);
-    spectrum[reverse[i]] = sample * envelope * (.5 - .5 * sine[(i + 64) & 255]);
-  }
-  for (let half = 1; half < 256; half *= 2) {
-    for (let i = 0; i < 256; i += 2 * half) {
-      for (let j = 0; j < half; j++) {
-        const k = j * 128 / half, a = i + j, b = a + half;
-        const cs = sine[k + 64], sn = -sine[k];
-        const re = cs * spectrum[b] - sn * imaginary[b], im = sn * spectrum[b] + cs * imaginary[b];
-        spectrum[b] = spectrum[a] - re; imaginary[b] = imaginary[a] - im;
-        spectrum[a] += re; imaginary[a] += im;
-      }
-    }
-  }
-}
-function stepVisual(elapsed) {
-  if (elapsed <= 0) return;
-  if (!reduced.matches) idleTime += elapsed;
-  const idle2 = .035 * Math.sin(1.61 * idleTime);
-  const idle3 = .028 * Math.cos(1.23 * idleTime);
-  const idle5 = .018 * Math.sin(1.97 * idleTime + .8);
-  let input = 0, sub = 0, bass = 0, lowMid = 0, mid = 0, attack = 0, hz = 0;
-  presence = air = 0;
-  if (speaking) {
-    voiceTime += elapsed;
-    const cycle = 3 * voiceTime + .14 * Math.sin(4 * voiceTime);
-    hz = 3 + .56 * Math.cos(4 * voiceTime);
-    const phase = cycle % 1, strength = .77 + .22 * Math.sin(1.9 * Math.floor(cycle) + 1);
-    attack = strength * (1 - smooth(phase / .36));
-    input = strength * (.12 + .88 * smooth(phase / .16) * (1 - smooth((phase - .34) / .62)));
-    sampleVoice(voiceTime, input);
-    sub = band(1, 2); bass = band(2, 5); lowMid = band(5, 10); mid = band(10, 32);
-    presence = band(32, 80); air = band(80, 128);
-    if (syllable !== Math.floor(cycle)) { syllable = Math.floor(cycle); launch(strength); }
-  }
-  pressure = unit(.55 * input + .35 * bass + .30 * attack);
-  const motion = reduced.matches ? .35 : 1;
-  const s2 = .085 * voiceLift(sub) + .075 * voiceLift(bass);
-  const s3 = .095 * voiceLift(lowMid) + .030 * voiceLift(input);
-  const s5 = .050 * voiceLift(mid) + .012 * voiceLift(input), s7 = .028 * voiceLift(presence);
-  const k = motion * .27 / Math.max(.27, s2 + s3 + s5 + s7);
-  const amplitude = motion * Math.min(2.4, 2 * voiceLift(presence) + voiceLift(air));
-  const tempoTarget = motion * .6 * hz * smooth(input / .15);
-  const oxygenTarget = unit(.12 + .5 * mid + .45 * input);
-  const steps = Math.ceil(elapsed / .00417), dt = elapsed / steps;
-  for (let i = 0; i < steps; i++) {
-    voice += (input - voice) * (1 - Math.exp(-dt / (input > voice ? .060 : .220)));
-    const shear = 10 * voice + 22 * attack + 2 * Math.abs(rips[lead].pull.v);
-    const target = 1 / (1 + shear / 1.8);
-    structure += (target - structure) * (1 - Math.exp(-dt / (target < structure ? .040 : .450)));
-    oxygen += (oxygenTarget - oxygen) * (1 - Math.exp(-dt / (oxygenTarget > oxygen ? .180 : .900)));
-    membranePhase += (2 + 5 * pressure) * dt;
-    membraneAmp += (amplitude - membraneAmp) * (1 - Math.exp(-dt / .085));
-    if (!amplitude && membraneAmp < .0001) membraneAmp = 0;
-    stepRips(dt);
-    leanX.follow(reduced.matches || hand.held ? 0 : aimX, 12, dt);
-    leanY.follow(reduced.matches || hand.held ? 0 : aimY, 12, dt);
-    const omega = 16 + 18 * (1 - structure), damping = 1 + .60 * structure;
-    a2.follow((speaking ? .02 : idle2) + k * s2, omega, dt, damping);
-    a3.follow((speaking ? .02 + .01 * voice : idle3) + k * s3, omega, dt, damping);
-    a5.follow((speaking ? .01 + .01 * voice : idle5) + k * s5, omega, dt, damping);
-    a7.follow(k * s7, omega, dt);
-    gather.follow(speaking ? .15 - .05 * voice : .35, 4, dt);
-    clot.follow(speaking ? .25 - .13 * voice : .40, 4, dt);
-    heat.follow(speaking ? .45 + .35 * voice : .20, 6, dt);
-    drip.follow(speaking ? 0 : 1, 9, dt);
-    const blend = 1 - Math.exp(-9 * dt);
-    baseFlow += ((speaking ? .9 + 3 * voice : 1.35) - baseFlow) * blend;
-    baseSwirl += ((speaking ? .15 + .15 * voice : .33) - baseSwirl) * blend;
-    tempo += (tempoTarget - tempo) * (1 - Math.exp(-dt / .25));
-    const rate = Math.min(9, baseFlow / (.12 + .88 * structure) + tempo);
-    flowPhase += rate * dt;
-    swirlPhase += (baseSwirl + 2.1 * voiceLift(pressure)) * dt;
-    dripPhase += (.09 + rate * .13) * dt;
-  }
-  stepLiquid(elapsed);
-  if (beatAge < 1) {
-    if (beatAge < 0 && beatAge + elapsed >= 0) pushWave(.72, true);
-    if (beatAge < .22 && beatAge + elapsed >= .22) pushWave(.432, true);
-    beatAge += elapsed;
-  }
-}
-
-function bump(offset, width) {
-  const x = offset / width;
-  return Math.exp(-x * x);
-}
-// Outline sampled counterclockwise from the logo's right shoulder, excluding the drip.
-const outline = [
-  217, 215, 213, 212, 211, 210, 208, 206, 202, 199, 196, 193, 192, 194, 200, 209,
-  224, 239, 251, 258, 261, 259, 252, 239, 221, 203, 193, 189, 191, 194, 199, 205,
-  212, 218, 222, 223, 217, 205, 197, 195, 201, 210, 213, 212, 207, 203, 206, 216,
-  221, 204, 185, 175, 171, 170, 172, 179, 188, 197, 203, 208, 211, 214, 216, 217,
+// Evenly spaced samples of the inset contour in the original 1024 px artwork.
+const contour = [
+  [390,326],[403,292],[443,278],[485,294],[526,322],[571,343],
+  [617,361],[649,396],[665,438],[670,484],[661,524],[632,556],
+  [589,571],[547,590],[509,616],[462,615],[420,603],[398,563],
+  [362,534],[336,503],[351,461],[373,419],[388,377],
 ];
-function logoRadius(angle) {
-  const index = angle * 64 / tau, i = Math.floor(index), t = index - i;
-  const a = outline[(i - 1) & 63], b = outline[i & 63], c = outline[(i + 1) & 63], d = outline[(i + 2) & 63];
-  return b + .5 * t * (c - a + t * (2 * a - 5 * b + 4 * c - d + t * (3 * (b - c) + d - a)));
+function sample(i, count, scale, phase) {
+  const index = (i + phase) * contour.length / count;
+  const a = contour[Math.floor(index)], b = contour[Math.ceil(index) % contour.length];
+  return [510, 458].map((center, axis) => mix(center, mix(a[axis], b[axis], index % 1), scale));
 }
-function contour(a) {
-  let warp = a, field = 0, membrane = 0;
-  for (let i = 0; i < 2; i++) {
-    const r = rips[i], x = r.pull.x;
-    if (!x) continue;
-    const d = a - r.angle.x, side = i === 0 ? 1 : -1, c = Math.cos(d);
-    membrane += x * Math.exp(3 * (c - 1));
-    warp += .26 * x * Math.sin(d);
-    field += x * (4.5 * Math.exp(18 * (c - 1)) + 3.2 * c -
-      8.5 * Math.exp(10 * (Math.cos(d + .72 * side) - 1)) - 4 * Math.exp(12 * (Math.cos(d - .80 * side) - 1)));
+const homes = [
+  ...contour,
+  ...Array.from({ length: 17 }, (_, i) => sample(i, 17, .72, .4)),
+  ...Array.from({ length: 12 }, (_, i) => sample(i, 12, .44, .1)),
+  ...Array.from({ length: 5 }, (_, i) => sample(i, 5, .22, .63)),
+  [510,458], [501,658,31], [501,686,19], [501,709,13], [503,731,15], [506,768,30], [579,695,12],
+];
+const particles = Array.from({ length: 96 }, (_, i) => {
+  const [x, y, size] = homes[i] ?? homes[40 + i % 17];
+  const density = i >= 23 && i < 58 ? .65 : 1;
+  const drop = i - 64;
+  const satellite = drop >= 0 && drop < 24 && drop % 3 !== 0;
+  const spraySize = satellite ? random(6, 11) : random(12, 21);
+  return {
+    i, baseX: (x - 512) / 215, baseY: (512 - y) / 215,
+    size: i < 64 ? (size ?? 44 + 2 * Math.sin(i * 2.4)) / 215 : spraySize / 215,
+    satellite, density, state: 'BODY', age: 0, vx: 0, vy: 0, wet: density, stretch: 0,
+  };
+});
+const body = particles.slice(0, 64);
+const spray = particles.slice(64);
+const active = p => p.i < 64 || p.state !== 'BODY';
+const distance = (p, q) => Math.hypot(p.x - q.x, p.y - q.y);
+function clusters() {
+  const live = particles.filter(active);
+  const parent = live.map((_, i) => i);
+  function root(i) {
+    while (parent[i] !== i) i = parent[i];
+    return i;
   }
-  field += membraneAmp * (.35 + .65 * unit(membrane)) * Math.sin(5 * a - membranePhase);
-  for (let i = 0; i < 4; i++) {
-    const w = waves[i];
-    if (w.age >= .55) continue;
-    const gain = w.strength * (1 - w.age / .55);
-    if (w.radial) field += 1.2 * gain * Math.sin(tau * w.age / .55);
-    else field += 2.8 * gain * bump(Math.cos(a - w.aim) - (1 - 3.2 * w.age), .16);
-  }
-  const ripple = a2.x * Math.sin(2 * warp + flowPhase) + a3.x * Math.cos(3 * warp - .8 * flowPhase) +
-    a5.x * Math.sin(5 * warp + .65 * flowPhase) + a7.x * Math.cos(7 * warp - flowPhase);
-  field += leanX.x * Math.cos(a) + leanY.x * Math.sin(a);
-  const edge = cellRadius * coreScale * (logoRadius(warp) / 211 + ripple) + field;
-  if (edge > 46) return 46 + 8 * (1 - Math.exp(-(edge - 46) / 8));
-  if (edge < 20) return 14 + 6 * Math.exp((edge - 20) / 6);
-  return edge;
-}
-function conserveArea() {
-  coreScale = 1;
-  let area = 0, exposed = 0;
-  for (let i = 0; i < 96; i++) {
-    const radius = contour(tau * i / 96);
-    area += radius * radius * tau / 192;
-  }
-  for (let i = 0; i < 2; i++) {
-    const r = rips[i], length = r.tip - 22, bulb = 4.6 * smooth(r.pull.x / .65);
-    if (!bulb) continue;
-    const neck = 1.5 - .45 * (1 - structure) * smooth(r.pull.x);
-    for (let j = 0; j < 20; j++) {
-      const s = (j + .5) / 20, edge = contour(r.angle.x + r.bend * s * s);
-      const width = 7.4 - (7.4 - neck) * smooth(s / .68) + (bulb - neck) * smooth((s - .74) / .26);
-      exposed += 2 * width * clamp(22 + length * (s + .025) - edge, 0, length / 20);
+  for (const [i, p] of live.entries()) {
+    for (let j = 0; j < i; j++) {
+      const q = live[j];
+      if ((p.x - q.x) ** 2 + (p.y - q.y) ** 2 < 4 * (p.r + q.r) ** 2) parent[root(i)] = root(j);
     }
-    exposed += .25 * tau * bulb * bulb * smooth((r.tip + bulb - contour(r.angle.x + r.bend)) / bulb);
   }
-  coreScale = clamp(Math.sqrt(Math.max(0, Math.PI * cellRadius * cellRadius - exposed) / area), .90, 1.04);
-  const phase = idleTime * .9 % 1;
-  const pulse = bump(phase - .17, .072) + .55 * bump(phase - .36, .085);
-  coreScale *= 1 + .024 * pulse;
-  flare = .055 * pulse;
-  if (beatAge >= 0 && beatAge < 1) {
-    const pulse = bump(beatAge - .12, .10) + .6 * bump(beatAge - .34, .12);
-    flare = .55 * pulse;
-    coreScale *= 1 + .12 * pulse * smooth(beatAge / .09) * (reduced.matches ? .30 : 1);
+  const groups = new Map();
+  for (const [i, p] of live.entries()) {
+    const key = root(i);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(p);
   }
-  for (let i = 0; i < 512; i++) radii[i] = contour(tau * i / 512);
+  const center = body.filter(p => p.state === 'BODY').reduce((best, p) =>
+    p.x ** 2 + p.y ** 2 < best.x ** 2 + best.y ** 2 ? p : best);
+  let start = 0;
+  return Array.from(groups.values(), group => {
+    const box = { start, count: group.length, core: group.includes(center), r: 0,
+      left: Infinity, bottom: Infinity, right: -Infinity, top: -Infinity };
+    for (const p of group) {
+      box.left = Math.min(box.left, p.x); box.right = Math.max(box.right, p.x);
+      box.bottom = Math.min(box.bottom, p.y); box.top = Math.max(box.top, p.y);
+      box.r = Math.max(box.r, p.r);
+      packed.set([p.x, p.y, p.r, p.wet], start * 4);
+      packed.set([p.hx - p.x, p.hy - p.y, p.vx, p.vy], (96 + start) * 4);
+      start++;
+    }
+    return box;
+  });
 }
 
-// Zero curvature: both canvases use the same linear 124-unit span.
-let n = 320, pixels = n * n, zoom = n / 124;
-const pixel = x => n / 2 + x * zoom;
-const axis = new Float32Array(n);
-const raster = new OffscreenCanvas(n, n), rasterCtx = raster.getContext('2d');
-let image = rasterCtx.createImageData(n, n), rgba = image.data;
-const field = () => new Float32Array(pixels);
-const phi = field(), phiR = field(), phiS = field(), psi = field(), vx = field(), vy = field();
-const restPhi = field(), restD = field(), film = field(), distance = field(), height = field();
-const absorption = field(), waveGlow = field(), bins = new Float64Array(60);
-const px = field(), py = field(), rho = field(), theta = field(), fraction = field(), edgeWindow = field();
-let texelArea;
-const lut = new Int32Array(pixels), ray = new Float32Array(512), slope = new Float32Array(512), membrane = new Float32Array(512);
-const gamma = new Float32Array(1024), gaussian = new Float32Array(1025);
-for (let i = 0; i < 1024; i++) gamma[i] = (i / 1023) ** (1 / 2.2);
-for (let i = 0; i <= 1024; i++) gaussian[i] = Math.exp(-i / 128);
-function configureGrid(size) {
-  n = size; pixels = n * n; zoom = n / 124;
-  texelArea = 1 / (zoom * zoom);
-  if (raster.width !== n) {
-    raster.width = raster.height = n;
-    image = rasterCtx.createImageData(n, n);
-    rgba = image.data;
-  }
-  for (let i = 0; i < n; i++) axis[i] = (i + .5 - n / 2) / zoom;
-  for (let i = 0; i < pixels; i++) {
-    const x = axis[i % n], y = axis[Math.floor(i / n)];
-    const angle = Math.atan2(y, x), u = (angle / tau + 1) * 512;
-    px[i] = x; py[i] = y;
-    rho[i] = Math.sqrt(x * x + y * y);
-    theta[i] = angle;
-    lut[i] = Math.floor(u) % 512;
-    fraction[i] = u - Math.floor(u);
-    edgeWindow[i] = smooth((61 - Math.max(Math.abs(x), Math.abs(y))) / 7);
-  }
-  if (active) restFields();
-}
-configureGrid(n);
-function stampLiquid(rest) {
-  phi.fill(0); phiR.fill(0); phiS.fill(0); psi.fill(0); vx.fill(0); vy.fill(0);
-  for (let j = 0; j < 64; j++) {
-    const p = particles[j], radius = Math.fround(p.r);
-    const k = rest ? 1 : inCore(p);
-    if (k <= .001) continue;
-    const cx = Math.fround(rest ? p.restX : p.x), cy = Math.fround(rest ? -p.restY : -p.y);
-    const ux = Math.fround(p.x - p.mx), uy = Math.fround(p.my - p.y);
-    const speed = rest ? 0 : Math.sqrt(p.vx * p.vx + p.vy * p.vy);
-    const stretch = speed > 30 ? 1 + Math.min(.22, speed / 900) : 1;
-    const ex = speed > 30 ? p.vx / speed : 1, ey = speed > 30 ? -p.vy / speed : 0;
-    const sharp = Math.min(13.5, 2.60 * radius), support = sharp * sharp, inv = 1 / support;
-    const pad = Math.max(sharp * stretch, 12);
-    const left = Math.max(0, Math.floor(pixel(cx - pad))), top = Math.max(0, Math.floor(pixel(cy - pad)));
-    const right = Math.min(n, Math.ceil(pixel(cx + pad))), bottom = Math.min(n, Math.ceil(pixel(cy + pad)));
-    const density = k * p.area * (3 / (3.14159265 * 144));
-    const ax = ex / stretch, ay = ey / stretch, bx = ey * stretch, by = -ex * stretch;
-    for (let row = top; row < bottom; row++) {
-      const dy = axis[row] - cy;
-      for (let col = left; col < right; col++) {
-        const i = row * n + col, dx = axis[col] - cx, d2 = dx * dx + dy * dy;
-        if (d2 < 144) {
-          const wide = 1 - d2 / 144;
-          psi[i] += density * wide * wide;
-        }
-        let ell = d2;
-        if (stretch > 1.001) {
-          const along = dx * ax + dy * ay, across = dx * bx + dy * by;
-          ell = along * along + across * across;
-        }
-        if (ell >= support) continue;
-        const t = 1 - ell * inv, w = k * t * t;
-        phi[i] += w; phiR[i] += w * radius; phiS[i] += w * p.s;
-        vx[i] += w * ux; vy[i] += w * uy;
-      }
-    }
-  }
-}
-function liquidDistance(i) {
-  if (phi[i] <= .0001) return 4;
-  const g = 1.35 * phiR[i] / phi[i];
-  const x = phi[i] - (.58 + .28 * smooth((psi[i] - .30) / .45));
-  if (x < 0) return Math.min(4, -x * g);
-  const e = x * g, deep = 11 * smooth((psi[i] - .44) / .42) * smooth(x / .28);
-  return -Math.min(11, e / (1 + e / 3.5) + deep);
-}
-function union(a, b, k) {
-  const h = Math.max(k - Math.abs(a - b), 0);
-  return Math.min(a, b) - .25 * h * h / k;
-}
-function prepareRays() {
-  const angle = -rips[lead].angle.x;
-  for (let i = 0; i < 512; i++) {
-    const j = (512 - i) & 511, a = i * tau / 512;
-    ray[i] = radii[j];
-    const derivative = (radii[(j + 511) & 511] - radii[(j + 1) & 511]) * (256 / tau) / radii[j];
-    slope[i] = 1 / Math.sqrt(1 + derivative * derivative);
-    const lobe = Math.exp(3 * (Math.cos(a - angle) - 1));
-    membrane[i] = membraneAmp * Math.sin(8 * a - membranePhase) * (.25 + .75 * lobe);
-  }
-}
-let inset = 0;
-function liquidFields(wet, mean) {
-  const r = rips[lead];
-  let cx = 0, cy = 0, rx = 0, ry = 0;
-  if (r.pull.x > .35) {
-    cx = r.tip * Math.cos(r.angle.x + r.bend); cy = -r.tip * Math.sin(r.angle.x + r.bend);
-    rx = ry = 4.6 * smooth(r.pull.x / .65) * smooth(r.pull.x);
-  }
-  const weight = unit(drip.x), bob = Math.sin(dripPhase * tau);
-  const base = contour(-tau / 4), tip = base + (10 + 1.9 * bob) * weight;
-  const dropX = leanX.x * .8 + .65 * Math.sin(idleTime * 1.9);
-  const dropRadius = (4.45 + .42 * bob) * weight;
-  const satellite = base - 1.5 + 1.4 * Math.sin(2.2 * idleTime);
-  const settle = smooth((mean - .65) / .35);
-  const reaching = rips[0].pull.x > .001 || rips[1].pull.x > .001;
-  const reach = Math.max(...radii, rips[0].tip, rips[1].tip);
-  inset = wet || tearAge < .45 ? 0 : Math.max(0, Math.floor(pixel(-Math.max(reach + 8, tip + dropRadius + 2))));
-  distance.fill(4);
-  if (wet) { stampLiquid(false); bins.fill(0); }
-  let target = 0, below = 0;
-  for (let row = inset; row < n - inset; row++) {
-    const end = (row + 1) * n - inset;
-    for (let i = row * n + inset; i < end; i++) {
-      if (rho[i] > reach + 7 && (!wet || !phi[i]) && (py[i] < base || Math.abs(px[i] - dropX) > 8)) continue;
-      const a = lut[i], b = (a + 1) & 511, t = fraction[i];
-      const radius = ray[a] + t * (ray[b] - ray[a]);
-      let core = (rho[i] - radius) * (slope[a] + t * (slope[b] - slope[a]));
-      if (!wet && reaching && rho[i] < 65) core = rasterRip(i, rasterRip(i, core, rips[lead]), rips[1 - lead]);
-      if (rx > 0) {
-        const x = (px[i] - cx) / rx, y = (py[i] - cy) / ry;
-        core = union(core, (Math.sqrt(x * x + y * y) - 1) * Math.min(rx, ry), 2.5);
-      }
-      if (weight > .01 && py[i] > base - 9 && Math.abs(px[i] - dropX) < 16) {
-        const x = px[i] - dropX, y = py[i] - tip;
-        const neck = Math.max(0, base - py[i], y);
-        core = union(core, Math.sqrt(x * x + neck * neck) - 1.55 * weight, 5 * weight);
-        core = union(core, Math.sqrt(x * x + y * y) - dropRadius, 2.2 * weight);
-        const dx = x - 10.5, dy = py[i] - satellite;
-        core = Math.min(core, Math.sqrt(dx * dx + dy * dy + .6 * dx * dy) - 1.8 * weight);
-      }
-      if (!wet) { distance[i] = core; continue; }
-      const body = clamp(core, -11, 4);
-      if (body < 0) target += texelArea;
-      if (!phi[i] && !settle) continue;
-      const w = Math.max(settle, phiS[i] / Math.max(.0001, phi[i], restPhi[i]));
-      const d = liquidDistance(i) + w * (body - restD[i]);
-      distance[i] = d;
-      film[i] = (1 - w) * (1 - smooth((psi[i] - .5) / .45));
-      if (d < -3) below += texelArea;
-      else if (d < 3) bins[Math.min(59, Math.floor(30 + d * 10))] += texelArea;
-    }
-  }
-  if (!wet) return;
-  let coreArea = 0, totalArea = 0;
-  for (const p of particles) {
-    coreArea += p.area * inCore(p);
-    totalArea += p.area;
-  }
-  target *= coreArea / totalArea;
-  let delta = 2.2;
-  if (below >= target) delta = -3;
-  else {
-    for (let i = 0; i < 60; i++) {
-      if (below + bins[i] >= target) {
-        delta = Math.min(2.2, (i + (target - below) / bins[i] - 30) * .1);
-        break;
-      }
-      below += bins[i];
-    }
-  }
-  for (let i = 0; i < pixels; i++) distance[i] -= delta;
-}
-function rasterRip(i, d, r) {
-  if (r.pull.x <= 0) return d;
-  const cap = Math.max(0, 22 - rho[i], rho[i] - r.tip);
-  if (cap >= Math.min(d, 4) + 5.4 + 3.5) return d;
-  const s = unit((rho[i] - 22) / (r.tip - 22));
-  const delta = theta[i] + r.angle.x + r.bend * s * s;
-  const offset = rho[i] * (delta - Math.round(delta / tau) * tau);
-  const width = 5.4 * (1 - .85 * s);
-  if (Math.abs(offset) >= d + Math.max(1.1, width) + 3.5) return d;
-  const q = (s - .68) / .12, neck = gaussian[Math.min(1024, Math.round(q * q * 128))];
-  const w = Math.max(1.1, width * (1 - .35 * unit(r.pull.x) * (1 - structure) * neck));
-  return union(d, Math.sqrt(offset * offset + cap * cap) - w, 3.5);
-}
-function deposit(cx, cy, radius, strength, raised) {
-  const left = Math.max(0, Math.floor(pixel(cx - radius))), top = Math.max(0, Math.floor(pixel(cy - radius)));
-  const right = Math.min(n, Math.ceil(pixel(cx + radius))), bottom = Math.min(n, Math.ceil(pixel(cy + radius)));
-  for (let row = top; row < bottom; row++) {
-    for (let col = left; col < right; col++) {
-      const i = row * n + col;
-      if (distance[i] >= 0) continue;
-      const x = px[i] - cx, y = py[i] - cy, q2 = (x * x + y * y) / (radius * radius);
-      if (q2 >= 1) continue;
-      if (raised) {
-        const bump = 6.75 * q2 * (1 - q2) * (1 - q2) * strength;
-        height[i] += bump;
-        absorption[i] += .08 * bump;
-      } else absorption[i] += strength * (1 - q2);
-    }
-  }
-}
-function deposits(wet) {
-  const core = cellRadius * coreScale;
-  for (let j = 0; j < 22; j++) {
-    const raised = j < 14, i = raised ? j : j - 14;
-    const rho = .34 + .083 * i;
-    const radius = core * (raised ? .20 + .58 * Math.sqrt(i / 13) : rho + (.49 - rho) * gather.x);
-    const angle = raised ? 2.399963 * i + swirlPhase + .046 * flowPhase * (1 - i / 20) : i * 2.399 + swirlPhase * (1.25 - rho);
-    const x = radius * Math.cos(angle), y = radius * Math.sin(angle);
-    let cx = x, cy = y;
-    for (let k = 0; k < 2; k++) {
-      const r = rips[k], dx = Math.cos(r.angle.x), dy = Math.sin(r.angle.x);
-      const along = x * dx + y * dy, across = y * dx - x * dy;
-      const force = r.pull.x * smooth((along + 30) / 46);
-      const push = force * (9 + .29 * along), squeeze = force * .38 * across;
-      cx += push * dx + squeeze * dy; cy += push * dy - squeeze * dx;
-    }
-    if (raised && wet) {
-      let weight = 0, dx = 0, dy = 0;
-      for (let k = 0; k < 64; k++) {
-        const p = particles[k], u = p.mx - cx, v = p.my - cy;
-        const w = Math.max(0, 1 - (u * u + v * v) / 144);
-        weight += w * w; dx += w * w * (p.x - p.mx); dy += w * w * (p.y - p.my);
-      }
-      if (weight > 0) { cx += dx / weight; cy += dy / weight; }
-    }
-    if (raised) deposit(cx, -cy, 3.2, .085, true);
-    else deposit(cx, -cy, core * (.25 + .12 * unit(clot.x)), 1.8 * unit(clot.x), false);
-  }
-}
-function surface(wet) {
-  const t = tearAge / .45, range = tearDistance + 12 * t - 9 * t * t;
-  const x1 = range * Math.cos(tearAngle + .36 * t), y1 = -range * Math.sin(tearAngle + .36 * t);
-  const x2 = range * Math.cos(tearAngle - .28 * t), y2 = -range * Math.sin(tearAngle - .28 * t);
-  const reaching = wet && (rips[0].pull.x > .001 || rips[1].pull.x > .001);
-  height.fill(0); absorption.fill(0); waveGlow.fill(0);
-  for (let i = 0; i < pixels; i++) {
-    let d = distance[i];
-    if ((reaching || t < 1) && rho[i] < 65) {
-      if (reaching) d = rasterRip(i, rasterRip(i, d, rips[lead]), rips[1 - lead]);
-      if (t < 1) {
-        d = union(d, Math.sqrt((px[i] - x1) ** 2 + (py[i] - y1) ** 2) - 2.1 * (1 - t * t), 2.2);
-        if (twin) d = union(d, Math.sqrt((px[i] - x2) ** 2 + (py[i] - y2) ** 2) - 1.2 * (1 - t * t), 2.2);
-      }
-      distance[i] = d;
-    }
-    if (d >= 0) continue;
-    const a = lut[i], b = (a + 1) & 511, v = 1 - unit(-d / 11);
-    let crest = 0;
-    for (let j = 0; j < 4; j++) {
-      const w = waves[j];
-      if (w.age >= .55) continue;
-      const front = rho[i] / 31 - 3.2 * w.age, attenuation = front * front / .018 + 4 * w.age;
-      if (attenuation < 8) crest += w.strength * gaussian[Math.round(attenuation * 128)];
-    }
-    waveGlow[i] = crest;
-    const h = 9 * Math.sqrt(1 - v * v) + (membrane[a] + fraction[i] * (membrane[b] - membrane[a])) * unit(rho[i] / 31);
-    height[i] = Math.max(0, h + 1.6 * crest);
-  }
-  deposits(wet);
-}
-
-const hdrR = field(), hdrG = field(), hdrB = field();
-const brightR = field();
-const logoPixels = new Uint8ClampedArray(256 * 256 * 4);
-const logo = $('.brand img');
-logo.decode().then(() => {
-  const source = new OffscreenCanvas(256, 256).getContext('2d');
-  source.drawImage(logo, 0, 0, 256, 256);
-  // Replace the printed cursor with dark glass before the live cursor moves independently.
-  source.beginPath();
-  source.moveTo(118, 108); source.lineTo(136, 123); source.lineTo(129, 124);
-  source.lineTo(134, 133); source.lineTo(129, 136); source.lineTo(124, 126); source.lineTo(118, 130);
-  source.closePath();
-  source.lineWidth = 3;
-  source.strokeStyle = source.fillStyle = '#270205';
-  source.stroke(); source.fill();
-  logoPixels.set(source.getImageData(0, 0, 256, 256).data);
-  restart();
-}).catch(() => { /* Local file previews can block canvas readback. Keep procedural shading. */ });
-const linear = Float32Array.from({ length: 256 }, (_, i) => (i / 255) ** 2.2);
-function sample(i, tx, ty) {
-  const top = logoPixels[i] + tx * (logoPixels[i + 4] - logoPixels[i]);
-  const bottom = logoPixels[i + 1024] + tx * (logoPixels[i + 1028] - logoPixels[i + 1024]);
-  return linear[Math.round(top + ty * (bottom - top))];
-}
-const scratch = new Float32Array(pixels / 2), half = new Float32Array(pixels / 4), quarter = new Float32Array(pixels / 16);
-function plasmaSin(angle) {
-  const x = angle * .15915494, t = x - Math.round(x);
-  const y = 8 * t * (1 - 2 * Math.abs(t));
-  return y * (.775 + .225 * Math.abs(y));
-}
-function shade(wet) {
-  const cs = Math.cos(swirlPhase * .35), sn = Math.sin(swirlPhase * .35);
-  const flow = flowPhase * .55;
-  const glintX = 3.8 * Math.sin(.83 * idleTime), glintY = 1.6 * Math.cos(1.16 * idleTime);
-  let pullX = 0, pullY = 0;
-  for (let i = 0; i < 2; i++) {
-    const r = rips[i];
-    pullX += unit(r.pull.x) * Math.cos(r.angle.x);
-    pullY -= unit(r.pull.x) * Math.sin(r.angle.x);
-  }
-  const energy = .55 * voice + .45 * pressure + .45 * (heat.x - .20) + flare;
-  const c = unit(clot.x), clarity = 1 - .94 * c * c * c;
-  const po2 = 18 + 62 * unit(oxygen), cubic = po2 * po2 * po2, sat = cubic / (cubic + 17576);
-  const albedoR = (.25 + .39 * sat) * (1 - .74 * c * c * c), albedoG = .021 + .054 * sat, albedoB = .041 + .011 * sat;
-  const specGain = .72 + .65 * air;
-  brightR.fill(0);
-  for (let i = Math.max(n + 1, inset * n); i < pixels - Math.max(n + 1, inset * n); i++) {
-    const d = distance[i];
-    if (d >= .4 || i % n === 0 || i % n === n - 1) continue;
-    const dx = (height[i - 1] - height[i + 1]) * (.5 * zoom), dy = (height[i - n] - height[i + n]) * (.5 * zoom);
-    const nz = 1 / Math.sqrt(1 + dx * dx + dy * dy), nx = dx * nz, ny = dy * nz;
-    const key = -.54986255 * nx - .61984506 * ny + .55986005 * nz;
-    const diffuse = .05 + .18 * unit((key + .35) / 1.35);
-    const grazing = (1 - nz) * (1 - nz), depth = smooth(-d / 9) * (1 - grazing);
-    const x = px[i], y = py[i], stretch = smooth((x * pullX + y * pullY + 24) / 52);
-    let u = x - 12 * stretch * pullX, v = y - 12 * stretch * pullY;
-    if (wet && phi[i] > .05) { u -= vx[i] / phi[i]; v -= vy[i] / phi[i]; }
-    const a = .14 * (cs * u - sn * v), b = .14 * (sn * u + cs * v);
-    const swirl = plasmaSin(a + 1.4 * plasmaSin(b + flow));
-    const curl = plasmaSin(b - 1.7 * swirl - flow);
-    const pocket = plasmaSin(a + b + 2.2 * curl + flow);
-    const eddy = smooth(.48 + .36 * pocket - .38 * swirl);
-    const fold = plasmaSin(3.2 * a - 2.8 * b + 2.1 * pocket + curl);
-    const strand = 1 - Math.abs(plasmaSin(2.4 * b + 1.8 * swirl + 1.3 * curl + .58 * pocket + .32 * fold + flow));
-    const pair = strand * strand, vein = pair * pair * pair;
-    const trans = clarity / (1 + absorption[i]);
-    const inner = trans * (.002 + .034 * (1 - eddy) + .4 * energy + .5 * waveGlow[i]);
-    const ribbon = trans * (vein + .32 * pair * fold * fold) * (.03 + .35 * energy);
-    const tx = clamp(126.25 + 1.63 * u + 2.6 * swirl + 1.1 * pocket, 0, 254);
-    const ty = clamp(118.75 + 1.63 * v + 2.2 * curl - 1.2 * swirl, 0, 254);
-    const index = 4 * (Math.floor(tx) + 256 * Math.floor(ty));
-    const fx = tx - Math.floor(tx), fy = ty - Math.floor(ty);
-    const glass = .95 + .15 * depth + .2 * energy;
-    const dot = unit(-.43 * nx - .51 * ny + .745 * nz);
-    const x2 = dot * dot, x4 = x2 * x2, x8 = x4 * x4, x16 = x8 * x8, x32 = x16 * x16;
-    const across = (.75 * x - .66 * y - glintX) * .115, arc = (.66 * x + .75 * y + 31 + glintY - 2.6 * across * across) * .65;
-    const crescent = unit(1 - arc * arc - across * across) * smooth(-d * .45);
-    const spec = 4 * x32 * x32 * x32 * specGain + 5 * crescent * crescent;
-    const rim = grazing * unit(.68 * nx + .73 * ny + .55) * (1 + presence);
-    const meniscus = smooth(1 + d * 1.25);
-    let red = glass * sample(index, fx, fy) + .002 + albedoR * diffuse * .065 + inner + ribbon + spec + .62 * rim + .38 * meniscus;
-    let green = glass * sample(index + 1, fx, fy) + albedoG * diffuse * .025 + .012 * inner + .09 * ribbon + spec + .035 * rim;
-    let blue = glass * sample(index + 2, fx, fy) + albedoB * diffuse * .045 + .015 * inner + .07 * ribbon + spec + .044 * rim;
-    if (wet && film[i] > 0) {
-      const thinRim = film[i] * (.22 + .78 * (1 - nz)), thick = height[i] / 9;
-      red += thinRim * .24 * gaussian[Math.round(205 * thick)];
-      green += thinRim * .012 * gaussian[Math.round(640 * thick)];
-      blue += thinRim * .016 * gaussian[Math.min(1024, Math.round(896 * thick))];
-    }
-    hdrR[i] = red; hdrG[i] = green; hdrB[i] = blue;
-    const weight = smooth(.5 - d * 1.6) * smooth(red / .55);
-    brightR[i] = red * weight;
-  }
-}
-function down(src, dst, size) {
-  const h = size / 2;
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < h; x++) {
-      const i = y * size + 2 * x, left = x === 0 ? i : i - 1, right = Math.min(i + 2, (y + 1) * size - 1);
-      scratch[y * h + x] = (src[left] + src[right] + 3 * (src[i] + src[i + 1])) * .125;
-    }
-  }
-  for (let y = 0; y < h; y++) {
-    const mid = 2 * y * h, top = Math.max(0, mid - h), bottom = Math.min(2 * y + 2, size - 1) * h;
-    for (let x = 0; x < h; x++) {
-      dst[y * h + x] = (scratch[top + x] + scratch[bottom + x] + 3 * (scratch[mid + x] + scratch[mid + h + x])) * .125;
-    }
-  }
-}
-function up(src, dst, size, combine) {
-  const h = size / 2;
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < h; x++) {
-      const i = y * h + x, j = y * size + 2 * x;
-      scratch[j] = src[i];
-      scratch[j + 1] = (src[i] + src[y * h + Math.min(x + 1, h - 1)]) * .5;
-    }
-  }
-  for (let y = 0; y < size; y++) {
-    const top = (y >> 1) * size, bottom = Math.min((y + 1) >> 1, h - 1) * size;
-    for (let x = 0; x < size; x++) {
-      const value = (scratch[top + x] + scratch[bottom + x]) * .5, i = y * size + x;
-      dst[i] = combine ? (dst[i] + value) * .5 : value;
-    }
-  }
-}
-function bloom(channel) {
-  down(channel, half, n);
-  down(half, quarter, n / 2);
-  up(quarter, half, n / 2, true);
-  up(half, channel, n, false);
-}
-// CoreGraphics takes premultiplied bytes. ImageData takes straight alpha.
-function channel(value, alpha) {
-  return Math.min(Math.round(value * 255), alpha) * 255 / alpha;
-}
-function composite(gain) {
-  rgba.fill(0);
-  for (let i = 0; i < pixels; i++) {
-    const d = distance[i];
-    if (d >= .32 && brightR[i] <= .01) continue;
-    const k = smooth(.5 - d * 1.6), energy = Math.max(brightR[i] - .01, 0);
-    const decay = gaussian[Math.min(1024, Math.round(230.4 * energy))];
-    const under = (1 - k) * Math.min(.30, gain * (1 - decay)) * edgeWindow[i];
-    const alpha = Math.round((k + under) * 255);
-    if (!alpha) continue;
-    const r = hdrR[i] + .06 * brightR[i], g = hdrG[i], b = hdrB[i];
-    const peak = Math.max(r, g, b), scale = 1 / Math.max(1 + .32 * peak, peak);
-    rgba[4 * i] = channel(k * gamma[Math.round(unit(r * scale) * 1023)] + under * .72, alpha);
-    rgba[4 * i + 1] = channel(k * gamma[Math.round(unit(g * scale) * 1023)] + under * .025, alpha);
-    rgba[4 * i + 2] = channel(k * gamma[Math.round(unit(b * scale) * 1023)] + under * .055, alpha);
-    rgba[4 * i + 3] = alpha;
-  }
-}
-
-const cursor = new Path2D('M-4.7 6.6 L-4.7 -6.1 -1.5 -3.8 1.5 -9.3 4.2 -8 1.4 -2.9 5.5 -2.3 Z');
-function drawCursor(density) {
-  const alpha = active ? smooth((density - .08) / .55) : 1;
-  if (!alpha) return;
-  const scale = blood.width * zoom / n, size = scale * (.8 + .2 * alpha + .02 * Math.sin(flowPhase));
-  const angle = speaking ? 2 * Math.sin(flowPhase) * tau / 360 : 0;
-  const dx = size * Math.cos(angle), dy = size * Math.sin(angle);
-  ctx.save();
-  ctx.setTransform(dx, -dy, -dy, -dx, blood.width / 2, blood.height / 2);
-  ctx.globalAlpha = alpha;
-  ctx.shadowBlur = 2.1 * scale;
-  ctx.shadowColor = '#ff2424';
-  ctx.lineJoin = 'round';
-  ctx.lineWidth = .68;
-  ctx.strokeStyle = '#ff2424';
-  ctx.stroke(cursor);
-  ctx.lineWidth = .38;
-  ctx.strokeStyle = '#ff6b5e';
-  ctx.stroke(cursor);
-  ctx.restore();
-}
-
-const splashCanvas = $('#splash'), overlay = splashCanvas?.getContext('2d');
-const pokeButton = $('#poke');
-const stats = { frames: 0, coreMs: 0, overlayMs: 0, grid: n, videoPlaying: false, visible: false };
-let ox = 0, oy = 0, S = 1, dpr = 1, centerX = 0, centerY = 0, dirty = null;
-function measure() {
-  const box = blood.getBoundingClientRect();
-  S = box.width / 124 || 1;
-  centerX = box.left + box.width / 2 + scrollX;
-  centerY = box.top + box.height / 2 + scrollY;
-  if (!overlay) return;
-  const layer = splashCanvas.getBoundingClientRect();
-  ox = centerX - scrollX - layer.left; oy = centerY - scrollY - layer.top;
-  dpr = Math.min(1.5, devicePixelRatio);
-  const w = Math.round(layer.width * dpr), h = Math.round(layer.height * dpr);
-  if (splashCanvas.width !== w || splashCanvas.height !== h) {
-    splashCanvas.width = w; splashCanvas.height = h;
-    dirty = null;
-  }
-}
-measure();
-const layoutObserver = new ResizeObserver(measure);
-layoutObserver.observe(blood);
-if (overlay) layoutObserver.observe(splashCanvas);
-window.addEventListener('resize', measure);
-window.addEventListener('scrollend', measure);
-document.fonts.ready.then(measure);
-
-function bakeSprite(light) {
-  const tile = new OffscreenCanvas(64, 64), paint = tile.getContext('2d');
-  const bitmap = paint.createImageData(64, 64);
-  for (let i = 0; i < 4096; i++) {
-    const x = (i % 64 - 31.5) / 32, y = (Math.floor(i / 64) - 31.5) / 32;
-    const r = Math.hypot(x, y);
-    if (r >= 1) continue;
-    const z = Math.sqrt(1 - r * r), rim = (1 - z) ** 2;
-    const ruby = .021 + .21 * r ** 3 + .8 * rim + .36 * bump(r - .91, .045);
-    let red = ruby, green = .001 + .012 * rim, blue = .003 + .026 * rim, alpha = .94;
-    if (light) {
-      const across = .75 * x - .66 * y, along = .66 * x + .75 * y;
-      const spec = 4 * bump(along + .71 - .65 * across ** 2, .065) * bump(across, .28);
-      const bounce = .92 * bump(along - .78, .15) * bump(across, .47);
-      alpha = unit(spec + bounce);
-      if (alpha < .003) continue;
-      red = (spec + bounce) / alpha;
-      green = (spec + .025 * bounce) / alpha;
-      blue = (spec + .04 * bounce) / alpha;
-    }
-    const scale = 1 / Math.max(1 + .32 * red, red);
-    bitmap.data[4 * i] = 255 * gamma[Math.round(red * scale * 1023)];
-    bitmap.data[4 * i + 1] = 255 * gamma[Math.round(green * scale * 1023)];
-    bitmap.data[4 * i + 2] = 255 * gamma[Math.round(blue * scale * 1023)];
-    bitmap.data[4 * i + 3] = 255 * alpha * smooth((1 - r) * 32);
-  }
-  paint.putImageData(bitmap, 0, 0);
-  return tile;
-}
-const bodySprite = bakeSprite(false), lightSprite = bakeSprite(true);
-const stains = Array.from({ length: 96 }, () => ({ active: false }));
-let randomState = 0xb100df, nextStain = 0, waveCooldown = 0;
-function random() {
-  randomState = (Math.imul(randomState, 1664525) + 1013904223) >>> 0;
-  return randomState / 4294967296;
-}
-function emit(x, y, level) {
-  for (let i = 0; i < 28 + 10 * level; i++) {
-    const angle = random() < .78 ? Math.PI + (random() - .42) * 1.45 : tau * random();
-    const speed = 300 + 480 * random(), vz = 180 + 240 * random();
-    const vx = speed * Math.cos(angle), vy = speed * Math.sin(angle), flight = 2 * vz / 1100;
-    Object.assign(stains[nextStain], {
-      active: true, x, y, z: 0, vx, vy, vz, speed, age: 0, flight, hold: .35 + .45 * random(),
-      startX: x, startY: y, landX: x + vx * flight, landY: y + vy * flight,
-      r: .4 + 1.2 * random(), stretch: 1, trail: 0,
-    });
-    nextStain = (nextStain + 1) % stains.length;
-  }
-}
-function stepStains(dt) {
-  waveCooldown -= dt;
-  for (const s of stains) {
-    if (!s.active) continue;
-    s.age += dt;
-    const landed = s.age - s.flight;
-    if (landed < 0) {
-      s.z = s.age * (s.vz - 550 * s.age);
-      s.x = s.startX + s.vx * s.age;
-      s.y = s.startY + s.vy * s.age + s.z * .35;
-      s.stretch = 1 + s.speed / 900;
+function buildMask(rect) {
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.ceil(width); canvas.height = Math.ceil(height);
+  const ctx = canvas.getContext('2d');
+  ctx.translate(-rect.left, -rect.top);
+  targets = [];
+  for (const element of hero.querySelectorAll('h1, .subline, .install, .install-box, a.clone-btn, .tape')) {
+    const bounds = element.getBoundingClientRect();
+    const name = element.matches('a.tape, a.clone-btn') ? 'clone' : element.classList[0] || element.localName;
+    const id = targets.push({ name, x: bounds.left + bounds.width / 2 - rect.left - cx,
+      y: cy + rect.top - bounds.top - bounds.height / 2, width: bounds.width, height: bounds.height });
+    ctx.fillStyle = `rgb(${id * 32},0,0)`;
+    if (!element.matches('h1, .subline')) {
+      ctx.beginPath();
+      ctx.roundRect(bounds.x, bounds.y, bounds.width, bounds.height, 5);
+      ctx.fill();
       continue;
     }
-    s.z = 0;
-    const bead = smooth((landed - s.hold) / .18);
-    s.stretch = 1 + (1 / Math.sqrt(clamp(s.vz / s.speed, .35, 1)) - 1) * (1 - bead);
-    const home = unit((landed - s.hold - .18) / .42);
-    s.x = s.landX * (1 - home * home); s.y = s.landY * (1 - home * home);
-    s.trail = .085 * home;
-    if (home < 1) continue;
-    s.active = false;
-    if (waveCooldown <= 0) { pushWave(.18, true); waveCooldown = .06; }
-  }
-}
-
-function bead(p, radius, stretch, speed) {
-  const x = (ox + p.x * S) * dpr, y = (oy - p.y * S) * dpr, r = radius * S * dpr;
-  const a = r * stretch, b = r / stretch;
-  if (x + a < 0 || y + a < 0 || x - a > splashCanvas.width || y - a > splashCanvas.height) return;
-  const ux = speed ? p.vx / speed : 1, uy = speed ? -p.vy / speed : 0;
-  overlay.setTransform(a * ux, a * uy, -b * uy, b * ux, x, y);
-  overlay.drawImage(bodySprite, -1, -1, 2, 2);
-  overlay.setTransform(b, 0, 0, b, x, y);
-  overlay.drawImage(lightSprite, -1, -1, 2, 2);
-}
-function ligament(p) {
-  const q = p.link;
-  const dx = q.x - p.x, dy = q.y - p.y, length = Math.hypot(dx, dy);
-  const limit = 9 * (p.r + q.r);
-  if (length >= limit || length < 1 || Math.hypot(p.x, p.y) <= 44) return;
-  const dot = (p.x * dx + p.y * dy) / length;
-  const disc = dot * dot + 44 ** 2 - p.x ** 2 - p.y ** 2;
-  const end = disc > 0 && dot < 0 ? Math.min(length, -dot - Math.sqrt(disc)) : length;
-  const x = p.x + dx * end / length, y = p.y + dy * end / length;
-  const w = .62 * p.r * (1 - smooth(length / limit)) * (1 - smooth(age / .32));
-  const nx = -dy * w / length, ny = dx * w / length;
-  const mx = (p.x + x) / 2, my = (p.y + y) / 2;
-  overlay.beginPath();
-  overlay.moveTo(p.x + nx, p.y + ny);
-  overlay.quadraticCurveTo(mx, my, x + .4 * nx, y + .4 * ny);
-  overlay.lineTo(x - .4 * nx, y - .4 * ny);
-  overlay.quadraticCurveTo(mx, my, p.x - nx, p.y - ny);
-  overlay.fillStyle = '#b60919'; overlay.fill();
-}
-function curve(points) {
-  overlay.lineTo(points[0].x, points[0].y);
-  for (let i = 1; i < points.length; i++) {
-    const a = points[i - 2] || points[0], b = points[i - 1], c = points[i], d = points[i + 1] || c;
-    overlay.bezierCurveTo(b.x + (c.x - a.x) / 6, b.y + (c.y - a.y) / 6,
-      c.x - (d.x - b.x) / 6, c.y - (d.y - b.y) / 6, c.x, c.y);
-  }
-}
-function ribbon() {
-  const ordered = [...hand.strand].sort((a, b) => (a.x * hand.dx + a.y * hand.dy) - (b.x * hand.dx + b.y * hand.dy));
-  const raw = [{ x: 21 * hand.dx, y: 21 * hand.dy, r: 5.5, area: 90 }, ...ordered];
-  const points = raw.map((p, i) => {
-    if (i === 0 || i === raw.length - 1) return p;
-    const a = raw[i - 1], c = raw[i + 1];
-    return { x: .25 * a.x + .5 * p.x + .25 * c.x, y: .25 * a.y + .5 * p.y + .25 * c.y, r: p.r, area: p.area };
-  });
-  const left = [], right = [], sheen = [];
-  for (let i = 0; i < points.length; i++) {
-    const p = points[i], prev = points[i - 1] || p, next = points[i + 1] || p;
-    const dx = next.x - prev.x, dy = next.y - prev.y, length = Math.max(.25, Math.hypot(dx, dy));
-    const spacing = length / (prev === p || next === p ? 1 : 2);
-    const taper = 1 - .35 * (i / Math.max(1, points.length - 1));
-    const w = clamp(p.area / (2.2 * spacing), 1.1, p.r * taper) * smooth(hand.pinch / .12);
-    const nx = -dy * w / length, ny = dx * w / length;
-    left.push({ x: p.x + nx, y: p.y + ny });
-    right.push({ x: p.x - nx, y: p.y - ny });
-    sheen.push({ x: p.x - .36 * w, y: p.y + .42 * w });
-  }
-  overlay.lineJoin = 'round'; overlay.lineCap = 'round';
-  overlay.beginPath(); overlay.moveTo(left[0].x, left[0].y); curve(left); curve(right.reverse()); overlay.closePath();
-  overlay.fillStyle = '#7c0310'; overlay.fill();
-  overlay.strokeStyle = '#d91c2f'; overlay.lineWidth = .38; overlay.stroke();
-  overlay.beginPath(); overlay.moveTo(sheen[0].x, sheen[0].y); curve(sheen);
-  overlay.strokeStyle = '#ffbcc299'; overlay.lineWidth = .32; overlay.stroke();
-}
-function drawOverlay() {
-  if (!overlay) return;
-  const scale = S * dpr;
-  let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity;
-  function include(x, y, radius) {
-    const X = ox * dpr + x * scale, Y = oy * dpr - y * scale, pad = radius * scale + 3;
-    left = Math.min(left, X - pad); right = Math.max(right, X + pad);
-    top = Math.min(top, Y - pad); bottom = Math.max(bottom, Y + pad);
-  }
-  if (active) {
-    for (const p of particles) {
-      if (inCore(p) < 1) include(p.x, p.y, 2 * p.r);
-      if (age < .32 && p.link && Math.hypot(p.x, p.y) > 44) {
-        include(p.x, p.y, p.r); include(p.link.x, p.link.y, p.r);
+    const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+    const range = document.createRange();
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const style = getComputedStyle(node.parentElement);
+      ctx.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+      const metrics = ctx.measureText('H');
+      const baseline = (metrics.fontBoundingBoxAscent - metrics.fontBoundingBoxDescent) / 2;
+      for (let i = 0; i < node.length; i++) {
+        const char = node.data[i];
+        if (!char.trim()) continue;
+        range.setStart(node, i); range.setEnd(node, i + 1);
+        for (const r of range.getClientRects()) {
+          ctx.fillText(style.textTransform === 'uppercase' ? char.toUpperCase() : char, r.x, r.y + r.height / 2 + baseline);
+        }
       }
     }
   }
-  if (hand.pinch) {
-    include(0, 0, 30);
-    for (const p of hand.strand) include(p.x, p.y, p.r + 1);
-    // Include the Catmull-Rom control points even when the tip reverses direction.
-    const pad = Math.max(right - left, bottom - top) / 6;
-    left -= pad; right += pad; top -= pad; bottom += pad;
+  mask = ctx.getImageData(0, 0, canvas.width, canvas.height);
+}
+function ink(x, y) {
+  const col = Math.floor(cx + x), row = Math.floor(cy - y);
+  if (col < 0 || row < 0 || col >= mask.width || row >= mask.height) return 0;
+  const offset = 4 * (col + row * mask.width);
+  return mask.data[offset + 3] > 127 ? Math.round(mask.data[offset] / 32) : 0;
+}
+function measure() {
+  const rect = splash.getBoundingClientRect(), mark = blood.getBoundingClientRect();
+  width = rect.width; height = rect.height;
+  cx = mark.left + mark.width / 2 - rect.left; cy = mark.top + mark.height / 2 - rect.top;
+  radius = mark.width * .31;
+  dpr = Math.min(devicePixelRatio, 1.5);
+  splash.width = Math.round(width * dpr); splash.height = Math.round(height * dpr);
+  for (const p of particles) {
+    p.hx = p.baseX * radius; p.hy = p.baseY * radius;
+    p.r = p.r0 = p.size * radius;
+    if (p.state === 'BODY') { p.x = p.hx; p.y = p.hy; }
   }
-  for (const s of stains) {
-    if (!s.active) continue;
-    include(s.x, s.y, 2 * s.r);
-    if (s.trail) include(s.x + s.landX * s.trail, s.y + s.landY * s.trail, 1);
-  }
-  const current = left < right ? { left, right, top, bottom } : null;
-  if (dirty) {
-    left = Math.min(left, dirty.left); right = Math.max(right, dirty.right);
-    top = Math.min(top, dirty.top); bottom = Math.max(bottom, dirty.bottom);
-  }
-  if (left >= right) return;
-  overlay.resetTransform();
-  overlay.clearRect(Math.floor(left), Math.floor(top), Math.ceil(right) - Math.floor(left), Math.ceil(bottom) - Math.floor(top));
-  dirty = current;
-  if (!current) return;
-  overlay.setTransform(scale, 0, 0, -scale, ox * dpr, oy * dpr);
-  if (age < .32 && active) for (const p of particles) if (p.link) ligament(p);
-  if (hand.pinch) ribbon();
-  overlay.beginPath();
-  for (const s of stains) {
-    if (!s.active || !s.trail) continue;
-    overlay.moveTo(s.x, s.y); overlay.lineTo(s.x + s.landX * s.trail, s.y + s.landY * s.trail);
-  }
-  overlay.lineWidth = .56; overlay.strokeStyle = '#bc0b1caa'; overlay.stroke();
-  overlay.lineWidth = .17; overlay.strokeStyle = '#ffabb1bb'; overlay.stroke();
-  if (active) for (const p of particles) {
-    const k = inCore(p);
-    if (k >= 1) continue;
-    const speed = Math.hypot(p.vx, p.vy);
-    const pinch = hand.strand.includes(p) ? 1 - .7 * smooth(hand.pinch / .12) : 1;
-    bead(p, p.r * Math.sqrt(1 - k) * pinch, 1 + Math.min(.85, speed / 900), speed);
-  }
-  for (const s of stains) if (s.active) bead(s, s.r, s.stretch, s.speed);
+  buildMask(rect);
 }
 
-let frame = null, last = 0, armed = false, quietSince = -Infinity;
-function drawBlood() {
-  conserveArea();
-  prepareRays();
-  let mean = 1, density = 0;
-  if (active) {
-    let sum = 0;
-    for (const p of particles) {
-      const w = Math.max(0, 1 - (p.x * p.x + p.y * p.y) / 144);
-      density += p.area * (3 / (Math.PI * 144)) * w * w;
-      sum += p.s;
+function transition(p, state) {
+  p.state = state;
+  p.wet = state === 'BODY' ? p.density : 1;
+  p.age = 0;
+}
+function launch(p, vx, vy, duration) {
+  transition(p, 'FLY');
+  p.vx = vx; p.vy = vy; p.duration = duration;
+  p.seen = 0; p.target = null;
+}
+function burst(x, y, level) {
+  if (!render || reduced.matches || hand.held || stats.videoPlaying) return;
+  const strength = 1 + .13 * (level - 1);
+  recoil = 1 - smooth(Math.hypot(x, y) / radius);
+  const title = targets.find(t => t.name === 'h1');
+  const clone = targets.find(t => t.name === 'clone');
+  for (const [i, p] of spray.entries()) {
+    const group = i < 24 ? Math.floor(i / 3) : i - 16;
+    const lead = spray[i - i % 3];
+    p.x = x; p.y = y;
+    if (p.satellite) {
+      const lag = 1 - .055 * (i % 3);
+      launch(p, lead.vx * lag, lead.vy * lag, lead.duration);
+    } else if (group < 11) {
+      const target = group === 6 || group === 7 ? clone : title;
+      const dx = target.x - x + random(-.41, .41) * target.width;
+      const dy = target.y - y + random(-.36, .36) * target.height;
+      const flight = clamp(Math.hypot(dx, dy) / random(1030, 1440), .26, .83) / strength;
+      launch(p, dx / flight, dy / flight + gravity * flight / 2, flight + .22);
+    } else {
+      const angle = (group - 11) * 1.257 + random(-.25, .25);
+      const speed = random(330, 740) * strength;
+      launch(p, speed * Math.cos(angle), speed * Math.sin(angle), .62);
     }
-    mean = sum / 64;
   }
-  const wet = mean < 1;
-  liquidFields(wet, mean);
-  surface(wet);
-  shade(wet);
-  bloom(brightR);
-  composite((.35 + .65 * mean) * (.16 + .14 * pressure));
-  rasterCtx.putImageData(image, 0, 0);
-  ctx.clearRect(0, 0, blood.width, blood.height);
-  ctx.drawImage(raster, 0, 0, blood.width, blood.height);
-  drawCursor(density);
-}
-let slowFrames = 0, fastFrames = 0;
-function animate(now) {
-  frame = null;
-  const elapsed = clamp((now - last) * .001, 0, armed ? .0167 : .05);
-  last = Math.max(last, now);
-  if (elapsed > 0) armed = false;
-  if (!hand.held && hand.pinch) {
-    hand.pinch = Math.max(0, hand.pinch - elapsed);
-    if (!hand.pinch) hand.strand = [];
-  }
-  stepStains(elapsed);
-  stepVisual(elapsed);
-  const start = performance.now();
-  drawBlood();
-  const painted = performance.now();
-  drawOverlay();
-  stats.frames++;
-  stats.coreMs = painted - start; stats.overlayMs = performance.now() - painted;
-  stats.grid = n;
-  slowFrames = stats.coreMs > 5 ? slowFrames + 1 : 0;
-  fastFrames = stats.coreMs <= 4.5 * (256 / 320) ** 2 ? fastFrames + 1 : 0;
-  if (n === 320 && slowFrames >= 3) configureGrid(256);
-  if (n === 256 && fastFrames >= 90 && !active) configureGrid(320);
-  if (active || dirty || (stats.visible && (!reduced.matches || speaking || beatAge < 1 || now - quietSince < 4000))) {
-    frame = requestAnimationFrame(animate);
+  for (const p of body) {
+    if (p.state !== 'BODY') continue;
+    const angle = Math.atan2(p.y - y, p.x - x);
+    const vx = Math.cos(angle), vy = Math.sin(angle);
+    if (p.i < contour.length && p.i % 4 === 0) {
+      const speed = random(380, 725) * strength;
+      launch(p, speed * (vx - .29), speed * vy + 138, random(.42, .72));
+    } else {
+      p.vx += vx * 185 * strength; p.vy += vy * 185 * strength;
+    }
   }
 }
-function restart() {
-  if (stats.videoPlaying || frame !== null || (!stats.visible && !active && !dirty)) return;
-  last = performance.now();
-  frame = requestAnimationFrame(animate);
-}
-new IntersectionObserver(([entry]) => {
-  stats.visible = entry.isIntersecting;
-  restart();
-}).observe($('#hero') || pokeButton);
-reduced.addEventListener('change', () => {
-  if (reduced.matches) {
-    release(true);
-    for (const s of stains) s.active = false;
-    active = false; hand.pinch = 0; hand.strand = [];
+function stick(p, id, x, y) {
+  const target = targets[id - 1].name;
+  stats.hits[target] = (stats.hits[target] ?? 0) + 1;
+  const drops = p.i >= 64 && p.i < 88 ? particles.slice(p.i, p.i + 3) : [p];
+  const slip = random(14, 28), duration = random(1, 1.8);
+  for (const [i, drop] of drops.entries()) {
+    transition(drop, 'STUCK');
+    drop.target = target; drop.targetId = id; drop.duration = duration;
+    drop.x = x + i * p.r * .09; drop.y = y + i * p.r * .55;
+    drop.slip = i ? slip * .3 : slip;
+    drop.vx = 0; drop.vy = -drop.slip;
+    drop.outside = 0; drop.delay = random(.12, .2);
   }
-  restart();
-});
-mic.onclick = () => {
-  speaking = !speaking;
-  if (!speaking) quietSince = performance.now();
-  toggle(mic, speaking);
-  restart();
-};
-function splashAt(x, y, level) {
-  if (hand.held) return;
-  if (!stats.frames) conserveArea();
-  poke(x, y, level, reduced.matches);
-  armed = true;
-  restart();
 }
-let previousClick = -Infinity, firstClick = -Infinity;
-function tap(x, y) {
-  const now = performance.now();
-  let level = 1;
-  if (now - previousClick <= 900) level = 2;
-  if (now - firstClick <= 900) {
-    level = 3;
-    beatAge = -1.15;
-    firstClick = previousClick = -Infinity;
-  } else {
-    firstClick = previousClick;
-    previousClick = now;
+function fly(p) {
+  const x = p.x, y = p.y;
+  p.vy -= gravity * dt;
+  p.x += p.vx * dt; p.y += p.vy * dt;
+  const steps = Math.ceil(Math.hypot(p.x - x, p.y - y) / 3);
+  for (let i = 1; !p.satellite && i <= steps; i++) {
+    const sx = mix(x, p.x, i / steps), sy = mix(y, p.y, i / steps);
+    const id = ink(sx, sy);
+    if (!id || (p.seen & (1 << id))) continue;
+    p.seen |= 1 << id;
+    if (Math.random() < .61) return stick(p, id, sx, sy);
   }
-  splashAt(x, y, level);
+  if (p.age > p.duration) transition(p, 'RETURN');
+}
+function drip(p) {
+  p.vy = -p.slip * (1 + .32 * Math.sin(7 * time + p.i));
+  p.y += p.vy * dt;
+  const contact = p.satellite ? particles[p.i - (p.i - 64) % 3] : p;
+  p.outside = ink(contact.x, contact.y) === p.targetId ? 0 : p.outside + dt;
+  if (p.age > p.duration || p.outside > p.delay) transition(p, 'RETURN');
+}
+function spring(p, k) {
+  const damping = 2 * Math.sqrt(k);
+  p.vx += (k * (p.hx - p.x) - damping * p.vx) * dt;
+  p.vy += (k * (p.hy - p.y) - damping * p.vy) * dt;
+  p.x += p.vx * dt; p.y += p.vy * dt;
+}
+function nearest(point) {
+  return body.filter(p => p.state === 'BODY' && p.i < 58)
+    .sort((a, b) => distance(a, point) - distance(b, point))[0];
+}
+function recruit(p) {
+  transition(p, 'PULL');
+  p.stretch = 0;
+  hand.strand.push(p);
 }
 function grab() {
-  if (hand.id === null || hand.held || reduced.matches) return;
-  if (!stats.frames) conserveArea();
-  if (!active) seed();
-  hand.held = true; hand.pinch = .12;
-  aimX = aimY = 0;
-  const distance = p => (p.x - hand.startX) ** 2 + (p.y - hand.startY) ** 2;
-  const projection = p => p.x * hand.dx + p.y * hand.dy;
-  hand.strand = [...particles].sort((a, b) => distance(a) - distance(b)).slice(0, 22)
-    .sort((a, b) => projection(a) - projection(b));
-  for (const [i, p] of hand.strand.entries()) p.u = (i + 1) / 22;
-  for (const p of particles) p.link = null;
-  age = 0;
-  restart();
-}
-function release(cancelled) {
-  clearTimeout(hand.timer);
-  hand.id = null;
-  if (!hand.held) return;
-  hand.held = false;
-  const fling = !cancelled && !reduced.matches;
-  const fresh = performance.now() - hand.time < 80;
-  for (const p of hand.strand) {
-    const gain = fresh ? .45 * p.u : 0;
-    p.vx = fling ? gain * hand.vx + 7 * (p.qx - p.x) * (1 - p.u) : 0;
-    p.vy = fling ? gain * hand.vy + 7 * (p.qy - p.y) * (1 - p.u) : 0;
-    launchParticle(p);
-    p.u = 0;
+  if (hand.id === null || hand.held) return;
+  hand.held = true;
+  hand.broken = false;
+  const start = { x: hand.startX, y: hand.startY };
+  for (let i = 0; i < 5; i++) {
+    const neighbor = nearest(start);
+    if (!neighbor || (i && distance(start, neighbor) > neighbor.r * 2.5)) break;
+    recruit(neighbor);
   }
-  age = fling ? 0 : .6;
-  restart();
+}
+function pull() {
+  const chain = hand.strand;
+  const tip = chain[0], root = chain.at(-1), next = nearest(root);
+  if (!hand.broken && next && chain.length < 16 && distance(root, next) > 2 * root.r) recruit(next);
+  const ax = 500 * (hand.x - tip.x) - 40 * tip.vx;
+  const ay = 500 * (hand.y - tip.y) - 40 * tip.vy;
+  const gain = Math.min(1, 9000 / Math.hypot(ax, ay));
+  tip.vx += ax * gain * dt; tip.vy += ay * gain * dt;
+  for (const [i, a] of chain.entries()) {
+    const b = chain[i + 1];
+    if (!b) break;
+    const length = Math.max(.001, distance(a, b));
+    const nx = (b.x - a.x) / length, ny = (b.y - a.y) / length;
+    const rate = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny;
+    const impulse = (350 * (length - 1.6 * a.r0) + 18 * rate) * dt;
+    a.vx += nx * impulse; a.vy += ny * impulse;
+    b.vx -= nx * impulse; b.vy -= ny * impulse;
+    a.r = mix(a.r, a.r0 * clamp(Math.sqrt(1.6 * a.r0 / length), .55, 1), .18);
+    a.stretch = length > 2.55 * Math.min(a.r, b.r) ? a.stretch + dt : 0;
+    if (a.stretch >= .05) {
+      for (const drop of chain.splice(i + 1)) launch(drop, drop.vx, drop.vy, .24);
+      hand.broken = true;
+      stats.breaks++;
+      break;
+    }
+  }
+  for (const p of chain) {
+    p.vx += ((p.hx - p.x) * 16 - p.vx * 2) * dt;
+    p.vy += ((p.hy - p.y) * 16 - p.vy * 2) * dt;
+    p.x += p.vx * dt; p.y += p.vy * dt;
+  }
+}
+
+function pulse(age) {
+  return Math.exp(-((age - .11) ** 2) * 330) + .58 * Math.exp(-((age - .32) ** 2) * 430);
+}
+function step() {
+  time += dt; beat += dt;
+  recoil *= Math.exp(-5 * dt);
+  leanX = mix(leanX, aimX, .07); leanY = mix(leanY, aimY, .07);
+  const heart = .025 * pulse(time % (60 / 54)) + .19 * (pulse(beat) + pulse(beat - .62));
+  const voice = mic.getAttribute('aria-pressed') === 'true';
+  const bands = [9, 14, 21, 33].map((freq, i) => voice ? .055 * (1 + Math.sin(freq * time + i)) : 0);
+  if (hand.held) pull();
+  for (const p of particles) {
+    const angle = Math.atan2(p.baseY, p.baseX);
+    const scale = radius * (1 + heart + bands.reduce((sum, band, i) => sum + band * Math.cos((i + 2) * angle), 0));
+    p.hx = p.baseX * scale + leanX + 2.4 * Math.sin(time * 1.3 + p.baseY * 4) + .6 * Math.cos(time * 2 + p.i);
+    p.hy = p.baseY * scale + leanY + 2.2 * Math.cos(time * 1.1 + p.baseX * 5) + .7 * Math.sin(time * 2 + p.i);
+    if (p.i >= 58 && p.i < 64) p.hy += (p.i - 57) * 1.6 * Math.sin(time * 2 + p.i * .23);
+    if (!active(p) || p.state === 'PULL') continue;
+    p.age += dt;
+    p.r = mix(p.r, p.r0, .07);
+    if (p.state === 'FLY') fly(p);
+    else if (p.state === 'STUCK') drip(p);
+    else if (p.state === 'RETURN') {
+      spring(p, 144 * smooth(p.age / .35));
+      if (Math.hypot(p.hx - p.x, p.hy - p.y) < 2 && Math.hypot(p.vx, p.vy) < 32) {
+        transition(p, 'BODY');
+        p.target = null;
+      }
+    } else spring(p, 160);
+  }
+}
+
+let previous = -Infinity, first = -Infinity;
+function tap(x, y) {
+  const now = performance.now();
+  if (now - first <= 900) {
+    beat = 0;
+    first = previous = -Infinity;
+    burst(x, y, 3);
+  } else {
+    first = previous; previous = now;
+    burst(x, y, now - first <= 900 ? 2 : 1);
+  }
+}
+function pointer(event) {
+  const rect = splash.getBoundingClientRect();
+  return { x: event.clientX - rect.left - cx, y: cy + rect.top - event.clientY };
 }
 function track(event) {
-  const x = (event.pageX - centerX) / S, y = (centerY - event.pageY) / S;
-  const length = Math.hypot(x, y);
+  const { x, y } = pointer(event);
   if (hand.id === null) {
-    if (event.pointerType === 'touch' || reduced.matches) return;
-    const pull = 4.5 * (1 - smooth((length - 35) / 46)) / Math.max(30, length);
-    aimX = x * pull; aimY = y * pull;
-    return;
+    if (event.pointerType === 'touch') return;
+    const factor = Math.min(.09, 10 / Math.hypot(x, y));
+    aimX = x * factor; aimY = y * factor;
+  } else if (event.pointerId === hand.id) {
+    hand.x = x; hand.y = y;
+    if (Math.hypot(x - hand.startX, y - hand.startY) >= 8 || performance.now() - hand.down >= 160) grab();
   }
-  if (event.pointerId !== hand.id) return;
-  const now = performance.now();
-  if (x !== hand.x || y !== hand.y) {
-    const rate = 1000 / Math.max(8, now - hand.time);
-    hand.vx = (x - hand.x) * rate; hand.vy = (y - hand.y) * rate;
-    hand.time = now;
-  }
-  hand.x = x; hand.y = y;
-  if (length) { hand.dx = x / length; hand.dy = y / length; }
-  if (Math.hypot(x - hand.startX, y - hand.startY) * S >= 8 || now - hand.down >= 160) grab();
 }
-pokeButton.style.touchAction = 'none';
-pokeButton.addEventListener('pointerdown', event => {
-  if (hand.id !== null || event.button !== 0 || !event.isPrimary) return;
-  measure();
-  pokeButton.setPointerCapture(event.pointerId);
-  hand.id = event.pointerId;
-  hand.down = hand.time = performance.now();
-  hand.x = hand.startX = (event.pageX - centerX) / S;
-  hand.y = hand.startY = (centerY - event.pageY) / S;
-  hand.vx = hand.vy = 0; hand.dx = -1; hand.dy = 0;
-  track(event);
+function release(cancelled) {
+  if (hand.id === null) return;
+  clearTimeout(hand.timer);
+  const id = hand.id, tapped = !cancelled && !hand.held;
+  hand.id = null; hand.held = false;
+  if (poke.hasPointerCapture(id)) poke.releasePointerCapture(id);
+  for (const p of hand.strand) {
+    if (cancelled) transition(p, 'RETURN');
+    else launch(p, p.vx, p.vy, .23);
+  }
+  hand.strand = [];
+  if (tapped) tap(hand.x, hand.y);
+}
+poke.addEventListener('pointerdown', event => {
+  if (!render || reduced.matches || stats.videoPlaying || hand.id !== null || event.button !== 0 || !event.isPrimary) return;
+  poke.setPointerCapture(event.pointerId);
+  hand.id = event.pointerId; hand.down = performance.now();
+  const { x, y } = pointer(event);
+  hand.x = hand.startX = x; hand.y = hand.startY = y;
+  aimX = aimY = 0;
   hand.timer = setTimeout(grab, 160);
 });
-pokeButton.addEventListener('pointermove', track);
-pokeButton.addEventListener('pointerleave', () => { aimX = aimY = 0; });
-pokeButton.addEventListener('pointerup', event => {
+poke.addEventListener('pointermove', track);
+poke.addEventListener('pointerleave', () => { aimX = aimY = 0; });
+poke.addEventListener('pointerup', event => {
   if (event.pointerId !== hand.id) return;
   track(event);
-  const tapped = !hand.held;
   release(false);
-  if (tapped) tap(hand.x, hand.y);
 });
 for (const type of ['pointercancel', 'lostpointercapture']) {
-  pokeButton.addEventListener(type, event => {
+  poke.addEventListener(type, event => {
     if (event.pointerId === hand.id) release(true);
   });
 }
-pokeButton.addEventListener('click', event => {
+poke.addEventListener('click', event => {
   if (event.detail === 0) tap(0, 0);
 });
-window.bloodfallFluid = {
-  splash(level = 1) { splashAt(0, 0, clamp(Math.round(level), 1, 3)); },
-  setVideoPlaying(playing) {
-    stats.videoPlaying = Boolean(playing);
-    if (!playing) { restart(); return; }
-    cancelAnimationFrame(frame);
-    frame = null;
+mic.addEventListener('click', () => mic.setAttribute('aria-pressed', String(mic.getAttribute('aria-pressed') !== 'true')));
+
+let render, frame, last, accumulator = 0;
+function animate(now) {
+  accumulator = Math.min(.05, accumulator + Math.max(0, now - last) / 1000);
+  last = now;
+  while (accumulator >= dt) { step(); accumulator -= dt; }
+  render();
+  frame = requestAnimationFrame(animate);
+}
+function sync() {
+  const enabled = Boolean(render) && !reduced.matches;
+  blood.style.background = enabled ? 'none' : 'center / 145% auto no-repeat url("./img/logo-mark.png")';
+  blood.style.maskImage = enabled ? 'none' : 'radial-gradient(ellipse 36% 47%,black 89%,transparent)';
+  splash.style.visibility = enabled ? 'visible' : 'hidden';
+  poke.style.touchAction = enabled ? 'none' : 'auto';
+  mic.disabled = !enabled;
+  cancelAnimationFrame(frame);
+  if (!enabled || document.hidden || !stats.visible || stats.videoPlaying) {
     release(true);
-  },
+    return;
+  }
+  last = performance.now();
+  frame = requestAnimationFrame(animate);
+}
+function initialize() {
+  if (!render && !reduced.matches && logo.naturalWidth) {
+    const gl = splash.getContext('webgl2', { alpha: true, premultipliedAlpha: true, antialias: false, depth: false, stencil: false });
+    if (gl && !gl.isContextLost()) {
+      try {
+        render = createRenderer(gl);
+        measure();
+      } catch (error) {
+        render = null;
+        console.error(error);
+      }
+    }
+  }
+  sync();
+}
+splash.addEventListener('webglcontextlost', event => {
+  event.preventDefault();
+  render = null;
+  sync();
+});
+splash.addEventListener('webglcontextrestored', initialize);
+reduced.addEventListener('change', initialize);
+document.addEventListener('visibilitychange', sync);
+new IntersectionObserver(([entry]) => {
+  stats.visible = entry.isIntersecting;
+  sync();
+}).observe(hero);
+function resize() {
+  if (render) measure();
+}
+window.addEventListener('resize', resize);
+new ResizeObserver(resize).observe(hero);
+document.fonts.ready.then(resize);
+window.bloodfallFluid = {
+  splash(level = 1) { burst(0, 0, clamp(level, 1, 3)); },
+  setVideoPlaying(playing) { stats.videoPlaying = Boolean(playing); sync(); },
 };
-if (new URLSearchParams(location.search).has('qa')) window.__bfFluidQa = { particles, stains, hand, stats };
+if (new URLSearchParams(location.search).has('qa')) {
+  window.__bfFluidQa = { particles, get stains() { return particles.filter(p => p.state === 'STUCK'); }, hand, stats, ink };
+}
+logo.addEventListener('load', initialize, { once: true });
+initialize();
