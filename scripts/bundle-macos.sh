@@ -28,7 +28,7 @@ cat > "$plist" <<'PLIST'
     <key>LSUIElement</key><true/>
     <key>NSMicrophoneUsageDescription</key><string>BloodFall listens to your voice so you can control your Mac by speaking.</string>
     <key>NSSpeechRecognitionUsageDescription</key><string>BloodFall transcribes your voice on-device to execute desktop commands.</string>
-    <key>NSAppleEventsUsageDescription</key><string>BloodFall controls apps on your Mac when you ask it to perform a task.</string>
+    <key>NSAppleEventsUsageDescription</key><string>BloodFall uses Automation to query and control scriptable Mac apps faster on your behalf.</string>
 </dict>
 </plist>
 PLIST
@@ -98,13 +98,13 @@ codesign --verify --deep --strict "$app"
 
 if [[ -e dist/BloodFall.app ]]; then
     # mv nests a directory inside an existing bundle. Swap both paths in one rename instead.
-    swift - "$app" dist/BloodFall.app <<'SWIFT'
-import Darwin
-if renamex_np(CommandLine.arguments[1], CommandLine.arguments[2], UInt32(RENAME_SWAP)) != 0 {
-    perror("Cannot replace BloodFall.app")
-    exit(1)
+    cat > "$stage/swap.blood" <<'BLOOD'
+namespace swap
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } { std.sys.Fs.exchange("BloodFall.app", "../BloodFall.app")? }
 }
-SWIFT
+BLOOD
+    (cd "$stage" && blood run swap.blood)
 else
     mv "$app" dist/BloodFall.app
 fi
