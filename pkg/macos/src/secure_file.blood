@@ -1,0 +1,124 @@
+namespace fall.macos
+
+pub struct SecureRead {
+    pub text: str,
+    pub mode: u32,
+    pub repaired: bool,
+}
+
+priv fn secure_uid() -> Option<u32> needs { PrefsSystem } {
+    let getuid = dl_sym(DL_RTLD_DEFAULT, "getuid")
+    if getuid == 0 { return .None }
+    .Some(PrefsIdentity.getuid(getuid))
+}
+
+priv fn secure_parent(dir: str) -> bool needs { PrefsSystem } {
+    let raw = std.os.lstat(if dir.is_empty() { "." } else { dir }) ?? return false
+    std.sys.stat_meta(raw).kind == .Dir && std.sys.stat_uid(raw) == (secure_uid() ?? return false)
+}
+
+priv fn secure_directory(dir: str) -> bool needs { std.sys.Fs, PrefsSystem } {
+    if dir.is_empty() { return secure_parent(dir) }
+    if (try std.sys.Fs.create_dir_mode(dir, 0o700)) is .Err(e) {
+        if e.kind == .Exists { return secure_parent(dir) }
+        if e.kind != .NotFound || !secure_directory(std.path.parent(dir) ?? return false) { return false }
+        std.sys.Fs.create_dir_mode(dir, 0o700) ?? return false
+    }
+    secure_parent(dir)
+}
+
+priv fn secure_snapshot(path: str, max_bytes: u64) -> Result<Option<SecureRead>, str> needs { std.sys.Fs, PrefsSystem } {
+    if path.is_empty() { return .Err("Empty secure file path") }
+    let fd = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch {
+        e => {
+            if e.kind == .NotFound { return .Ok(.None) }
+            return .Err("Cannot open secure file")
+        },
+    }
+    defer std.sys.Fs.close(move fd) ?? ()
+    if std.sys.Fs.native_fd(fd).is_none() { return .Err("Expected a host file") }
+    let raw = fd.fstat() ?? return .Err("Cannot stat secure file")
+    let info = std.sys.stat_meta(raw)
+    if info.kind != .File || info.len > max_bytes { return .Err("Invalid secure file") }
+    let uid = secure_uid() ?? return .Err("Cannot determine secure file owner")
+    if std.sys.stat_uid(raw) != uid { return .Err("Wrong secure file owner") }
+    if !secure_parent(std.path.parent(path) ?? return .Err("Invalid secure file")) { return .Err("Unsafe secure file directory") }
+    let bytes = std.sys.Fs.read_exact_at(fd, 0, info.len) ?? return .Err("Cannot read secure file")
+    let extra = std.bytes.Bytes.new()
+    if (std.sys.Fs.read_at(fd, info.len, 1, mut extra) ?? return .Err("Cannot read secure file")) != 0 {
+        return .Err("Invalid secure file")
+    }
+    let text = std.text.from_utf8_slice(bytes.view_of()) ?? return .Err("Invalid secure file UTF-8")
+    .Ok(.Some(SecureRead { text, mode: (info.mode & 0o777).to_u32(), repaired: false }))
+}
+
+// AtomicFile uses CreateNew. Add O_NOFOLLOW to its exclusive sibling open.
+priv layer SecureStaging: std.sys.Fs needs { std.sys.Fs, std.os.Libc } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        let flags = std.sys.open_flags(how) | std.os.o_nofollow()
+        try { std.os.open_bytes(path.view_of(), flags, mode)? } catch {
+            e => fail std.sys.io(if e.code == std.os.EEXIST { .Exists } else { .Invalid }, path.display_safe()),
+        }
+    }
+    ..
+}
+
+priv fn secure_publish(path: str, data: str, previous: Option<SecureRead>) -> bool needs { std.sys.Fs, PrefsSystem } {
+    provide { SecureStaging } {
+        let file = std.sys.AtomicFile.create(path, 0o600) ?? return false
+        let staged = file.borrow_fd().fstat() ?? { std.sys.AtomicFile.abort(move file); return false }
+        if (try std.os.fchmod(file.borrow_fd().raw_fd(), 0o600)).is_err() || (try file.write_all(data)).is_err() {
+            std.sys.AtomicFile.abort(move file)
+            return false
+        }
+        if (try std.sys.AtomicFile.commit_durable_staged(move file, .Stable)) is .Err(e) {
+            if e is .SyncDir { .. } {
+                // The rename succeeded. Restore only if our inode is still current.
+                let current = std.sys.Fs.lstat(path) ?? return false
+                if current.file_id() != std.sys.stat_meta(staged).file_id() { return false }
+                if previous is .Some(old) {
+                    let restore = std.sys.AtomicFile.create(path, 0o600) ?? return false
+                    if (try restore.write_all(old.text)).is_err() { std.sys.AtomicFile.abort(move restore); return false }
+                    std.sys.AtomicFile.commit_durable(move restore, .Stable) ?? return false
+                } else { std.sys.Fs.remove(path) ?? return false }
+            }
+            return false
+        }
+        true
+    }
+}
+
+pub fn secure_load_at(path: str, max_bytes: u64) -> Result<Option<SecureRead>, str> needs { std.sys.Fs, PrefsSystem } {
+    match secure_snapshot(path, max_bytes) {
+        .Ok(.Some(read)) if (read.mode & 0o077) != 0 => {
+            if !secure_publish(path, read.text, .Some(read.clone())) { return .Err("Cannot repair secure file permissions") }
+            .Ok(.Some(SecureRead { text: read.text, mode: 0o600, repaired: true }))
+        },
+        other => other,
+    }
+}
+
+pub fn secure_save_at(path: str, data: str, max_bytes: u64) -> bool needs { std.sys.Fs, PrefsSystem } {
+    if path.is_empty() || data.len() > max_bytes { return false }
+    if !secure_directory(std.path.parent(path) ?? return false) { return false }
+    let .Ok(previous) = secure_snapshot(path, max_bytes) else { return false }
+    secure_publish(path, data, previous)
+}
+
+pub fn secure_remove_at(path: str) -> Result<bool, str> needs { std.sys.Fs, PrefsSystem } {
+    if path.is_empty() { return .Err("Empty secure file path") }
+    let raw = try { std.os.lstat(path)? } catch {
+        e => {
+            if e.code == std.os.ENOENT { return .Ok(false) }
+            return .Err("Cannot stat secure file")
+        },
+    }
+    if std.sys.stat_meta(raw).kind != .File { return .Err("Invalid secure file") }
+    if std.sys.stat_uid(raw) != (secure_uid() ?? return .Err("Cannot determine secure file owner")) { return .Err("Wrong secure file owner") }
+    if !secure_parent(std.path.parent(path) ?? return .Err("Invalid secure file")) { return .Err("Unsafe secure file directory") }
+    if (try std.sys.Fs.remove(path)) is .Err(e) {
+        if e.kind == .NotFound { return .Ok(false) }
+        return .Err("Cannot remove secure file")
+    }
+    .Ok(true)
+}
