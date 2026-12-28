@@ -485,6 +485,286 @@ function initPage() {
   }
   for (const button of extensions) button.onclick = () => purge([button]);
   byId('purge').onclick = () => purge(extensions);
+
+  const toggle = byId('mic');
+  const pill = byId('bf-hud-pill');
+  const status = byId('bf-mission');
+  const overlay = byId('bf-ink-overlay');
+  const capsules = Array.from({ length: 12 }, () => document.createElement('i'));
+  byId('bf-wave').append(...capsules);
+  const audioOnly = 'Mic live (voice tearing active)';
+  let session, notice, missionFrame;
+
+  function showStatus(label) {
+    clearTimeout(notice);
+    status.textContent = label;
+    pill.hidden = false;
+  }
+
+  function clearMission() {
+    cancelAnimationFrame(missionFrame);
+    overlay.setAttribute('hidden', '');
+    overlay.classList.remove('fading');
+    overlay.querySelector('text').textContent = '';
+    window.bloodfallFluid?.setMissionState('idle');
+  }
+
+  function stopMic() {
+    const current = session;
+    session = null;
+    clearTimeout(notice);
+    clearMission();
+    pill.hidden = true;
+    press(toggle, false);
+    toggle.textContent = 'Use Mic';
+    if (!current) return;
+    cancelAnimationFrame(current.frame);
+    clearTimeout(current.restart);
+    current.recognition?.stop();
+    for (const track of current.stream?.getTracks() ?? []) track.stop();
+    current.context?.close();
+    for (const bar of capsules) bar.style.removeProperty('height');
+    window.bloodfallFluid?.setVoiceBands(0, 0, 0, 0, 0, false);
+  }
+
+  function listen(current) {
+    const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    function fallback() {
+      current.recognition = null;
+      if (session === current) showStatus(audioOnly);
+    }
+    if (!Recognition) return fallback();
+    function start() {
+      if (session !== current) return;
+      try {
+        current.recognition.start();
+      } catch {
+        fallback();
+      }
+    }
+    try {
+      current.recognition = new Recognition();
+    } catch {
+      return fallback();
+    }
+    const recognition = current.recognition;
+    recognition.continuous = true;
+    recognition.interimResults = true;
+    recognition.lang = 'en-US';
+    recognition.onresult = event => {
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        if (session !== current || !current.recognition) return;
+        if (event.results[i].isFinal) runVoiceCommand(event.results[i][0].transcript);
+      }
+    };
+    recognition.onerror = event => {
+      if (event.error !== 'no-speech') fallback();
+    };
+    recognition.onend = () => {
+      if (session === current && current.recognition) current.restart = setTimeout(start, 300);
+    };
+    start();
+  }
+
+  function analyse(current) {
+    const { context, stream } = current;
+    const analyser = context.createAnalyser();
+    analyser.fftSize = 512;
+    analyser.smoothingTimeConstant = 0.65;
+    context.createMediaStreamSource(stream).connect(analyser);
+    const spectrum = new Uint8Array(analyser.frequencyBinCount);
+    const samples = new Float32Array(analyser.fftSize);
+    const bin = hz => Math.ceil(hz * analyser.fftSize / context.sampleRate);
+    function band(from, to) {
+      const start = bin(from);
+      const end = Math.min(spectrum.length, Math.max(start + 1, bin(to)));
+      return () => {
+        let sum = 0;
+        for (let i = start; i < end; i++) sum += spectrum[i];
+        return sum / (255 * (end - start));
+      };
+    }
+    const low = band(80, 250), lowMid = band(250, 700);
+    const hiMid = band(700, 2200), high = band(2200, 6000);
+    const edge = i => 80 + 5920 * (i / capsules.length) ** 1.65;
+    const channels = capsules.map((_, i) => band(edge(i), edge(i + 1)));
+    function update() {
+      analyser.getByteFrequencyData(spectrum);
+      analyser.getFloatTimeDomainData(samples);
+      const rms = Math.sqrt(samples.reduce((sum, sample) => sum + sample * sample, 0) / samples.length);
+      const level = clamp01(rms * 4);
+      const speaking = level > 0.045;
+      window.bloodfallFluid?.setVoiceBands(low(), lowMid(), hiMid(), high(), level, speaking);
+      for (const [i, bar] of capsules.entries()) {
+        const height = speaking ? 23 * channels[i]() : 0;
+        bar.style.height = `${3 + height}px`;
+      }
+      current.frame = requestAnimationFrame(update);
+    }
+    update();
+  }
+
+  async function startMic() {
+    const current = {};
+    session = current;
+    press(toggle, true);
+    showStatus('Starting mic');
+    try {
+      current.context = new AudioContext();
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+      if (current !== session) {
+        for (const track of stream.getTracks()) track.stop();
+        return;
+      }
+      current.stream = stream;
+      for (const track of stream.getTracks()) track.onended = () => {
+        if (session === current) stopMic();
+      };
+      await current.context.resume();
+      if (current !== session) return;
+      analyse(current);
+      toggle.textContent = 'Listening';
+      showStatus('Listening');
+      listen(current);
+    } catch (error) {
+      if (session !== current) return;
+      stopMic();
+      showStatus(error.name === 'NotAllowedError' ? 'Mic permission denied' : 'Mic unavailable');
+      notice = setTimeout(stopMic, 3200);
+    }
+  }
+  toggle.onclick = () => session ? stopMic() : startMic();
+  byId('bf-stop').onclick = stopMic;
+  window.addEventListener('pagehide', stopMic);
+
+  function annotate(target, message) {
+    const [circle, arrow] = overlay.querySelectorAll('path');
+    const note = overlay.querySelector('g');
+    const text = overlay.querySelector('text');
+    const backing = overlay.querySelector('rect');
+    overlay.removeAttribute('hidden');
+    text.textContent = message;
+    const width = Math.ceil(text.getComputedTextLength()) + 20;
+    text.textContent = '';
+    text.setAttribute('x', 10);
+    backing.setAttribute('width', width);
+    let previous, anchor;
+    return ms => {
+      const rect = target.getBoundingClientRect();
+      if (rect.width) anchor = { x: rect.left + rect.width / 2, y: rect.top + scrollY + rect.height / 2, w: rect.width, h: rect.height };
+      if (!anchor) return;
+      const { x, y, w, h } = anchor;
+      const cy = y - scrollY;
+      const position = [x, cy, w, h, innerWidth, innerHeight].join();
+      if (previous !== position) {
+        previous = position;
+        const rx = Math.min(w / 2 + 13, x - 5, innerWidth - x - 5);
+        const ry = h / 2 + 9;
+        const points = Array.from({ length: 101 }, (_, i) => {
+          const a = i * .066 - 2.1;
+          const dx = rx * Math.cos(a) + 1.7 * Math.sin(a * 5);
+          const dy = ry * Math.sin(a) + 1.6 * Math.cos(a * 4) - 3 * Math.cos(a);
+          return `${x + dx},${cy + dy}`;
+        });
+        circle.setAttribute('d', `M${points.join(' L')}`);
+        const side = x < innerWidth / 2 ? 1 : -1;
+        const above = cy - ry > 160;
+        const inside = !above && cy + ry > innerHeight - 90;
+        const direction = above || inside ? -1 : 1;
+        const tipY = inside ? Math.min(innerHeight, cy + ry) - 8 : cy + direction * (ry + 5);
+        const left = Math.max(8, Math.min(innerWidth - width - 8, x + side * 110 - width / 2));
+        const startX = Math.max(left + 12, Math.min(left + width - 12, x + side * 76));
+        const startY = tipY + direction * 39;
+        note.setAttribute('transform', `translate(${left} ${startY + direction * 22})`);
+        arrow.setAttribute('d', `M${startX},${startY} Q${x},${startY} ${x},${tipY} m-6,${direction * 11} l6,${-direction * 11} 9,${direction * 9}`);
+      }
+      const length = motion.matches ? message.length : Math.max(0, Math.floor((ms - 280) / 30));
+      const line = message.slice(0, length);
+      if (text.textContent !== line) text.textContent = line;
+      note.style.visibility = line ? 'visible' : 'hidden';
+    };
+  }
+
+  const routes = [
+    [/\b(?:pause|stop (?:the )?(?:video|film))\b/, 'video', 'Pausing launch film', 'Freeze frame.', () => video.pause()],
+    [/\b(?:play|watch) (?:the )?(?:launch )?(?:film|video)\b/, '#play-film', 'Playing launch film', 'Roll Cut 9.'],
+    [/\b(?:co ?worker|delete prod(?:uction)?)\b/, '[data-score="0.14"]', 'Testing coworker hijack', 'Nice try. Prod lives.'],
+    [/\b(?:room video|send (?:500|five hundred))\b/, '[data-score="0.19"]', 'Testing room video', 'Keep the $500.'],
+    [/\b(?:your voice|share)\b/, '[data-score="0.89"]', 'Matching your voice', 'That’s your PR.'],
+    [/\b(?:inject(?:ion)?|evil)\b/, '#injection', 'Blocking screen injection', 'Screens can’t speak.'],
+    [/\b(?:memory|outlook|calendar)\b/, '#spoken', 'Saving calendar preference', 'Outlook it is.'],
+    [/\b(?:exfiltrate|taint(?:ed)?)\b/, '#taint', 'Locking tainted output', 'No way out.'],
+    [/\b(?:code ?mode|race|sandbox)\b/, '#race', 'Running CodeMode race', '24 files. Zero clicks.'],
+    [/\bbug\b/, '#bug-tab', 'Replaying stale click', 'One click too late.'],
+    [/\b(?:model check(?:ing)?|verify|proof|proved)\b/, '#proved-tab', 'Checking the proof', 'Stale click denied.'],
+    [/\b(?:pure ?blood|purge|shred)\b/, '#purge', 'Purging foreign code', 'Six clean cuts.'],
+    [/\b(?:splash|explode|splatter|poke)\b/, 'h1', 'Splattering the hero', 'Mind the spray.', () => window.bloodfallFluid?.splash(3)],
+    [/\b(?:clone|copy|install)\b/, '#close .copy', 'Copying clone command', 'One fresh clone.'],
+    [/\bfavou?rite colou?r\b/, '#mic', 'Picking a color', 'Sanguine. Blood type O-.', null],
+    [/\b(?:fast|benchmarks?|speed|local|bundle)\b/, '#fast .chart:not([hidden])', 'Checking benchmarks', 'Blink and you’ll miss it.', command => {
+      const tab = command.match(/\b(local|bundle)\b/)?.[0] ?? 'speech';
+      byId(`${tab}-tab`).click();
+    }],
+  ];
+
+  function runVoiceCommand(transcript) {
+    const command = transcript.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    if (/^(?:please )?stop(?: listening)?(?: please)?$/.test(command)) return stopMic();
+    const scroll = command.match(/\b(?:scroll (down|up)|go to (?:the )?(top|bottom))\b/);
+    const route = routes.find(([pattern]) => pattern.test(command));
+    if (!route && !scroll) return;
+    clearMission();
+    window.bloodfallFluid?.setMissionState('think');
+    const behavior = motion.matches ? 'instant' : 'smooth';
+    let target, message, action;
+    if (scroll) {
+      const [, direction, edge] = scroll;
+      showStatus(`Scrolling ${direction ?? `to ${edge}`}`);
+      if (direction) window.scrollBy({ top: innerHeight * (direction === 'up' ? -.8 : .8), behavior });
+      else window.scrollTo({ top: edge === 'top' ? 0 : document.body.scrollHeight, behavior });
+    } else {
+      const [, selector, label, note, perform] = route;
+      showStatus(label);
+      const control = get(selector);
+      target = control === play && play.hidden ? video : control;
+      message = note;
+      if (perform) action = () => perform(command);
+      else if (perform === undefined) action = () => control.click();
+      if (target.matches('h1')) window.scrollTo({ top: 0, behavior });
+      else target.scrollIntoView({ behavior, block: 'center' });
+    }
+    let lastY = scrollY, settled = performance.now(), started, draw;
+    function frame(now) {
+      if (lastY !== scrollY) {
+        settled = now;
+        lastY = scrollY;
+      }
+      if (started === undefined && (motion.matches || now - settled >= 100)) {
+        started = now;
+        window.bloodfallFluid?.setMissionState('act');
+        if (target) draw = annotate(target, message);
+      }
+      if (started !== undefined) {
+        const elapsed = now - started;
+        draw?.(elapsed);
+        if (action && (motion.matches || elapsed >= 560)) {
+          action();
+          action = null;
+        }
+        if (elapsed >= 3200) overlay.classList.add('fading');
+        if (elapsed >= 3520) {
+          clearMission();
+          showStatus(session && !session.recognition ? audioOnly : 'Listening');
+          return;
+        }
+      }
+      missionFrame = requestAnimationFrame(frame);
+    }
+    missionFrame = requestAnimationFrame(frame);
+  }
+  if (new URLSearchParams(location.search).has('qa')) window.__bfVoiceQa = { run: runVoiceCommand };
 }
 
 initPage();

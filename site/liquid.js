@@ -4,7 +4,6 @@ const hero = document.querySelector('#hero');
 const splash = document.querySelector('#splash');
 const blood = document.querySelector('#blood-canvas');
 const poke = document.querySelector('#poke');
-const mic = document.querySelector('#mic');
 const logo = document.querySelector('.brand img');
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
 const clamp = (x, low, high) => Math.max(low, Math.min(high, x));
@@ -27,7 +26,7 @@ void main() {
 const fragment = `#version 300 es
 precision highp float;
 precision highp int;
-layout(std140) uniform Particles { vec4 uA[96]; vec4 uB[96]; };
+layout(std140) uniform Particles { vec4 uA[96]; vec4 uB[96]; vec4 uC[96]; };
 uniform ivec2 uRange;
 uniform vec4 uCursor;
 uniform float uDpr, uRadius, uTime;
@@ -59,14 +58,16 @@ void main() {
   for (int i=uRange.x; i<uRange.x+uRange.y; ++i) {
     vec4 a = uA[i];
     vec2 d = vP-a.xy;
-    float iR2 = .25/(a.z*a.z);
-    float m = 1.-dot(d,d)*iR2;
+    vec4 M = uC[i];
+    mat2 shape = mat2(M.x,M.y,M.y,M.z);
+    vec2 e = shape*d;
+    float m = 1.-.25*dot(e,e);
     if (m <= 0.) continue;
     float w = m*m*m*a.w;
     phi += w;
-    g -= 6.*m*m*iR2*d*a.w;
+    g -= 1.5*m*m*(shape*e)*a.w;
     disp += w*uB[i].xy;
-    vel += w*uB[i].zw;
+    vel += w*uB[i].zw*(1.-uC[i].w);
     radius += w*a.z;
   }
   float psi = (phi-T)/max(length(g),1e-3);
@@ -134,8 +135,8 @@ function prepareLogo() {
   return canvas;
 }
 
-const packed = new Float32Array(96 * 8);
-function createRenderer(gl) {
+const packed = new Float32Array(96 * 12);
+function compile(gl, vertex, fragment) {
   const program = gl.createProgram();
   for (const [type, source] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]]) {
     const shader = gl.createShader(type);
@@ -147,6 +148,11 @@ function createRenderer(gl) {
   }
   gl.linkProgram(program);
   if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(program));
+  return program;
+}
+function createRenderer(gl) {
+  const program = compile(gl, vertex, fragment);
+  const stains = createStains(gl);
   gl.useProgram(program);
   gl.enable(gl.BLEND);
   gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
@@ -155,7 +161,8 @@ function createRenderer(gl) {
   const buffer = gl.createBuffer();
   gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, buffer);
   gl.bufferData(gl.UNIFORM_BUFFER, packed.byteLength, gl.DYNAMIC_DRAW);
-  gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+  const artwork = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, artwork);
   gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
   gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.SRGB8_ALPHA8, gl.RGBA, gl.UNSIGNED_BYTE, prepareLogo());
@@ -165,8 +172,10 @@ function createRenderer(gl) {
   const view = uniform('uView'), box = uniform('uBox'), range = uniform('uRange');
   const cursor = uniform('uCursor'), scale = uniform('uRadius'), clock = uniform('uTime'), pixel = uniform('uDpr');
   return () => {
+    stains();
+    gl.useProgram(program);
+    gl.bindTexture(gl.TEXTURE_2D, artwork);
     gl.viewport(0, 0, splash.width, splash.height);
-    gl.clear(gl.COLOR_BUFFER_BIT);
     gl.uniform4f(view, 2 / width, 2 / height, 2 * cx / width - 1, 1 - 2 * cy / height);
     gl.uniform1f(pixel, dpr);
     gl.uniform1f(scale, radius);
@@ -185,12 +194,13 @@ function createRenderer(gl) {
   };
 }
 
-const stats = { frames: 0, visible: true, videoPlaying: false, hits: {}, breaks: 0 };
+const stats = { frames: 0, visible: true, videoPlaying: false, breaks: 0 };
 const hand = { id: null, held: false, strand: [] };
-let width, height, cx, cy, radius, dpr, mask, targets;
+let width, height, cx, cy, radius, U, dpr, mask, title;
 let time = 0, leanX = 0, leanY = 0, aimX = 0, aimY = 0, recoil = 0, beat = Infinity;
 const dt = 1 / 120;
 const gravity = 940;
+const h = dt / 2;
 
 // Evenly spaced samples of the inset contour in the original 1024 px artwork.
 const contour = [
@@ -211,24 +221,31 @@ const homes = [
   ...Array.from({ length: 5 }, (_, i) => sample(i, 5, .22, .63)),
   [510,458], [501,658,31], [501,686,19], [501,709,13], [503,731,15], [506,768,30], [579,695,12],
 ];
-const particles = Array.from({ length: 96 }, (_, i) => {
-  const [x, y, size] = homes[i] ?? homes[40 + i % 17];
-  const density = i >= 23 && i < 58 ? .65 : 1;
-  const drop = i - 64;
-  const satellite = drop >= 0 && drop < 24 && drop % 3 !== 0;
-  const spraySize = satellite ? random(6, 11) : random(12, 21);
-  return {
-    i, baseX: (x - 512) / 215, baseY: (512 - y) / 215,
-    size: i < 64 ? (size ?? 44 + 2 * Math.sin(i * 2.4)) / 215 : spraySize / 215,
-    satellite, density, state: 'BODY', age: 0, vx: 0, vy: 0, wet: density, stretch: 0,
-  };
-});
+const particles = Array.from({ length: 96 }, (_, i) => ({ i, state: 'OFF' }));
 const body = particles.slice(0, 64);
-const spray = particles.slice(64);
-const active = p => p.i < 64 || p.state !== 'BODY';
+const rest = [], Q = [], B = [];
+const linked = new Uint8Array(64 * 64);
+const spare = () => particles.find(p => p.state === 'OFF');
+let age = Infinity, keep = 1, sequence = 0, strength = 1;
+let mission = 'idle', voice = [0, 0, 0, 0], churn = 0;
+
+function shape(p) {
+  if (p.state === 'LINK') return p;
+  const home = rest[p.i], q = Q[p.i];
+  const x = p.x + (home ? p.s * (home.x - q.x * U) : 0);
+  const y = p.y + (home ? p.s * (home.y - q.y * U) : 0);
+  const materialRadius = p.state === 'PULL' ? home.r0 : p.rp;
+  const r = mix(materialRadius * Math.sqrt(p.vol), home?.r0 ?? p.rp, p.s);
+  const speed = Math.hypot(p.vx, p.vy);
+  const e = 1 + .7 * (1 - p.s) * clamp(speed / (400 * U), 0, 1);
+  return { x, y, r, a: r * e, b: r / e, angle: Math.atan2(p.vy, p.vx),
+    wet: mix(1, home?.density ?? 1, p.s), s: p.s, vx: p.vx, vy: p.vy,
+    mx: p.mx - p.x + churn * 12 * Math.sin(time * 5 + y / 40),
+    my: p.my - p.y + churn * 11 * Math.cos(time * 4 + x / 35), core: p.i === 32 };
+}
 const distance = (p, q) => Math.hypot(p.x - q.x, p.y - q.y);
 function clusters() {
-  const live = particles.filter(active);
+  const live = particles.filter(p => p.state !== 'OFF').map(shape);
   const parent = live.map((_, i) => i);
   function root(i) {
     while (parent[i] !== i) i = parent[i];
@@ -237,7 +254,7 @@ function clusters() {
   for (const [i, p] of live.entries()) {
     for (let j = 0; j < i; j++) {
       const q = live[j];
-      if ((p.x - q.x) ** 2 + (p.y - q.y) ** 2 < 4 * (p.r + q.r) ** 2) parent[root(i)] = root(j);
+      if ((p.x - q.x) ** 2 + (p.y - q.y) ** 2 < 4 * (p.a + q.a) ** 2) parent[root(i)] = root(j);
     }
   }
   const groups = new Map();
@@ -246,66 +263,332 @@ function clusters() {
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(p);
   }
-  const center = body.filter(p => p.state === 'BODY').reduce((best, p) =>
-    p.x ** 2 + p.y ** 2 < best.x ** 2 + best.y ** 2 ? p : best);
   let start = 0;
   return Array.from(groups.values(), group => {
-    const box = { start, count: group.length, core: group.includes(center), r: 0,
+    const box = { start, count: group.length, core: group.some(p => p.core), r: 0,
       left: Infinity, bottom: Infinity, right: -Infinity, top: -Infinity };
     for (const p of group) {
       box.left = Math.min(box.left, p.x); box.right = Math.max(box.right, p.x);
       box.bottom = Math.min(box.bottom, p.y); box.top = Math.max(box.top, p.y);
-      box.r = Math.max(box.r, p.r);
+      box.r = Math.max(box.r, p.a);
       packed.set([p.x, p.y, p.r, p.wet], start * 4);
-      packed.set([p.hx - p.x, p.hy - p.y, p.vx, p.vy], (96 + start) * 4);
+      packed.set([p.mx, p.my, p.vx, p.vy], (96 + start) * 4);
+      const c = Math.cos(p.angle), s = Math.sin(p.angle);
+      packed.set([c*c/p.a + s*s/p.b, c*s*(1/p.a - 1/p.b), s*s/p.a + c*c/p.b, p.s], (192 + start) * 4);
       start++;
     }
     return box;
   });
 }
 
-function buildMask(rect) {
-  const canvas = document.createElement('canvas');
-  canvas.width = Math.ceil(width); canvas.height = Math.ceil(height);
-  const ctx = canvas.getContext('2d');
-  ctx.translate(-rect.left, -rect.top);
-  targets = [];
-  for (const element of hero.querySelectorAll('h1, .subline, .install, .install-box, a.clone-btn, .tape')) {
-    const bounds = element.getBoundingClientRect();
-    const name = element.matches('a.tape, a.clone-btn') ? 'clone' : element.classList[0] || element.localName;
-    const id = targets.push({ name, x: bounds.left + bounds.width / 2 - rect.left - cx,
-      y: cy + rect.top - bounds.top - bounds.height / 2, width: bounds.width, height: bounds.height });
-    ctx.fillStyle = `rgb(${id * 32},0,0)`;
-    if (!element.matches('h1, .subline')) {
-      ctx.beginPath();
-      ctx.roundRect(bounds.x, bounds.y, bounds.width, bounds.height, 5);
-      ctx.fill();
-      continue;
-    }
-    const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
-    const range = document.createRange();
-    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-      const style = getComputedStyle(node.parentElement);
-      ctx.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
-      const metrics = ctx.measureText('H');
-      const baseline = (metrics.fontBoundingBoxAscent - metrics.fontBoundingBoxDescent) / 2;
-      for (let i = 0; i < node.length; i++) {
-        const char = node.data[i];
-        if (!char.trim()) continue;
-        range.setStart(node, i); range.setEnd(node, i + 1);
-        for (const r of range.getClientRects()) {
-          ctx.fillText(style.textTransform === 'uppercase' ? char.toUpperCase() : char, r.x, r.y + r.height / 2 + baseline);
+const splats = [], hanging = [];
+let lastSplat = -Infinity;
+function deposit(x, y, a, b, angle, rays, load) {
+  splats.push(x, y, a, b, angle, rays, random(0, 6.28), -load);
+  lastSplat = time;
+}
+const filmLoad = p => Math.min(1, (p.rp / (2.6 * U)) ** 2);
+function impact(p, x, y, speed) {
+  const angle = Math.atan2(p.vy, p.vx), load = filmLoad(p);
+  const r = clamp(.98 * p.rp + speed / (100 * U) + 5 * strength * load, 8, 44);
+  deposit(x, y, r, .88 * r, angle, 1, load);
+  for (let i = 0; i < 6; i++) {
+    const dir = angle + random(-1, 1), d = r * random(.8, 2.5), size = random(1, .16 * r);
+    deposit(x + Math.cos(dir)*d, y + Math.sin(dir)*d, size * 1.6, size, dir, 0, load);
+  }
+  if (load < .5) return;
+  for (const offset of [0, -.52, .52]) {
+    const col = x + offset*r;
+    if (!ink(col, y) || hanging.length >= 24) continue;
+    let edge = y;
+    while (ink(col, edge)) edge--;
+    if (edge < y - 1.2*r || hanging.some(d => Math.hypot(d.x - col, d.y - edge) < 12)) continue;
+    hanging.push({ x: col, y: edge + 2, start: time, length: 0, max: random(14, 70),
+      bulb: random(2.5, 4), detach: Math.random() < .3, duration: random(.65, 1.35) });
+  }
+}
+function advance(p) {
+  const x = p.x, y = p.y;
+  p.x += h * p.vx; p.y += h * p.vy;
+  const speed = Math.hypot(p.vx, p.vy), steps = Math.ceil(speed * h / 3);
+  for (let i = 1; i <= steps; i++) {
+    const sx = mix(x, p.x, i / steps), sy = mix(y, p.y, i / steps);
+    const contact = ink(sx, sy);
+    if (contact && speed > 60 * U) {
+      p.release = .85;
+      if (!p.contact) {
+        impact(p, sx, sy, speed);
+        p.smear = 0;
+      } else {
+        p.smear = (p.smear ?? 0) + speed * h / steps;
+        if (p.smear >= 6) {
+          deposit(sx, sy, 10, .45 * p.rp, Math.atan2(p.vy, p.vx), 0, filmLoad(p));
+          p.smear -= 6;
         }
       }
     }
+    p.contact = contact;
   }
-  mask = ctx.getImageData(0, 0, canvas.width, canvas.height);
+}
+function growDrops() {
+  for (let i = hanging.length - 1; i >= 0; i--) {
+    const d = hanging[i], t = (time - d.start) / d.duration;
+    d.length = d.max * smooth(t);
+    if (d.detach && t > 1) {
+      const slot = spare();
+      if (!slot) continue;
+      bead(slot, d.x, d.y - d.length, 0, -45, d.bulb);
+      hanging.splice(i, 1);
+    } else if (time - d.start > 2.5) hanging.splice(i, 1);
+  }
+}
+
+const filmVertex = `#version 300 es
+uniform vec4 uRect;
+out vec2 uv;
+void main() {
+  uv = vec2(gl_VertexID & 1, gl_VertexID >> 1);
+  gl_Position = vec4(uRect.xy + uv*uRect.zw,0.,1.);
+}`;
+const filmHeader = `#version 300 es
+precision highp float;
+uniform highp sampler2D uFilm, uGlyphMask;
+uniform vec2 uPixel;
+in vec2 uv;
+out vec4 color;
+`;
+const flowFragment = filmHeader + `
+uniform float uElapsed;
+void main() {
+  vec2 dy = vec2(0.,1.)/vec2(textureSize(uFilm,0));
+  vec3 prev = texture(uFilm,uv).rgb;
+  float ink = step(.5,texture(uGlyphMask,uv).a);
+  float below = step(.5,texture(uGlyphMask,uv-dy).a);
+  float incoming = texture(uFilm,uv+dy).r;
+  float wet = prev.r + min(.85,uElapsed*13.)*(incoming-below*prev.r);
+  float residue = max(0.,min(1.,prev.b)-uElapsed/5.75);
+  color = vec4(ink*max(0.,min(1.45,wet)-.55*uElapsed),
+    max(0.,min(1.,prev.g)-.64*uElapsed),ink*residue,0.);
+}`;
+const markVertex = `#version 300 es
+layout(location=0) in vec4 mark;
+layout(location=1) in vec4 params;
+uniform vec4 uBounds;
+out vec2 uv, local;
+flat out vec4 spec;
+void main() {
+  vec2 corner = 2.*vec2(gl_VertexID & 1, gl_VertexID >> 1)-1.;
+  float c = cos(params.x), s = sin(params.x);
+  local = corner*1.7;
+  vec2 pos = mark.xy + mat2(c,s,-s,c)*(local*mark.zw);
+  if (params.w > 0.) {
+    local = vec2(corner.x*mark.z*2.,(corner.y-1.)*.5*(mark.w+12.)+6.);
+    pos = mark.xy + local;
+  }
+  spec = vec4(params.yz,mark.zw);
+  if (params.w < 0.) spec.z = -params.w;
+  uv = (pos-uBounds.xy)/uBounds.zw;
+  gl_Position = vec4(uv*2.-1.,0.,1.);
+}`;
+const markFragment = filmHeader + `
+in vec2 local;
+flat in vec4 spec;
+void main() {
+  if (spec.x < 0.) {
+    float t = clamp(-local.y/max(spec.w,1.),0.,1.);
+    float neck = .95 + spec.z*exp(-t*7.);
+    float stem = length(vec2(local.x,local.y+t*spec.w))-neck;
+    float bulb = length(local+vec2(0.,spec.w))-spec.z;
+    color = vec4(0.,spec.y*(1.-smoothstep(-.85,.85,min(stem,bulb))),0.,0.);
+    return;
+  }
+  float a = atan(local.y,local.x)+spec.y;
+  float rays = pow(max(0.,cos(11.*a+.7*sin(4.*a))),6.);
+  float edge = 1.+spec.x*(.36*rays+.14*sin(5.*a)+.1*cos(8.*a)+.065*sin(24.*a));
+  float m = 1.-smoothstep(.7*edge,edge,length(local));
+  float ink = step(.5,texture(uGlyphMask,uv).a);
+  float spatter = mix(.55,.11+.5*rays*smoothstep(.45,.88,length(local)),spec.x);
+  color = m*spec.z*vec4(ink,spatter*(1.-ink),ink,0.);
+}`;
+const compositeFragment = filmHeader + `
+float heightAt(vec2 p) {
+  vec2 wet = texture(uFilm,p).rg;
+  return min(1.,wet.x+wet.y);
+}
+void main() {
+  vec2 dx = vec2(uPixel.x,0.), dy = vec2(0.,uPixel.y);
+  vec4 glyph = texture(uGlyphMask,uv);
+  float dilatedInk = max(glyph.a,max(max(texture(uGlyphMask,uv+.9*dx).a,texture(uGlyphMask,uv-.9*dx).a),
+    max(texture(uGlyphMask,uv+.9*dy).a,texture(uGlyphMask,uv-.9*dy).a)));
+  vec3 film = texture(uFilm,uv).rgb;
+  float H = heightAt(uv);
+  float alpha = max(smoothstep(.02,.38,film.g),dilatedInk*smoothstep(.005,.35,max(film.r,film.b)));
+  if (alpha < .001) discard;
+  vec3 backing = pow(clamp(glyph.rgb/max(.01,glyph.a),0.,1.),vec3(2.2));
+  vec3 col = backing*exp(-vec3(.45,2.8,3.2)*(2.2+2.6*H)) + vec3(.065,.0005,.002);
+  col += vec3(.14,.001,.003)*H*dilatedInk;
+  vec3 n = normalize(vec3(heightAt(uv-dx)-heightAt(uv+dx),heightAt(uv-dy)-heightAt(uv+dy),.7));
+  float shine = pow(max(0.,dot(n,normalize(vec3(-.45,.55,.8)))),32.);
+  col += H*(vec3(1.4,1.,.95)*shine + vec3(.8,.015,.02)*pow(1.-n.z,2.));
+  color = vec4(pow(col/(1.+col),vec3(1./2.2))*alpha,alpha);
+}`;
+
+function createStains(gl) {
+  if (!gl.getExtension('EXT_color_buffer_float') && !gl.getExtension('EXT_color_buffer_half_float')) {
+    throw Error('Half-float color attachments required');
+  }
+  const flow = compile(gl, filmVertex, flowFragment), composite = compile(gl, filmVertex, compositeFragment);
+  const marks = compile(gl, markVertex, markFragment);
+  const uniform = (program, name) => gl.getUniformLocation(program, name);
+  for (const program of [flow, composite, marks]) {
+    gl.useProgram(program);
+    gl.uniform1i(uniform(program, 'uGlyphMask'), 1);
+  }
+  const vao = gl.createVertexArray(), instances = gl.createBuffer();
+  gl.bindVertexArray(vao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, instances);
+  for (const i of [0, 1]) {
+    gl.enableVertexAttribArray(i);
+    gl.vertexAttribPointer(i, 4, gl.FLOAT, false, 32, 16*i);
+    gl.vertexAttribDivisor(i, 1);
+  }
+  gl.bindVertexArray(null);
+  function texture() {
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    for (const p of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, p, gl.LINEAR);
+    for (const p of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, p, gl.CLAMP_TO_EDGE);
+    return tex;
+  }
+  const glyph = texture();
+  const buffers = [0, 1].map(() => ({ tex: texture(), fbo: gl.createFramebuffer() }));
+  let current, w, h, index = 0, awake = false, updated = 0;
+  function draw(data, blend) {
+    if (!data.length) return;
+    gl.blendEquation(blend);
+    gl.bindBuffer(gl.ARRAY_BUFFER, instances);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STREAM_DRAW);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, data.length / 8);
+  }
+  return () => {
+    const { canvas, left, top } = mask, bottom = top - canvas.height;
+    if (current !== mask) {
+      current = mask;
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, glyph);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+      gl.activeTexture(gl.TEXTURE0);
+      const scale = Math.min(.75, 640 / canvas.width);
+      w = Math.ceil(canvas.width * scale); h = Math.ceil(canvas.height * scale);
+      for (const { tex, fbo } of buffers) {
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, w, h, 0, gl.RGBA, gl.HALF_FLOAT, null);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+        if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw Error('Incomplete film target');
+      }
+    }
+    const active = time - lastSplat < 7;
+    if (active) {
+      gl.viewport(0, 0, w, h);
+      gl.disable(gl.BLEND);
+      gl.useProgram(flow);
+      gl.bindTexture(gl.TEXTURE_2D, buffers[index].tex);
+      index = 1 - index;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, buffers[index].fbo);
+      gl.uniform4f(uniform(flow, 'uRect'), -1, -1, 2, 2);
+      gl.uniform1f(uniform(flow, 'uElapsed'), time - updated);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE);
+      gl.useProgram(marks);
+      gl.uniform4f(uniform(marks, 'uBounds'), left, bottom, canvas.width, canvas.height);
+      gl.bindVertexArray(vao);
+      draw(splats, gl.FUNC_ADD);
+      splats.length = 0;
+      draw(hanging.flatMap(d => [d.x, d.y, d.bulb, d.length, 0, -1, 1 - smooth(time - d.start - 1.5), 1]), gl.MAX);
+      gl.bindVertexArray(null);
+      gl.blendEquation(gl.FUNC_ADD);
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    } else if (awake) {
+      for (const { fbo } of buffers) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+      }
+    }
+    awake = active; updated = time;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, splash.width, splash.height);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    if (!active) return;
+    gl.useProgram(composite);
+    gl.bindTexture(gl.TEXTURE_2D, buffers[index].tex);
+    gl.uniform2f(uniform(composite, 'uPixel'), 1 / canvas.width, 1 / canvas.height);
+    gl.uniform4f(uniform(composite, 'uRect'), 2*(left + cx)/width - 1, 1 + 2*(bottom - cy)/height,
+      2*canvas.width/width, 2*canvas.height/height);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  };
+}
+
+function buildMask(rect) {
+  const elements = [...hero.querySelectorAll('h1, .subline, a.clone-btn')];
+  const bounds = elements.map(el => el.getBoundingClientRect());
+  const left = Math.floor(Math.min(...bounds.map(b => b.left)) - 48);
+  const top = Math.floor(Math.min(...bounds.map(b => b.top)) - 48);
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.ceil(Math.max(...bounds.map(b => b.right)) + 48 - left);
+  canvas.height = Math.ceil(Math.max(...bounds.map(b => b.bottom)) + 110 - top);
+  const ctx = canvas.getContext('2d');
+  ctx.translate(-left, -top);
+  const range = document.createRange();
+  for (const el of elements) {
+    if (el.parentElement.closest('h1, .subline')) continue;
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const parent = node.parentElement, style = getComputedStyle(parent);
+      ctx.save();
+      ctx.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+      ctx.fillStyle = style.color;
+      const metrics = ctx.measureText('H');
+      const baseline = (metrics.fontBoundingBoxAscent - metrics.fontBoundingBoxDescent) / 2;
+      const tape = parent.closest('.tape');
+      if (tape) {
+        const b = tape.getBoundingClientRect();
+        ctx.translate(b.left + b.width / 2, b.top + b.height / 2);
+        const transform = getComputedStyle(tape).transform;
+        if (transform !== 'none') {
+          const m = new DOMMatrix(transform);
+          ctx.transform(m.a, m.b, m.c, m.d, 0, 0);
+        }
+        ctx.letterSpacing = style.letterSpacing === 'normal' ? '0px' : style.letterSpacing;
+        ctx.textAlign = 'center';
+        ctx.fillText(node.data.trim(), 0, baseline + (parseFloat(style.paddingTop) - parseFloat(style.paddingBottom)) / 2);
+      } else {
+        for (let i = 0; i < node.length; i++) {
+          const char = node.data[i];
+          if (!char.trim()) continue;
+          range.setStart(node, i); range.setEnd(node, i + 1);
+          const r = range.getBoundingClientRect();
+          ctx.fillText(style.textTransform === 'uppercase' ? char.toUpperCase() : char, r.x, r.y + r.height / 2 + baseline);
+        }
+      }
+      ctx.restore();
+    }
+  }
+  const b = bounds[0];
+  title = { x: b.left + b.width / 2 - rect.left - cx, y: cy + rect.top - b.top - b.height / 2 };
+  mask = { canvas, left: left - rect.left - cx, top: cy + rect.top - top,
+    data: ctx.getImageData(0, 0, canvas.width, canvas.height).data };
+  splats.length = hanging.length = 0;
+  lastSplat = -Infinity;
 }
 function ink(x, y) {
-  const col = Math.floor(cx + x), row = Math.floor(cy - y);
-  if (col < 0 || row < 0 || col >= mask.width || row >= mask.height) return 0;
-  const offset = 4 * (col + row * mask.width);
-  return mask.data[offset + 3] > 127 ? Math.round(mask.data[offset] / 32) : 0;
+  const col = Math.floor(x - mask.left), row = Math.floor(mask.top - y);
+  const { width, height } = mask.canvas;
+  return col >= 0 && row >= 0 && col < width && row < height && mask.data[4 * (col + row * width) + 3] > 127;
 }
 function measure() {
   const rect = splash.getBoundingClientRect(), mark = blood.getBoundingClientRect();
@@ -314,109 +597,156 @@ function measure() {
   radius = mark.width * .31;
   dpr = Math.min(devicePixelRatio, 1.5);
   splash.width = Math.round(width * dpr); splash.height = Math.round(height * dpr);
-  for (const p of particles) {
-    p.hx = p.baseX * radius; p.hy = p.baseY * radius;
-    p.r = p.r0 = p.size * radius;
-    if (p.state === 'BODY') { p.x = p.hx; p.y = p.hy; }
-  }
+  U = radius / 31;
+  release(true);
+  seed();
   buildMask(rect);
 }
 
-function transition(p, state) {
-  p.state = state;
-  p.wet = state === 'BODY' ? p.density : 1;
-  p.age = 0;
-}
-function launch(p, vx, vy, duration) {
-  transition(p, 'FLY');
-  p.vx = vx; p.vy = vy; p.duration = duration;
-  p.seen = 0; p.target = null;
-}
-function burst(x, y, level) {
-  if (!render || reduced.matches || hand.held || stats.videoPlaying) return;
-  const strength = 1 + .13 * (level - 1);
-  recoil = 1 - smooth(Math.hypot(x, y) / radius);
-  const title = targets.find(t => t.name === 'h1');
-  const clone = targets.find(t => t.name === 'clone');
-  for (const [i, p] of spray.entries()) {
-    const group = i < 24 ? Math.floor(i / 3) : i - 16;
-    const lead = spray[i - i % 3];
-    p.x = x; p.y = y;
-    if (p.satellite) {
-      const lag = 1 - .055 * (i % 3);
-      launch(p, lead.vx * lag, lead.vy * lag, lead.duration);
-    } else if (group < 11) {
-      const target = group === 6 || group === 7 ? clone : title;
-      const dx = target.x - x + random(-.41, .41) * target.width;
-      const dy = target.y - y + random(-.36, .36) * target.height;
-      const flight = clamp(Math.hypot(dx, dy) / random(1030, 1440), .26, .83) / strength;
-      launch(p, dx / flight, dy / flight + gravity * flight / 2, flight + .22);
-    } else {
-      const angle = (group - 11) * 1.257 + random(-.25, .25);
-      const speed = random(330, 740) * strength;
-      launch(p, speed * Math.cos(angle), speed * Math.sin(angle), .62);
+// Physics uses CSS pixels, with masses and projected targets in native cell units.
+function seed() {
+  const radii = body.map(({ i }) => {
+    const jitter = .5 + .5 * Math.sin(i * 2.399963 + .7);
+    return i < 32 ? 2.15 + 1.75 * jitter : 3.35 + 2.45 * jitter;
+  });
+  const norm = 31 / Math.sqrt(radii.reduce((area, r) => area + r*r, 0));
+  const outline = contour.map(([x, y]) => ({ x: (x - 510) / 5.4, y: (458 - y) / 5.4 }));
+  function limit(angle) {
+    const c = Math.cos(angle), s = Math.sin(angle);
+    for (const [i, a] of outline.entries()) {
+      const b = outline[(i + 1) % outline.length];
+      const u = a.x*s - a.y*c, v = b.x*s - b.y*c;
+      if (u * v > 0) continue;
+      const r = mix(a.x*c + a.y*s, b.x*c + b.y*s, u / (u - v));
+      if (r > 0) return r;
     }
+    return 31;
+  }
+  for (const p of particles) p.state = 'OFF';
+  for (const p of body) {
+    const i = p.i, k = i % 32, r = radii[i] * norm;
+    const angle = i < 32 ? 2 * Math.PI * (k + .5) / 32 : 2.399963 * k;
+    const rho = limit(angle) * (i < 32 ? .92 : .835 * Math.sqrt((k + .5) / 32));
+    Object.assign(p, { state: 'BODY', x: rho * Math.cos(angle), y: rho * Math.sin(angle),
+      rp: r * U, mass: Math.PI * r*r / 47.17, vx: 0, vy: 0, vol: 1, s: 1, contact: false, release: .35 });
+  }
+  for (let pass = 0; pass < 48; pass++) {
+    for (const a of body) {
+      for (let j = a.i + 1; j < 64; j++) {
+        const b = body[j], dx = b.x - a.x, dy = b.y - a.y;
+        const length = .98 * (a.rp + b.rp) / U, d2 = dx*dx + dy*dy;
+        if (d2 >= length*length) continue;
+        const move = .75 * (length / Math.sqrt(d2) - 1);
+        a.x -= move*dx; a.y -= move*dy; b.x += move*dx; b.y += move*dy;
+      }
+    }
+    for (const p of body) {
+      const angle = Math.atan2(p.y, p.x), bound = limit(angle), d = Math.hypot(p.x, p.y);
+      if (d <= bound) continue;
+      const slope = (limit(angle + .001) - bound) / (.001 * d);
+      const theta = angle + (d - bound) * slope / (d * (1 + slope*slope));
+      const r = Math.min(d, limit(theta));
+      p.x = r * Math.cos(theta); p.y = r * Math.sin(theta);
+    }
+  }
+  const available = new Set(body);
+  for (const [i, [x, y, size]] of homes.entries()) {
+    const baseX = (x - 512) / 215, baseY = (512 - y) / 215;
+    const target = { x: baseX * 31, y: baseY * 31 };
+    const p = [...available].reduce((a, b) => distance(a, target) < distance(b, target) ? a : b);
+    available.delete(p);
+    rest[p.i] = { i, baseX, baseY, x: baseX * radius, y: baseY * radius,
+      r0: (size ?? 44 + 2 * Math.sin(i * 2.4)) / 215 * radius, density: i >= 23 && i < 58 ? .65 : 1 };
   }
   for (const p of body) {
-    if (p.state !== 'BODY') continue;
-    const angle = Math.atan2(p.y - y, p.x - x);
-    const vx = Math.cos(angle), vy = Math.sin(angle);
-    if (p.i < contour.length && p.i % 4 === 0) {
-      const speed = random(380, 725) * strength;
-      launch(p, speed * (vx - .29), speed * vy + 138, random(.42, .72));
-    } else {
-      p.vx += vx * 185 * strength; p.vy += vy * 185 * strength;
+    Q[p.i] = { x: p.x, y: p.y };
+    p.x *= U; p.y *= U;
+    p.mx = p.x; p.my = p.y;
+  }
+  age = Infinity; keep = 1;
+  linked.fill(0);
+  pairForces();
+  for (const p of body) B[p.i] = { x: p.ax, y: p.ay };
+}
+function pairForces() {
+  const thin = .3 + .7 * smooth((age - .08) / .22);
+  for (const p of body) p.ax = p.ay = p.links = 0;
+  for (const a of body) {
+    for (let j = a.i + 1; j < 64; j++) {
+      const b = body[j], dx = b.x - a.x, dy = b.y - a.y;
+      const length = .95 * (a.rp + b.rp), d2 = dx*dx + dy*dy, key = a.i * 64 + j;
+      if (d2 >= 2.89 * length*length && !linked[key]) continue;
+      const d = Math.sqrt(d2), u = d / length;
+      if (linked[key] && u > 1.25 && (age < .3 || voice.some(Boolean))) {
+        const slot = spare();
+        if (slot) Object.assign(slot, { state: 'LINK', first: a, second: b, life: 0, s: 0, wet: 1 });
+      }
+      linked[key] = Number(u <= 1.25);
+      if (u >= 1.7) continue;
+      a.links++; b.links++;
+      const nx = d < .01 * U ? Math.cos(a.i + j) : dx / d;
+      const ny = d < .01 * U ? Math.sin(a.i + j) : dy / d;
+      const t = (u - 1) / .7;
+      const f = U * (u < 1 ? -24000 * (1 - u) : 1400 * t * (1 - t));
+      const dvx = b.vx - a.vx, dvy = b.vy - a.vy;
+      const rate = Math.sqrt(dvx*dvx + dvy*dvy) / length;
+      const nu = thin * (3 + 21 / (1 + rate / 8));
+      const c = nu * (1 - u / 1.7) * a.mass * b.mass / (a.mass + b.mass);
+      const fx = keep * (f * nx + c * dvx), fy = keep * (f * ny + c * dvy);
+      a.ax += fx / a.mass; a.ay += fy / a.mass;
+      b.ax -= fx / b.mass; b.ay -= fy / b.mass;
     }
   }
 }
-function stick(p, id, x, y) {
-  const target = targets[id - 1].name;
-  stats.hits[target] = (stats.hits[target] ?? 0) + 1;
-  const drops = p.i >= 64 && p.i < 88 ? particles.slice(p.i, p.i + 3) : [p];
-  const slip = random(14, 28), duration = random(1, 1.8);
-  for (const [i, drop] of drops.entries()) {
-    transition(drop, 'STUCK');
-    drop.target = target; drop.targetId = id; drop.duration = duration;
-    drop.x = x + i * p.r * .09; drop.y = y + i * p.r * .55;
-    drop.slip = i ? slip * .3 : slip;
-    drop.vx = 0; drop.vy = -drop.slip;
-    drop.outside = 0; drop.delay = random(.12, .2);
+function cap(p) {
+  const speed = Math.hypot(p.vx, p.vy);
+  if (speed <= 860 * U) return;
+  p.vx *= 860 * U / speed; p.vy *= 860 * U / speed;
+}
+function pokeLiquid(x, y, level) {
+  if (!render || reduced.matches || hand.held || stats.videoPlaying) return;
+  const scale = Math.min(1, .6 * radius / Math.hypot(x, y));
+  x *= scale; y *= scale;
+  const aim = Math.atan2(title.y - y, title.x - x), m = 4 + sequence % 3;
+  const phase = -m * aim + .35 * Math.sin(sequence++ * 2.4);
+  const speed = (510 + 80 * level) * U;
+  let sumX = 0, sumY = 0;
+  for (const p of body) {
+    const dx = (p.x - x) / U, dy = (p.y - y) / U, d2 = dx*dx + dy*dy;
+    const lobes = 1 + .62 * Math.cos(m * Math.atan2(dy, dx) + phase);
+    const gain = speed * 484 / (d2 + 484) * lobes / Math.max(1, Math.sqrt(d2));
+    p.vx += gain * dx; p.vy += gain * dy;
+    sumX += p.mass * gain * dx; sumY += p.mass * gain * dy;
+    p.release = .35;
   }
-}
-function fly(p) {
-  const x = p.x, y = p.y;
-  p.vy -= gravity * dt;
-  p.x += p.vx * dt; p.y += p.vy * dt;
-  const steps = Math.ceil(Math.hypot(p.x - x, p.y - y) / 3);
-  for (let i = 1; !p.satellite && i <= steps; i++) {
-    const sx = mix(x, p.x, i / steps), sy = mix(y, p.y, i / steps);
-    const id = ink(sx, sy);
-    if (!id || (p.seen & (1 << id))) continue;
-    p.seen |= 1 << id;
-    if (Math.random() < .61) return stick(p, id, sx, sy);
+  for (const p of body) {
+    p.vx -= .6 * sumX / 64; p.vy -= .6 * sumY / 64;
+    cap(p);
   }
-  if (p.age > p.duration) transition(p, 'RETURN');
+  age = 0; strength = level; recoil = keep = 1;
 }
-function drip(p) {
-  p.vy = -p.slip * (1 + .32 * Math.sin(7 * time + p.i));
-  p.y += p.vy * dt;
-  const contact = p.satellite ? particles[p.i - (p.i - 64) % 3] : p;
-  p.outside = ink(contact.x, contact.y) === p.targetId ? 0 : p.outside + dt;
-  if (p.age > p.duration || p.outside > p.delay) transition(p, 'RETURN');
+function bead(p, x, y, vx, vy, rp) {
+  Object.assign(p, { state: 'SAT', life: 0, x, y, vx, vy, rp, s: 0, vol: 1, mx: x, my: y, contact: false });
 }
-function spring(p, k) {
-  const damping = 2 * Math.sqrt(k);
-  p.vx += (k * (p.hx - p.x) - damping * p.vx) * dt;
-  p.vy += (k * (p.hy - p.y) - damping * p.vy) * dt;
-  p.x += p.vx * dt; p.y += p.vy * dt;
+function filament(p) {
+  const a = p.first, b = p.second, d = distance(a, b), u = d / (.95 * (a.rp + b.rp));
+  if (u < 1.2) { p.state = 'OFF'; return; }
+  const r = Math.min(a.rp, b.rp);
+  p.x = (a.x + b.x) / 2; p.y = (a.y + b.y) / 2;
+  p.vx = (a.vx + b.vx) / 2; p.vy = (a.vy + b.vy) / 2;
+  p.angle = Math.atan2(b.y - a.y, b.x - a.x);
+  p.a = d / 2; p.b = p.r = .6 * r * Math.exp(-6 * p.life) / u;
+  p.mx = (a.mx + b.mx) / 2 - p.x; p.my = (a.my + b.my) / 2 - p.y;
+  if (u > 2.6 || p.b < 2.2) bead(p, p.x, p.y, p.vx, p.vy, random(.3, .45) * r);
 }
 function nearest(point) {
-  return body.filter(p => p.state === 'BODY' && p.i < 58)
+  return body.filter(p => p.state === 'BODY' && rest[p.i].i < 58)
     .sort((a, b) => distance(a, point) - distance(b, point))[0];
 }
 function recruit(p) {
-  transition(p, 'PULL');
+  p.state = 'PULL';
   p.stretch = 0;
+  p.pullRadius = rest[p.i].r0;
   hand.strand.push(p);
 }
 function grab() {
@@ -425,15 +755,15 @@ function grab() {
   hand.broken = false;
   const start = { x: hand.startX, y: hand.startY };
   for (let i = 0; i < 5; i++) {
-    const neighbor = nearest(start);
-    if (!neighbor || (i && distance(start, neighbor) > neighbor.r * 2.5)) break;
+    const neighbor = nearest(hand.strand.at(-1) ?? start);
+    if (!neighbor || (i && distance(start, neighbor) > rest[neighbor.i].r0 * 2.5)) break;
     recruit(neighbor);
   }
 }
 function pull() {
   const chain = hand.strand;
   const tip = chain[0], root = chain.at(-1), next = nearest(root);
-  if (!hand.broken && next && chain.length < 16 && distance(root, next) > 2 * root.r) recruit(next);
+  if (!hand.broken && next && chain.length < 16 && distance(root, next) > 2 * root.pullRadius) recruit(next);
   const ax = 500 * (hand.x - tip.x) - 40 * tip.vx;
   const ay = 500 * (hand.y - tip.y) - 40 * tip.vy;
   const gain = Math.min(1, 9000 / Math.hypot(ax, ay));
@@ -444,23 +774,20 @@ function pull() {
     const length = Math.max(.001, distance(a, b));
     const nx = (b.x - a.x) / length, ny = (b.y - a.y) / length;
     const rate = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny;
-    const impulse = (350 * (length - 1.6 * a.r0) + 18 * rate) * dt;
+    const impulse = (350 * (length - 1.6 * a.pullRadius) + 18 * rate) * dt;
     a.vx += nx * impulse; a.vy += ny * impulse;
     b.vx -= nx * impulse; b.vy -= ny * impulse;
-    a.r = mix(a.r, a.r0 * clamp(Math.sqrt(1.6 * a.r0 / length), .55, 1), .18);
-    a.stretch = length > 2.55 * Math.min(a.r, b.r) ? a.stretch + dt : 0;
+    a.vol = mix(a.vol, clamp(1.6 * a.pullRadius / length, .3025, 1), .18);
+    a.stretch = length > 2.55 * Math.min(a.pullRadius, b.pullRadius) ? a.stretch + dt : 0;
     if (a.stretch >= .05) {
-      for (const drop of chain.splice(i + 1)) launch(drop, drop.vx, drop.vy, .24);
+      for (const drop of chain.splice(i + 1)) drop.state = 'BODY';
       hand.broken = true;
       stats.breaks++;
       break;
     }
   }
-  for (const p of chain) {
-    p.vx += ((p.hx - p.x) * 16 - p.vx * 2) * dt;
-    p.vy += ((p.hy - p.y) * 16 - p.vy * 2) * dt;
-    p.x += p.vx * dt; p.y += p.vy * dt;
-  }
+  age = .34;
+  keep = 0;
 }
 
 function pulse(age) {
@@ -471,27 +798,70 @@ function step() {
   recoil *= Math.exp(-5 * dt);
   leanX = mix(leanX, aimX, .07); leanY = mix(leanY, aimY, .07);
   const heart = .025 * pulse(time % (60 / 54)) + .19 * (pulse(beat) + pulse(beat - .62));
-  const voice = mic.getAttribute('aria-pressed') === 'true';
-  const bands = [9, 14, 21, 33].map((freq, i) => voice ? .055 * (1 + Math.sin(freq * time + i)) : 0);
+  churn = mix(churn, Number(mission === 'think'), .06);
+  for (const r of rest) {
+    const scale = radius * (1 + heart - .055 * churn);
+    r.x = r.baseX * scale + leanX + 2.4 * Math.sin(time * 1.3 + r.baseY * 4) + .6 * Math.cos(time * 2 + r.i);
+    r.y = r.baseY * scale + leanY + 2.2 * Math.cos(time * 1.1 + r.baseX * 5) + .7 * Math.sin(time * 2 + r.i);
+    if (r.i >= 58) r.y += (r.i - 57) * 1.6 * Math.sin(time * 2 + r.i * .23);
+  }
   if (hand.held) pull();
-  for (const p of particles) {
-    const angle = Math.atan2(p.baseY, p.baseX);
-    const scale = radius * (1 + heart + bands.reduce((sum, band, i) => sum + band * Math.cos((i + 2) * angle), 0));
-    p.hx = p.baseX * scale + leanX + 2.4 * Math.sin(time * 1.3 + p.baseY * 4) + .6 * Math.cos(time * 2 + p.i);
-    p.hy = p.baseY * scale + leanY + 2.2 * Math.cos(time * 1.1 + p.baseX * 5) + .7 * Math.sin(time * 2 + p.i);
-    if (p.i >= 58 && p.i < 64) p.hy += (p.i - 57) * 1.6 * Math.sin(time * 2 + p.i * .23);
-    if (!active(p) || p.state === 'PULL') continue;
-    p.age += dt;
-    p.r = mix(p.r, p.r0, .07);
-    if (p.state === 'FLY') fly(p);
-    else if (p.state === 'STUCK') drip(p);
-    else if (p.state === 'RETURN') {
-      spring(p, 144 * smooth(p.age / .35));
-      if (Math.hypot(p.hx - p.x, p.hy - p.y) < 2 && Math.hypot(p.vx, p.vy) < 32) {
-        transition(p, 'BODY');
-        p.target = null;
-      }
-    } else spring(p, 160);
+  if (age < 2.5 || voice.some(Boolean) || particles.some(p => p.state === 'SAT' || p.state === 'LINK')) {
+    substep(); substep();
+  }
+  growDrops();
+}
+function voiceForce(p, q) {
+  const [low, lowMid, hiMid, high] = voice;
+  const a = Math.atan2(q.y, q.x), edge = smooth((Math.hypot(q.x, q.y) - 9) / 20);
+  const lobe = Math.exp(6 * (Math.cos(a - time * 3) - 1));
+  const surge = low * (1.5 * lobe - .25) + edge * high * .4 * Math.sin(11*a + time*23);
+  const shear = edge * (lowMid * Math.sin(2*a - time*5) - hiMid * Math.cos(5*a + time*8));
+  p.ax += 190 * U * (surge*q.x - shear*q.y);
+  p.ay += 190 * U * (surge*q.y + shear*q.x);
+}
+function substep() {
+  age += h;
+  const talking = voice.some(Boolean);
+  const finish = smooth((age - .9) / .25), polish = smooth((age - 1.6) / .2);
+  const omega = talking ? 11 : 10.5 + 12.5 * finish;
+  if (!hand.held) keep = mix(keep, talking ? 1 : 1 - finish, 1 - Math.exp(-h / .05));
+  pairForces();
+  for (const p of body) {
+    const q = Q[p.i], bias = B[p.i], pulled = p.state === 'PULL';
+    const free = !p.links && Math.hypot(p.x, p.y) > 54 * U;
+    if (free) p.release = Math.max(.75, p.release);
+    const g = hand.held ? 1 : smooth((age - p.release) / .26);
+    const spring = pulled ? 16 : g * omega * omega;
+    const damping = pulled ? 2 : 2 * g * (.9 + .1 * finish) * omega;
+    const drag = free ? .9 : 1.5 + 5 * smooth((age - .06) / .12) * (1 - .7 * g);
+    const decay = pulled ? 1 : Math.exp(-(drag + (p.contact ? 9 : 0)) * h);
+    if (talking) voiceForce(p, q);
+    const ax = p.ax - keep*p.s*bias.x - spring*(p.x - q.x*U) - damping*p.vx;
+    const ay = p.ay - keep*p.s*bias.y - spring*(p.y - q.y*U) - damping*p.vy;
+    p.vx = (p.vx + h * ax) * decay;
+    p.vy = (p.vy + h * (ay - (free ? gravity * (1 - g) : 0))) * decay;
+    cap(p);
+    advance(p);
+    const d = Math.hypot(p.x - q.x*U, p.y - q.y*U) / U;
+    const target = 1 - smooth((d - .25) / 3);
+    const blend = target < p.s ? 1 - Math.exp(-h / .012) : Math.max(1 - Math.exp(-h / .07), polish);
+    p.s = mix(p.s, target, blend);
+    const relax = age > .35 ? Math.max(1 - Math.exp(-h / .12), polish) : 0;
+    p.mx = mix(p.mx, p.x, relax); p.my = mix(p.my, p.y, relax);
+    if (!pulled) p.vol = mix(p.vol, 1, .04);
+  }
+  for (let i = 64; i < 96; i++) {
+    const p = particles[i];
+    if (p.state === 'OFF') continue;
+    p.life += h;
+    if (p.state === 'LINK') { filament(p); continue; }
+    const drag = Math.exp(-(.9 + (p.contact ? 9 : 0)) * h);
+    p.vx *= drag; p.vy = (p.vy - gravity * h) * drag;
+    advance(p);
+    p.mx = p.x; p.my = p.y;
+    p.vol = 1 - smooth((p.life - .85) / .45);
+    if (p.vol <= 0 || p.y < cy - height - 24) p.state = 'OFF';
   }
 }
 
@@ -501,10 +871,10 @@ function tap(x, y) {
   if (now - first <= 900) {
     beat = 0;
     first = previous = -Infinity;
-    burst(x, y, 3);
+    pokeLiquid(x, y, 3);
   } else {
     first = previous; previous = now;
-    burst(x, y, now - first <= 900 ? 2 : 1);
+    pokeLiquid(x, y, now - first <= 900 ? 2 : 1);
   }
 }
 function pointer(event) {
@@ -528,10 +898,8 @@ function release(cancelled) {
   const id = hand.id, tapped = !cancelled && !hand.held;
   hand.id = null; hand.held = false;
   if (poke.hasPointerCapture(id)) poke.releasePointerCapture(id);
-  for (const p of hand.strand) {
-    if (cancelled) transition(p, 'RETURN');
-    else launch(p, p.vx, p.vy, .23);
-  }
+  if (hand.strand.length) age = .12;
+  for (const p of hand.strand) p.state = 'BODY';
   hand.strand = [];
   if (tapped) tap(hand.x, hand.y);
 }
@@ -559,7 +927,6 @@ for (const type of ['pointercancel', 'lostpointercapture']) {
 poke.addEventListener('click', event => {
   if (event.detail === 0) tap(0, 0);
 });
-mic.addEventListener('click', () => mic.setAttribute('aria-pressed', String(mic.getAttribute('aria-pressed') !== 'true')));
 
 let render, frame, last, accumulator = 0;
 function animate(now) {
@@ -575,7 +942,6 @@ function sync() {
   blood.style.maskImage = enabled ? 'none' : 'radial-gradient(ellipse 36% 47%,black 89%,transparent)';
   splash.style.visibility = enabled ? 'visible' : 'hidden';
   poke.style.touchAction = enabled ? 'none' : 'auto';
-  mic.disabled = !enabled;
   cancelAnimationFrame(frame);
   if (!enabled || document.hidden || !stats.visible || stats.videoPlaying) {
     release(true);
@@ -618,11 +984,20 @@ window.addEventListener('resize', resize);
 new ResizeObserver(resize).observe(hero);
 document.fonts.ready.then(resize);
 window.bloodfallFluid = {
-  splash(level = 1) { burst(0, 0, clamp(level, 1, 3)); },
+  splash(level = 1) { pokeLiquid(0, 0, clamp(level, 1, 3)); },
+  setVoiceBands(low, lowMid, hiMid, high, level, speaking) {
+    const voiceActive = voice.some(Boolean);
+    voice = [low, lowMid, hiMid, high].map(v => speaking ? clamp(v, 0, 1) * Math.sqrt(clamp(level * 3, 0, 1)) : 0);
+    if (speaking || voiceActive) age = Math.min(age, 1.2);
+  },
+  setMissionState(mode) {
+    mission = mode;
+    if (mode === 'act' && render) { recoil = 1; leanX = -radius * .17; leanY = radius * .09; }
+  },
   setVideoPlaying(playing) { stats.videoPlaying = Boolean(playing); sync(); },
 };
 if (new URLSearchParams(location.search).has('qa')) {
-  window.__bfFluidQa = { particles, get stains() { return particles.filter(p => p.state === 'STUCK'); }, hand, stats, ink };
+  window.__bfFluidQa = { particles, hanging, rest, Q, get radius() { return radius; }, hand, stats, ink };
 }
 logo.addEventListener('load', initialize, { once: true });
 initialize();
