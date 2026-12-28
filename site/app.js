@@ -251,17 +251,18 @@ class Spring {
     this.x += dt * this.v;
   }
 }
-const star = new Spring(.135), a2 = new Spring(.015), a3 = new Spring(.015);
+const a2 = new Spring(), a3 = new Spring(.028);
 const a5 = new Spring(.008), a7 = new Spring(), gather = new Spring(.35);
-const clot = new Spring(.40), heat = new Spring(.20), drip = new Spring(.45);
+const clot = new Spring(.40), heat = new Spring(.20), drip = new Spring(1);
 const rips = [.62, 2.95].map(aim => ({ aim, angle: new Spring(aim), pull: new Spring(), bend: 0, tip: 24 }));
 const waves = Array.from({ length: 4 }, () => ({ age: .55, strength: 0, aim: 0, radial: false }));
 let speaking = false, voiceTime = 0, syllable = -1;
 let lead = 1, onsets = 0, onsetAge = 1, nextWave = 0, tearAge = 2, tearAngle = 0, tearDistance = 0, twin = false;
 let voice = 0, pressure = 0, presence = 0, air = 0, structure = 1, oxygen = .12;
-let membranePhase = 0, membraneAmp = 0, tempo = 0, baseFlow = .35, baseSwirl = .08;
+let membranePhase = 0, membraneAmp = 0, tempo = 0, baseFlow = 1.35, baseSwirl = .33;
 let flowPhase = 0, swirlPhase = 0, dripPhase = 0, coreScale = 1, flare = 0;
-let beatAge = 2;
+const leanX = new Spring(), leanY = new Spring();
+let aimX = 0, aimY = 0, idleTime = 0, beatAge = 2;
 function pushWave(strength, radial) {
   const wave = waves[nextWave];
   wave.age = 0; wave.strength = strength; wave.aim = rips[lead].aim; wave.radial = radial;
@@ -331,6 +332,10 @@ function sampleVoice(t, envelope) {
 }
 function stepVisual(elapsed) {
   if (elapsed <= 0) return;
+  if (!reduced.matches) idleTime += elapsed;
+  const idle2 = .035 * Math.sin(1.61 * idleTime);
+  const idle3 = .028 * Math.cos(1.23 * idleTime);
+  const idle5 = .018 * Math.sin(1.97 * idleTime + .8);
   let input = 0, sub = 0, bass = 0, lowMid = 0, mid = 0, attack = 0, hz = 0;
   presence = air = 0;
   if (speaking) {
@@ -365,19 +370,20 @@ function stepVisual(elapsed) {
     membraneAmp += (amplitude - membraneAmp) * (1 - Math.exp(-dt / .085));
     if (!amplitude && membraneAmp < .0001) membraneAmp = 0;
     stepRips(dt);
-    star.follow(speaking ? .13 * (1 - .74 * smooth((voice - .06) / .40)) : .135, 9, dt);
+    leanX.follow(reduced.matches ? 0 : aimX, 12, dt);
+    leanY.follow(reduced.matches ? 0 : aimY, 12, dt);
     const omega = 16 + 18 * (1 - structure), damping = 1 + .60 * structure;
-    a2.follow((speaking ? .02 : .015) + k * s2, omega, dt, damping);
-    a3.follow((speaking ? .02 + .01 * voice : .015) + k * s3, omega, dt, damping);
-    a5.follow((speaking ? .01 + .01 * voice : .008) + k * s5, omega, dt, damping);
+    a2.follow((speaking ? .02 : idle2) + k * s2, omega, dt, damping);
+    a3.follow((speaking ? .02 + .01 * voice : idle3) + k * s3, omega, dt, damping);
+    a5.follow((speaking ? .01 + .01 * voice : idle5) + k * s5, omega, dt, damping);
     a7.follow(k * s7, omega, dt);
     gather.follow(speaking ? .15 - .05 * voice : .35, 4, dt);
     clot.follow(speaking ? .25 - .13 * voice : .40, 4, dt);
     heat.follow(speaking ? .45 + .35 * voice : .20, 6, dt);
-    drip.follow(speaking ? 0 : .45, 9, dt);
+    drip.follow(speaking ? 0 : 1, 9, dt);
     const blend = 1 - Math.exp(-9 * dt);
-    baseFlow += ((speaking ? .9 + 3 * voice : .35) - baseFlow) * blend;
-    baseSwirl += ((speaking ? .15 + .15 * voice : .08) - baseSwirl) * blend;
+    baseFlow += ((speaking ? .9 + 3 * voice : 1.35) - baseFlow) * blend;
+    baseSwirl += ((speaking ? .15 + .15 * voice : .33) - baseSwirl) * blend;
     tempo += (tempoTarget - tempo) * (1 - Math.exp(-dt / .25));
     const rate = Math.min(9, baseFlow / (.12 + .88 * structure) + tempo);
     flowPhase += rate * dt;
@@ -395,6 +401,18 @@ function stepVisual(elapsed) {
 function bump(offset, width) {
   const x = offset / width;
   return Math.exp(-x * x);
+}
+// Outline sampled counterclockwise from the logo's right shoulder, excluding the drip.
+const outline = [
+  217, 215, 213, 212, 211, 210, 208, 206, 202, 199, 196, 193, 192, 194, 200, 209,
+  224, 239, 251, 258, 261, 259, 252, 239, 221, 203, 193, 189, 191, 194, 199, 205,
+  212, 218, 222, 223, 217, 205, 197, 195, 201, 210, 213, 212, 207, 203, 206, 216,
+  221, 204, 185, 175, 171, 170, 172, 179, 188, 197, 203, 208, 211, 214, 216, 217,
+];
+function logoRadius(angle) {
+  const index = angle * 64 / tau, i = Math.floor(index), t = index - i;
+  const a = outline[(i - 1) & 63], b = outline[i & 63], c = outline[(i + 1) & 63], d = outline[(i + 2) & 63];
+  return b + .5 * t * (c - a + t * (2 * a - 5 * b + 4 * c - d + t * (3 * (b - c) + d - a)));
 }
 function contour(a) {
   let warp = a, field = 0, membrane = 0;
@@ -415,10 +433,10 @@ function contour(a) {
     if (w.radial) field += 1.2 * gain * Math.sin(tau * w.age / .55);
     else field += 2.8 * gain * bump(Math.cos(a - w.aim) - (1 - 3.2 * w.age), .16);
   }
-  const starburst = star.x * (.72 * Math.cos(8 * warp + .10 * flowPhase) + .28 * Math.cos(16 * warp + .20 * flowPhase));
-  const ripple = starburst + a2.x * Math.sin(2 * warp + flowPhase) + a3.x * Math.cos(3 * warp - .8 * flowPhase) +
+  const ripple = a2.x * Math.sin(2 * warp + flowPhase) + a3.x * Math.cos(3 * warp - .8 * flowPhase) +
     a5.x * Math.sin(5 * warp + .65 * flowPhase) + a7.x * Math.cos(7 * warp - flowPhase);
-  const edge = cellRadius * coreScale * (1 + ripple) + 1.5 * Math.exp(-10 * (1 + Math.sin(a))) + field;
+  field += leanX.x * Math.cos(a) + leanY.x * Math.sin(a);
+  const edge = cellRadius * coreScale * (logoRadius(warp) / 211 + ripple) + field;
   if (edge > 46) return 46 + 8 * (1 - Math.exp(-(edge - 46) / 8));
   if (edge < 20) return 14 + 6 * Math.exp((edge - 20) / 6);
   return edge;
@@ -442,7 +460,10 @@ function conserveArea() {
     exposed += .25 * tau * bulb * bulb * smooth((r.tip + bulb - contour(r.angle.x + r.bend)) / bulb);
   }
   coreScale = clamp(Math.sqrt(Math.max(0, Math.PI * cellRadius * cellRadius - exposed) / area), .90, 1.04);
-  flare = 0;
+  const phase = idleTime * .9 % 1;
+  const pulse = bump(phase - .17, .072) + .55 * bump(phase - .36, .085);
+  coreScale *= 1 + .024 * pulse;
+  flare = .055 * pulse;
   if (beatAge >= 0 && beatAge < 1) {
     const pulse = bump(beatAge - .12, .10) + .6 * bump(beatAge - .34, .12);
     flare = .55 * pulse;
@@ -451,22 +472,38 @@ function conserveArea() {
   for (let i = 0; i < 512; i++) radii[i] = contour(tau * i / 512);
 }
 
-// BloodRaster: one world unit per texel. Reflect Y at the scene boundary.
-const n = 192, pixels = n * n;
+// Keep a uniform sampling grid over the body. Widen the outer texels to fit the full splash.
+const n = 320, pixels = n * n, zoom = n / 124;
+const shoulder = 42, curvature = (96 - 62) / (62 - shoulder) ** 2;
+function world(pixel) {
+  const x = (pixel - n / 2) / zoom;
+  return x + Math.sign(x) * curvature * Math.max(0, Math.abs(x) - shoulder) ** 2;
+}
+function pixel(x) {
+  const outer = Math.max(0, Math.abs(x) - shoulder);
+  const offset = 2 * outer / (1 + Math.sqrt(1 + 4 * curvature * outer));
+  return n / 2 + Math.sign(x) * zoom * (Math.min(shoulder, Math.abs(x)) + offset);
+}
+const axis = Float32Array.from({ length: n }, (_, i) => world(i + .5));
+const spacing = Float32Array.from(axis, (_, i) => world(i + 1) - world(i));
 const raster = new OffscreenCanvas(n, n), rasterCtx = raster.getContext('2d');
 const image = rasterCtx.createImageData(n, n), rgba = image.data;
 const field = () => new Float32Array(pixels);
 const phi = field(), phiR = field(), phiS = field(), psi = field(), vx = field(), vy = field();
 const restPhi = field(), restD = field(), film = field(), distance = field(), height = field();
-const absorption = field(), waveGlow = field(), bins = new Int32Array(60);
+const absorption = field(), waveGlow = field(), bins = new Float64Array(60);
 const px = field(), py = field(), rho = field(), theta = field(), fraction = field(), edgeWindow = field();
+const texelArea = field(), gradientX = field(), gradientY = field();
 const lut = new Int32Array(pixels), ray = new Float32Array(512), slope = new Float32Array(512), membrane = new Float32Array(512);
 const gamma = new Float32Array(1024), gaussian = new Float32Array(1025);
 for (let i = 0; i < 1024; i++) gamma[i] = (i / 1023) ** (1 / 2.2);
 for (let i = 0; i <= 1024; i++) gaussian[i] = Math.exp(-i / 128);
 for (let i = 0; i < pixels; i++) {
-  const x = i % n - 95.5, y = Math.floor(i / n) - 95.5;
+  const x = axis[i % n], y = axis[Math.floor(i / n)];
   const angle = Math.atan2(y, x), u = (angle / tau + 1) * 512;
+  const dx = spacing[i % n], dy = spacing[Math.floor(i / n)];
+  texelArea[i] = dx * dy;
+  gradientX[i] = .5 / dx; gradientY[i] = .5 / dy;
   px[i] = x; py[i] = y;
   rho[i] = Math.sqrt(x * x + y * y);
   theta[i] = angle;
@@ -484,15 +521,15 @@ function stampLiquid(rest) {
     const stretch = speed > 30 ? 1 + Math.min(.22, speed / 900) : 1;
     const ex = speed > 30 ? p.vx / speed : 1, ey = speed > 30 ? -p.vy / speed : 0;
     const sharp = Math.min(13.5, 2.60 * radius), support = sharp * sharp, inv = 1 / support;
-    const pad = clamp(sharp * stretch, 12, 15);
-    const left = Math.max(0, Math.floor(cx + 96 - pad)), top = Math.max(0, Math.floor(cy + 96 - pad));
-    const right = Math.min(n, Math.floor(cx + 97 + pad)), bottom = Math.min(n, Math.floor(cy + 97 + pad));
+    const pad = Math.max(sharp * stretch, 12);
+    const left = Math.max(0, Math.floor(pixel(cx - pad))), top = Math.max(0, Math.floor(pixel(cy - pad)));
+    const right = Math.min(n, Math.ceil(pixel(cx + pad))), bottom = Math.min(n, Math.ceil(pixel(cy + pad)));
     const density = p.area * (3 / (3.14159265 * 144));
     const ax = ex / stretch, ay = ey / stretch, bx = ey * stretch, by = -ex * stretch;
     for (let row = top; row < bottom; row++) {
-      const dy = row - 95.5 - cy;
+      const dy = axis[row] - cy;
       for (let col = left; col < right; col++) {
-        const i = row * n + col, dx = col - 95.5 - cx, d2 = dx * dx + dy * dy;
+        const i = row * n + col, dx = axis[col] - cx, d2 = dx * dx + dy * dy;
         if (d2 < 144) {
           const wide = 1 - d2 / 144;
           psi[i] += density * wide * wide;
@@ -533,36 +570,57 @@ function prepareRays() {
     membrane[i] = membraneAmp * Math.sin(8 * a - membranePhase) * (.25 + .75 * lobe);
   }
 }
-function liquidFields(wet) {
+let inset = 0;
+function liquidFields(wet, mean) {
   const r = rips[lead];
   let cx = 0, cy = 0, rx = 0, ry = 0;
   if (r.pull.x > .35) {
     cx = r.tip * Math.cos(r.angle.x + r.bend); cy = -r.tip * Math.sin(r.angle.x + r.bend);
     rx = ry = 4.6 * smooth(r.pull.x / .65) * smooth(r.pull.x);
-  } else if (drip.x >= .01) {
-    rx = 4.1 * drip.x; ry = drip.x * (4.2 + .8 * Math.sin(tau * dripPhase));
-    cy = contour(-tau * .25) + .35 * ry;
   }
+  const weight = unit(drip.x), bob = Math.sin(dripPhase * tau);
+  const base = contour(-tau / 4), tip = base + (10 + 1.9 * bob) * weight;
+  const dropX = leanX.x * .8 + .65 * Math.sin(idleTime * 1.9);
+  const dropRadius = (4.45 + .42 * bob) * weight;
+  const satellite = base - 1.5 + 1.4 * Math.sin(2.2 * idleTime);
+  const settle = smooth((mean - .65) / .35);
+  const reaching = rips[0].pull.x > .001 || rips[1].pull.x > .001;
+  const reach = Math.max(...radii, rips[0].tip, rips[1].tip);
+  inset = wet || tearAge < .45 ? 0 : Math.max(0, Math.floor(pixel(-Math.max(reach + 8, tip + dropRadius + 2))));
+  distance.fill(4);
   if (wet) { stampLiquid(false); bins.fill(0); }
   let target = 0, below = 0;
-  for (let i = 0; i < pixels; i++) {
-    const a = lut[i], b = (a + 1) & 511, t = fraction[i];
-    const radius = ray[a] + t * (ray[b] - ray[a]);
-    let core = (rho[i] - radius) * (slope[a] + t * (slope[b] - slope[a]));
-    if (!wet && rho[i] < 65) core = rasterRip(i, rasterRip(i, core, rips[lead]), rips[1 - lead]);
-    if (rx > 0) {
-      const x = (px[i] - cx) / rx, y = (py[i] - cy) / ry;
-      core = union(core, (Math.sqrt(x * x + y * y) - 1) * Math.min(rx, ry), 2.5);
+  for (let row = inset; row < n - inset; row++) {
+    const end = (row + 1) * n - inset;
+    for (let i = row * n + inset; i < end; i++) {
+      if (rho[i] > reach + 7 && (!wet || !phi[i]) && (py[i] < base || Math.abs(px[i] - dropX) > 8)) continue;
+      const a = lut[i], b = (a + 1) & 511, t = fraction[i];
+      const radius = ray[a] + t * (ray[b] - ray[a]);
+      let core = (rho[i] - radius) * (slope[a] + t * (slope[b] - slope[a]));
+      if (!wet && reaching && rho[i] < 65) core = rasterRip(i, rasterRip(i, core, rips[lead]), rips[1 - lead]);
+      if (rx > 0) {
+        const x = (px[i] - cx) / rx, y = (py[i] - cy) / ry;
+        core = union(core, (Math.sqrt(x * x + y * y) - 1) * Math.min(rx, ry), 2.5);
+      }
+      if (weight > .01 && py[i] > base - 9 && Math.abs(px[i] - dropX) < 16) {
+        const x = px[i] - dropX, y = py[i] - tip;
+        const neck = Math.max(0, base - py[i], y);
+        core = union(core, Math.sqrt(x * x + neck * neck) - 1.55 * weight, 5 * weight);
+        core = union(core, Math.sqrt(x * x + y * y) - dropRadius, 2.2 * weight);
+        const dx = x - 10.5, dy = py[i] - satellite;
+        core = Math.min(core, Math.sqrt(dx * dx + dy * dy + .6 * dx * dy) - 1.8 * weight);
+      }
+      if (!wet) { distance[i] = core; continue; }
+      const body = clamp(core, -11, 4);
+      if (body < 0) target += texelArea[i];
+      if (!phi[i] && !settle) continue;
+      const w = Math.max(settle, phiS[i] / Math.max(.0001, phi[i], restPhi[i]));
+      const d = liquidDistance(i) + w * (body - restD[i]);
+      distance[i] = d;
+      film[i] = (1 - w) * (1 - smooth((psi[i] - .5) / .45));
+      if (d < -3) below += texelArea[i];
+      else if (d < 3) bins[Math.min(59, Math.floor(30 + d * 10))] += texelArea[i];
     }
-    if (!wet) { distance[i] = core; continue; }
-    const star = clamp(core, -11, 4);
-    if (star < 0) target++;
-    const w = phiS[i] / Math.max(.0001, phi[i], restPhi[i]);
-    const d = liquidDistance(i) + w * (star - restD[i]);
-    distance[i] = d;
-    film[i] = (1 - w) * (1 - smooth((psi[i] - .5) / .45));
-    if (d < -3) below++;
-    else if (d < 3) bins[Math.min(59, Math.floor(30 + d * 10))]++;
   }
   if (!wet) return;
   let delta = 2.2;
@@ -592,8 +650,8 @@ function rasterRip(i, d, r) {
   return union(d, Math.sqrt(offset * offset + cap * cap) - w, 3.5);
 }
 function deposit(cx, cy, radius, strength, raised) {
-  const left = Math.max(0, Math.floor(cx + 96 - radius)), top = Math.max(0, Math.floor(cy + 96 - radius));
-  const right = Math.min(n, Math.floor(cx + 97 + radius)), bottom = Math.min(n, Math.floor(cy + 97 + radius));
+  const left = Math.max(0, Math.floor(pixel(cx - radius))), top = Math.max(0, Math.floor(pixel(cy - radius)));
+  const right = Math.min(n, Math.ceil(pixel(cx + radius))), bottom = Math.min(n, Math.ceil(pixel(cy + radius)));
   for (let row = top; row < bottom; row++) {
     for (let col = left; col < right; col++) {
       const i = row * n + col;
@@ -641,11 +699,12 @@ function surface(wet) {
   const t = tearAge / .45, range = tearDistance + 12 * t - 9 * t * t;
   const x1 = range * Math.cos(tearAngle + .36 * t), y1 = -range * Math.sin(tearAngle + .36 * t);
   const x2 = range * Math.cos(tearAngle - .28 * t), y2 = -range * Math.sin(tearAngle - .28 * t);
+  const reaching = wet && (rips[0].pull.x > .001 || rips[1].pull.x > .001);
   height.fill(0); absorption.fill(0); waveGlow.fill(0);
   for (let i = 0; i < pixels; i++) {
     let d = distance[i];
-    if (rho[i] < 65) {
-      if (wet) d = rasterRip(i, rasterRip(i, d, rips[lead]), rips[1 - lead]);
+    if ((reaching || t < 1) && rho[i] < 65) {
+      if (reaching) d = rasterRip(i, rasterRip(i, d, rips[lead]), rips[1 - lead]);
       if (t < 1) {
         d = union(d, Math.sqrt((px[i] - x1) ** 2 + (py[i] - y1) ** 2) - 2.1 * (1 - t * t), 2.2);
         if (twin) d = union(d, Math.sqrt((px[i] - x2) ** 2 + (py[i] - y2) ** 2) - 1.2 * (1 - t * t), 2.2);
@@ -669,7 +728,29 @@ function surface(wet) {
 }
 
 const hdrR = field(), hdrG = field(), hdrB = field();
-const brightR = field(), brightG = field(), brightB = field();
+const brightR = field();
+const logoPixels = new Uint8ClampedArray(256 * 256 * 4);
+const logo = $('.brand img');
+logo.decode().then(() => {
+  const source = new OffscreenCanvas(256, 256).getContext('2d');
+  source.drawImage(logo, 0, 0, 256, 256);
+  // Replace the printed cursor with dark glass before the live cursor moves independently.
+  source.beginPath();
+  source.moveTo(118, 108); source.lineTo(136, 123); source.lineTo(129, 124);
+  source.lineTo(134, 133); source.lineTo(129, 136); source.lineTo(124, 126); source.lineTo(118, 130);
+  source.closePath();
+  source.lineWidth = 3;
+  source.strokeStyle = source.fillStyle = '#270205';
+  source.stroke(); source.fill();
+  logoPixels.set(source.getImageData(0, 0, 256, 256).data);
+  restart();
+}).catch(() => { /* Local file previews can block canvas readback. Keep procedural shading. */ });
+const linear = Float32Array.from({ length: 256 }, (_, i) => (i / 255) ** 2.2);
+function sample(i, tx, ty) {
+  const top = logoPixels[i] + tx * (logoPixels[i + 4] - logoPixels[i]);
+  const bottom = logoPixels[i + 1024] + tx * (logoPixels[i + 1028] - logoPixels[i + 1024]);
+  return linear[Math.round(top + ty * (bottom - top))];
+}
 const scratch = new Float32Array(pixels / 2), half = new Float32Array(pixels / 4), quarter = new Float32Array(pixels / 16);
 function plasmaSin(angle) {
   const x = angle * .15915494, t = x - Math.round(x);
@@ -678,7 +759,8 @@ function plasmaSin(angle) {
 }
 function shade(wet) {
   const cs = Math.cos(swirlPhase * .35), sn = Math.sin(swirlPhase * .35);
-  const turns = flowPhase * (.16 / tau), flow = (turns - Math.floor(turns)) * tau;
+  const flow = flowPhase * .55;
+  const glintX = 3.8 * Math.sin(.83 * idleTime), glintY = 1.6 * Math.cos(1.16 * idleTime);
   let pullX = 0, pullY = 0;
   for (let i = 0; i < 2; i++) {
     const r = rips[i];
@@ -690,11 +772,11 @@ function shade(wet) {
   const po2 = 18 + 62 * unit(oxygen), cubic = po2 * po2 * po2, sat = cubic / (cubic + 17576);
   const albedoR = (.25 + .39 * sat) * (1 - .74 * c * c * c), albedoG = .021 + .054 * sat, albedoB = .041 + .011 * sat;
   const specGain = .72 + .65 * air;
-  brightR.fill(0); brightG.fill(0); brightB.fill(0);
-  for (let i = n + 1; i < pixels - n - 1; i++) {
+  brightR.fill(0);
+  for (let i = Math.max(n + 1, inset * n); i < pixels - Math.max(n + 1, inset * n); i++) {
     const d = distance[i];
-    if (d >= .75 || i % n === 0 || i % n === n - 1) continue;
-    const dx = (height[i - 1] - height[i + 1]) * .5, dy = (height[i - n] - height[i + n]) * .5;
+    if (d >= .4 || i % n === 0 || i % n === n - 1) continue;
+    const dx = (height[i - 1] - height[i + 1]) * gradientX[i], dy = (height[i - n] - height[i + n]) * gradientY[i];
     const nz = 1 / Math.sqrt(1 + dx * dx + dy * dy), nx = dx * nz, ny = dy * nz;
     const key = -.54986255 * nx - .61984506 * ny + .55986005 * nz;
     const diffuse = .05 + .18 * unit((key + .35) / 1.35);
@@ -710,30 +792,33 @@ function shade(wet) {
     const fold = plasmaSin(3.2 * a - 2.8 * b + 2.1 * pocket + curl);
     const strand = 1 - Math.abs(plasmaSin(2.4 * b + 1.8 * swirl + 1.3 * curl + .58 * pocket + .32 * fold + flow));
     const pair = strand * strand, vein = pair * pair * pair;
-    const light = unit(.92 - .00065 * ((x + 9) ** 2 + (y + 8) ** 2));
-    const trans = clarity * depth / (1 + 1.55 * absorption[i]);
-    const core = trans * (.32 + .68 * light) * (1 - .94 * eddy);
-    const inner = core * (.72 + .65 * energy + .5 * waveGlow[i]);
-    const ribbon = trans * (vein + .32 * pair * fold * fold) * (.58 + .35 * energy);
-    const dot = unit(-.31131233 * nx - .35093390 * ny + .88313647 * nz);
+    const trans = clarity / (1 + absorption[i]);
+    const inner = trans * (.002 + .034 * (1 - eddy) + .4 * energy + .5 * waveGlow[i]);
+    const ribbon = trans * (vein + .32 * pair * fold * fold) * (.03 + .35 * energy);
+    const tx = clamp(126.25 + 1.63 * u + 2.6 * swirl + 1.1 * pocket, 0, 254);
+    const ty = clamp(118.75 + 1.63 * v + 2.2 * curl - 1.2 * swirl, 0, 254);
+    const index = 4 * (Math.floor(tx) + 256 * Math.floor(ty));
+    const fx = tx - Math.floor(tx), fy = ty - Math.floor(ty);
+    const glass = .95 + .15 * depth + .2 * energy;
+    const dot = unit(-.43 * nx - .51 * ny + .745 * nz);
     const x2 = dot * dot, x4 = x2 * x2, x8 = x4 * x4, x16 = x8 * x8, x32 = x16 * x16;
-    const across = (.75 * x - .66 * y) * .115, arc = (.66 * x + .75 * y + 23 - 2.6 * across * across) * .52;
-    const crescent = unit(1 - arc * arc - across * across) * smooth(-d * .45), flash = crescent * crescent;
-    const spec = x32 * x32 * x32 * specGain + 1.6 * flash;
-    const sheen = x16 * .25 * (.65 + .35 * clarity);
-    const rim = grazing * (1 - nz) * unit(.68 * nx + .73 * ny) * (1 + presence);
-    let red = .06 + albedoR * diffuse + 1.35 * inner + ribbon + 1.55 * spec + sheen + .95 * rim;
-    let green = .002 + albedoG * diffuse + .045 * inner + .24 * ribbon + .96 * spec + .92 * flash + .52 * sheen + .13 * rim;
-    let blue = .006 + albedoB * diffuse + .035 * inner + .16 * ribbon + .94 * spec + .88 * flash + .55 * sheen + .19 * rim;
+    const across = (.75 * x - .66 * y - glintX) * .115, arc = (.66 * x + .75 * y + 31 + glintY - 2.6 * across * across) * .65;
+    const crescent = unit(1 - arc * arc - across * across) * smooth(-d * .45);
+    const spec = 4 * x32 * x32 * x32 * specGain + 5 * crescent * crescent;
+    const rim = grazing * unit(.68 * nx + .73 * ny + .55) * (1 + presence);
+    const meniscus = smooth(1 + d * 1.25);
+    let red = glass * sample(index, fx, fy) + .002 + albedoR * diffuse * .065 + inner + ribbon + spec + .62 * rim + .38 * meniscus;
+    let green = glass * sample(index + 1, fx, fy) + albedoG * diffuse * .025 + .012 * inner + .09 * ribbon + spec + .035 * rim;
+    let blue = glass * sample(index + 2, fx, fy) + albedoB * diffuse * .045 + .015 * inner + .07 * ribbon + spec + .044 * rim;
     if (wet && film[i] > 0) {
       const thinRim = film[i] * (.22 + .78 * (1 - nz)), thick = height[i] / 9;
-      red += thinRim * .24 * Math.exp(-1.6 * thick);
-      green += thinRim * .012 * Math.exp(-5 * thick);
-      blue += thinRim * .016 * Math.exp(-7 * thick);
+      red += thinRim * .24 * gaussian[Math.round(205 * thick)];
+      green += thinRim * .012 * gaussian[Math.round(640 * thick)];
+      blue += thinRim * .016 * gaussian[Math.min(1024, Math.round(896 * thick))];
     }
     hdrR[i] = red; hdrG[i] = green; hdrB[i] = blue;
-    const weight = smooth(.5 - d / 1.3) * smooth(red / .55);
-    brightR[i] = red * weight; brightG[i] = green * weight; brightB[i] = blue * weight;
+    const weight = smooth(.5 - d * 1.6) * smooth(red / .55);
+    brightR[i] = red * weight;
   }
 }
 function down(src, dst, size) {
@@ -774,10 +859,6 @@ function bloom(channel) {
   up(quarter, half, n / 2, true);
   up(half, channel, n, false);
 }
-function toe(value) {
-  const c = Math.max(value - .012, 0);
-  return c * c / (c + .16);
-}
 // CoreGraphics takes premultiplied bytes. ImageData takes straight alpha.
 function channel(value, alpha) {
   return Math.min(Math.round(value * 255), alpha) * 255 / alpha;
@@ -786,13 +867,13 @@ function composite(gain) {
   rgba.fill(0);
   for (let i = 0; i < pixels; i++) {
     const d = distance[i];
-    if (d >= .65 && brightR[i] <= .01) continue;
-    const k = smooth(.5 - d / 1.3), energy = Math.max(brightR[i] - .01, 0);
+    if (d >= .32 && brightR[i] <= .01) continue;
+    const k = smooth(.5 - d * 1.6), energy = Math.max(brightR[i] - .01, 0);
     const decay = gaussian[Math.min(1024, Math.round(230.4 * energy))];
     const under = (1 - k) * Math.min(.30, gain * (1 - decay)) * edgeWindow[i];
     const alpha = Math.round((k + under) * 255);
     if (!alpha) continue;
-    const r = toe(hdrR[i] + .22 * brightR[i]), g = toe(hdrG[i] + .22 * brightG[i]), b = toe(hdrB[i] + .22 * brightB[i]);
+    const r = hdrR[i] + .06 * brightR[i], g = hdrG[i], b = hdrB[i];
     const peak = Math.max(r, g, b), scale = 1 / Math.max(1 + .32 * peak, peak);
     rgba[4 * i] = channel(k * gamma[Math.round(unit(r * scale) * 1023)] + under * .72, alpha);
     rgba[4 * i + 1] = channel(k * gamma[Math.round(unit(g * scale) * 1023)] + under * .025, alpha);
@@ -801,25 +882,24 @@ function composite(gain) {
   }
 }
 
-const cursor = new Path2D('M-5.8 10.3 L-5.8 -7.8 -1.1 -3.7 2.3 -10.3 5.5 -8.6 2.1 -2.2 8 -1.9 Z');
+const cursor = new Path2D('M-4.7 6.6 L-4.7 -6.1 -1.5 -3.8 1.5 -9.3 4.2 -8 1.4 -2.9 5.5 -2.3 Z');
 function drawCursor(density) {
   const alpha = active ? smooth((density - .08) / .55) : 1;
   if (!alpha) return;
-  const scale = blood.width / n, size = scale * (1 + .02 * Math.sin(flowPhase));
+  const scale = blood.width * zoom / n, size = scale * (.8 + .2 * alpha + .02 * Math.sin(flowPhase));
   const angle = speaking ? 2 * Math.sin(flowPhase) * tau / 360 : 0;
   const dx = size * Math.cos(angle), dy = size * Math.sin(angle);
   ctx.save();
   ctx.setTransform(dx, -dy, -dy, -dx, blood.width / 2, blood.height / 2);
   ctx.globalAlpha = alpha;
-  ctx.shadowBlur = 4 * scale;
-  ctx.shadowColor = 'rgba(0,0,0,.85)';
-  ctx.fillStyle = '#090102';
-  ctx.fill(cursor);
-  ctx.shadowBlur = 0;
-  ctx.shadowColor = 'transparent';
+  ctx.shadowBlur = 2.1 * scale;
+  ctx.shadowColor = '#ff2424';
   ctx.lineJoin = 'round';
-  ctx.lineWidth = 1.35 * scale / size;
-  ctx.strokeStyle = '#ff5a52';
+  ctx.lineWidth = .68;
+  ctx.strokeStyle = '#ff2424';
+  ctx.stroke(cursor);
+  ctx.lineWidth = .38;
+  ctx.strokeStyle = '#ff6b5e';
   ctx.stroke(cursor);
   ctx.restore();
 }
@@ -842,10 +922,10 @@ function drawBlood(now) {
     mean = sum / 64;
   }
   const wet = mean < 1;
-  liquidFields(wet);
+  liquidFields(wet, mean);
   surface(wet);
   shade(wet);
-  bloom(brightR); bloom(brightG); bloom(brightB);
+  bloom(brightR);
   composite((.35 + .65 * mean) * (.16 + .14 * pressure));
   rasterCtx.putImageData(image, 0, 0);
   ctx.clearRect(0, 0, blood.width, blood.height);
@@ -871,11 +951,23 @@ mic.onclick = () => {
   toggle(mic, speaking);
   restart();
 };
+function pointerPosition(event) {
+  const box = blood.getBoundingClientRect();
+  return [world((event.clientX - box.left) * n / box.width), -world((event.clientY - box.top) * n / box.height)];
+}
+blood.onpointermove = event => {
+  if (event.pointerType === 'touch' || reduced.matches) return;
+  const [x, y] = pointerPosition(event);
+  const radius = Math.hypot(x, y);
+  const pull = 4.5 * (1 - smooth((radius - 35) / 46)) / Math.max(30, radius);
+  aimX = x * pull;
+  aimY = y * pull;
+};
+blood.onpointerleave = () => { aimX = aimY = 0; };
 let previousClick = -Infinity, firstClick = -Infinity;
 $('#poke').onclick = event => {
-  const box = blood.getBoundingClientRect(), now = performance.now();
-  const x = event.detail ? (event.clientX - box.left) * n / box.width - 96 : 0;
-  const y = event.detail ? 96 - (event.clientY - box.top) * n / box.height : 0;
+  const now = performance.now();
+  const [x, y] = event.detail ? pointerPosition(event) : [0, 0];
   let level = 1;
   if (now - previousClick <= 900) level = 2;
   if (now - firstClick <= 900) {
@@ -1066,7 +1158,7 @@ route();
 
 const command = $('.terminal code');
 let copyTimer;
-for (const button of all('[data-copy]')) button.onclick = async () => {
+$('.terminal').onclick = async () => {
   clearTimeout(copyTimer);
   try {
     await navigator.clipboard.writeText(command.textContent);
