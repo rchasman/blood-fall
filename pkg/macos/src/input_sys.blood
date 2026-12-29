@@ -276,7 +276,7 @@ fn InputContext.snapshot(ctx: InputContext) -> InputState needs { LibDl, std.Uns
 
 fn InputContext.now(ctx: InputContext) -> u64 needs { InputCgApi } { InputCgApi.clock(ctx.api.clock, 8) / 1000000 }
 
-priv fn InputContext.sleep(ctx: InputContext, ms: u64) needs { LibDl } {
+fn InputContext.sleep(ctx: InputContext, ms: u64) needs { LibDl } {
     let _ = LibDl.sleep_us(ctx.api.sleep, (ms * 1000).to_u32())
 }
 
@@ -428,6 +428,8 @@ priv fn InputContext.mouse_activity(ctx: InputContext, mut state: InputState, no
 priv fn InputContext.reenable(ctx: InputContext, mut state: InputState) needs { InputCgApi, std.Unsafe } {
     ctx.clear_swallowed_keys()
     let mouse = std.ffi.MutPtr.read(ctx.mouse)
+    // A button release may have gone unobserved while the tap was disabled.
+    mouse.human_buttons_mask = 0
     mouse.human_mouse_ms = ctx.now()
     std.ffi.MutPtr.write(ctx.mouse, mouse)
     if state.tap != 0 { InputCgApi.enable(ctx.events.enable, state.tap, 1) }
@@ -674,7 +676,7 @@ fn InputContext.post(ctx: InputContext, ev: u64, key: u64, up: u64, epoch: u64, 
     0
 }
 
-priv fn InputContext.finish(ctx: InputContext, key: u64, epoch: u64) -> i32 needs { InputSystem, std.Unsafe } {
+fn InputContext.finish(ctx: InputContext, key: u64, epoch: u64) -> i32 needs { InputSystem, std.Unsafe } {
     let state = ctx.lock()
     if state.epoch != epoch { ctx.unlock(state); return -3 }
     let up = std.ffi.MutPtr.read_at(ctx.held_keys, key)
@@ -707,6 +709,8 @@ priv fn InputContext.move_mouse(ctx: InputContext, x: f64, y: f64, epoch: u64) -
 pub fn input_hover_report(x: f64, y: f64, expected_epoch: u64) -> InputReport needs { InputSystem, InputFeedback, std.Unsafe } {
     let ctx = input_shared()
     if ctx.snapshot().epoch != expected_epoch { return input_result(-3, false) }
+    let _ = InputCgApi.warp(sys_sym("CGWarpMouseCursorPosition"), CgPoint { x, y })
+    let _ = InputCgApi.connect(sys_sym("CGAssociateMouseAndMouseCursorPosition"), 1)
     let first = ctx.move_mouse(x - 1.0, y, expected_epoch)
     if first != 0 { return input_result(first, false) }
     let status = ctx.move_mouse(x, y, expected_epoch)
@@ -801,6 +805,8 @@ priv fn InputContext.press(ctx: InputContext, pt: CgPoint, button: u32, count: i
     ctx.post(down, 256 + button.to_u64(), up, epoch, hold_ms)
 }
 
+priv const MOUSE_CLICK_DWELL_MS: u64 = 20
+
 pub fn input_click_report(x: f64, y: f64, button: i32, clicks: i32, expected_epoch: u64) -> InputReport needs { InputSystem, InputFeedback, std.Unsafe } {
     if button < 0 || button > 1 || clicks < 1 || clicks > 3 { return input_result(-1, false) }
     let ctx = input_shared()
@@ -808,9 +814,17 @@ pub fn input_click_report(x: f64, y: f64, button: i32, clicks: i32, expected_epo
     let saved = cg_cursor(ctx.events.release)
     defer ctx.restore_input_cursor(saved, expected_epoch)
     InputFeedback.cursor(x, y)
+    let moved = ctx.move_mouse(x, y, expected_epoch)
+    if moved != 0 { return input_result(moved, false) }
     for i in 0..clicks.to_u64() {
         let down = ctx.press(CgPoint { x, y }, button.to_u32(), i.to_i64() + 1, expected_epoch, 0)
         if down != 0 { return input_result(down, i != 0) }
+        let deadline = InputCgApi.clock(ctx.api.clock, 8) + MOUSE_CLICK_DWELL_MS * 1_000_000
+        while ctx.snapshot().epoch == expected_epoch {
+            let now = InputCgApi.clock(ctx.api.clock, 8)
+            if now >= deadline { break }
+            ctx.sleep(std.num.min(10u64, (deadline - now + 999_999) / 1_000_000))
+        }
         let up = ctx.finish(256 + button.to_u64(), expected_epoch)
         if up != 0 { return input_result(up, true) }
     }
@@ -927,13 +941,45 @@ pub fn input_stroke_path_report(points: Vec<fall.core.Point>, duration_ms: u64, 
     input_result(if status == -3 { -7 } else { status }, true)
 }
 
+// The receiver owns each wheel event and must post or release it once.
+@derive(Copy)
+enum ScrollEvent { Move, Wheel { ev: u64 } }
+
 pub fn input_scroll_report(dx: i32, dy: i32, x: f64, y: f64, move_first: bool, expected_epoch: u64) -> InputReport needs { InputSystem, std.Unsafe } {
     let ctx = input_shared()
     if ctx.snapshot().epoch != expected_epoch { return input_result(-3, false) }
-    let ev = InputCgApi.scroll(sys_sym("CGEventCreateScrollWheelEvent2"), 0, 1, 2, dy, dx, 0)
-    if ev == 0 { return input_result(-1, false) }
-    if move_first { InputCgApi.set_location(ctx.events.set_location, ev, CgPoint { x, y }) }
-    input_result(ctx.post(ev, NO_KEY, 0, expected_epoch, 0), false)
+    ctx.scroll_report(dx, dy, x, y, move_first) { event =>
+        match event {
+            .Move => ctx.move_mouse(x, y, expected_epoch),
+            .Wheel { ev } => ctx.post(ev, NO_KEY, 0, expected_epoch, 0),
+        }
+    }
+}
+
+fn InputContext.scroll_report(ctx: InputContext, dx: i32, dy: i32, x: f64, y: f64, move_first: bool, send: (ScrollEvent) -> i32) -> InputReport needs { InputSystem, std.Unsafe } {
+    if move_first {
+        let moved = send(.Move)
+        if moved != 0 { return input_result(moved, false) }
+        ctx.sleep(8)
+    }
+    let w1 = 0 - std.num.clamp(dy, -4000, 4000)
+    let w2 = 0 - std.num.clamp(dx, -4000, 4000)
+    let longest = std.num.max(w1.abs(), w2.abs())
+    let steps = std.num.max(1, (longest + 119) / 120)
+    let create = sys_sym("CGEventCreateScrollWheelEvent2")
+    for i in 0..steps.to_u64() {
+        if i != 0 { ctx.sleep(8) }
+        // Difference cumulative distances so rounding never drops a pixel.
+        let j = i.to_i32()
+        let a = w1 * (j + 1) / steps - w1 * j / steps
+        let b = w2 * (j + 1) / steps - w2 * j / steps
+        let ev = InputCgApi.scroll(create, 0, 0, 2, a, b, 0)
+        if ev == 0 { return input_progress(-1, i, steps.to_u64()) }
+        if move_first { InputCgApi.set_location(ctx.events.set_location, ev, CgPoint { x, y }) }
+        let status = send(.Wheel { ev })
+        if status != 0 { return input_progress(status, i, steps.to_u64()) }
+    }
+    input_result(0, true)
 }
 
 priv fn InputContext.key_down(ctx: InputContext, code: u16, flags: u64, chars: [u16], epoch: u64) -> i32 needs { InputSystem, std.Unsafe } {
@@ -1016,14 +1062,23 @@ pub fn input_key_report(spec: str, expected_epoch: u64) -> InputReport needs { I
     let (code, flags) = parse_key_spec(spec) ?? return input_result(-1, false)
     let ctx = input_shared()
     let empty: Vec<u16> = []
-    deliver_key() { up =>
+    deliver_key(ctx, expected_epoch, { ms => ctx.sleep(ms) }) { up =>
         if up { ctx.finish(code.to_u64(), expected_epoch) } else { ctx.key_down(code, flags, empty, expected_epoch) }
     }
 }
 
-priv fn deliver_key(post: (bool) -> i32) -> InputReport {
+priv const KEY_TAP_DWELL_MS: u64 = 40
+
+priv fn deliver_key(ctx: InputContext, epoch: u64, pause: (u64) -> (), post: (bool) -> i32) -> InputReport needs { InputSystem, std.Unsafe } {
     let down = post(false)
     if down != 0 { return input_result(down, false) }
+    let deadline = InputCgApi.clock(ctx.api.clock, 8) + KEY_TAP_DWELL_MS * 1_000_000
+    while ctx.snapshot().epoch == epoch {
+        let now = InputCgApi.clock(ctx.api.clock, 8)
+        if now >= deadline { break }
+        pause(std.num.min(10u64, (deadline - now + 999_999) / 1_000_000))
+    }
+    // Abort and yield drain held keys under the same lock. A stale finish cannot post twice.
     input_result(post(true), true)
 }
 

@@ -9,30 +9,49 @@ priv fn cli_line(text: str, quiet: bool) needs { std.sys.Stdio } {
     print_line(text) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("[error] Cannot write to stdout") }
 }
 
-priv layer Ui.Cli(quiet: bool): fall.core.Ui needs { std.sys.Stdio } {
+priv layer Ui.Cli(quiet: bool, runs_dir: str): fall.core.Ui needs { fall.macos.Lifecycle, std.sys.Stdio, std.sys.Fs } {
     fn status(text: str) { cli_line("[status] $text", quiet) }
     fn say(text: str) { cli_line("[say] $text", quiet) }
     fn cursor(_pt: fall.core.Point) {}
     fn ripple(_pt: fall.core.Point, _secondary: bool) {}
     fn annotate(_item: fall.core.Annotation) {}
     fn clear_annotations() {}
-    fn cancel_epoch() -> u64 { 0 }
+    fn cancel_epoch() -> u64 { fall.macos.lifecycle_cancel_epoch() }
     fn poll_barge_in() -> Option<str> { .None }
-    fn telemetry(t: fall.core.Telemetry) { cli_line("[telemetry] ${t.badge()}", quiet) }
+    fn telemetry(t: fall.core.Telemetry) {
+        cli_line("[telemetry] ${t.badge()}", quiet)
+        if !runs_dir.is_empty() {
+            log_turn(runs_dir, t) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("[error] Cannot append telemetry") }
+        }
+    }
     fn error(msg: str) { std.sys.Stdio.eprintln("[error] $msg") }
     fn finished(summary: str, total_ms: f64) { cli_line("[status] $summary (${total_ms}ms)", quiet) }
 }
 
-priv fn load_blocked() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
-    let home = std.sys.Env.var("HOME") ?? return []
-    if !home.starts_with("/") { return [] }
-    let fd = std.sys.Fs.open("$home/.config/blood-fall/blocked.txt", .ReadNonBlockNoFollow) ?? return []
+priv fn load_blocked_at(path: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch {
+        e => {
+            if e.kind == .NotFound { return .Ok([]) }
+            return .Err("Cannot load blocked.txt: open failed (symlinks are not allowed)")
+        },
+    }
     defer std.sys.Fs.close(move fd) ?? ()
-    let info = std.sys.Fs.stat_fd(fd) ?? return []
-    if info.kind != .File || info.len > 16_384 { return [] }
-    let bytes = std.sys.Fs.read_exact_at(fd, 0, info.len) ?? return []
-    let text = std.text.from_utf8_slice(bytes.view_of()) ?? return []
-    fall.core.parse_blocked_entries(text)
+    let info = std.sys.Fs.stat_fd(fd) ?? return .Err("Cannot load blocked.txt: metadata unavailable")
+    if info.kind != .File { return .Err("Cannot load blocked.txt: not a regular file") }
+    if info.len > 16_384 { return .Err("Cannot load blocked.txt: exceeds 16 KiB") }
+    let bytes = std.sys.Fs.read_exact_at(fd, 0, info.len) ?? return .Err("Cannot load blocked.txt: read failed")
+    let extra = std.bytes.Bytes.new()
+    if (std.sys.Fs.read_at(fd, info.len, 1, mut extra) ?? return .Err("Cannot load blocked.txt: read failed")) != 0 {
+        return .Err("Cannot load blocked.txt: file grew while reading")
+    }
+    let text = std.text.from_utf8_slice(bytes.view_of()) ?? return .Err("Cannot load blocked.txt: invalid UTF-8")
+    .Ok(fall.core.parse_blocked_entries(text))
+}
+
+priv fn load_blocked() -> Result<Vec<str>, str> needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? return .Err("Cannot load blocked.txt: HOME unavailable")
+    if !home.starts_with("/") { return .Err("Cannot load blocked.txt: HOME must be absolute") }
+    load_blocked_at("$home/.config/blood-fall/blocked.txt")
 }
 
 priv fn status_text(brain: fall.macos.BrainResolved) -> str needs { fall.core.Desktop } {
@@ -55,6 +74,7 @@ priv fn ax_text(limit: u64) -> str needs { fall.core.Desktop } fails { fall.core
 priv struct Outcome {
     priv ok: bool
     priv text: str
+    priv result: Option<fall.core.RunResult> = .None
 }
 
 priv fn dsl_result(batch: Vec<fall.core.ExecOutcome>) -> Outcome {
@@ -75,7 +95,7 @@ priv fn readonly(text: str, mode: fall.core.Mode, cfg: fall.core.AgentConfig, ds
     if dsl { return dsl_result(fall.core.run_dsl_readonly(text, mode)) }
     let result = fall.core.run_readonly(text, mode, cfg, fall.core.AgentThread.new())
     trace_turns(result)
-    Outcome { ok: result.completed, text: move result.summary }
+    Outcome { ok: result.completed, text: result.summary.clone(), result: .Some(move result) }
 }
 
 priv bundle TaskPower = { fall.macos.LibDl, fall.macos.ObjcApi, fall.macos.PowerApi }
@@ -92,7 +112,7 @@ priv fn execute(text: str, mode: fall.core.Mode, cfg: fall.core.AgentConfig, dsl
     if dsl { return dsl_result(fall.core.run_dsl_live(text, mode, origin)) }
     let result = fall.core.run_live(text, mode, cfg, fall.core.AgentThread.new())
     trace_turns(result)
-    Outcome { ok: result.completed, text: move result.summary }
+    Outcome { ok: result.completed, text: result.summary.clone(), result: .Some(move result) }
 }
 
 priv fn append_line(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -646,7 +666,10 @@ priv fn usage() -> str {
       status                         Show provider, models and permissions
       ax [--max N]                   Read the Accessibility tree
       brain show | set | reset       Configure the provider and models
-      run "prompt" [--provider ID] [--model ID] [--planner ID] [--mode MODE]
+      run ("prompt" | --prompt-file P) [--provider ID] [--model ID] [--planner ID] [--mode MODE]
+          [--unattended] [--stay-in-window] [--no-confirm (requires --max-seconds)]
+          [--max-turns 1..5000] [--max-seconds 1..7200] [--data-dir D] [--runs-dir D]
+          [--motion-model ID] [--fast-effort E] [--planner-effort E] [--motion-effort E]
       dsl "lines" [--mode MODE]      Run Micro-DSL commands
       replay [--last N]              Show recent turn timings (default 15)
       bench [--live]                 Measure capture and optional model streaming
@@ -662,42 +685,39 @@ priv fn bad_args() -> u8 needs { std.sys.Stdio } {
     2
 }
 
-priv fn cli_task(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, fall.macos.PrefsSystem, std.sys.Stdio, fall.core.Desktop, fall.core.Model, fall.core.Clock, fall.core.Ui, fall.core.Trace, fall.core.Input, fall.core.Confirm, RunHost } {
-    if args.len() < 2 || args[1].trim().is_empty() || args[1].starts_with("--") { return bad_args() }
-    let dsl = args[0] == "dsl"
-    let mode: Option<fall.core.Mode> = .None
-    let overrides = fall.macos.BrainOverrides {}
-    let i: u64 = 2
-    while i < args.len() {
-        if i + 1 >= args.len() || args[i + 1].trim().is_empty() || args[i + 1].starts_with("--") { return bad_args() }
-        if args[i] == "--mode" {
-            let .Some(parsed) = fall.core.Mode.from_str(args[i + 1]) else { return bad_args() }
-            mode = .Some(parsed)
-        } else if args[i] == "--model" && !dsl {
-            overrides.fast = args[i + 1].clone()
-        } else if args[i] == "--provider" && !dsl {
-            overrides.provider = args[i + 1].clone()
-        } else if args[i] == "--planner" && !dsl {
-            overrides.planner = args[i + 1].clone()
-        } else { return bad_args() }
-        i += 2
-    }
-    let brain = match usable_brain(overrides) {
+priv fn cli_task(opts: CliOptions, dsl: bool) -> u8 needs { std.sys.Env, std.sys.Fs, fall.macos.PrefsSystem, std.sys.Stdio, fall.core.Desktop, fall.core.Model, fall.core.Clock, fall.core.Ui, fall.core.Trace, fall.core.Input, fall.core.Confirm, RunHost } {
+    let brain = match usable_brain(opts.overrides) {
         .Ok(value) => value,
         .Err(reason) => { std.sys.Stdio.eprintln("[error] $reason"); return 1 },
     }
-    let outcome = execute(args[1], mode ?? brain.config.default_mode, brain.config, dsl, .User)
+    let cfg = move brain.config
+    cfg.run_policy = opts.policy
+    cfg.max_turns = opts.max_turns
+    cfg.max_seconds = opts.max_seconds
+    if !opts.fast_effort.is_empty() { cfg.fast_effort = opts.fast_effort.clone() }
+    if !opts.planner_effort.is_empty() { cfg.planner_effort = opts.planner_effort.clone() }
+    if !opts.motion_model.is_empty() { cfg.motion_model = opts.motion_model.clone() }
+    if !opts.motion_effort.is_empty() { cfg.motion_effort = opts.motion_effort.clone() }
+    let mode = opts.mode ?? cfg.default_mode
+    let outcome = if opts.no_confirm {
+        provide { ConfirmUnattended } { execute(opts.prompt, mode, cfg, false, .User) }
+    } else { execute(opts.prompt, mode, cfg, dsl, .User) }
+    if !opts.runs_dir.is_empty() && outcome.result is .Some(result) {
+        log_summary(opts.runs_dir, cfg.fast_model, result) catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("[error] Cannot write summary"); return 1 },
+        }
+    }
     if dsl { fall.core.Ui.status(outcome.text) }
     if outcome.ok { 0 } else { 1 }
 }
 
-priv fn task(args: Vec<str>, blocked: Vec<str>) -> u8 needs { fall.macos.PrefsSystem, std.sys.Threads, std.sys.Process, fall.core.Trace, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, fall.core.Desktop, fall.core.Model, fall.core.Clock, fall.core.Ui, fall.core.Input, fall.core.Confirm, RunHost } {
+priv fn task(args: Vec<str>, blocked: Vec<str>, opts: CliOptions) -> u8 needs { fall.macos.Lifecycle, fall.macos.PrefsSystem, std.sys.Threads, std.sys.Process, fall.core.Trace, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, fall.core.Desktop, fall.core.Model, fall.core.Clock, fall.core.Ui, fall.core.Input, fall.core.Confirm, RunHost } {
     if args.is_empty() {
         hud(blocked)
         return 0
     }
     if args[0] == "mcp" {
-        provide { Ui.Cli(true) } {
+        provide { Ui.Cli(true, "") } {
             let brain = match usable_brain(fall.macos.BrainOverrides {}) {
                 .Ok(value) => value,
                 .Err(reason) => { std.sys.Stdio.eprintln("[error] $reason"); return 1 },
@@ -711,20 +731,18 @@ priv fn task(args: Vec<str>, blocked: Vec<str>) -> u8 needs { fall.macos.PrefsSy
         }
         return 0
     }
-    provide { Ui.Cli(false) } { cli_task(args) }
+    provide { Ui.Cli(false, opts.runs_dir.clone()) } { cli_task(opts, args[0] == "dsl") }
 }
 
-priv fn logged_task(args: Vec<str>, blocked: Vec<str>) -> u8 needs { fall.macos.PrefsSystem, std.sys.Threads, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, fall.core.Desktop, fall.core.Model, fall.core.Clock, fall.core.Ui, fall.core.Input, fall.core.Confirm, RunHost } {
-    let home = std.sys.Env.var("HOME") ?? ""
-    if !home.is_empty() {
-        let live_log_path = "$home/.config/blood-fall/live.log"
+priv fn logged_task(args: Vec<str>, blocked: Vec<str>, opts: CliOptions) -> u8 needs { fall.macos.Lifecycle, fall.macos.PrefsSystem, std.sys.Threads, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, fall.core.Desktop, fall.core.Model, fall.core.Clock, fall.core.Ui, fall.core.Input, fall.core.Confirm, RunHost } {
+    if fall.macos.data_dir_path("live.log") is .Some(live_log_path) {
         if private_log_ready(live_log_path) {
             provide { std.Log.Null } {
                 provide { log.File(log.File.Config {
                     path: live_log_path, min_level: .Info, mode: 0o600,
                     max_bytes: 5_000_000, keep: 3, create_parent_dir: true,
                 }), Trace.LiveFile } {
-                    return task(args, blocked)
+                    return task(args, blocked, opts)
                 } catch {
                     std.sys.IoError { .. } => std.sys.Stdio.eprintln("[error] Cannot open live.log. Live log disabled."),
                 }
@@ -733,7 +751,7 @@ priv fn logged_task(args: Vec<str>, blocked: Vec<str>) -> u8 needs { fall.macos.
             std.sys.Stdio.eprintln("[error] Cannot secure live.log. Live log disabled.")
         }
     }
-    provide { fall.core.Trace.Off } { task(args, blocked) }
+    provide { fall.core.Trace.Off } { task(args, blocked, opts) }
 }
 
 priv fn replay(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
@@ -743,13 +761,12 @@ priv fn replay(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.St
         limit = std.num.parse_u64(args[2]) ?? return bad_args()
         if limit == 0 { return bad_args() }
     }
-    let home = std.sys.Env.var("HOME") ?? ""
-    let text = if home.is_empty() { "" } else { std.sys.Fs.read_text("$home/.config/blood-fall/live.log") ?? "" }
+    let text = if fall.macos.data_dir_path("live.log") is .Some(path) { std.sys.Fs.read_text(path) ?? "" } else { "" }
     print_line(fall.core.format_replay_table(text.lines(), limit))?
     0
 }
 
-priv fn dispatch(args: Vec<str>, blocked: Vec<str>) -> u8 needs { fall.macos.PrefsSystem, std.sys.Threads, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, fall.core.Desktop, fall.core.Model, fall.core.Clock, fall.core.Ui, fall.core.Input, fall.core.Confirm, RunHost } fails { std.sys.IoError } {
+priv fn dispatch(args: Vec<str>, blocked: Vec<str>, opts: CliOptions) -> u8 needs { fall.macos.LifecycleAbort, fall.macos.Lifecycle, fall.macos.PrefsSystem, std.sys.Threads, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, fall.core.Desktop, fall.core.Model, fall.core.Clock, fall.core.Ui, fall.core.Input, fall.core.Confirm, RunHost } fails { std.sys.IoError } {
     if !args.is_empty() && args[0] == "replay" { return replay(args)? }
     if !args.is_empty() && (args[0] == "--help" || args[0] == "-h") {
         print_line(usage())?
@@ -757,15 +774,30 @@ priv fn dispatch(args: Vec<str>, blocked: Vec<str>) -> u8 needs { fall.macos.Pre
     }
     if args.is_empty() {
         if fall.macos.HostBridge.is_app_bundle() {
-            return logged_task(args, blocked)
+            return logged_task(args, blocked, CliOptions {})
         }
         print_line(usage())?
         return 0
     }
     if args[0] == "hud" || args[0].starts_with("-psn_") {
-        return logged_task([], blocked)
+        return logged_task([], blocked, CliOptions {})
     }
-    if args[0] == "run" || args[0] == "dsl" || args[0] == "mcp" { return logged_task(args, blocked) }
+    if args[0] == "mcp" { return logged_task(args, blocked, CliOptions {}) }
+    if args[0] == "run" || args[0] == "dsl" {
+        if !opts.runs_dir.is_empty() && !prepare_run_log(opts.runs_dir) {
+            std.sys.Stdio.eprintln("[error] Cannot secure run directory (requires mode 0700)")
+            return 1
+        }
+        // DSL accepts only --mode, so its watcher handles signals without a deadline.
+        let .Some(worker) = fall.macos.lifecycle_start(opts.max_seconds.to_u32()) else {
+            std.sys.Stdio.eprintln("[error] Cannot start cancellation watcher")
+            return 1
+        }
+        let code = logged_task(args, blocked, opts)
+        let stop = fall.macos.lifecycle_stop(move worker)
+        if stop == 130 || stop == 143 { std.sys.Stdio.eprintln("Interrupted by user") }
+        return if stop != 0 { stop } else { code }
+    }
     let brain = match fall.macos.brain_resolve_live(fall.macos.BrainOverrides {}) {
         .Ok(value) => value,
         .Err(reason) => { std.sys.Stdio.eprintln("[error] $reason"); return 1 },
@@ -803,25 +835,35 @@ priv fn dispatch(args: Vec<str>, blocked: Vec<str>) -> u8 needs { fall.macos.Pre
 pub fn main() -> u8 {
     let code: u8 = 0
     provide { std.Unsafe } {
-        provide { std.sys.Host, std.sys.Threads.Live, fall.macos.UiAudio, fall.macos.Live, fall.macos.PowerApi } {
+        provide { std.sys.Host, std.sys.Threads.Live } {
             let args = std.os.args()
-            if !args.is_empty() && args[0] == "brain" { return if run_brain_cli(args) == 0 { 0 } else { 1 } }
-            if !args.is_empty() && args[0] == "eval" { return eval_cli(args) }
-            let blocked = load_blocked()
-            fall.macos.set_blocked_entries(blocked)
-            defer {
-                fall.macos.transcribe_asr_shutdown()
-                if code == 0 && fall.macos.ui_should_quit(true) {
-                    // Skip libggml-metal static destructors after the live HUD shuts down.
-                    let exit = fall.macos.dl_sym(fall.macos.DL_RTLD_DEFAULT, "_exit")
-                    if exit != 0 { fall.macos.LibDl.call_ptr_void(exit, 0) }
+            if forbidden_no_confirm(args) { return bad_args() }
+            let opts = if !args.is_empty() && (args[0] == "run" || args[0] == "dsl") {
+                parse_cli(args) ?? return bad_args()
+            } else { CliOptions {} }
+            provide { fall.macos.DataDir(""), fall.macos.Lifecycle.Live, fall.macos.LifecycleInput, fall.macos.UiAudio, fall.macos.Live, fall.macos.PowerApi } {
+                if !opts.data_dir.is_empty() { fall.macos.data_dir_set(opts.data_dir) }
+                if !args.is_empty() && args[0] == "brain" { return if run_brain_cli(args) == 0 { 0 } else { 1 } }
+                if !args.is_empty() && args[0] == "eval" { return eval_cli(args) }
+                let blocked = match load_blocked() {
+                    .Ok(entries) => entries,
+                    .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 },
                 }
-            }
-            code = dispatch(args, blocked) catch {
-                std.sys.IoError { .. } => {
-                    std.sys.Stdio.eprintln("[error] Standard input or output failed")
-                    1
-                },
+                fall.macos.set_blocked_entries(blocked)
+                defer {
+                    fall.macos.transcribe_asr_shutdown()
+                    if code == 0 && fall.macos.ui_should_quit(true) {
+                        // Skip libggml-metal static destructors after the live HUD shuts down.
+                        let exit = fall.macos.dl_sym(fall.macos.DL_RTLD_DEFAULT, "_exit")
+                        if exit != 0 { fall.macos.LibDl.call_ptr_void(exit, 0) }
+                    }
+                }
+                code = dispatch(args, blocked, opts) catch {
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("[error] Standard input or output failed")
+                        1
+                    },
+                }
             }
         }
     }

@@ -1,0 +1,407 @@
+namespace fall.core
+
+priv struct Scene {
+    priv motion: MotionTracker = MotionTracker {}
+    priv motion_route: bool = false
+    priv lease: Option<Snapshot> = .None
+    priv lease_left: u64 = 0
+    priv lite: bool = false
+    priv latency: LatencyTracker = LatencyTracker {}
+    priv latency_model: str = ""
+    priv last_ui: str
+    priv last_tiles: Vec<u8>
+    priv last_chroma: Vec<u8> = []
+    priv last_timers: Vec<str> = []
+    priv windows: Vec<WindowInfo> = []
+    priv initial_pointer: PointerState = .Unknown
+    priv pointer_latched: bool = false
+    priv had_ui_change: bool = false
+    priv closeup: Option<CloseupView> = .None
+    priv shown_closeup: Option<CoordinateMapper> = .None
+}
+
+/// Use the observed snapshot until an explicit app switch locks a new context.
+priv enum Focus {
+    Observed
+    Switched(Snapshot)
+    Switching
+}
+
+priv struct CloseupView {
+    priv frame: Frame
+    priv mapped: bool = true
+    priv note: str
+    priv app: str
+    priv bundle: str
+    priv pid: i32
+    priv mapper: CoordinateMapper
+}
+
+priv struct AxSummary {
+    priv pid: i32
+    priv bundle: str
+    priv window: str
+    priv controls: u64
+}
+
+@derive(Copy)
+priv enum FrameSkip { Privacy, Unavailable }
+
+priv fn agent_clean_frame(config: AgentConfig) -> Result<Frame, FrameSkip> needs { Desktop } {
+    let .Some(ctx) = Desktop.focused_context() else { return .Err(.Privacy) }
+    if context_place(ctx.bundle_id, ctx.app_name, ctx.window_title).is_none() { return .Err(.Privacy) }
+    let frame: Option<Frame> = try Desktop.capture_frame_clean(config.capture_max_width, config.jpeg_quality)
+    let .Some(f) = frame else { return .Err(.Unavailable) }
+    if !f.privacy_complete { return .Err(.Privacy) }
+    if f.jpeg.is_empty() { return .Err(.Unavailable) }
+    .Ok(f)
+}
+
+priv fn agent_pointer_crop(state: PointerState, frame: Frame) -> Option<(Vec<u8>, str)> needs { Desktop } {
+    if !pointer_wants_auto_crop(state) { return .None }
+    let .At(info) = state else { return .None }
+    let pixels = screen_to_picture(frame.mapper(), info.at)?
+    let b = frame.display.bounds
+    let w = info.window
+    let left = std.num.max(b.x, w.x)
+    let top = std.num.max(b.y, w.y)
+    let right = std.num.min(b.x + b.width, w.x + w.width)
+    let bottom = std.num.min(b.y + b.height, w.y + w.height)
+    if !(info.at.x >= left && info.at.x < right && info.at.y >= top && info.at.y < bottom) { return .None }
+    let width = std.num.min(320.0, right - left)
+    let height = std.num.min(240.0, bottom - top)
+    let rect = Rect { x: std.num.clamp(info.at.x - width * 0.5, left, right - width),
+        y: std.num.clamp(info.at.y - height * 0.5, top, bottom - height), width, height }
+    let crop: Option<Frame> = try Desktop.capture_crop(rect, 960, 0.85)
+    let .Some(f) = crop else { return .None }
+    if !f.privacy_complete || f.jpeg.is_empty() { return .None }
+    .Some((f.jpeg.clone(), "SECOND PICTURE: close-up around the user's pointer at (${pixels.x.to_u64()},${pixels.y.to_u64()}). Emit all click x,y coordinates in the FIRST full-screen picture."))
+}
+
+priv fn agent_roster(windows: Vec<WindowInfo>, apps: str, bounds: Rect) -> str {
+    let safe: Vec<WindowInfo> = []
+    for window in windows {
+        let item = window.clone()
+        item.app = safe_excerpt(window.app, 600).text
+        item.title = safe_excerpt(window.title, 600).text
+        safe.push(move item)
+        if safe.len() == 8 { break }
+    }
+    format_window_roster(safe, safe_excerpt(apps, 600).text, bounds)
+}
+
+priv fn agent_ambient(mut run: RunState, mut step: Step) needs { Desktop } {
+    step.first_pointer = !run.scene.pointer_latched
+    if step.first_pointer { run.scene.initial_pointer = Desktop.pointer_state(); run.scene.pointer_latched = true }
+    step.notes = Desktop.app_notes(step.snap.bundle_id)
+    let text = ""
+    if Desktop.focus_info(25) is .Some(info) {
+        let block = format_focus_block(info)
+        if !block.is_empty() { text.push("\n$block") }
+    }
+    let meta = format_clipboard_meta(Desktop.clipboard_info())
+    if !meta.is_empty() { text.push("\n$meta") }
+    if std.mem.replace(mut run.transcript.clipboard_excerpt, .None) is .Some(ex) {
+        text.push("\n[Clipboard excerpt]:\n${focus_quote(ex.text)}")
+    }
+    run.scene.windows = Desktop.window_list()
+    step.apps = Desktop.running_apps()
+    step.ambient = move text
+}
+
+priv fn agent_format_ambient(run: RunState, step: Step, mut text: str) {
+    let mapper: Option<CoordinateMapper> = if step.frame is .Some(f) { .Some(f.mapper()) } else { .None }
+    let pointer = format_pointer_line(run.scene.initial_pointer, step.snap, mapper, run.scene.had_ui_change)
+    if !pointer.is_empty() { text.push("\n$pointer") }
+    text.push(step.ambient)
+    let apps = step.apps
+    if run.scene.windows.is_empty() {
+        if !apps.is_empty() { text.push("\nRunning apps: $apps") }
+    } else {
+        let bounds = if mapper is .Some(m) { m.display.bounds } else { Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 } }
+        text.push("\n${agent_roster(run.scene.windows, apps, bounds)}")
+    }
+}
+
+priv fn agent_ax_diff(before: AxSummary, snap: Snapshot) -> str {
+    let changes: Vec<str> = []
+    if before.pid != snap.pid || before.bundle != snap.bundle_id { changes.push("app switched") }
+    if before.window != snap.window_title { changes.push("window changed") }
+    if before.controls != snap.elements.len() { changes.push("controls ${before.controls}->${snap.elements.len()}") }
+    if changes.is_empty() { return "" }
+    " [AX: ${std.text.join(changes, ", ")}]"
+}
+
+priv fn agent_capture_ms(frame: Option<Frame>, now: u64) -> Option<u64> needs { Trace } {
+    let .Some(f) = frame else { return .None }
+    if f.captured_ms == 0 { return .None }
+    if f.captured_ms > now {
+        Trace.line("clock anomaly: captured_ms ahead of now")
+        return .None
+    }
+    .Some(f.captured_ms)
+}
+
+priv fn agent_step_new(move event: Telemetry, move snap: Snapshot) -> Step {
+    Step { event, snap, frame: .None, ui: "", moved: true, focus: .Observed, actions: [] }
+}
+
+priv fn agent_tiles_moved(before: [u8], after: [u8]) -> bool {
+    before.len() == after.len() && count_changed_tiles_simd(before, after, TILE_CHANGE_LEVEL) > 0
+}
+
+priv fn Scene.clear_lease(mut scene: Scene) {
+    scene.lease = .None
+    scene.lease_left = 0
+}
+
+priv fn agent_snapshot(mut scene: Scene, config: AgentConfig) -> Result<Snapshot, Fault> needs { Desktop, Ui } {
+    scene.lite = false
+    loop {
+        let lean = scene.motion.active && scene.lease_left > 0 && scene.lease.is_some() && !config.motion_model.is_empty()
+        if !lean { scene.clear_lease() }
+        let snap = Desktop.capture_snapshot(if lean { 48 } else { config.ax_max_elements }, if lean { 40 } else { 100 }) catch {
+            DesktopError { message, .. } => {
+                scene.clear_lease()
+                if message == "Private window is protected" { return .Err(.Private) }
+                return .Err(.Transient(message.clone()))
+            },
+        }
+        if context_place(snap.bundle_id, snap.app_name, snap.window_title).is_none() {
+            scene.clear_lease()
+            Ui.signal(.Sealed(true))
+            return .Err(.Private)
+        }
+        if scene.lease is .Some(leased) {
+            if snap.modal_id != 0 || agent_focus_changed(leased, snap) || motion_form_controls(snap) >= 1 || (snap.has_web_area && snap.page_elements > 6) {
+                scene.clear_lease()
+                continue
+            }
+            scene.lease_left -= 1
+            scene.lite = true
+        }
+        return .Ok(move snap)
+    }
+}
+
+priv fn agent_observe(mut run: RunState, config: AgentConfig) -> Result<Step, Fault> needs { Desktop, Clock, Ui } {
+    run.scene.shown_closeup = .None
+    Ui.signal(.Look { closeup: false, x: 0.0, y: 0.0 })
+    let start = Clock.now_ms()
+    let snap = agent_snapshot(mut run.scene, config)?
+    let planner = run.turn.tier == .Planner
+    let event = agent_event(run.transcript.result.turns.len() + 1, "ax", snap.capture_ms, planner)
+    event.escalation_reason = run.turn.escalation_reason.clone()
+    event.model = if planner { config.planner_model.clone() } else { config.fast_model.clone() }
+    run.transcript.result.place = "${snap.app_name}: ${snap.window_title}"
+    let step = agent_step_new(move event, move snap)
+    if !run.scene.motion.active { step.surface = Desktop.surface_key() }
+    step.motion_capture = agent_use_motion_model(run, step, config)
+    step.observation_start_ms = start
+    .Ok(move step)
+}
+
+priv fn agent_capture(mut step: Step, config: AgentConfig) -> Option<Frame> needs { Desktop } {
+    let frame = Desktop.capture_frame(if step.motion_capture { 768 } else { config.capture_max_width }, if step.motion_capture { 0.65 } else { config.jpeg_quality }) catch {
+        DesktopError { message, .. } => { step.capture_error = message.clone(); return .None },
+    }
+    .Some(move frame)
+}
+
+priv fn agent_use_motion_model(run: RunState, step: Step, config: AgentConfig) -> bool {
+    // Stream probes can end motion mid-turn, but a partial AX tree cannot go to the web model.
+    !config.motion_model.is_empty() && (run.scene.lite || (run.scene.motion.active && motion_route_eligible(step.snap)))
+}
+
+priv fn agent_prepare_model(mut run: RunState, mut step: Step, config: AgentConfig) needs { Desktop, Ui, Clock } {
+    step.ui = step.snap.compact_prompt(config.ax_max_elements)
+    step.frame = agent_capture(mut step, config)
+    if run.policy.unattended {
+        let timers = timer_tokens(step.ui)
+        step.countdown = timer_decrease(run.scene.last_timers, timers)
+        run.scene.last_timers = move timers
+    }
+    let stable = step.ui == run.scene.last_ui
+    run.scene.last_ui = step.ui.clone()
+    let changed = if step.frame is .Some(f) {
+        agent_tiles_moved(run.scene.last_tiles, f.tiles) || agent_tiles_moved(run.scene.last_chroma, f.chroma_tiles)
+    } else { false }
+    if !run.scene.lite {
+        let pixels = Desktop.motion_luma()
+        let sampled = if pixels.is_empty() { step.observation_start_ms } else { Clock.now_ms() }
+        motion_probe(mut run.scene.motion, move pixels, sampled, .Some(changed))
+    }
+    step.moved = !stable || changed
+    if step.moved { run.turn.control_clicks = [] } else { run.turn.progress = 0 }
+    run.scene.motion_route = agent_use_motion_model(run, step, config)
+    if !run.scene.motion.active || !run.scene.motion_route {
+        run.scene.clear_lease()
+    } else if !run.scene.lite {
+        run.scene.lease = .Some(step.snap.clone())
+        run.scene.lease_left = 8
+    }
+    // A full frame works on motion entry. Only upgrade a small frame on exit.
+    if step.motion_capture && !run.scene.motion_route {
+        step.motion_capture = false
+        step.capture_error = ""
+        step.frame = agent_capture(mut step, config)
+    }
+    if step.frame is .Some(f) {
+        if !f.jpeg.is_empty() { step.event.source = "vision" }
+        step.event.capture_ms = f.capture_ms
+        run.scene.last_tiles = f.tiles.clone()
+        run.scene.last_chroma = f.chroma_tiles.clone()
+    } else {
+        run.scene.last_tiles = []
+        run.scene.last_chroma = []
+    }
+    Ui.signal(.Sealed(step.frame is .Some(frame) && !frame.privacy_complete && frame.jpeg.is_empty()))
+    if run.scene.motion_route { run.scene.windows = [] } else { agent_ambient(mut run, mut step) }
+    let recovered = run.turn.tier == .Planner && !run.turn.plan_once && run.turn.progress >= 2
+    if recovered { agent_fast(mut run) }
+    if recovered || run.scene.motion_route {
+        step.event.escalated = false
+        step.event.tier = .Tier2Fast
+        step.event.model = if run.scene.motion_route { config.motion_model.clone() } else { config.fast_model.clone() }
+        step.event.escalation_reason = ""
+    }
+    if run.scene.latency_model != step.event.model {
+        run.scene.latency_model = step.event.model.clone()
+        run.scene.latency = LatencyTracker {}
+    }
+    agent_flush_clicks(mut run, if step.moved { .Changed } else { .Unchanged })
+}
+
+priv fn agent_has_identity(snap: Snapshot) -> bool {
+    snap.pid != 0 || snap.window_id != 0 || snap.modal_id != 0
+}
+
+priv fn agent_focus_changed(expected: Snapshot, live: Snapshot) -> bool {
+    expected.bundle_id != live.bundle_id || expected.modal_id != live.modal_id ||
+        (expected.pid != 0 && live.pid != 0 && expected.pid != live.pid) ||
+        (expected.window_id != 0 && expected.window_id != live.window_id)
+}
+
+priv fn agent_focus_jumped(mut focus: Focus, snap: Snapshot, action: Action, frame: Option<Frame>, mut basis: str,
+    mut blocker: Option<ModalBlocker>) -> bool needs { Desktop } {
+    if action is .OpenApp(_) || action is .OpenUrl(_) { return false }
+    if !action.causes_ui_change() && !(action is .Move(_)) && !(action is .Confirm { .. }) && !(action is .Clipboard) { return false }
+    let .Some(context) = Desktop.focused_context() else { return agent_has_identity(snap) }
+    if focus is .Switching { focus = .Switched(context.clone()) }
+    let expected = if focus is .Switched(locked) { locked } else { snap }
+    basis = if expected.window_id != 0 && context.window_id != 0 { "window" } else { "bundle" }
+    blocker = modal_blocker(expected, context, action, frame)
+    blocker.is_some() || agent_focus_changed(expected, context)
+}
+
+priv fn agent_track_focus(mut focus: Focus, action: Action) {
+    if action is .OpenApp(_) || action is .OpenUrl(_) || action is .Key("cmd+tab") || action is .Hotkey("cmd+tab") {
+        focus = .Switching
+    }
+}
+
+priv fn agent_focus_receipt(mut run: RunState, action: Action) needs { Clock, Trace } {
+    if run.transcript.blocker.is_some() { return }
+    let label = action_log_label(action)
+    run.transcript.receipt_ax = .None
+    run.transcript.receipt = "Not sent: $label. Focus changed."
+    run.transcript.events.push(.Acted { label: label.clone(), outcome: "focus changed", delivery: .NotSent, at_ms: Clock.now_ms() })
+    Trace.line("act $label ok=false category=focus_changed")
+}
+
+priv fn agent_map_target(target: Target, shown: Option<CoordinateMapper>, frame: Option<Frame>) -> Result<Target, str> {
+    let .Closeup(p) = target else { return .Ok(target) }
+    let missing = "Cannot use z: coordinates: no close-up image was shown this turn."
+    let .Some(crop) = shown else { return .Err(missing) }
+    let .Some(f) = frame else { return .Err(missing) }
+    if !p.x.is_finite() || !p.y.is_finite() || p.x < 0.0 || p.y < 0.0 || p.x > crop.image_width.to_f64() || p.y > crop.image_height.to_f64() {
+        return .Err("Close-up point out of bounds.")
+    }
+    let pt = crop.picture_to_screen(p)
+    let b = f.display.bounds
+    // Keep fractional pixels and allow the inclusive lower-right corner.
+    .Ok(.Point(Point { x: (pt.x - b.x) / b.width * f.width.to_f64(), y: (pt.y - b.y) / b.height * f.height.to_f64() }))
+}
+
+priv fn agent_map_action(a: Action, shown: Option<CoordinateMapper>, frame: Option<Frame>) -> Result<Action, str> {
+    let mapped: Action = match a {
+        .Click(t) => .Click(agent_map_target(t, shown, frame)?),
+        .DoubleClick(t) => .DoubleClick(agent_map_target(t, shown, frame)?),
+        .RightClick(t) => .RightClick(agent_map_target(t, shown, frame)?),
+        .Hover(t) => .Hover(agent_map_target(t, shown, frame)?),
+        .Move(t) => .Move(agent_map_target(t, shown, frame)?),
+        .LongPress { at, ms } => .LongPress { at: agent_map_target(at, shown, frame)?, ms },
+        .Drag { from, to } => .Drag { from: agent_map_target(from, shown, frame)?, to: agent_map_target(to, shown, frame)? },
+        .Scroll { dx, dy, at: .Some(t) } => .Scroll { dx, dy, at: .Some(agent_map_target(t, shown, frame)?) },
+        .Confirm { ms, target, reason } => .Confirm { ms, target: agent_map_target(target, shown, frame)?, reason: reason.clone() },
+        .AnnotateCircle { target, radius, label } => .AnnotateCircle { target: agent_map_target(target, shown, frame)?, radius, label: label.clone() },
+        .AnnotateArrow { from, to, label } => .AnnotateArrow { from: agent_map_target(from, shown, frame)?, to: agent_map_target(to, shown, frame)?, label: label.clone() },
+        _ => a.clone(),
+    }
+    .Ok(move mapped)
+}
+
+priv fn agent_need_vision(step: Step) -> StepOutcome {
+    if step.frame.is_some() {
+        if !step.actions.is_empty() { return .Continue }
+        return .Retry("A screenshot is already attached")
+    }
+    .Failed("Cannot capture the screen (check Screen Recording)")
+}
+
+priv fn closeup_bounds(mapper: CoordinateMapper, at: Point, width: f64, height: f64) -> Rect {
+    let bounds = mapper.display.bounds
+    let center = mapper.picture_to_screen(at)
+    let w = std.num.min(bounds.width, std.num.max(200.0, width * bounds.width / mapper.image_width.to_f64()))
+    let h = std.num.min(bounds.height, std.num.max(135.0, height * bounds.height / mapper.image_height.to_f64()))
+    Rect { x: std.num.clamp(center.x - w * 0.5, bounds.x, bounds.x + bounds.width - w),
+        y: std.num.clamp(center.y - h * 0.5, bounds.y, bounds.y + bounds.height - h), width: w, height: h }
+}
+
+priv fn closeup_note(mapper: CoordinateMapper, rect: Rect, mapped: bool) -> str {
+    let bounds = mapper.display.bounds
+    let sx = mapper.image_width.to_f64() / bounds.width
+    let sy = mapper.image_height.to_f64() / bounds.height
+    let px1 = ((rect.x - bounds.x) * sx).to_i64()
+    let py1 = ((rect.y - bounds.y) * sy).to_i64()
+    let px2 = ((rect.x - bounds.x + rect.width) * sx).to_i64()
+    let py2 = ((rect.y - bounds.y + rect.height) * sy).to_i64()
+    let area = "SECOND PICTURE: close-up of screenshot area ($px1,$py1) to ($px2,$py2)."
+    if mapped { return "$area Click directly inside this close-up with click z:x,y. Plain x,y refers to the FIRST full-screen picture." }
+    "$area It is only for reading small text or icons; emit all click x,y coordinates in the FIRST full-screen picture."
+}
+
+priv fn agent_zoom(mut run: RunState, step: Step, at: Point, width: f64, height: f64) -> StepOutcome needs { Desktop, Ui } {
+    let .Some(f) = step.frame else { return agent_need_vision(step) }
+    if f.jpeg.is_empty() || f.width == 0 || f.height == 0 || f.display.bounds.is_empty() { return .Retry("Zoom needs a full screenshot") }
+    let .Some(ctx) = Desktop.focused_context() else { return .Retry("Cannot verify the focused window") }
+    if context_place(ctx.bundle_id, ctx.app_name, ctx.window_title).is_none() {
+        run.auth.safety_stop = true
+        return turn_fault(run, .Private)
+    }
+    if agent_focus_changed(step.snap, ctx) || ctx.app_name != step.snap.app_name { return .Look }
+    let mapper = f.mapper()
+    let r = closeup_bounds(mapper, at, width, height)
+    Ui.signal(.Look { closeup: true, x: r.x + r.width * 0.5, y: r.y + r.height * 0.5 })
+    let crop = Desktop.capture_crop(r, 1280, 0.85) catch {
+        DesktopError { message, .. } => return .Retry("Zoom capture failed: $message"),
+    }
+    // A provider that reports full-display bounds for a crop cannot safely map its pixels.
+    let b = crop.display.bounds
+    let mapped = crop.width > 0 && crop.height > 0 && !b.is_empty() && (b.x - r.x).abs() <= 1.0 && (b.y - r.y).abs() <= 1.0
+        && (b.width - r.width).abs() <= 1.0 && (b.height - r.height).abs() <= 1.0
+    run.scene.closeup = .Some(CloseupView { frame: move crop, mapped, note: closeup_note(mapper, r, mapped), mapper,
+        app: ctx.app_name.clone(), bundle: ctx.bundle_id.clone(), pid: ctx.pid })
+    .Look
+}
+
+priv fn agent_match_reflex(request: str) -> Option<ReflexPlan> needs { Desktop } {
+    let .Some(plan) = match_reflex(request) else { return .None }
+    if pref_decode(Desktop.preferences()) is .Ok(store) {
+        let words = normalize_voice_words(request).split(" ")
+        for entry in store.entries {
+            if pref_words_present(entry.key.split(" "), words) { return .None }
+        }
+    }
+    .Some(move plan)
+}
