@@ -94,6 +94,54 @@ test "unattended speech is not completion and the opening plan returns to fast" 
     }
 }
 
+priv layer AgentExecutor.NoDispatch: AgentExecutor {
+    fn confirmation_change() -> Option<FocusIssue> { .None }
+    fn epoch() -> u64 { 0 }
+    fn stop_epoch() -> u64 { 0 }
+    fn human_state() -> HumanState { HumanState { idle_ms: 1200 } }
+    fn execute(_action: Action, _snapshot: Snapshot, _frame: Option<Frame>, _mode: Mode, _origin: Origin, _nonce: u64, _expected: Option<WindowInfo>, _epochs: RunEpochs, mut _grants: GrantStore, _run_id: u64, mut _undo: UndoJournal, _request_id: u64) -> ExecOutcome {
+        assert false
+        ExecOutcome { ok: true, message: "", ui_changed: false, needs_vision: false, finished: false, denied: false, duration_ms: 0.0 }
+    }
+}
+
+priv layer Desktop.CancelTextWait: Desktop needs { Desktop, Ui.FakeControl } {
+    fn capture_snapshot(max_elements: u64, time_budget_ms: u64) -> Snapshot fails { DesktopError } {
+        Ui.FakeControl.cancel()
+        Desktop.capture_snapshot(max_elements, time_budget_ms)?
+    }
+    ..
+}
+
+test "await text timeout or focus change drops the following click" {
+    for changed in [false, true] {
+        provide { Desktop.Fake, Model.Fake, Clock.Fake, Ui.Fake, Trace.Off, AgentExecutor.NoDispatch } {
+            let run = agent_start("Check", .Drive, AgentThread.new(), Clock.now_ms(), agent_epochs())
+            let step = agent_step_new(agent_event(1, "ax", 0.0, false), agent_window("Panel"))
+            let live = step.snap.clone()
+            if changed { live.bundle_id = "other" }
+            Desktop.FakeControl.set_snapshot(live)
+            let batch: Vec<Action> = [.AwaitText { text: "Ready", ms: 125 }, .Click(.Element(1))]
+            assert agent_dispatch(mut run, mut step, batch, agent_config(1)) is .Look
+            assert step.actions.is_empty()
+            if changed { assert run.receipt == "Focus changed while waiting" }
+            else {
+                assert run.receipt == "No new 'Ready' in 125 ms (already present: 0)"
+                assert Clock.now_ms() - run.started_ms >= 125
+            }
+        }
+    }
+}
+
+test "await text interrupted during capture never advances the batch" {
+    provide { Desktop.Fake, Model.Fake, Ui.Fake, Desktop.CancelTextWait, Clock.Fake, Trace.Off, AgentExecutor.NoDispatch } {
+        let run = agent_start("Check", .Guide, AgentThread.new(), Clock.now_ms(), agent_epochs())
+        let step = agent_step_new(agent_event(1, "ax", 0.0, false), agent_window("Panel"))
+        assert agent_act(mut run, mut step, .AwaitText { text: "Ready", ms: 125 }, agent_config(1)) is .Interrupted
+        assert step.actions.is_empty() && Clock.now_ms() - run.started_ms < 60
+    }
+}
+
 priv layer Model.CountingPanel: Model needs { Model, Desktop.FakeControl } {
     fn poll_stream(stream_id: u64) -> StreamPoll {
         let snap = agent_window("Panel")
@@ -131,7 +179,8 @@ test "successful input renews the unattended completion check" {
         let result = run_live("Review the panel", .Drive, unattended_config(4), AgentThread.new())
         assert result.completed && result.turns.len() == 4
         let requests = Model.FakeControl.requests()
-        assert requests[1].text.contains("done not accepted yet.") && requests[3].text.contains("done not accepted yet.")
+        assert requests[1].text.contains("Warning: no UI-changing action has run yet.")
+        assert requests[3].text.contains("done not accepted yet. Actions run so far: key right.")
     }
 }
 
@@ -143,7 +192,7 @@ test "unattended done after a click requires a fresh observation" {
         assert result.completed && Input.FakeControl.performed_actions() == [.Click(.Element(1))]
         let requests = Model.FakeControl.requests()
         assert requests.len() == 2 && requests[1].text.contains("Last action: click #1 -> OK")
-        assert requests[1].text.contains("done not accepted yet.")
+        assert requests[1].text.contains("done not accepted yet. Actions run so far: click #1.")
     }
 }
 
@@ -304,7 +353,7 @@ test "an exact trigger target must be unique and enabled" {
     assert agent_exact_click(snap, "start").is_none()
 }
 
-test "motion requires sustained pixel changes and releases after two quiet windows" {
+test "motion requires sustained pixel changes and releases after quiet window" {
     let tracker = MotionTracker {}
     for i in 0..8 {
         let caret = ((i % 2) * 255).to_u8()
@@ -319,18 +368,19 @@ test "motion requires sustained pixel changes and releases after two quiet windo
         motion_probe(mut tracker, [value, value, value, value], 1300 + i * 20, .None)
     }
     assert !tracker.active
+    let steady = MotionTracker {}
     let now = 1400u64
     for value in [0u8, 24, 47, 71, 47] {
-        assert !tracker.active
-        motion_probe(mut tracker, [value, value, value, value], now, .None)
+        assert !steady.active
+        motion_probe(mut steady, [value, value, value, value], now, .None)
         now += 100
     }
-    assert tracker.active
-    for i in 0..4 {
-        assert tracker.active
-        motion_probe(mut tracker, [47, 47, 47, 47], now + i * 100, .None)
+    assert steady.active
+    for i in 0..16 {
+        assert steady.active
+        motion_probe(mut steady, [47, 47, 47, 47], now + i * 100, .None)
     }
-    assert !tracker.active
+    assert !steady.active
 }
 
 priv layer Desktop.LivePixels: Desktop needs { Desktop, Clock } {
@@ -347,6 +397,29 @@ priv layer Model.DelayedPixels: Model needs { Model, Clock } {
         Model.poll_stream(stream_id)
     }
     ..
+}
+
+test "compact motion turn keeps the goal plan and latency without unrelated context" {
+    provide { Desktop.Fake, Clock.Fake, Ui.Fake, Trace.Off } {
+        let run = agent_start("Move the tile", .Drive, AgentThread.new(), Clock.now_ms(), Epochs { input: 0, ui: 0 })
+        run.motion_route = true
+        run.motion.active = true
+        run.result.notes = ["Aim left", "Later note"]
+        run.thread_history = [agent_text_message("user", "Earlier conversation")]
+        run.failures = ["Old failure"]
+        run.result.executed = ["key up", "key left", "key down"]
+        run.receipt = "Input delivered"
+        let step = agent_step_new(agent_event(2, "ax", 0.0, false), agent_window("Panel"))
+        step.ui = step.snap.compact_prompt(20)
+        step.frame = .Some(agent_frame())
+        let messages = agent_messages(mut run, step)
+        assert messages.len() == 2 && messages[0].role == "system" && !messages[0].text.is_empty()
+        let text = messages[1].text
+        assert text.contains("Move the tile") && text.contains("Aim left") && text.contains("900 ms")
+        assert text.contains("key left") && text.contains("key down") && text.contains("Input delivered")
+        assert !text.contains("key up") && !text.contains("Later note") && !text.contains("Button 1")
+        assert !text.contains("Old failure") && !text.contains("Earlier conversation") && messages[1].jpeg == agent_frame().jpeg
+    }
 }
 
 test "live pixels reroute sparse scenes before text and leave dense scenes on fast" {
