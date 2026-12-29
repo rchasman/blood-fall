@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/banner.png" width="960" alt="BLOOD-FALL">
 
-  <p><strong>Voice-first macOS desktop agent. 100% Pure Blood 0.0.25. Local or Hybrid.</strong></p>
+  <p><strong>Voice-first macOS desktop agent. 100% Pure Blood 0.0.26. Local or Hybrid.</strong></p>
 
   <p>
     <a href="https://blood-fall.vercel.app/">Website</a> ·
@@ -14,7 +14,7 @@
 
   <p>
     <a href="https://github.com/rchasman/blood-fall/actions/workflows/ci.yml"><img src="https://github.com/rchasman/blood-fall/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-    <a href="https://blood-lang.org/"><img src="https://img.shields.io/badge/Blood-0.0.25-dc1f3a" alt="Blood 0.0.25"></a>
+    <a href="https://blood-lang.org/"><img src="https://img.shields.io/badge/Blood-0.0.26-dc1f3a" alt="Blood 0.0.26"></a>
     <img src="https://img.shields.io/badge/0-non--Blood%20files-dc1f3a" alt="0 non-Blood files">
     <img src="https://img.shields.io/badge/15%20MB-app-dc1f3a" alt="15 MB app">
     <a href="#project-checks"><img src="https://img.shields.io/badge/bandage-0%20findings-dc1f3a" alt="bandage: 0 findings"></a>
@@ -22,7 +22,7 @@
   </p>
 </div>
 
-Use voice or text to control macOS apps. Press **Option+Shift+Space**, then say or type a request. For example, point at a button and say `click this`, or ask where to find Export to see a circle around the control.
+Use voice or text to control macOS apps. Press **⌘⇧Space** to show the HUD, then say or type a request. For example, point at a button and say `click this`, or ask where to find Export to see a circle around the control.
 
 ## Local vs Hybrid
 
@@ -56,13 +56,23 @@ Ask “Where is Export?” Then ask “What does it do?” Both turns appear in 
 - **Point and ask:** Point at a control and ask “What does this do?” The request includes a close-up around the pointer. A persistent ScreenCaptureKit `SCStream` records 10 fps to a RAM-only ring buffer. A six-frame storyboard shows recent changes. Warm reuse took **11 ms or less** on the M5 Max.
 - **Take turns:** Use `await human` to pause for your input or `await screen` to wait for a screen change. Use `combo` for timed key sequences. Drag paths avoid gaps between displays.
 - **Local vision:** For non-private requests, the model context includes a screenshot and macOS Accessibility (AX) controls. Use screenshot coordinates for `zoom` on Retina displays. With oMLX, two startup requests cache the static prompt before the first turn.
-- **HUD:** Drag the two-tier HUD to reposition it. It stays below the display notch. Click the 18 x 18 logo in the menu bar for **Show Last Reply**, **Copy Last Reply** or **Snap HUD to Top Center**.
+- **HUD:** Drag the two-tier HUD to reposition it. It stays below the display notch.
 - **Callouts:** Each line has 18 pt text on a translucent background. `ReadingTime` sets the display time from 4.5 s to 45 s. Hover over a callout to pause the timer.
 - **Guide mode:** Ask for a circle, box, arrow or freehand drawing. Three or more strokes stay visible for 30 s. Each annotation has a version so an old visibility update cannot hide a newer mark.
 - **Windows:** Use `arrange left`, `arrange right`, `arrange full` or `arrange top_left` with any app that supports window positioning through macOS Accessibility (AX). `WindowArranger` uses AX for placement. `DialogReader` adds modal sheets and alerts to the context.
 - **Conversation:** The thread is in `~/.config/blood-fall/session.json` (mode `0600`). Older exchanges are summarized on your Mac while the HUD is idle. The timeline includes the active app and window title. Set `BLOODFALL_TIMELINE_OFF=1` to disable sampling.
-- **Durable user preferences:** Say `remember` to save a preference or `forget` to remove it. A deterministic check compares each proposed preference with your spoken words so hidden screen text cannot add preferences. Writes to `~/.config/blood-fall/preferences.json` are atomic (mode `0o600`). In the menu bar, choose **Preferences (N)**, then **Open** or **Clear**.
+- **Durable user preferences:** Say `remember` to save a preference or `forget` to remove it. A deterministic check compares each proposed preference with your spoken words so hidden screen text cannot add preferences. Writes to `~/.config/blood-fall/preferences.json` are atomic (mode `0o600`). In the menu bar, choose **Memory (N)**, then **Open preferences.json** or **Clear Memory**.
 - **Provider privacy:** Cloud requests can include conversation context, control text and screenshots. A local fast model can run alongside a cloud planner. Check `blood-fall status` before you use sensitive data.
+
+## Global shortcut and menu bar
+
+The default shortcut is **⌘⇧Space** (Command + Shift + Space). It requires **Accessibility** permission and does not work in password fields that use macOS Secure Input. This is also the default shortcut for 1Password Quick Access. To avoid a conflict, open **Shortcut** in the BloodFall menu bar and select a different preset or **Record Custom Shortcut…**. Press a key with Command, Control or Option. BloodFall saves a valid shortcut immediately. Choose **Cancel** to keep the current shortcut.
+
+- **Ambient (Always Listening):** Press the shortcut to show the HUD and start listening, or to resume a stopped microphone. Press it again while listening to hide the HUD. An active task continues.
+- **Push-to-Talk (Hold Shortcut):** Hold the shortcut while you speak. Release it to submit the request. The microphone stays ready and buffers a short lead-in. Voice learning works without holding the shortcut. If Accessibility is unavailable, choose **Shortcut: Needs Accessibility** to open Permissions.
+- **Off:** Disable the global shortcut and return to Ambient mode.
+
+Click the menu bar icon for **Show / Hide HUD**, **Brain**, **Shortcut**, **Learn My Voice**, **Memory**, **Recent Activity**, **Permissions…** and **Quit BloodFall**. After enrollment, use **Voiceprint: Enrolled** to learn your voice again or forget it. **Recent Activity** shows the last ten receipts, **Copy Last Reply** and **Clear Recent**.
 
 ## Voice
 
@@ -87,7 +97,7 @@ With the lid open, use the built-in mic and play audio through AirPods. For ster
 
 For optional cloud fallback, set `AI_GATEWAY_API_KEY`. Audio can then go to `microsoft/mai-transcribe-2.5` through Vercel AI Gateway with zero data retention (ZDR). Set `BLOODFALL_CLOUD_STT=0` to keep transcription local.
 
-Explicit commands and follow-ups skip the speech check. When idle, Blood Fall can send the transcript, active app, redacted window title and a short excerpt of the last reply to Jev through AI Gateway with ZDR. Set `BLOODFALL_AMBIENT_GATE=0` to disable this check. Without a Gateway key or a confident answer, the HUD shows what it heard. Press **Type** to send it.
+Push-to-Talk skips ambient speech and speaker checks for ordinary requests. Voice approvals still require a match if you enrolled a voiceprint. In Ambient mode, explicit commands and follow-ups skip the addressing check. When idle, Blood Fall can send the transcript, active app, redacted window title and a short excerpt of the last reply to Jev through AI Gateway with ZDR. Set `BLOODFALL_AMBIENT_GATE=0` to disable this check. Check **Recent Activity** for ignored speech. Use **Type** to enter the request yourself.
 
 Say “stop” to interrupt a task, even mid-speech. Replies appear as text. Set `BLOODFALL_SOUNDS=0` to mute the glass cues.
 
@@ -142,23 +152,22 @@ Measured on Apple M5 Max (128 GB, macOS 27.3) with zero desktop input posted:
 - **Compile-time checks:** `pkg/core` and `pkg/sim` declare `caps: []` for zero ambient capabilities. The `Guide` and `DryRun` paths omit `Input` from `needs`. A call to `Input.perform` there is a compile error.
 - **Single use:** `Input.perform` requires a linear `Approval` token for the exact action. Consumption occurs before checks for expiry, input epoch, action digest and target fingerprint. A stale token cannot be reused. `GrantStore` and `UndoJournal` bound standing grants and reversible actions in RAM.
 
-## Built-in Blood 0.0.25 packages
+## Built-in Blood 0.0.26 packages
 
 | Package | Use in blood-fall |
 | --- | --- |
-| `http`, `http.tls` | Stream SSE replies over persistent HTTPS connections. Cache macOS TLS roots. |
+| `http`, `tls` | Stream SSE replies over persistent HTTPS connections. Cache macOS TLS roots. |
 | `motion`, `color` | Animate Blood Mouse and render ink and callouts with CoreGraphics and CoreText. |
 | `audio`, `audio.sfx` | Decode WAV files for voice replay and generate glass sound cues. |
-| `fuzzy` | Match app names cleanly during `open_app` fallback resolution. |
 | `log` | Write owner-only JSON Lines records and rotate the live log. |
 | `verify` | Compare implementation steps with formal models and check progress. |
 
 ## Project checks
 
-On the M5 Max with Blood `0.0.25`, **919 native tests** passed with `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1`. **92 AddressSanitizer (ASan) tests** passed. The signed **15 MB** app passed strict `codesign` verification.
+On the M5 Max with Blood `0.0.26`, **1,000 native tests** passed with `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1`. **92 AddressSanitizer (ASan) tests** passed. The signed **15 MB** app passed strict `codesign` verification.
 
 - `blood lint`: **0 findings**.
-- `bandage`: **0 findings**, **0.0%** duplicated across 205 files.
+- `bandage`: **0 findings**, **0.0%** duplicated across 222 files.
 - **29/29 VM proofs** passed across 9 `pkg/verify` suites.
 - **33/33 live Metal scenarios** passed in the [streaming voice suite](scripts/voice-stream-test.sh).
 
@@ -168,7 +177,7 @@ Run the voice suite after you install the local models and build the app. Use a 
 
 ```bash
 blood check
-BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test
+BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --engine native
 blood lint
 blood lint --dead
 blood bench -O3
@@ -180,7 +189,7 @@ blood-fall eval --live-omlx
 
 ## Quick Start
 
-Use an Apple Silicon Mac with macOS 15.0+, Xcode Command Line Tools and Blood 0.0.25. For local vision with oMLX, start the server with a vision model.
+Use an Apple Silicon Mac with macOS 15.0+, Xcode Command Line Tools and Blood 0.0.26. For local vision with oMLX, start the server with a vision model.
 
 ```bash
 git clone https://github.com/rchasman/blood-fall.git
@@ -265,10 +274,10 @@ Set `BLOODFALL_EVAL_CAPTURE=<absolute-path>` to append opt-in redacted `0600` JS
 
 Thank you to the people who built these projects and shared their work.
 
-- [**Blood (`anomalyco/blood`)**](https://github.com/anomalyco/blood): [Blood](https://blood-lang.org/) `0.0.25` provides typed effects, linear ownership and a built-in model checker.
+- [**Blood (`anomalyco/blood`)**](https://github.com/anomalyco/blood): [Blood](https://blood-lang.org/) `0.0.26` provides typed effects, linear ownership and a built-in model checker.
 - [**transcribe.cpp (`anomalyco/transcribe.cpp`)**](https://github.com/anomalyco/transcribe.cpp): In-process `Qwen3-ASR` transcription on Metal and `Silero VAD v6.2` speech detection on CPU.
 - [**Hex (`anomalyco/hex`, `blood` branch)**](https://github.com/anomalyco/hex/tree/blood): We adapted the pure Blood `declick` filter for transient repair, `TRANSCRIBE_TIMESTAMPS_NONE`, CoreAudio detection of active media processes, screen vocabulary biasing, the mic watchdog and AirPods stereo handling.
-- [**Bandage (`anveld-dev/bandage`)**](https://github.com/anveld-dev/bandage): We use static analysis to check for dead code, unused exports and duplication. The latest scan found 0 issues and 0.0% duplication across 205 files.
+- [**Bandage (`anveld-dev/bandage`)**](https://github.com/anveld-dev/bandage): We use static analysis to check for dead code, unused exports and duplication. The latest scan found 0 issues and 0.0% duplication across 222 files.
 - [**Bloodshot (`anomalyco/bloodshot`)**](https://github.com/anomalyco/bloodshot): We rendered the BloodFall launch film with this code-first film studio for Blood.
 - [**oMLX (`jundot/omlx`)**](https://github.com/jundot/omlx): With this local inference server for Apple Silicon, `Qwen4-35B-A3B` reached 273 tok/s offline on the M5 Max.
 - [**WeSpeaker (`Wespeaker/wespeaker-voxceleb-resnet34-LM`)**](https://huggingface.co/Wespeaker/wespeaker-voxceleb-resnet34-LM): Our pure Blood speaker verification code uses the CC-BY-4.0 ResNet34 weights with macOS Accelerate.

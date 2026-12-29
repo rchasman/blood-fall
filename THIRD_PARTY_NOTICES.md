@@ -31,9 +31,9 @@ The [WeSpeaker authors](https://github.com/wenet-e2e/wespeaker) trained this spe
 
 ## Blood standard packages
 
-[package.lock](package.lock) pins the packages to [anomalyco/blood v0.0.25](https://github.com/anomalyco/blood/tree/v0.0.25), commit `427981f4d5a53da52eaa1f70b75170bd23c2de46`. [MIT License](https://github.com/anomalyco/blood/blob/v0.0.25/LICENSE). Copyright (c) 2026 Anomaly.
+[package.lock](package.lock) pins the packages to [anomalyco/blood v0.0.26](https://github.com/anomalyco/blood/tree/v0.0.26), commit `5e39bf1df33b6f948a10ad29dc8060682bf0233d`. [MIT License](https://github.com/anomalyco/blood/blob/v0.0.26/LICENSE). Copyright (c) 2026 Anomaly.
 
-Each package has version `0.1.0`: `audio`, `audio.sfx`, `color`, `fuzzy`, `html`, `http`, `http.tls`, `log`, `motion`, `schedule`, `tls`, `tls.io` and `verify` (tests only).
+Each package has version `0.1.0`: `audio`, `audio.sfx`, `color`, `html`, `http`, `log`, `motion`, `schedule`, `tls`, `tls.io` and `verify` (tests only).
 
 ## Ported algorithms and design references
 
