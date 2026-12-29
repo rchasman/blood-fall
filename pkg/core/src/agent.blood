@@ -78,6 +78,7 @@ priv fn Epochs.baseline(e: Epochs) -> RunEpochs {
 
 priv struct Step {
     priv event: Telemetry
+    priv surface: Option<str> = .None
     priv motion_capture: bool = false
     priv countdown: str = ""
     priv observation_start_ms: u64 = 0
@@ -103,6 +104,7 @@ priv struct Step {
 
 priv struct CloseupView {
     priv frame: Frame
+    priv mapped: bool = true
     priv note: str
     priv app: str
     priv bundle: str
@@ -176,6 +178,7 @@ priv struct RunState {
     priv had_ui_change: bool = false
     priv windows: Vec<WindowInfo> = []
     priv clipboard_excerpt: Option<Excerpt> = .None
+    priv shown_closeup: Option<CoordinateMapper> = .None
     priv closeup: Option<CloseupView> = .None
     priv last_ui: str
     priv last_tiles: Vec<u8>
@@ -405,7 +408,7 @@ priv fn agent_guard(mut out: ExecOutcome, action: Action, before: Snapshot, limi
     while !agent_cancelled(epochs) {
         let elapsed = Clock.now_ms() - start
         if elapsed >= budget { break }
-        let snap: Option<Snapshot> = try Desktop.capture_snapshot(limit, std.num.min(80, budget - elapsed))
+        let snap: Option<Snapshot> = try Desktop.peek_snapshot(limit, std.num.min(80, budget - elapsed))
         if agent_cancelled(epochs) { break }
         let spent = Clock.now_ms() - start
         if spent > budget { break }
@@ -516,11 +519,11 @@ priv fn agent_dsl(lines: str, mode: Mode, origin: Origin) -> Vec<ExecOutcome> ne
             outcomes.push(agent_error("Focused app changed"))
             break
         }
-        if action is .AwaitText { text, ms } {
+        if action is .AwaitText { .. } || action is .AwaitValue { .. } {
             let start = Clock.now_ms()
             let run = agent_start("", mode, AgentThread.new(), start, initial)
             let step = agent_step_new(agent_event(0, "ax", 0.0, false), snapshot.clone())
-            let waited = provide { Trace.Off } { agent_wait_for_text(mut run, mut step, text, ms, 200) }
+            let waited = provide { Trace.Off } { agent_await_condition(mut run, mut step, action, 200) }
             let ok = waited is .Continue
             let message = match waited {
                 .Failed(reason) => reason.clone(),
@@ -989,11 +992,15 @@ priv fn agent_motion_messages(mut run: RunState, step: Step) -> Vec<ModelMessage
     run.receipt_ax = .None
     text.push("\n[Scene: moving] ${agent_time_hint(mut run, step, Clock.now_ms())}; expected input latency $expected ms")
     let current = agent_text_message("user", move text)
-    if step.frame is .Some(f) { current.jpeg = f.jpeg.clone() }
+    if step.frame is .Some(f) {
+        current.text.push("\n${motion_screenshot_hint(f)}")
+        current.jpeg = f.jpeg.clone()
+    }
     [agent_text_message("system", move system), move current]
 }
 
 priv fn agent_messages(mut run: RunState, step: Step) -> Vec<ModelMessage> needs { Desktop, Clock, Ui, Trace } {
+    run.shown_closeup = .None
     if run.motion_route { return agent_motion_messages(mut run, step) }
     let text = ""
     let notes = step.notes
@@ -1067,6 +1074,7 @@ priv fn agent_messages(mut run: RunState, step: Step) -> Vec<ModelMessage> needs
     if std.mem.replace(mut run.closeup, .None) is .Some(c) {
         if step.frame is .Some(f) && !jpeg.is_empty() && c.mapper == f.mapper()
             && c.pid == step.snap.pid && c.bundle == step.snap.bundle_id && c.app == step.snap.app_name {
+            if c.mapped && !c.frame.jpeg.is_empty() { run.shown_closeup = .Some(c.frame.mapper()) }
             crop_jpeg = move c.frame.jpeg
             crop_label = move c.note
         }
@@ -1091,6 +1099,7 @@ priv fn agent_tiles_moved(before: [u8], after: [u8]) -> bool {
 }
 
 priv fn agent_observe(mut run: RunState, config: AgentConfig) -> Step needs { Desktop, Clock, Ui } fails { DesktopError } {
+    run.shown_closeup = .None
     Ui.signal(.Look { closeup: false, x: 0.0, y: 0.0 })
     let start = Clock.now_ms()
     let snap = Desktop.capture_snapshot(config.ax_max_elements, 100)?
@@ -1104,6 +1113,7 @@ priv fn agent_observe(mut run: RunState, config: AgentConfig) -> Step needs { De
     event.model = if planner { config.planner_model.clone() } else { config.fast_model.clone() }
     run.result.place = "${snap.app_name}: ${snap.window_title}"
     let step = agent_step_new(move event, move snap)
+    if !run.motion.active { step.surface = Desktop.surface_key() }
     step.motion_capture = agent_use_motion_model(run, step, config)
     step.observation_start_ms = start
     step
@@ -1339,7 +1349,7 @@ priv fn agent_hold_for_speech(mut run: RunState, mut step: Step) -> StepOutcome 
 priv fn agent_settle(mut run: RunState, mut step: Step) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
     for offset in 0..step.actions.len() {
         let last = step.actions[step.actions.len() - 1 - offset]
-        if last is .Wait(_) || last is .WaitChange(_) || last is .AwaitText { .. } || last is .Watch(_) { return .Continue }
+        if last is .Wait(_) || last is .WaitChange(_) || last is .AwaitText { .. } || last is .AwaitValue { .. } || last is .Watch(_) { return .Continue }
         if run.motion.active && (is_click_action(last) || last is .Key(_) || last is .HoldKey { .. } || last is .Combo(_)) { return .Continue }
         if last.causes_ui_change() { break }
     }
@@ -1667,12 +1677,48 @@ priv fn agent_focus_receipt(mut run: RunState, action: Action) needs { Clock, Tr
     Trace.line("act $label ok=false category=focus_changed")
 }
 
+priv fn agent_map_target(target: Target, shown: Option<CoordinateMapper>, frame: Option<Frame>) -> Result<Target, str> {
+    let .Closeup(p) = target else { return .Ok(target) }
+    let missing = "Cannot use z: coordinates: no close-up image was shown this turn."
+    let .Some(crop) = shown else { return .Err(missing) }
+    let .Some(f) = frame else { return .Err(missing) }
+    if !p.x.is_finite() || !p.y.is_finite() || p.x < 0.0 || p.y < 0.0 || p.x > crop.image_width.to_f64() || p.y > crop.image_height.to_f64() {
+        return .Err("Close-up point out of bounds.")
+    }
+    let pt = crop.picture_to_screen(p)
+    let b = f.display.bounds
+    // Keep fractional pixels and allow the inclusive lower-right corner.
+    .Ok(.Point(Point { x: (pt.x - b.x) / b.width * f.width.to_f64(), y: (pt.y - b.y) / b.height * f.height.to_f64() }))
+}
+
+priv fn agent_map_action(a: Action, shown: Option<CoordinateMapper>, frame: Option<Frame>) -> Result<Action, str> {
+    let mapped: Action = match a {
+        .Click(t) => .Click(agent_map_target(t, shown, frame)?),
+        .DoubleClick(t) => .DoubleClick(agent_map_target(t, shown, frame)?),
+        .RightClick(t) => .RightClick(agent_map_target(t, shown, frame)?),
+        .Hover(t) => .Hover(agent_map_target(t, shown, frame)?),
+        .Move(t) => .Move(agent_map_target(t, shown, frame)?),
+        .LongPress { at, ms } => .LongPress { at: agent_map_target(at, shown, frame)?, ms },
+        .Drag { from, to } => .Drag { from: agent_map_target(from, shown, frame)?, to: agent_map_target(to, shown, frame)? },
+        .Scroll { dx, dy, at: .Some(t) } => .Scroll { dx, dy, at: .Some(agent_map_target(t, shown, frame)?) },
+        .Confirm { ms, target, reason } => .Confirm { ms, target: agent_map_target(target, shown, frame)?, reason: reason.clone() },
+        .AnnotateCircle { target, radius, label } => .AnnotateCircle { target: agent_map_target(target, shown, frame)?, radius, label: label.clone() },
+        .AnnotateArrow { from, to, label } => .AnnotateArrow { from: agent_map_target(from, shown, frame)?, to: agent_map_target(to, shown, frame)?, label: label.clone() },
+        _ => a.clone(),
+    }
+    .Ok(move mapped)
+}
+
 priv fn agent_dispatch(mut run: RunState, mut step: Step, batch: Vec<Action>, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Model, Ui, Clock, Trace } {
-    for action in batch {
+    for raw in batch {
         let polled = agent_poll(mut run, mut step)
         if !(polled is .Continue) { return polled }
         let held = agent_hold_for_speech(mut run, mut step)
         if !(held is .Continue) { return held }
+        let action = match agent_map_action(raw, run.shown_closeup, step.frame) {
+            .Ok(mapped) => mapped.clone(),
+            .Err(reason) => { run.receipt_ax = .None; run.receipt = reason.clone(); return .Look },
+        }
         run.pending_script_output = ""
         if !step.streamed_say.is_empty() {
             let preview = std.mem.take(mut step.streamed_say)
@@ -1711,6 +1757,16 @@ priv fn agent_dispatch(mut run: RunState, mut step: Step, batch: Vec<Action>, co
         if agent_focus_jumped(mut step.focus, step.snap, action, step.frame, mut step.event.focus_basis, mut run.blocker) {
             agent_focus_receipt(mut run, action)
             return .Look
+        }
+        if step.ui_changed && !run.motion.active && action.causes_ui_change() {
+            let live_surface = Desktop.surface_key()
+            if live_surface.is_some() && live_surface != step.surface {
+                let label = action_log_label(action)
+                run.receipt_ax = .None
+                run.receipt = "Not sent: $label. A dialog opened; the rest of this batch was discarded."
+                run.events.push(.Acted { label, outcome: "dialog opened", delivery: .NotSent, at_ms: Clock.now_ms() })
+                return .Look
+            }
         }
         let bounded: Action = match action {
             .Scroll { dx, dy, at: .None } if run.policy.unattended => if step.frame is .Some(f) {
@@ -1775,7 +1831,7 @@ priv fn agent_wait_for_text(mut run: RunState, mut step: Step, text: str, ms: u6
             run.receipt = "No new '$text' in $limit ms (already present: $base)"
             return .Look
         }
-        let snap: Option<Snapshot> = try Desktop.capture_snapshot(max_elements, std.num.min(80, limit - elapsed))
+        let snap: Option<Snapshot> = try Desktop.peek_snapshot(max_elements, std.num.min(80, limit - elapsed))
         if agent_cancelled(run.epochs) { return .Interrupted }
         if snap is .Some(live) {
             if context_place(live.bundle_id, live.app_name, live.window_title).is_none() { return .Failed("Private window is protected") }
@@ -1796,9 +1852,52 @@ priv fn agent_wait_for_text(mut run: RunState, mut step: Step, text: str, ms: u6
     }
 }
 
-priv fn agent_await_text(mut run: RunState, mut step: Step, action: Action, text: str, ms: u64, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
+priv fn agent_wait_for_value(mut run: RunState, mut step: Step, element_id: u64, op: ValueOp, value: f64, ms: u64) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
     let start = Clock.now_ms()
-    let waited = agent_wait_for_text(mut run, mut step, text, ms, config.ax_max_elements)
+    let limit = agent_remaining(run, std.num.min(ms, 30_000))
+    run.acted_or_waited = true
+    run.receipt_ax = .None
+    loop {
+        let polled = agent_poll(mut run, mut step)
+        if !(polled is .Continue) { return polled }
+        let elapsed = Clock.now_ms() - start
+        if elapsed >= limit {
+            run.receipt = "No match for #$element_id ${op.describe()} $value in $limit ms"
+            return .Look
+        }
+        let current = Desktop.revalidate(step.snap.id, element_id)
+        if agent_cancelled(run.epochs) { return .Interrupted }
+        // Check focus after the potentially blocking AX read, before accepting its result.
+        let focus = Desktop.focused_context()
+        if agent_cancelled(run.epochs) { return .Interrupted }
+        if focus is .Some(live) {
+            if context_place(live.bundle_id, live.app_name, live.window_title).is_none() { return .Failed("Private window is protected") }
+            if agent_focus_changed(step.snap, live) { run.receipt = "Focus changed while waiting"; return .Look }
+        } else if agent_has_identity(step.snap) { run.receipt = "Focus changed while waiting"; return .Look }
+        let .Some(el) = current else {
+            run.receipt = "Element #$element_id disappeared while waiting"
+            return .Look
+        }
+        let raw = if el.value.is_empty() { el.title } else { el.value }
+        if parse_unambiguous_number(raw) is .Some(actual) && value_op_matches(actual, op, value) {
+            let matched = Clock.now_ms() - start
+            if matched >= limit { continue }
+            run.receipt = "Matched #$element_id = $actual (${op.describe()} $value) after $matched ms"
+            return .Continue
+        }
+        let next = std.num.min(elapsed + 60, limit)
+        let spent = Clock.now_ms() - start
+        if spent < next { Clock.sleep_ms(agent_remaining(run, next - spent)) }
+    }
+}
+
+priv fn agent_await_condition(mut run: RunState, mut step: Step, action: Action, max_elements: u64) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
+    let start = Clock.now_ms()
+    let waited = match action {
+        .AwaitText { text, ms } => agent_wait_for_text(mut run, mut step, text, ms, max_elements),
+        .AwaitValue { element_id, op, value, ms } => agent_wait_for_value(mut run, mut step, element_id, op, value, ms),
+        _ => return .Failed("Invalid wait condition"),
+    }
     step.event.exec_ms += (Clock.now_ms() - start).to_f64()
     step.event.action_count += 1
     if waited is .Continue {
@@ -1869,7 +1968,9 @@ priv fn agent_act(mut run: RunState, mut step: Step, action: Action, config: Age
         }
         run.scripts_used += 1
     }
-    if action is .AwaitText { text, ms } { return agent_await_text(mut run, mut step, action, text, ms, config) }
+    if action is .AwaitText { .. } || action is .AwaitValue { .. } {
+        return agent_await_condition(mut run, mut step, action, config.ax_max_elements)
+    }
     let out = agent_execute(mut run, mut step, action, .Agent)
     let pre_ms = out.duration_ms
     let guard = agent_expect(mut out, action, step, config, run)
@@ -1958,7 +2059,7 @@ priv fn closeup_bounds(mapper: CoordinateMapper, at: Point, width: f64, height: 
         y: std.num.clamp(center.y - h * 0.5, bounds.y, bounds.y + bounds.height - h), width: w, height: h }
 }
 
-priv fn closeup_note(mapper: CoordinateMapper, rect: Rect) -> str {
+priv fn closeup_note(mapper: CoordinateMapper, rect: Rect, mapped: bool) -> str {
     let bounds = mapper.display.bounds
     let sx = mapper.image_width.to_f64() / bounds.width
     let sy = mapper.image_height.to_f64() / bounds.height
@@ -1966,7 +2067,9 @@ priv fn closeup_note(mapper: CoordinateMapper, rect: Rect) -> str {
     let py1 = ((rect.y - bounds.y) * sy).to_i64()
     let px2 = ((rect.x - bounds.x + rect.width) * sx).to_i64()
     let py2 = ((rect.y - bounds.y + rect.height) * sy).to_i64()
-    "SECOND PICTURE: close-up of screenshot area ($px1,$py1) to ($px2,$py2). It is only for reading small text or icons; emit all click x,y coordinates in the FIRST full-screen picture."
+    let area = "SECOND PICTURE: close-up of screenshot area ($px1,$py1) to ($px2,$py2)."
+    if mapped { return "$area Click directly inside this close-up with click z:x,y. Plain x,y refers to the FIRST full-screen picture." }
+    "$area It is only for reading small text or icons; emit all click x,y coordinates in the FIRST full-screen picture."
 }
 
 priv fn agent_zoom(mut run: RunState, step: Step, at: Point, width: f64, height: f64) -> StepOutcome needs { Desktop, Ui } {
@@ -1981,7 +2084,11 @@ priv fn agent_zoom(mut run: RunState, step: Step, at: Point, width: f64, height:
     let crop = Desktop.capture_crop(r, 1280, 0.85) catch {
         DesktopError { message, .. } => return .Retry("Zoom capture failed: $message"),
     }
-    run.closeup = .Some(CloseupView { frame: move crop, note: closeup_note(mapper, r), mapper,
+    // A provider that reports full-display bounds for a crop cannot safely map its pixels.
+    let b = crop.display.bounds
+    let mapped = crop.width > 0 && crop.height > 0 && !b.is_empty() && (b.x - r.x).abs() <= 1.0 && (b.y - r.y).abs() <= 1.0
+        && (b.width - r.width).abs() <= 1.0 && (b.height - r.height).abs() <= 1.0
+    run.closeup = .Some(CloseupView { frame: move crop, mapped, note: closeup_note(mapper, r, mapped), mapper,
         app: ctx.app_name.clone(), bundle: ctx.bundle_id.clone(), pid: ctx.pid })
     .Look
 }
