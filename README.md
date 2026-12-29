@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/banner.png" width="960" alt="BLOOD-FALL">
 
-  <p><strong>Voice-first macOS desktop agent. 100% Pure Blood 0.0.25. Local or Hybrid.</strong></p>
+  <p><strong>Voice-first macOS desktop agent. 100% Pure Blood 0.0.26. Local or Hybrid.</strong></p>
 
   <p>
     <a href="https://blood-fall.vercel.app/">Website</a> ·
@@ -14,7 +14,7 @@
 
   <p>
     <a href="https://github.com/rchasman/blood-fall/actions/workflows/ci.yml"><img src="https://github.com/rchasman/blood-fall/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-    <a href="https://blood-lang.org/"><img src="https://img.shields.io/badge/Blood-0.0.25-dc1f3a" alt="Blood 0.0.25"></a>
+    <a href="https://blood-lang.org/"><img src="https://img.shields.io/badge/Blood-0.0.26-dc1f3a" alt="Blood 0.0.26"></a>
     <img src="https://img.shields.io/badge/0-non--Blood%20files-dc1f3a" alt="0 non-Blood files">
     <img src="https://img.shields.io/badge/15%20MB-app-dc1f3a" alt="15 MB app">
     <a href="#project-checks"><img src="https://img.shields.io/badge/bandage-0%20findings-dc1f3a" alt="bandage: 0 findings"></a>
@@ -152,23 +152,22 @@ Measured on Apple M5 Max (128 GB, macOS 27.3) with zero desktop input posted:
 - **Compile-time checks:** `pkg/core` and `pkg/sim` declare `caps: []` for zero ambient capabilities. The `Guide` and `DryRun` paths omit `Input` from `needs`. A call to `Input.perform` there is a compile error.
 - **Single use:** `Input.perform` requires a linear `Approval` token for the exact action. Consumption occurs before checks for expiry, input epoch, action digest and target fingerprint. A stale token cannot be reused. `GrantStore` and `UndoJournal` bound standing grants and reversible actions in RAM.
 
-## Built-in Blood 0.0.25 packages
+## Built-in Blood 0.0.26 packages
 
 | Package | Use in blood-fall |
 | --- | --- |
-| `http`, `http.tls` | Stream SSE replies over persistent HTTPS connections. Cache macOS TLS roots. |
+| `http`, `tls` | Stream SSE replies over persistent HTTPS connections. Cache macOS TLS roots. |
 | `motion`, `color` | Animate Blood Mouse and render ink and callouts with CoreGraphics and CoreText. |
 | `audio`, `audio.sfx` | Decode WAV files for voice replay and generate glass sound cues. |
-| `fuzzy` | Match app names cleanly during `open_app` fallback resolution. |
 | `log` | Write owner-only JSON Lines records and rotate the live log. |
 | `verify` | Compare implementation steps with formal models and check progress. |
 
 ## Project checks
 
-On the M5 Max with Blood `0.0.25`, **919 native tests** passed with `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1`. **92 AddressSanitizer (ASan) tests** passed. The signed **15 MB** app passed strict `codesign` verification.
+On the M5 Max with Blood `0.0.26`, **1,000 native tests** passed with `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1`. **92 AddressSanitizer (ASan) tests** passed. The signed **15 MB** app passed strict `codesign` verification.
 
 - `blood lint`: **0 findings**.
-- `bandage`: **0 findings**, **0.0%** duplicated across 205 files.
+- `bandage`: **0 findings**, **0.0%** duplicated across 222 files.
 - **29/29 VM proofs** passed across 9 `pkg/verify` suites.
 - **33/33 live Metal scenarios** passed in the [streaming voice suite](scripts/voice-stream-test.sh).
 
@@ -178,7 +177,7 @@ Run the voice suite after you install the local models and build the app. Use a 
 
 ```bash
 blood check
-BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test
+BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test --engine native
 blood lint
 blood lint --dead
 blood bench -O3
@@ -190,7 +189,7 @@ blood-fall eval --live-omlx
 
 ## Quick Start
 
-Use an Apple Silicon Mac with macOS 15.0+, Xcode Command Line Tools and Blood 0.0.25. For local vision with oMLX, start the server with a vision model.
+Use an Apple Silicon Mac with macOS 15.0+, Xcode Command Line Tools and Blood 0.0.26. For local vision with oMLX, start the server with a vision model.
 
 ```bash
 git clone https://github.com/rchasman/blood-fall.git
@@ -275,10 +274,10 @@ Set `BLOODFALL_EVAL_CAPTURE=<absolute-path>` to append opt-in redacted `0600` JS
 
 Thank you to the people who built these projects and shared their work.
 
-- [**Blood (`anomalyco/blood`)**](https://github.com/anomalyco/blood): [Blood](https://blood-lang.org/) `0.0.25` provides typed effects, linear ownership and a built-in model checker.
+- [**Blood (`anomalyco/blood`)**](https://github.com/anomalyco/blood): [Blood](https://blood-lang.org/) `0.0.26` provides typed effects, linear ownership and a built-in model checker.
 - [**transcribe.cpp (`anomalyco/transcribe.cpp`)**](https://github.com/anomalyco/transcribe.cpp): In-process `Qwen3-ASR` transcription on Metal and `Silero VAD v6.2` speech detection on CPU.
 - [**Hex (`anomalyco/hex`, `blood` branch)**](https://github.com/anomalyco/hex/tree/blood): We adapted the pure Blood `declick` filter for transient repair, `TRANSCRIBE_TIMESTAMPS_NONE`, CoreAudio detection of active media processes, screen vocabulary biasing, the mic watchdog and AirPods stereo handling.
-- [**Bandage (`anveld-dev/bandage`)**](https://github.com/anveld-dev/bandage): We use static analysis to check for dead code, unused exports and duplication. The latest scan found 0 issues and 0.0% duplication across 205 files.
+- [**Bandage (`anveld-dev/bandage`)**](https://github.com/anveld-dev/bandage): We use static analysis to check for dead code, unused exports and duplication. The latest scan found 0 issues and 0.0% duplication across 222 files.
 - [**Bloodshot (`anomalyco/bloodshot`)**](https://github.com/anomalyco/bloodshot): We rendered the BloodFall launch film with this code-first film studio for Blood.
 - [**oMLX (`jundot/omlx`)**](https://github.com/jundot/omlx): With this local inference server for Apple Silicon, `Qwen4-35B-A3B` reached 273 tok/s offline on the M5 Max.
 - [**WeSpeaker (`Wespeaker/wespeaker-voxceleb-resnet34-LM`)**](https://huggingface.co/Wespeaker/wespeaker-voxceleb-resnet34-LM): Our pure Blood speaker verification code uses the CC-BY-4.0 ResNet34 weights with macOS Accelerate.

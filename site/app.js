@@ -541,7 +541,7 @@ function initPage() {
     '#memory': "Local 0600 preferences.json. Hidden web text can't touch it.",
     '#codemode': 'Sandboxed JXA and shell. Zero network, zero API keys, 142 ms.',
     '#verify': '29 formal VM proofs. Stale epochs never land a click.',
-    '#pure': 'Zero C, Obj-C, Swift, or Python. 100% Blood 0.0.25.',
+    '#pure': 'Zero C, Obj-C, Swift, or Python. 100% Blood 0.0.26.',
     '.clone-btn': '100% open source MIT. Clone and run on Apple Silicon.',
     '.install': 'Copy the setup prompt for your agent or the git command for Terminal.',
   };
@@ -551,7 +551,7 @@ function initPage() {
     [/\b(?:garlic|daylight|vampire)\b/, 'Keep garlic and daylight away. Strictly O-negative.'],
     [/\bblood type\b/, 'O-negative. Universal giver, runs every Mac app.'],
     [/\b(?:how big|size)\b/, '15 MB signed app. Models download separately.'],
-    [/\bwho made\b/, 'Built by Roey in 100% pure Blood 0.0.25.'],
+    [/\bwho made\b/, 'Built by Roey in 100% pure Blood 0.0.26.'],
     [/\b(?:hello|hi|hey)\b/, 'Listening. Point at anything and ask, or smash the blood.'],
   ];
   function pointAndAsk(command, asking) {
