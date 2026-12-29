@@ -1,0 +1,269 @@
+namespace fall.core
+
+priv enum FocusIssue {
+    Unsafe(str)
+    Unavailable
+    Changed(Snapshot)
+}
+
+priv fn focus_issue_message(issue: FocusIssue) -> str {
+    if issue is .Unsafe(reason) { return reason.clone() }
+    if issue is .Unavailable { "Focus unavailable" } else { "Focus changed" }
+}
+
+priv service ConfirmationFocus {
+    fn invalidate(issue: FocusIssue)
+    fn error_message(msg: str) -> str
+    fn take_change() -> Option<FocusIssue>
+}
+
+priv fn release_confirmation_focus(move change: std.sync.Shared<std.sync.Mutex<Option<FocusIssue>>>) {
+    std.sync.Shared.release_mutex(move change)
+}
+
+priv layer ConfirmationFocus.Local: ConfirmationFocus {
+    let change: std.sync.Shared<std.sync.Mutex<Option<FocusIssue>>> = std.sync.Shared.new_mutex<Option<FocusIssue>>(.None)
+    defer release_confirmation_focus(move change)
+    fn invalidate(issue: FocusIssue) {
+        std.sync.Shared.with_mutex(change) { mut seen => seen = .Some(issue.clone()) }
+    }
+    fn take_change() -> Option<FocusIssue> {
+        std.sync.Shared.with_mutex(change) { mut seen => std.mem.replace(mut seen, .None) }
+    }
+    fn error_message(msg: str) -> str {
+        std.sync.Shared.with_mutex(change) { mut seen =>
+            if seen is .Some(issue) { focus_issue_message(issue) } else { msg.clone() }
+        }
+    }
+}
+
+priv layer Ui.ConfirmationStatus: Ui needs { Ui, ConfirmationFocus } {
+    fn error(msg: str) { Ui.error(ConfirmationFocus.error_message(msg)) }
+    ..
+}
+
+// The gate resolves the target again after ask. Focus can still change between the final check and OS posting.
+priv layer Confirm.AgentFocus(observed: Snapshot): Confirm needs { Confirm, Desktop, ConfirmationFocus } {
+    fn ask(req: ConfirmationRequest, expected_epoch: u64) -> Receipt {
+        let receipt = Confirm.ask(req, expected_epoch)
+        if !receipt.accepted { return receipt }
+        if Desktop.focused_context() is .Some(live) {
+            if !agent_focus_changed(observed, live) { return receipt }
+            ConfirmationFocus.invalidate(.Changed(live))
+        } else {
+            if !agent_has_identity(observed) { return receipt }
+            ConfirmationFocus.invalidate(.Unavailable)
+        }
+        receipt.accepted = false
+        receipt
+    }
+}
+
+priv service AgentExecutor {
+    fn tap_ready() -> bool { true }
+    fn save_preferences(json: str) -> bool { false }
+    fn confirmation_change() -> Option<FocusIssue>
+    fn epoch() -> u64
+    fn stop_epoch() -> u64
+    fn human_state() -> HumanState
+    fn execute(action: Action, snapshot: Snapshot, frame: Option<Frame>, mode: Mode, origin: Origin, nonce: u64, expected: Option<WindowInfo>, epochs: RunEpochs, mut grants: GrantStore, run_id: u64, mut undo: UndoJournal, request_id: u64) -> ExecOutcome
+}
+
+priv layer AgentExecutor.Readonly: AgentExecutor needs { Desktop, Clock, Ui } {
+    fn confirmation_change() -> Option<FocusIssue> { .None }
+    fn epoch() -> u64 { 0 }
+    fn stop_epoch() -> u64 { 0 }
+    fn human_state() -> HumanState { HumanState { idle_ms: 1200 } }
+    fn execute(action: Action, snapshot: Snapshot, frame: Option<Frame>, mode: Mode, _origin: Origin, _nonce: u64, _expected: Option<WindowInfo>, _epochs: RunEpochs, mut _grants: GrantStore, _run_id: u64, mut _undo: UndoJournal, _request_id: u64) -> ExecOutcome {
+        execute_readonly_action(action, snapshot, frame, mode)
+    }
+}
+
+priv fn agent_act_signal(action: Action, x: f64, y: f64, x2: f64, y2: f64) -> EmblemSignal {
+    match action {
+        .Click(_) | .DoubleClick(_) | .RightClick(_) | .LongPress { .. } | .Hover(_) | .Stroke { .. } => .Act { kind: .Point, x, y },
+        .Drag { .. } => .Act { kind: .Drag, x: x2, y: y2 },
+        .Scroll { .. } => .Act { kind: .Scroll, x, y },
+        .Key(_) | .HoldKey { .. } | .Type(_) | .Combo(_) => .Act { kind: .Keys, x: 0.0, y: 0.0 },
+        _ => .Act { kind: .Other, x: 0.0, y: 0.0 },
+    }
+}
+
+// Use the gate's final coordinates, including any revalidation after confirmation.
+priv layer Input.AgentMarker: Input needs { Input, Desktop, Ui, ConfirmationFocus } {
+    fn perform(move approval: Approval, live_fingerprint: str, resolved_x: f64, resolved_y: f64, resolved_x2: f64, resolved_y2: f64,
+        resolved_handle: u64, background_only: bool) -> bool fails { ApprovalError, InputError } {
+        match approval.action {
+            .Script { .. } | .Remember { .. } | .Forget(_) => {
+                Approval.cancel(move approval)
+                fail ApprovalError.Denied
+            },
+            _ => {},
+        }
+        let click = is_click_action(approval.action)
+        let clear = approval.action is .Scroll { .. } || approval.action is .OpenApp(_) || approval.action is .OpenUrl(_)
+        Ui.signal(agent_act_signal(approval.action, resolved_x, resolved_y, resolved_x2, resolved_y2))
+        let ok = Input.perform(move approval, live_fingerprint, resolved_x, resolved_y, resolved_x2, resolved_y2, resolved_handle, background_only) catch {
+            InputError { code, message, delivery } => {
+                if code == -4 || code == -5 { ConfirmationFocus.invalidate(.Unsafe(message.clone())) }
+                fail InputError { code, message: message.clone(), delivery }
+            },
+            ApprovalError.Denied => fail ApprovalError.Denied,
+            ApprovalError.Stale => fail ApprovalError.Stale,
+            ApprovalError.Blocked(reason) => fail ApprovalError.Blocked(reason.clone()),
+        }
+        if ok && click { Desktop.set_last_click_marker(.Some(Point { x: resolved_x, y: resolved_y })) }
+        if ok && clear { Desktop.set_last_click_marker(.None) }
+        ok
+    }
+    ..
+}
+
+priv layer AgentExecutor.Live: AgentExecutor needs { Desktop, Input, Confirm, ConfirmationFocus, Clock, Ui } {
+    fn tap_ready() -> bool { Input.is_tap_operational() }
+    fn save_preferences(json: str) -> bool { Input.save_preferences(json) }
+    fn confirmation_change() -> Option<FocusIssue> { ConfirmationFocus.take_change() }
+    fn epoch() -> u64 { Input.current_epoch() }
+    fn stop_epoch() -> u64 { Input.stop_epoch() }
+    fn human_state() -> HumanState {
+        if !Input.is_tap_operational() { return HumanState {} }
+        Input.human_state()
+    }
+    fn execute(action: Action, snapshot: Snapshot, frame: Option<Frame>, mode: Mode, origin: Origin, nonce: u64, expected: Option<WindowInfo>, epochs: RunEpochs, mut grants: GrantStore, run_id: u64, mut undo: UndoJournal, request_id: u64) -> ExecOutcome {
+        provide { Confirm.AgentFocus(snapshot.clone()) } {
+            gate_checked(action.clone(), snapshot, frame, mode, origin, nonce, epochs, mut grants, run_id, expected, .None, mut undo, .Some(request_id))
+        }
+    }
+}
+
+priv fn agent_error(message: str) -> ExecOutcome needs { Ui } {
+    Ui.error(message)
+    ExecOutcome { ok: false, message: message.clone(), denied: true, finished: false, needs_vision: false, ui_changed: false, duration_ms: 0.0 }
+}
+
+priv fn agent_epochs() -> Epochs needs { AgentExecutor, Ui } {
+    Epochs { ui: Ui.cancel_epoch(), stop: AgentExecutor.stop_epoch(), input: AgentExecutor.epoch() }
+}
+
+priv fn agent_stopped(epochs: RunEpochs) -> bool needs { AgentExecutor, Ui } {
+    Ui.cancel_epoch() != epochs.ui_epoch || AgentExecutor.stop_epoch() != epochs.stop_epoch
+}
+
+priv fn agent_cancelled(epochs: RunEpochs) -> bool needs { AgentExecutor, Ui } {
+    agent_stopped(epochs) || AgentExecutor.epoch() != epochs.input_epoch
+}
+
+priv fn agent_remaining(run: RunState, limit: u64) -> u64 needs { Clock } {
+    if run.budget_ms == 0 { return limit }
+    let elapsed = Clock.now_ms() - run.started_ms
+    if elapsed >= run.budget_ms { return 0 }
+    std.num.min(limit, run.budget_ms - elapsed)
+}
+
+priv fn agent_expired(run: RunState) -> bool needs { Clock } {
+    agent_remaining(run, 1) == 0
+}
+
+priv fn agent_execute(mut run: RunState, mut step: Step, action: Action, origin: Origin) -> ExecOutcome needs { AgentExecutor, Ui } {
+    run.nonce += 1
+    let expected: Option<WindowInfo> = if action is .ArrangeWindow { window_id, .. } { find_window_by_id(run.windows, window_id) } else { .None }
+    let out = AgentExecutor.execute(action, step.snap, step.frame, run.mode, origin, run.nonce, expected, run.epochs, mut run.grants, run.started_ms, mut run.undo, run.request_id)
+    if out.delivery != .NotSent { motion_input(mut run.motion, out.delivered_ms) }
+    if step.first_input && out.delivery != .NotSent {
+        step.first_input = false
+        if step.frame is .Some(f) { latency_record(mut run.latency, f.captured_ms, out.delivered_ms) }
+    }
+    if action.causes_ui_change() { Ui.signal(.Landed(out.delivery)) }
+    if action is .Undo { run.nonce += 64 }
+    if out.ok && (action is .Wait(_) || action is .WaitChange(_)) { run.acted_or_waited = true }
+    if out.ui_changed {
+        if out.ok {
+            run.done_challenged = false
+            if run.recent_ui_actions.len() == 6 { run.recent_ui_actions = run.recent_ui_actions.slice(1, 6) }
+            run.recent_ui_actions.push(action_log_label(action))
+        }
+        run.acted_or_waited = true
+        step.ui_changed = true
+        run.had_ui_change = true
+        run.human_quiet_ms = HUMAN_QUIET_MS
+        run.waited_for_human = false
+    }
+    if is_click_action(action) {
+        if out.ok && out.on_control { run.control_clicks.push(action.clone()) }
+        let model = if origin == .Reflex { "reflex" } else { step.event.model.clone() }
+        run.pending_clicks.push(ClickSample { model, on_control: out.on_control, snapped: out.snapped, changed_nothing: false, failed: !out.ok })
+    }
+    step.event.exec_ms += out.duration_ms
+    step.event.action_count += 1
+    if out.ok && (action is .Scroll { .. } || action is .OpenApp(_) || action is .OpenUrl(_)) { relax_blocking(mut run.attempts) }
+    out
+}
+
+priv fn agent_failure_category(out: ExecOutcome) -> str {
+    if out.denied { return "denied" }
+    let message = std.text.lower(out.message)
+    if message.contains("stale") || message.contains("changed") || message.contains("unavailable") || message.contains("disappeared") { return "stale" }
+    if message.contains("timeout") || message.contains("timed out") { return "timeout" }
+    "exec_fail"
+}
+
+/// A refusal ends the run so that nothing retries it. Any other failure can be retried.
+priv fn agent_fault(run: RunState, out: ExecOutcome) -> StepOutcome needs { AgentExecutor, Ui } {
+    if agent_cancelled(run.epochs) { return .Interrupted }
+    if out.denied { .Failed(out.message.clone()) } else { .Retry(out.message.clone()) }
+}
+
+priv fn agent_log_action(mut run: RunState, action: Action, out: ExecOutcome) needs { Clock, Trace } {
+    let label = action_log_label(action)
+    let outcome = if out.ok { "OK" } else { agent_failure_category(out) }
+    let failure = if out.ok { "" } else { " category=$outcome" }
+    Trace.line("act $label ok=${out.ok} ${out.duration_ms.to_i64()}ms$failure")
+    if out.ok && action is .Say(_) { return }
+    let at_ms = if out.delivered_ms > 0 { out.delivered_ms } else { Clock.now_ms() }
+    run.events.push(.Acted { label, outcome, delivery: out.delivery, at_ms })
+    if !out.ok {
+        if out.delivery != .NotSent {
+            run.receipt = ""
+            run.receipt_ax = .None
+        }
+        run.events.push(.Fault { kind: out.message.clone(), at_ms })
+    }
+}
+
+priv fn agent_applied(mut run: RunState, action: Action) needs { Clock } {
+    if action is .Say(text) {
+        run.events.push(.Said { text: text.clone(), at_ms: Clock.now_ms() })
+        let n = run.result.executed.len()
+        let continues = n > 0 && run.result.executed[n - 1].starts_with("say ")
+        run.result.reply = if continues { "${run.result.reply} $text" } else { text.clone() }
+    }
+    run.result.executed.push(action.describe())
+    run.result.labels.push(action_log_label(action))
+}
+
+pub fn run_dsl_readonly(lines: str, mode: Mode) -> Vec<ExecOutcome> needs { Desktop, Clock, Ui } {
+    provide { AgentExecutor.Readonly } { agent_dsl(lines, mode, .User) }
+}
+
+pub fn run_dsl_live(lines: str, mode: Mode, origin: Origin) -> Vec<ExecOutcome> needs { Desktop, Input, Confirm, Clock, Ui } {
+    if mode == .Guide || mode == .DryRun { return run_dsl_readonly(lines, mode) }
+    provide { ConfirmationFocus.Local, Ui.ConfirmationStatus, AgentExecutor.Live } { agent_dsl(lines, mode, origin) }
+}
+
+pub fn run_readonly(prompt: str, mode: Mode, config: AgentConfig, thread: AgentThread) -> RunResult needs { Desktop, Model, Clock, Ui, Trace } {
+    provide { AgentExecutor.Readonly } { agent_run(prompt, mode, config, thread, Clock.now_ms()) }
+}
+
+pub fn run_live(prompt: str, mode: Mode, config: AgentConfig, thread: AgentThread) -> RunResult needs { Desktop, Input, Confirm, Model, Clock, Ui, Trace } {
+    if mode == .DryRun { return run_readonly(prompt, mode, config, thread) }
+    let start = Clock.now_ms()
+    if mode == .Drive && !Input.is_tap_operational() {
+        let result = agent_new()
+        result.heard = prompt.clone()
+        result.summary = "Drive mode requires an active safety event tap (grant Accessibility)"
+        result.events = [.Heard { text: prompt.clone(), at_ms: start }, .Fault { kind: result.summary.clone(), at_ms: Clock.now_ms() }]
+        Ui.error(result.summary)
+        return agent_report(move result, start)
+    }
+    provide { ConfirmationFocus.Local, Input.AgentMarker, Ui.ConfirmationStatus, AgentExecutor.Live } { agent_run(prompt, mode, config, thread, start) }
+}
