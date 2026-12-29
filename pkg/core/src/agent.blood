@@ -199,10 +199,10 @@ priv fn agent_start(prompt: str, mode: Mode, thread: AgentThread, start: u64, ep
 priv fn agent_play(mut run: RunState, mut step: Step, actions: Vec<Action>) -> StepOutcome needs { AgentExecutor, Ui, Clock, Trace } {
     for action in actions {
         if agent_cancelled(run.epochs) { return .Interrupted }
-        if run.policy.stay_in_window && agent_leaves_window(action) { return agent_refuse(mut run, step, action, "Stay in the current window") }
+        if turn_outside_window(run, action) { return agent_refuse(mut run, step, action, "Stay in the current window", Clock.now_ms()) }
         let out = agent_execute(mut run, mut step, action, .Reflex)
-        agent_log_action(mut run, action, out)
-        if !out.ok { return agent_fault(run, out) }
+        let status = agent_log_action(mut run, action, out)
+        if !out.ok { return agent_fault(run, out, status) }
         agent_applied(mut run, action)
     }
     .Continue
@@ -242,29 +242,27 @@ priv fn agent_dispatch(mut run: RunState, mut step: Step, batch: Vec<Action>, co
             }
         }
         step.failed_action = action.describe()
-        if run.policy.stay_in_window && agent_leaves_window(action) { return agent_refuse(mut run, step, action, "Stay in the current window") }
-        if run.policy.unattended {
-            if !run.refused.is_empty() && run.refused.contains(agent_refusal_key(step, action)) { return agent_refuse(mut run, step, action, "Previously denied") }
-            if action is .Script { .. } || action is .Clipboard || action is .Remember { .. } || action is .Forget(_) {
-                return agent_refuse(mut run, step, action, "Unavailable while unattended")
-            }
-        }
-        if attempt_point(action, step.snap, step.frame) is .Some(pt) {
-            if is_blocked_click(run.attempts, step.snap.bundle_id, step.snap.window_title, pt) is .Some(reason) {
+        match turn_admit(run, step, action) {
+            .Allow => {},
+            .Refuse(reason) => return agent_refuse(mut run, step, action, reason, Clock.now_ms()),
+            .NoHuman => {
+                run.grants.revoke_all()
+                run.receipt = "Refused await human: no human is available. Observe again."
+                agent_ledger_entry(mut run, run.receipt)
+                return .Look
+            },
+            .Blocked(reason) => {
                 Trace.line("act ${action_log_label(action)} ok=false category=dud_blocked")
                 step.actions.push(action.clone())
                 return .Missed(reason.clone())
-            }
-        }
-        // Command chords can commit a document operation even without a visible change.
-        if !run.policy.unattended && !step.moved && !step.ui_changed && action is .Key(chord) && chord.contains("cmd+") && run.last_actions.contains(action) {
-            return .Retry("Blocked repeat of ${action.describe()}: the screen has not changed")
-        }
-        if agent_is_repeat(run, step, action) {
-            step.repeat_blocked = true
-            run.receipt = "Blocked repeat of ${action.describe()}: the screen has not changed"
-            run.events.push(.Fault { kind: run.receipt.clone(), at_ms: Clock.now_ms() })
-            return .Look
+            },
+            .Retry(reason) => return .Retry(reason.clone()),
+            .Repeat(reason) => {
+                step.repeat_blocked = true
+                run.receipt = reason.clone()
+                run.events.push(.Fault { kind: run.receipt.clone(), at_ms: Clock.now_ms() })
+                return .Look
+            },
         }
         if agent_focus_jumped(mut step.focus, step.snap, action, step.frame, mut step.event.focus_basis, mut run.blocker) {
             agent_focus_receipt(mut run, action)
@@ -330,7 +328,7 @@ priv fn agent_edit_preference(action: Action, heard: Vec<str>, snap: Snapshot) -
 
 priv fn agent_act(mut run: RunState, mut step: Step, action: Action, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Model, Ui, Clock, Trace } {
     if run.policy.unattended && step.frame.is_none() && (action is .NeedVision || action is .Zoom { .. }) {
-        return agent_transient(mut run, "Screen capture unavailable. Observe again.")
+        return agent_transient(mut run, .Transient("Screen capture unavailable. Observe again."))
     }
     if run.policy.unattended && action is .Done && (step.ui_changed || !run.done_challenged) {
         run.done_challenged = true
@@ -340,12 +338,6 @@ priv fn agent_act(mut run: RunState, mut step: Step, action: Action, config: Age
         let challenge = "done not accepted yet. Actions run so far: $summary. For each requirement, confirm the exact item on screen and the action of yours that satisfied it. An item that was already present or held/pending does not count unless requested. Check that nothing else changed and no covered countdown is still running. Otherwise emit done again."
         run.receipt = if step.ui_changed { "${run.receipt} $challenge" } else { challenge.clone() }
         if !step.countdown.is_empty() { run.receipt.push(" Active countdown observed: ${step.countdown}.") }
-        return .Look
-    }
-    if run.policy.unattended && action is .Watch(.Human) {
-        run.grants.revoke_all()
-        run.receipt = "Refused await human: no human is available. Observe again."
-        agent_ledger_entry(mut run, run.receipt)
         return .Look
     }
     let observed = run.policy.unattended && (!run.result.turns.is_empty() || !run.result.notes.is_empty())
@@ -394,7 +386,7 @@ priv fn agent_act(mut run: RunState, mut step: Step, action: Action, config: Age
     let out = agent_execute(mut run, mut step, action, .Agent)
     let pre_ms = out.duration_ms
     let guard = agent_expect(mut out, action, step, config, run)
-    agent_log_action(mut run, action, out)
+    let status = agent_log_action(mut run, action, out)
     if out.script is .Some(report) {
         run.receipt_ax = .None
         run.receipt = out.message.clone()
@@ -408,22 +400,26 @@ priv fn agent_act(mut run: RunState, mut step: Step, action: Action, config: Age
     }
     if !out.ok {
         if AgentExecutor.confirmation_change() is .Some(issue) {
-            if issue is .Unsafe(reason) { run.safety_stop = true; return .Failed(reason.clone()) }
+            if issue is .Unsafe(reason) { run.safety_stop = true; return turn_fault(run, .Unsafe(reason.clone())) }
             if issue is .Changed(live) { run.blocker = modal_blocker(step.snap, live, action, step.frame) }
             agent_focus_receipt(mut run, action)
             return .Look
         }
         run.receipt_ax = .None
         if out.denied && run.policy.unattended && !agent_cancelled(run.epochs) {
-            if out.message == "Input monitor unavailable" || !AgentExecutor.tap_ready() { run.safety_stop = true; return .Failed(out.message.clone()) }
-            return agent_refuse(mut run, step, action, out.message)
+            if status == .MonitorLost || !AgentExecutor.tap_ready() {
+                run.safety_stop = true
+                return turn_fault(run, if status == .MonitorLost { .MonitorLost } else { .Unsafe(out.message.clone()) })
+            }
+            return agent_refuse(mut run, step, action, out.message, Clock.now_ms())
         }
-        if out.denied || agent_cancelled(run.epochs) { return agent_fault(run, out) }
-        if out.delivery == .Uncertain && out.message == "Accessibility action timed out" {
+        if status == .Private { run.safety_stop = true }
+        if out.denied || agent_cancelled(run.epochs) { return agent_fault(run, out, status) }
+        if status == .UncertainClick {
             run.receipt = "Click may have landed. Check the screen before retrying."
             return .Look
         }
-        if run.policy.unattended && agent_failure_category(out) == "stale" { run.receipt = out.message.clone(); return .Look }
+        if run.policy.unattended && status == .Stale { run.receipt = out.message.clone(); return turn_fault(run, .Stale(out.message.clone())) }
         if guard == .Unclear {
             run.receipt = out.message.clone()
             return .Look
@@ -435,7 +431,7 @@ priv fn agent_act(mut run: RunState, mut step: Step, action: Action, config: Age
             record_attempt(mut run.attempts, step.event.turn, step.snap, failed, attempt_point(failed, step.snap, step.frame), out.message)
             return .Missed(out.message.clone())
         }
-        return agent_fault(run, out)
+        return agent_fault(run, out, status)
     }
     if out.ui_changed {
         run.receipt = "Last action: ${action_log_label(action)} -> OK"
@@ -470,26 +466,8 @@ priv fn agent_abort(id: u64, move outcome: StepOutcome) -> StepOutcome needs { M
 priv fn agent_stream_messages(mut run: RunState, mut step: Step, config: AgentConfig, command: Option<str>) -> StepOutcome needs { AgentExecutor, Desktop, Model, Clock, Ui, Trace } {
     let attempt: u64 = 0
     while !agent_cancelled(run.epochs) {
-        let messages = if command is .Some(text) {
-            let fresh = agent_start(text, run.mode, AgentThread.new(), Clock.now_ms(), agent_epochs())
-            fresh.policy = run.policy
-            fresh.windows = run.windows.clone()
-            fresh.initial_pointer = run.initial_pointer.clone()
-            fresh.motion.active = run.motion.active
-            fresh.motion_route = run.motion_route
-            fresh.latency = run.latency.clone()
-            fresh.annotations_seen = run.annotations_seen
-            let batch = agent_messages(mut fresh, step)
-            run.annotations_offered = fresh.annotations_offered
-            batch
-        } else { agent_messages(mut run, step) }
-        let current = messages.len() - 1
-        let epoch = 0u64
-        if ((attempt == 0 && run.result.turns.is_empty()) || run.motion.active) && step.frame is .Some(f) && f.privacy_complete && !messages[current].jpeg.is_empty() {
-            epoch = Desktop.history_epoch()
-            messages[current].prior = Desktop.recent_frames(if step.motion_capture || run.motion_route { 1 } else { 2 })
-        }
-        return agent_stream_attempt(mut run, mut step, config, mut messages, epoch) catch {
+        let built = prompt_build(mut run, step, command, attempt, config)
+        return agent_stream_attempt(mut run, mut step, config, move built) catch {
             ModelError { code, message } => {
                 Trace.line("model error: ${scrub_model_error(message, config)}")
                 let emitted = !step.actions.is_empty() || step.previewed
@@ -498,16 +476,19 @@ priv fn agent_stream_messages(mut run: RunState, mut step: Step, config: AgentCo
                 let kind = classify_model_error(code, message)
                 let .Retry(delay) = retry_decision(kind, attempt, emitted, parse_retry_after_ms(message)) else {
                     if retry_decision(kind, 0, false, .None) is .Retry(_) {
-                        if run.policy.unattended { return agent_transient(mut run, present_model_error(code, message)) }
+                        if run.policy.unattended { return agent_transient(mut run, .Transient(present_model_error(code, message))) }
                         return .Parked
                     }
                     return .Failed(present_model_error(code, message))
                 }
                 Ui.signal(.Wait { planner: step.event.escalated, retry: true })
                 agent_backoff(run.epochs, agent_remaining(run, delay))
-                if agent_expired(run) { return .Failed("Time limit reached") }
+                if agent_expired(run) { return turn_fault(run, .Expired) }
                 if agent_cancelled(run.epochs) { return .Interrupted }
-                step = agent_observe(mut run, config) catch { DesktopError { message: reason, .. } => return agent_transient(mut run, reason) }
+                step = match move agent_observe(mut run, config) {
+                    .Ok(fresh) => fresh,
+                    .Err(fault) => return agent_transient(mut run, fault),
+                }
                 agent_prepare_model(mut run, mut step, config)
                 attempt += 1
                 continue
@@ -517,22 +498,14 @@ priv fn agent_stream_messages(mut run: RunState, mut step: Step, config: AgentCo
     .Interrupted
 }
 
-priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentConfig, mut messages: Vec<ModelMessage>, epoch: u64) -> StepOutcome needs { AgentExecutor, Desktop, Model, Clock, Ui, Trace } fails { ModelError } {
-    let current = messages.len() - 1
+priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentConfig, move built: BuiltPrompt) -> StepOutcome needs { AgentExecutor, Desktop, Model, Clock, Ui, Trace } fails { ModelError } {
     let started = Clock.now_ms()
     step.stream_start_ms = .Some(started)
     trace_observation(step.event, (started - step.observation_start_ms).to_f64())
     let planner = run.tier == .Planner && !run.motion_route
     Ui.signal(.Wait { planner, retry: false })
-    if agent_expired(run) { return .Failed("Time limit reached") }
-    if !messages[current].prior.is_empty() && Desktop.history_epoch() != epoch { messages[current].prior = [] }
-    let id = if run.motion_route {
-        let request = config.clone()
-        request.fast_model = config.motion_model.clone()
-        request.fast_effort = if config.motion_effort.is_empty() { "low" } else { config.motion_effort.clone() }
-        request.motion_max_tokens = if request.fast_effort == "none" { 180 } else { 700 }
-        Model.start_stream(request, messages, false)?
-    } else { Model.start_stream(config, messages, planner)? }
+    if agent_expired(run) { return turn_fault(run, .Expired) }
+    let id = prompt_send(move built, config, run.motion_route, planner)?
     defer { if !step.streamed_say.is_empty() { Ui.say("") } }
     let parser = DslStreamParser.new()
     let next_probe = started + 100
@@ -611,18 +584,23 @@ priv fn agent_drain(mut run: RunState, mut step: Step, res: ModelStreamResult, t
 }
 
 priv fn agent_step(mut run: RunState, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Model, Clock, Ui, Trace } {
-    let step = agent_observe(mut run, config) catch {
-        DesktopError { message, .. } => {
-            Ui.error(message)
+    let step = match move agent_observe(mut run, config) {
+        .Ok(observed) => observed,
+        .Err(fault) => {
+            Ui.error(fault_message(fault))
             let event = agent_event(run.result.turns.len() + 1, "ax", 0.0, run.tier == .Planner)
             event.escalation_reason = run.escalation_reason.clone()
             agent_record(mut run.result, move event)
             run.agent_steps_since_human += 1
-            return agent_transient(mut run, message)
+            let failed = agent_transient(mut run, fault)
+            return turn_finish(mut run, move failed, Clock.now_ms())
         },
     }
     if !config.run_policy.unattended && run.result.turns.is_empty() && run.prompt.trim().starts_with("when") && parse_dsl_line(run.prompt) is .Some(action) {
-        if agent_arm_trigger(mut run, action, false) { return agent_watch(mut run, config) }
+        if agent_arm_trigger(mut run, action, false) {
+            let watched = agent_watch(mut run, config)
+            return turn_finish(mut run, move watched, Clock.now_ms())
+        }
     }
     agent_prepare_model(mut run, mut step, config)
     let streamed = agent_stream_messages(mut run, mut step, config, .None)
@@ -632,45 +610,38 @@ priv fn agent_step(mut run: RunState, config: AgentConfig) -> StepOutcome needs 
         run.progress = 0
         run.agent_steps_since_human += 1
         agent_record(mut run.result, move step.event)
-        return agent_watch(mut run, config)
+        let watched = agent_watch(mut run, config)
+        return turn_finish(mut run, move watched, Clock.now_ms())
     }
     let waiting = streamed is .AwaitHuman || streamed is .AwaitScreen
     if waiting { agent_remember(mut run.history, step.event.turn, step.snap, step.actions) }
     let paced = agent_pace(mut run, mut step, move streamed)
     let outcome = if agent_cancelled(run.epochs) { agent_resume(mut run) } else { paced }
-    if outcome is .Yielded || outcome is .Merged { return outcome }
+    if outcome is .Yielded || outcome is .Merged { return turn_finish(mut run, move outcome, Clock.now_ms()) }
     if !(outcome is .HumanActed) { run.agent_steps_since_human += 1 }
     let failed = outcome is .Retry(_) || outcome is .Missed(_)
     let steered = outcome is .Steered
     if !waiting && !failed && !steered && !step.actions.is_empty() { agent_remember(mut run.history, step.event.turn, step.snap, step.actions) }
-    if outcome is .Continue || outcome is .Missed(_) {
-        let verdict = agent_check_loop(mut run, step)
-        if outcome is .Missed(reason) && verdict is .Retry(warning) {
-            outcome = .Missed("$reason $warning")
-        } else if !(verdict is .Continue) { outcome = move verdict }
-    }
-    let failure: Option<str> = match outcome {
-        .Retry(reason) | .Failed(reason) | .Missed(reason) => .Some(reason.clone()),
-        _ => .None,
-    }
-    if failure is .Some(reason) {
-        for action in step.actions {
-            if !(action is .Note(_)) { agent_ledger_entry(mut run, "committed: ${action.describe()}") }
-        }
-        agent_ledger_entry(mut run, "failed: ${step.failed_action} ($reason)")
-    }
-    if outcome is .Retry(_) && (!run.policy.unattended || run.retries >= 1) {
-        run.escalation_reason = "retry"
-        step.event.escalation_reason = run.escalation_reason.clone()
-    }
-    if outcome is .Continue && step.ui_changed {
-        relax_blocking(mut run.attempts)
-        if run.tier == .Planner { run.progress += 1 }
-    } else { run.progress = 0 }
-    if steered || outcome is .Missed(_) || outcome is .HumanActed { run.last_actions = [] }
-    else if step.ui_changed || (!(outcome is .Retry(_)) && !step.repeat_blocked) { run.last_actions = step.actions.clone() }
+    let reviewed = turn_review(mut run, step, move outcome, Clock.now_ms())
+    if reviewed is .Retry(_) && (!run.policy.unattended || run.retries >= 1) { step.event.escalation_reason = run.escalation_reason.clone() }
     agent_record(mut run.result, move step.event)
-    outcome
+    reviewed
+}
+
+priv fn agent_next(mut run: RunState, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Model, Clock, Ui, Trace } {
+    let outcome = if agent_stopped(run.epochs) {
+        turn_fault(run, .Stopped)
+    } else if agent_expired(run) {
+        turn_fault(run, .Expired)
+    } else if agent_cancelled(run.epochs) {
+        agent_resume(mut run)
+    } else if agent_turns_left(run, config) {
+        return agent_step(mut run, config)
+    } else {
+        let fault = last_fault_summary(run.events)
+        StepOutcome.Failed(if fault.is_empty() { "Turn limit reached" } else { move fault })
+    }
+    turn_finish(mut run, move outcome, Clock.now_ms())
 }
 
 priv fn agent_run(prompt: str, mode: Mode, config: AgentConfig, thread: AgentThread, start: u64) -> RunResult needs { AgentExecutor, Desktop, Model, Clock, Ui, Trace } {
@@ -687,23 +658,13 @@ priv fn agent_run(prompt: str, mode: Mode, config: AgentConfig, thread: AgentThr
     }
     let running = if !run.policy.unattended && agent_match_reflex(prompt) is .Some(plan) {
         let outcome = agent_reflex(mut run, plan)
-        agent_advance(mut run, outcome, Clock.now_ms())
+        let reviewed = turn_finish(mut run, move outcome, Clock.now_ms())
+        agent_advance(mut run, reviewed)
     } else { true }
     while running {
-        let outcome = if agent_stopped(run.epochs) {
-            StepOutcome.Interrupted
-        } else if agent_expired(run) {
-            StepOutcome.Failed("Time limit reached")
-        } else if agent_cancelled(run.epochs) {
-            agent_resume(mut run)
-        } else if agent_turns_left(run, config) {
-            agent_step(mut run, config)
-        } else {
-            let fault = last_fault_summary(run.events)
-            StepOutcome.Failed(if fault.is_empty() { "Turn limit reached" } else { move fault })
-        }
+        let outcome = agent_next(mut run, config)
         Trace.line("step ${run.result.turns.len()} planner=${run.tier == .Planner} -> ${agent_outcome_label(outcome)}")
-        running = agent_advance(mut run, outcome, Clock.now_ms())
+        running = agent_advance(mut run, outcome)
     }
     agent_finish(move run)
 }

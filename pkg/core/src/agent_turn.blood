@@ -29,6 +29,74 @@ priv enum StepOutcome {
     Yielded
 }
 
+priv enum Fault {
+    Stopped
+    Expired
+    MonitorLost
+    Private
+    Unsafe(str)
+    Denied(str)
+    Stale(str)
+    Transient(str)
+}
+
+priv enum Admission {
+    Allow
+    Refuse(str)
+    NoHuman
+    Blocked(str)
+    Retry(str)
+    Repeat(str)
+}
+
+priv fn turn_persists(run: RunState) -> bool needs {} {
+    run.policy.unattended || run.motion.active
+}
+
+priv fn fault_message(fault: Fault) -> str {
+    match fault {
+        .Stopped => "Stopped (interrupted)",
+        .Expired => "Time limit reached",
+        .MonitorLost => "Input monitor unavailable",
+        .Private => "Private window is protected",
+        .Unsafe(reason) | .Denied(reason) | .Stale(reason) | .Transient(reason) => reason.clone(),
+    }
+}
+
+priv fn turn_fault(run: RunState, fault: Fault) -> StepOutcome needs {} {
+    match fault {
+        .Stopped => .Interrupted,
+        .Expired | .MonitorLost | .Private | .Unsafe(_) => .Failed(fault_message(fault)),
+        .Denied(reason) => if run.policy.unattended { .Refused(reason.clone()) } else { .Failed(reason.clone()) },
+        .Stale(reason) => if run.policy.unattended { .Look } else { .Retry(reason.clone()) },
+        .Transient(reason) => if run.policy.unattended { .Look } else { .Failed(reason.clone()) },
+    }
+}
+
+priv fn turn_outside_window(run: RunState, action: Action) -> bool {
+    run.policy.stay_in_window && agent_leaves_window(action)
+}
+
+priv fn turn_admit(run: RunState, step: Step, action: Action) -> Admission needs {} {
+    if turn_outside_window(run, action) { return .Refuse("Stay in the current window") }
+    if run.policy.unattended {
+        if !run.refused.is_empty() && run.refused.contains(agent_refusal_key(step, action)) { return .Refuse("Previously denied") }
+        if action is .Script { .. } || action is .Clipboard || action is .Remember { .. } || action is .Forget(_) {
+            return .Refuse("Unavailable while unattended")
+        }
+        if action is .Watch(.Human) { return .NoHuman }
+    }
+    if attempt_point(action, step.snap, step.frame) is .Some(pt) {
+        if is_blocked_click(run.attempts, step.snap.bundle_id, step.snap.window_title, pt) is .Some(reason) { return .Blocked(reason.clone()) }
+    }
+    // Command chords can commit a document operation even without a visible change.
+    if !run.policy.unattended && !step.moved && !step.ui_changed && action is .Key(chord) && chord.contains("cmd+") && run.last_actions.contains(action) {
+        return .Retry("Blocked repeat of ${action.describe()}: the screen has not changed")
+    }
+    if agent_is_repeat(run, step, action) { return .Repeat("Blocked repeat of ${action.describe()}: the screen has not changed") }
+    .Allow
+}
+
 priv fn agent_loop_target(snap: Snapshot, target: Target) -> str {
     let .Element(id) = target else { return target.describe() }
     let .Some(el) = snap.find_element(id) else { return "unknown element" }
@@ -68,24 +136,16 @@ priv fn agent_check_loop(mut run: RunState, step: Step) -> StepOutcome {
             }
             .Continue
         },
-        .Warn(p) => .Retry("You repeated a $p-step loop without changing the screen. Try a completely different approach or explain what is blocking you."),
-        .Halt(p) if run.policy.unattended || run.motion.active => {
+        .Warn(p) => {
+            if run.policy.unattended { run.tier = .Planner; run.plan_once = true }
+            .Retry("You repeated a $p-step loop without changing the screen. Try a completely different approach or explain what is blocking you.")
+        },
+        .Halt(p) if turn_persists(run) => {
             agent_recover_loop(mut run, "Repeated a $p-step loop without progress. Try a different approach.")
             .Look
         },
         .Halt(p) => .Failed("I stopped after repeating a $p-step loop without progress. What should I try instead?"),
     }
-}
-
-priv fn agent_match_reflex(request: str) -> Option<ReflexPlan> needs { Desktop } {
-    let .Some(plan) = match_reflex(request) else { return .None }
-    if pref_decode(Desktop.preferences()) is .Ok(store) {
-        let words = normalize_voice_words(request).split(" ")
-        for entry in store.entries {
-            if pref_words_present(entry.key.split(" "), words) { return .None }
-        }
-    }
-    .Some(move plan)
 }
 
 priv fn agent_navigation(plan: ReflexPlan) -> bool {
@@ -140,7 +200,8 @@ priv fn agent_recover_loop(mut run: RunState, warning: str) {
     agent_ledger_entry(mut run, "Warning: $warning")
 }
 
-priv fn agent_advance(mut run: RunState, outcome: StepOutcome, at_ms: u64 = 0) -> bool {
+// A turn can finish without a model step (capture failure, trigger, or interruption).
+priv fn turn_finish(mut run: RunState, move outcome: StepOutcome, at_ms: u64) -> StepOutcome {
     if run.policy.unattended {
         if !run.acted_or_waited && (outcome is .Look || outcome is .Refused(_)) {
             run.no_progress += 1
@@ -148,13 +209,46 @@ priv fn agent_advance(mut run: RunState, outcome: StepOutcome, at_ms: u64 = 0) -
         } else { run.no_progress = 0 }
         run.acted_or_waited = false
     }
-    if outcome is .Yielded || outcome is .Steered || outcome is .HumanActed { clear(mut run.attempts) }
     match outcome {
         .Refused(reason) | .Retry(reason) | .Missed(reason) | .Failed(reason) => {
             if last_fault_summary(run.events) != reason { run.events.push(.Fault { kind: reason.clone(), at_ms }) }
         },
         _ => {},
     }
+    outcome
+}
+
+priv fn turn_review(mut run: RunState, step: Step, move outcome: StepOutcome, at_ms: u64) -> StepOutcome needs {} {
+    if outcome is .Continue || outcome is .Missed(_) {
+        let verdict = agent_check_loop(mut run, step)
+        if outcome is .Missed(reason) && verdict is .Retry(warning) {
+            outcome = .Missed("$reason $warning")
+        } else if !(verdict is .Continue) { outcome = move verdict }
+    }
+    let failure: Option<str> = match outcome {
+        .Retry(reason) | .Failed(reason) | .Missed(reason) => .Some(reason.clone()),
+        _ => .None,
+    }
+    if failure is .Some(reason) {
+        for action in step.actions {
+            if !(action is .Note(_)) { agent_ledger_entry(mut run, "committed: ${action.describe()}") }
+        }
+        agent_ledger_entry(mut run, "failed: ${step.failed_action} ($reason)")
+    }
+    if outcome is .Retry(_) && (!run.policy.unattended || run.retries >= 1) {
+        run.escalation_reason = "retry"
+    }
+    if outcome is .Continue && step.ui_changed {
+        relax_blocking(mut run.attempts)
+        if run.tier == .Planner { run.progress += 1 }
+    } else { run.progress = 0 }
+    if outcome is .Steered || outcome is .Missed(_) || outcome is .HumanActed { run.last_actions = [] }
+    else if step.ui_changed || (!(outcome is .Retry(_)) && !step.repeat_blocked) { run.last_actions = step.actions.clone() }
+    turn_finish(mut run, move outcome, at_ms)
+}
+
+priv fn agent_advance(mut run: RunState, outcome: StepOutcome) -> bool needs {} {
+    if outcome is .Yielded || outcome is .Steered || outcome is .HumanActed { clear(mut run.attempts) }
     match outcome {
         .Continue | .Merged | .Steered | .HumanActed | .Yielded => {
             run.misses = 0
@@ -172,7 +266,7 @@ priv fn agent_advance(mut run: RunState, outcome: StepOutcome, at_ms: u64 = 0) -
             run.retries = 0
             run.misses += 1
             if run.misses >= MAX_MISSES {
-                if !run.policy.unattended && !run.motion.active { return agent_close(mut run, false, "I tried several approaches and could not confirm that any worked") }
+                if !turn_persists(run) { return agent_close(mut run, false, "I tried several approaches and could not confirm that any worked") }
                 agent_recover_loop(mut run, "Repeated misses. Reassess the visible state.")
             }
         },
@@ -181,12 +275,12 @@ priv fn agent_advance(mut run: RunState, outcome: StepOutcome, at_ms: u64 = 0) -
         },
         .Retry(reason) => {
             if run.policy.unattended { run.misses = 0 }
-            if !run.policy.unattended || run.retries >= 1 || reason.starts_with("You repeated") {
+            if !run.policy.unattended || run.retries >= 1 {
                 run.tier = .Planner
                 run.plan_once = run.policy.unattended
             }
             if run.retries == MAX_RETRIES {
-                if !run.policy.unattended && !run.motion.active { return agent_close(mut run, false, reason) }
+                if !turn_persists(run) { return agent_close(mut run, false, reason) }
                 agent_recover_loop(mut run, reason)
             } else { run.retries += 1 }
         },
@@ -279,14 +373,14 @@ priv fn agent_refusal_key(step: Step, action: Action) -> str {
     key
 }
 
-priv fn agent_refuse(mut run: RunState, step: Step, action: Action, reason: str) -> StepOutcome needs { Clock } {
+priv fn agent_refuse(mut run: RunState, step: Step, action: Action, reason: str, at_ms: u64) -> StepOutcome {
     let key = agent_refusal_key(step, action)
     if !run.refused.contains(key) { run.refused.push(key) }
     run.receipt_ax = .None
     run.receipt = "Refused ${action_log_label(action)}: $reason. Do not retry."
     agent_ledger_entry(mut run, run.receipt)
     if last_fault_summary(run.events) != reason {
-        run.events.push(.Acted { label: action_log_label(action), outcome: "denied", at_ms: Clock.now_ms() })
+        run.events.push(.Acted { label: action_log_label(action), outcome: "denied", at_ms })
     }
     .Refused(reason.clone())
 }
