@@ -550,37 +550,38 @@ priv fn capture_content(rt: ObjcRt, shared: u64, display: u32, pid: i32, blocked
     fresh
 }
 
-priv fn capture_shot(rt: ObjcRt, display: u32, width: u32, ocr: bool, crop: Option<fall.core.Rect>, deadline: u64, fresh_filter: bool, cancel: Option<u64> = .None) -> (u64, CgRect, Vec<i32>, bool) needs { CaptureSystem, std.Unsafe } {
-    if !core_check("CGPreflightScreenCaptureAccess") { return (0, capture_empty(), [], false) }
+// No filter verdict means the shot failed before a privacy decision was available.
+priv fn capture_shot(rt: ObjcRt, display: u32, width: u32, ocr: bool, crop: Option<fall.core.Rect>, deadline: u64, fresh_filter: bool, cancel: Option<u64> = .None) -> (u64, CgRect, Vec<i32>, Option<bool>) needs { CaptureSystem, std.Unsafe } {
+    if !core_check("CGPreflightScreenCaptureAccess") { return (0, capture_empty(), [], .None) }
     let shared = capture_shared(rt)
     let blocked = ax_blocked_entries()
     let front = ax_front(rt)
     let pid = rt.msg0_i32(front, rt.sel("processIdentifier"))
     if ocr {
-        if pid <= 0 || pid == capture_pid(rt) || capture_protected(rt, front) { return (0, capture_empty(), [], false) }
+        if pid <= 0 || pid == capture_pid(rt) || capture_protected(rt, front) { return (0, capture_empty(), [], .None) }
     }
     let content = capture_content(rt, shared, display, pid, fresh_filter || !blocked.is_empty(), deadline, cancel)
-    if content == 0 { return (0, capture_empty(), [], false) }
+    if content == 0 { return (0, capture_empty(), [], .None) }
     defer LibDl.call_ptr_void(rt.release, content)
     let window = if ocr { capture_window(rt, content, pid) } else { 0u64 }
-    if ocr && (window == 0 || capture_blocked_window(rt, window, blocked)) { return (0, capture_empty(), [], false) }
+    if ocr && (window == 0 || capture_blocked_window(rt, window, blocked)) { return (0, capture_empty(), [], .None) }
     let bounds = if window == 0 { capture_bounds(display) } else { rt.msg0_rect(window, rt.sel("frame")) }
-    if !(bounds.w > 0.0 && bounds.h > 0.0) { return (0, bounds, [], false) }
+    if !(bounds.w > 0.0 && bounds.h > 0.0) { return (0, bounds, [], .None) }
     let (filter, excluded, allowed) = if window == 0 { capture_filter(rt, content, display, blocked) } else {
         let obj = rt.msg0(rt.cls("SCContentFilter"), rt.sel("alloc"))
         let ids: Vec<i32> = []
         (rt.msg1(obj, rt.sel("initWithDesktopIndependentWindow:"), window), ids, false)
     }
-    if filter == 0 { return (0, bounds, [], false) }
+    if filter == 0 { return (0, bounds, [], .Some(allowed)) }
     defer LibDl.call_ptr_void(rt.release, filter)
     let config = rt.msg0(rt.cls("SCStreamConfiguration"), rt.sel("new"))
-    if config == 0 { return (0, bounds, [], false) }
+    if config == 0 { return (0, bounds, [], .Some(allowed)) }
     defer LibDl.call_ptr_void(rt.release, config)
     let scale = CaptureApi.scale(rt.msg_send, filter, rt.sel("pointPixelScale")).to_f64()
-    let .Some(area) = capture_configure(rt, config, bounds, crop, scale, width, ocr) else { return (0, bounds, [], false) }
+    let .Some(area) = capture_configure(rt, config, bounds, crop, scale, width, ocr) else { return (0, bounds, [], .Some(allowed)) }
     rt.msg1_u8_void(config, rt.sel("setShowsCursor:"), 0)
     if ocr { rt.msg1_u8_void(config, rt.sel("setIgnoreShadowsSingleWindow:"), 1) }
-    (capture_request(rt, filter, config, deadline, cancel), area, excluded, allowed)
+    (capture_request(rt, filter, config, deadline, cancel), area, excluded, .Some(allowed))
 }
 
 priv fn capture_configure(rt: ObjcRt, config: u64, bounds: CgRect, crop: Option<fall.core.Rect>, scale: f64, width: u32, ocr: bool) -> Option<CgRect> needs { ObjcApi } {
@@ -668,37 +669,66 @@ priv fn capture_lines(rt: ObjcRt, results: u64, bounds: CgRect) -> Vec<fall.core
     lines
 }
 
+priv fn capture_ocr_safe(before: fall.core.SecretRects, after: fall.core.SecretRects, epoch: u64, current: u64) -> bool {
+    before.complete && after.complete && before.rects == after.rects && epoch == current
+}
+
+// The worker captures the foreground window, which need not be on the main display.
+priv fn capture_ocr_area(rt: ObjcRt, shared: u64, deadline: u64) -> Option<fall.core.Rect> needs { CaptureSystem, std.Unsafe } {
+    if !core_check("CGPreflightScreenCaptureAccess") { return .None }
+    let front = ax_front(rt)
+    let pid = rt.msg0_i32(front, rt.sel("processIdentifier"))
+    if pid <= 0 || pid == capture_pid(rt) || capture_protected(rt, front) { return .None }
+    let blocked = ax_blocked_entries()
+    let content = capture_content(rt, shared, capture_main(), pid, !blocked.is_empty(), deadline)
+    if content == 0 { return .None }
+    defer LibDl.call_ptr_void(rt.release, content)
+    let window = capture_window(rt, content, pid)
+    if window == 0 || capture_blocked_window(rt, window, blocked) { return .None }
+    .Some(capture_area(rt.msg0_rect(window, rt.sel("frame"))))
+}
+
 priv fn capture_vision(rt: ObjcRt, limit_ms: u64) -> Vec<fall.core.ScreenTextLine> needs { CaptureSystem, std.Unsafe } {
     let budget = if limit_ms == 0 { 350u64 } else { std.num.min(limit_ms, 9223372036854u64) }
     let deadline = sys_now_ms() + budget
     let shared = capture_shared(rt)
     if !capture_vision_busy(shared, true) { return [] }
+    let started = false
+    defer { if !started { let _ = capture_vision_busy(shared, false) } }
+    let epoch = input_epoch()
+    let .Some(area) = capture_ocr_area(rt, shared, deadline) else { return [] }
+    let start = sys_now_ms()
+    if start >= deadline { return [] }
+    let before = ax_secret_rects(area, std.num.min(25, deadline - start))
+    if !before.complete || input_epoch() != epoch || sys_now_ms() >= deadline { return [] }
     let addr = capture_job(deadline)
-    if addr == 0 { let _ = capture_vision_busy(shared, false); return [] }
+    if addr == 0 { return [] }
     let thread: u64 = 0
     let entry = std.ffi.CFn.raw(CaptureHooks.vision())
     if InputCgApi.start(sys_sym("pthread_create"), mut thread, 0, entry, addr) != 0 {
         capture_dispose(addr, capture_snapshot(addr).sem)
-        let _ = capture_vision_busy(shared, false)
         return []
     }
+    started = true
     let _ = LibDl.call_ptr_i32(sys_sym("pthread_detach"), thread)
     let job = capture_wait(addr)
     if job.phase != CAPTURE_READY || job.payload == 0 { return [] }
     defer LibDl.call_ptr_void(rt.release, job.payload)
     let now = sys_now_ms()
-    if now >= deadline { return [] }
-    let secrets = ax_secret_rects(capture_area(job.bounds), std.num.min(20, deadline - now))
+    if now >= deadline || capture_area(job.bounds) != area { return [] }
+    let after = ax_secret_rects(area, std.num.min(20, deadline - now))
+    if !capture_ocr_safe(before, after, epoch, input_epoch()) { return [] }
     let lines = capture_lines(rt, job.payload, job.bounds)
-    lines.retain(|line| !capture_secret_line(line, secrets.rects))
+    lines.retain(|line| !capture_secret_line(line, after.rects))
     lines
 }
 
 priv fn capture_secret_line(line: fall.core.ScreenTextLine, rects: Vec<fall.core.Rect>) -> bool {
-    let x = line.x + line.w * 0.5
-    let y = line.y + line.h * 0.5
+    let box = fall.core.Rect { x: line.x, y: line.y, width: line.w, height: line.h }
+    if !capture_valid_rect(box) { return true }
     for r in rects {
-        if x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height { return true }
+        if !capture_valid_rect(r) || (box.x < r.x + r.width && r.x < box.x + box.width &&
+            box.y < r.y + r.height && r.y < box.y + box.height) { return true }
     }
     false
 }
@@ -883,7 +913,7 @@ priv fn capture_frame_inner(rt: ObjcRt, display: u32, deadline: u64, width: u32,
     let start = sys_now_ms()
     let shared = capture_shared(rt)
     if display == 0 || start >= deadline {
-        if now_frame { stream_reject(rt, stream_current_windows(rt, display).key) }
+        if now_frame { stream_drop_history(rt) }
         return .None
     }
     let screen_bounds = capture_bounds(display)
@@ -898,47 +928,60 @@ priv fn capture_frame_from_source(rt: ObjcRt, display: u32, deadline: u64, width
     marker: Option<fall.core.Point>, crop: Option<fall.core.Rect>, now_frame: bool, source: CaptureFrameSource) -> Option<fall.core.Frame> needs { CaptureSystem, std.Unsafe } {
     let area = source.area
     let finished = false
+    let saw_privacy_risk = false
+    let complete = false
+    let miss = ""
     let stream_ms = sys_now_ms() - source.start
     defer {
         let elapsed = sys_now_ms() - source.start
         if now_frame && (!finished || elapsed >= 250) {
             let hit = source.buffered.hit.is_some()
-            let line = "capture elapsed_ms=$elapsed stream_ms=$stream_ms hit=$hit reason=${source.buffered.reason} retry=${source.fresh_filter} success=$finished\n"
+            let line = "capture elapsed_ms=$elapsed stream_ms=$stream_ms hit=$hit reason=${source.buffered.reason} retry=${source.fresh_filter} success=$finished complete=$complete miss=$miss\n"
             let _ = CaptureApi.trace_write(sys_sym("write"), 2, std.bytes.of_str(line), line.len())
         }
     }
     defer {
         if now_frame && !finished {
-            let window = if source.buffered.hit is .Some(hit) { hit.windows.key.clone() } else { stream_current_windows(rt, display).key }
-            stream_reject(rt, window)
+            if saw_privacy_risk {
+                let window = if source.buffered.hit is .Some(hit) { hit.windows.key.clone() } else { stream_current_windows(rt, display).key }
+                stream_reject(rt, window)
+            } else { stream_drop_history(rt) }
         }
     }
     defer {
         if source.buffered.hit is .Some(hit) && hit.velocity is .Some(f) { capture_release_image(f.image) }
     }
     let (first, bounds, before, captured_ms, excluded, allowed) = if source.buffered.hit is .Some(hit) {
-        (hit.image, source.screen_bounds, hit.before.clone(), hit.displayed_ms, hit.excluded.clone(), hit.windows.allowed)
+        saw_privacy_risk = !hit.after.rects.is_empty()
+        (hit.image, source.screen_bounds, hit.before.clone(), hit.displayed_ms, hit.excluded.clone(), Option<bool>.Some(hit.windows.allowed))
     } else {
         let scan = capture_before(source.buffered, display, area)
+        if !scan.complete { miss = ax_last_secret_miss() }
         let shot_ms = sys_now_ms()
         let (shot, actual, ids, safe) = capture_shot(rt, display, width, false, crop, deadline, source.fresh_filter, source.cancel)
         (shot, actual, scan, shot_ms, ids, safe)
     }
+    saw_privacy_risk = saw_privacy_risk || allowed == .Some(false) || !before.rects.is_empty()
     if first == 0 { return .None }
     defer capture_release_image(first)
     if capture_area(bounds) != area { return .None }
     let after = if source.buffered.hit is .Some(hit) { hit.after.clone() } else { ax_secret_rects(area, 20) }
-    let complete = before.complete && after.complete
+    if !after.rects.is_empty() { saw_privacy_risk = true }
+    if !after.complete && miss.is_empty() { miss = ax_last_secret_miss() }
+    complete = before.complete && after.complete
     let masks = before.rects.clone()
     capture_merge_masks(mut masks, after.rects)
     let retry = 0u64
     if masks.len() != before.rects.len() || masks.len() != after.rects.len() {
         captured_ms = sys_now_ms()
-        let (second, actual, _, _) = capture_shot(rt, display, width, false, crop, deadline, true, source.cancel)
+        let (second, actual, _, retry_allowed) = capture_shot(rt, display, width, false, crop, deadline, true, source.cancel)
+        if retry_allowed == .Some(false) { saw_privacy_risk = true }
         if second == 0 { return .None }
         retry = second
         if capture_area(actual) != area { capture_release_image(retry); return .None }
         let final_scan = ax_secret_rects(area, 20)
+        if !final_scan.rects.is_empty() { saw_privacy_risk = true }
+        if !final_scan.complete && miss.is_empty() { miss = ax_last_secret_miss() }
         complete = complete && final_scan.complete
         capture_merge_masks(mut masks, final_scan.rects)
     }
@@ -972,7 +1015,7 @@ priv fn capture_frame_from_source(rt: ObjcRt, display: u32, deadline: u64, width
             let ctx = fall.core.HistoryAdmitContext { now_ms: source.start, window_key: "", enabled: true,
                 pre_scan_complete: before.complete, post_scan_complete: after.complete,
                 pre_secrets: before.rects.len(), post_secrets: after.rects.len(), secure_input: false, locked: false,
-                asleep: false, all_visible_windows_allowed: allowed, all_protected_apps_excluded: false }
+                asleep: false, all_visible_windows_allowed: allowed == .Some(true), all_protected_apps_excluded: false }
             let windows = if source.buffered.hit is .Some(hit) { hit.windows.clone() } else { stream_current_windows(rt, display) }
             stream_guards(rt, display, windows, excluded, mut ctx)
             let velocity: Option<StreamFrame> = if source.buffered.hit is .Some(hit) && retry == 0 { hit.velocity } else { .None }
@@ -1060,7 +1103,8 @@ pub fn capture_wait_change_live(baseline_tiles: [u8], timeout_ms: u64, settle_ms
 
 priv fn capture_motion_pixels(rt: ObjcRt, image: u64, before: fall.core.SecretRects, after: fall.core.SecretRects,
     width: u64 = 64, height: u64 = 36) -> Vec<u8> needs { CaptureSystem } {
-    if image == 0 || !before.complete || !after.complete || !before.rects.is_empty() || !after.rects.is_empty() { return [] }
+    // Stays strictly in local RAM as an unreadable downscaled luma diff; still rejects any detected secret rect.
+    if image == 0 || !before.rects.is_empty() || !after.rects.is_empty() { return [] }
     let ctx = capture_bitmap(rt, width, height, true)
     if ctx == 0 { return [] }
     defer rt.cf_release_safe(ctx)
@@ -1085,17 +1129,17 @@ priv fn capture_motion_sample(rt: ObjcRt, display: u32, deadline: u64) -> Vec<u8
         return capture_live_luma(rt, hit.image, hit.before, hit.after)
     }
     if buffered.fallback_scan is .Some(prior) {
-        if !prior.scan.complete || !prior.scan.rects.is_empty() { return [] }
+        if !prior.scan.rects.is_empty() { return [] }
     }
     let blocked = ax_blocked_entries()
     let windows = stream_current_windows(rt, display)
     if !windows.allowed || !windows.complete || sys_now_ms() >= deadline { return [] }
-    let before = ax_secret_rects(area, 25)
-    if !before.complete || !before.rects.is_empty() || input_epoch() != epoch { return [] }
+    let before = capture_before(buffered, display, area)
+    if !before.rects.is_empty() || input_epoch() != epoch { return [] }
     let (image, actual, excluded, allowed) = capture_shot(rt, display, 256, false, .None, deadline, false, .Some(epoch))
     if image == 0 { return [] }
     defer capture_release_image(image)
-    if !allowed || capture_area(actual) != area || !stream_motion_allowed(windows, excluded) { return [] }
+    if allowed != .Some(true) || capture_area(actual) != area || !stream_motion_allowed(windows, excluded) { return [] }
     let after = ax_secret_rects(area, 20)
     let current = stream_current_windows(rt, display)
     if !stream_motion_allowed(current, excluded) || current.key != windows.key || blocked != ax_blocked_entries() ||
