@@ -219,7 +219,7 @@ priv fn agent_dispatch(mut run: RunState, mut step: Step, batch: Vec<Action>, co
             agent_focus_receipt(mut run, action)
             return .Look
         }
-        if step.ui_changed && !run.scene.motion.active && action.causes_ui_change() {
+        if step.ui_changed && step.surface.is_some() && action.causes_ui_change() {
             let live_surface = Desktop.surface_key()
             if live_surface.is_some() && live_surface != step.surface {
                 let label = action_log_label(action)
@@ -236,7 +236,7 @@ priv fn agent_dispatch(mut run: RunState, mut step: Step, batch: Vec<Action>, co
             .Wait(ms) if run.policy.unattended => .Wait(agent_remaining(run, std.num.min(ms, 5000))),
             .Wait(ms) => .Wait(agent_remaining(run, ms)),
             .AwaitText { text, ms } => .AwaitText { text: text.clone(), ms: agent_remaining(run, std.num.min(ms, 30_000)) },
-            .WaitChange(ms) if run.scene.motion.active => .WaitChange(agent_remaining(run, std.num.min(ms, 200))),
+            .WaitChange(ms) if run.scene.motion_route => .WaitChange(agent_remaining(run, std.num.min(ms, 200))),
             .WaitChange(ms) => .WaitChange(agent_remaining(run, if run.policy.unattended { std.num.min(ms, 10_000) } else { ms })),
             _ => action.clone(),
         }
@@ -420,7 +420,60 @@ priv fn agent_abort(id: u64, move outcome: StepOutcome) -> StepOutcome needs { M
     outcome
 }
 
+priv fn agent_regime_cancel(mut state: RegimeState) needs { Model } {
+    if state.in_flight_id == 0 { return }
+    Model.cancel_decide(state.in_flight_id)
+    state.in_flight_id = 0
+}
+
+priv fn agent_regime_focus(mut state: RegimeState, snap: Snapshot) needs { Model } {
+    if state.probed_bundle.is_empty() && state.probed_pid == 0 && state.probed_window_id == 0 { return }
+    if state.probed_pid == snap.pid && state.probed_bundle == snap.bundle_id && state.probed_window_id == snap.window_id { return }
+    agent_regime_cancel(mut state)
+    regime_on_focus_change(mut state)
+    state.probed_bundle = ""
+    state.probed_pid = 0
+    state.probed_window_id = 0
+    state.probed_title = ""
+    state.probed_modal_id = 0
+}
+
+priv fn agent_regime_start(mut run: RunState, step: Step, config: AgentConfig) needs { Model, Trace } {
+    let route_ok = resolve_decider_route(config, "", config.jev_base_url) != .Off
+    if run.scene.regime.pending.is_some() || !regime_probe_due(run.scene.regime, step.snap, run.scene.motion.active,
+        run.scene.lease_left, run.turn.escalation_reason == "stall review", route_ok) { return }
+    let .Some(frame) = step.frame else { return }
+    let .Some(req) = build_regime_request(config, step.snap, frame) else { return }
+    let id = Model.start_decide(req)
+    if id == 0 {
+        Trace.line("regime probe unavailable")
+        regime_record_failure(mut run.scene.regime)
+        return
+    }
+    regime_mark_started(mut run.scene.regime, id, step.snap)
+}
+
+priv fn agent_regime_poll(mut run: RunState) needs { Model, Trace } {
+    let id = run.scene.regime.in_flight_id
+    if id == 0 { return }
+    match Model.poll_decide(id) {
+        .Pending => {},
+        .Done(resp) => {
+            Model.cancel_decide(id)
+            if parse_regime_response(resp) is .Some(verdict) {
+                Trace.line("regime verdict=${regime_name(verdict.regime)} conf=${verdict.confidence} blocker=${verdict.modal_blocker} ms=${verdict.latency_ms}")
+                regime_store_pending(mut run.scene.regime, verdict)
+            } else { regime_record_failure(mut run.scene.regime) }
+        },
+        .Failed(_) | .Unavailable => {
+            Model.cancel_decide(id)
+            regime_record_failure(mut run.scene.regime)
+        },
+    }
+}
+
 priv fn agent_stream_messages(mut run: RunState, mut step: Step, config: AgentConfig, command: Option<str>) -> StepOutcome needs { AgentExecutor, Desktop, Model, Clock, Ui, Trace } {
+    if command.is_some() { agent_regime_focus(mut run.scene.regime, step.snap) }
     let attempt: u64 = 0
     while !agent_cancelled(run.auth.epochs) {
         let built = prompt_build(mut run, step, command, attempt, config)
@@ -446,6 +499,7 @@ priv fn agent_stream_messages(mut run: RunState, mut step: Step, config: AgentCo
                     .Ok(fresh) => fresh,
                     .Err(fault) => return agent_transient(mut run, fault),
                 }
+                agent_regime_focus(mut run.scene.regime, step.snap)
                 agent_prepare_model(mut run, mut step, config)
                 attempt += 1
                 continue
@@ -463,6 +517,7 @@ priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentCon
     Ui.signal(.Wait { planner, retry: false })
     if agent_expired(run) { return turn_fault(run, .Expired) }
     let id = prompt_send(move built, config, run.scene.motion_route, planner)?
+    agent_regime_start(mut run, step, config)
     defer { if !step.streamed_say.is_empty() { Ui.say("") } }
     let parser = DslStreamParser.new()
     let next_probe = started + (if run.scene.motion_route { 250u64 } else { 100u64 })
@@ -475,6 +530,7 @@ priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentCon
     let first_delta = true
     let stream_bytes: u64 = 0
     loop {
+        agent_regime_poll(mut run)
         let polled = agent_poll(mut run, mut step)
         if !(polled is .Continue) { return agent_abort(id, move polled) }
         if first_delta {
@@ -545,6 +601,9 @@ priv fn agent_drain(mut run: RunState, mut step: Step, res: ModelStreamResult, t
 }
 
 priv fn agent_step(mut run: RunState, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Model, Clock, Ui, Trace } {
+    // A completed decision must never change the model or AX lease mid-stream.
+    agent_regime_poll(mut run)
+    agent_regime_commit(mut run.scene)
     let step = match move agent_observe(mut run, config) {
         .Ok(observed) => observed,
         .Err(fault) => {
@@ -557,6 +616,7 @@ priv fn agent_step(mut run: RunState, config: AgentConfig) -> StepOutcome needs 
             return turn_finish(mut run, move failed, Clock.now_ms())
         },
     }
+    agent_regime_focus(mut run.scene.regime, step.snap)
     if !config.run_policy.unattended && run.transcript.result.turns.is_empty() && run.prompt.trim().starts_with("when") && parse_dsl_line(run.prompt) is .Some(action) {
         if agent_arm_trigger(mut run, action, false) {
             let watched = agent_watch(mut run, config)
@@ -635,5 +695,6 @@ priv fn agent_run(prompt: str, mode: Mode, config: AgentConfig, thread: AgentThr
         Trace.line("step ${run.transcript.result.turns.len()} planner=${run.turn.tier == .Planner} -> ${agent_outcome_label(outcome)}")
         running = agent_advance(mut run, outcome)
     }
+    agent_regime_cancel(mut run.scene.regime)
     agent_finish(move run)
 }
