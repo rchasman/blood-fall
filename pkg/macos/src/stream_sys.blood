@@ -44,13 +44,13 @@ priv fn stream_key(rt: ObjcRt, scope: StreamScope, max_width: u32, config: u64, 
 }
 
 priv struct StreamWindows {
-    key: str = "", allowed: bool = false, own: i32 = 0, protected: Vec<i32> = [], complete: bool = false,
+    key: str = "", allowed: bool = false, own: i32 = 0, protected: Vec<i32> = [], visible: Vec<i32> = [], complete: bool = false,
 }
 
 priv struct StreamFallbackScan { scan: fall.core.SecretRects, input_epoch: u64, scope: StreamScope }
 
 priv struct StreamNowResult {
-    hit: Option<StreamHit> = .None, fallback_scan: Option<StreamFallbackScan> = .None,
+    hit: Option<StreamHit> = .None, fallback_scan: Option<StreamFallbackScan> = .None, reason: str = "replace",
 }
 
 priv struct StreamScan {
@@ -95,19 +95,40 @@ priv fn stream_input(begin: bool) needs { LibDl, CoreSysApi, ObjcApi, InputCgApi
     }
 }
 
-priv fn stream_can_reuse_warm(state: ScreenStreamState, scope: StreamScope, width: u32, windows: StreamWindows, now: u64) -> bool {
-    if state.failed || state.stream == 0 || state.image == 0 || state.heartbeat == 0 || state.heartbeat > now || now - state.heartbeat > 350 { return false }
-    let .Some(key) = state.key else { return false }
-    if key.scope != scope || key.max_width != width || !windows.allowed || !stream_excluded(windows, key.excluded) { return false }
+@derive(Copy, std.Eq)
+priv enum StreamHealth { Ready, Warming, Stale, Unsafe, Replace }
+
+priv fn stream_key_usable(key: StreamKey, scope: StreamScope, width: u32, windows: StreamWindows) -> bool {
+    let fits = key.max_width == 0 || (width != 0 && key.max_width >= width)
+    if key.scope != scope || !fits || !stream_excluded(windows, key.excluded) { return false }
     for pid in key.excluded {
-        if pid != windows.own && !windows.protected.contains(pid) { return false }
+        if pid != windows.own && windows.visible.contains(pid) && !windows.protected.contains(pid) { return false }
     }
     true
 }
 
-priv fn stream_discovery(warm: bool, discover: () -> u64) -> Option<u64> {
-    if warm { return .None }
-    .Some(discover())
+priv fn stream_health(state: ScreenStreamState, scope: StreamScope, width: u32, windows: StreamWindows, now: u64) -> StreamHealth {
+    if !windows.complete || !windows.allowed { return .Unsafe }
+    let .Some(key) = state.key else { return .Replace }
+    if state.stream == 0 || state.failed || !stream_key_usable(key, scope, width, windows) { return .Replace }
+    let age = now - std.num.min(now, if state.image == 0 { state.started_ms } else { state.heartbeat })
+    if state.image == 0 { return if age < 2000 { .Warming } else { .Replace } }
+    if age <= 350 { return .Ready }
+    if age < 10_000 { .Stale } else { .Replace }
+}
+
+priv fn stream_store_scan(mut state: ScreenStreamState, stamp: StreamStamp, after: StreamScan) {
+    if !state.scans.is_empty() {
+        let index = (state.next_scan + 3) % 4
+        let latest = state.scans[index]
+        if latest.ended_ms >= stamp.displayed_ms && latest.generation == after.generation && latest.epoch == after.epoch &&
+            latest.masks.complete == after.masks.complete && latest.masks.rects == after.masks.rects {
+            state.scans[index].ended_ms = after.ended_ms
+            return
+        }
+    }
+    if state.scans.len() < 4 { state.scans.push(after.clone()) } else { state.scans[state.next_scan] = after.clone() }
+    state.next_scan = (state.next_scan + 1) % 4
 }
 
 priv fn stream_latest(rt: ObjcRt) -> (u64, StreamStamp) needs { LibDl, ObjcApi, InputCgApi } {
@@ -118,32 +139,69 @@ priv fn stream_latest(rt: ObjcRt) -> (u64, StreamStamp) needs { LibDl, ObjcApi, 
     }
 }
 
-priv fn stream_rebuild(rt: ObjcRt, content: u64, scope: StreamScope, bounds: CgRect, width: u32, budget: u64, window: str) -> StreamNowResult needs { CaptureSystem, std.Unsafe } {
+priv fn stream_rebuild(rt: ObjcRt, content: u64, scope: StreamScope, bounds: CgRect, width: u32, budget: u64, windows: StreamWindows) -> StreamNowResult needs { CaptureSystem, std.Unsafe } {
     let _ = stream_stop(rt, budget)
+    let started = false
+    defer {
+        if !started { stream_with(rt) { mut state => state.retry_after = sys_now_ms() + 5000 } }
+    }
     if content == 0 { return StreamNowResult {} }
     defer LibDl.call_ptr_void(rt.release, content)
     let (filter, excluded, allowed) = capture_filter(rt, content, scope.display, scope.blocked)
-    if !allowed { stream_reject(rt, window) }
+    defer { if filter != 0 { LibDl.call_ptr_void(rt.release, filter) } }
+    if !allowed { stream_reject(rt, windows.key); return StreamNowResult { reason: "unsafe" } }
     if filter == 0 { return StreamNowResult {} }
-    defer LibDl.call_ptr_void(rt.release, filter)
     let config = rt.msg0(rt.cls("SCStreamConfiguration"), rt.sel("new"))
     if config == 0 { return StreamNowResult {} }
     defer LibDl.call_ptr_void(rt.release, config)
     let scale = CaptureApi.scale(rt.msg_send, filter, rt.sel("pointPixelScale")).to_f64()
     if capture_configure(rt, config, bounds, .None, scale, width, false).is_none() { return StreamNowResult {} }
     let key = stream_key(rt, scope, width, config, excluded)
+    if !stream_key_usable(key, scope, width, windows) { return StreamNowResult {} }
     stream_configure(rt, config)
     let epoch = input_epoch()
     let prior = ax_secret_rects(scope.bounds, 25)
-    if !prior.complete || !prior.rects.is_empty() { stream_reject(rt, window) }
+    if !prior.complete || !prior.rects.is_empty() { stream_reject(rt, windows.key) }
     let ended = sys_now_ms()
     if ended < budget && stream_start(rt, key, filter, config, budget) {
+        started = true
         stream_with(rt) { mut state =>
             state.scans.push(StreamScan { ended_ms: ended, generation: state.generation, epoch, masks: prior.clone() })
             state.next_scan = 1
         }
     }
     StreamNowResult { fallback_scan: .Some(StreamFallbackScan { scan: prior, input_epoch: epoch, scope: scope.clone() }) }
+}
+
+// Polls can stop unsafe capture but never perform discovery or start a stream.
+priv fn stream_miss(health: StreamHealth, probe: bool, now: u64, retry_after: u64, reject: () -> (), rebuild: () -> StreamNowResult) -> StreamNowResult {
+    match health {
+        .Unsafe => { reject(); StreamNowResult { reason: "unsafe" } },
+        .Warming => StreamNowResult { reason: "warming" },
+        .Stale => StreamNowResult { reason: "stale" },
+        .Replace => if !probe && now >= retry_after { rebuild() } else { StreamNowResult {} },
+        .Ready => StreamNowResult { reason: "ready" },
+    }
+}
+
+priv fn stream_scan_miss(stamp: StreamStamp, scans: Vec<StreamScan>, after: StreamScan, last_input_ms: u64) -> str {
+    if stamp.heartbeat <= last_input_ms { return "epoch" }
+    if !after.masks.complete { return "mask_changed" }
+    let latest = 0u64
+    let reason = "no_pre_scan"
+    for scan in scans {
+        if scan.ended_ms < latest { continue }
+        let changed = scan.epoch != after.epoch || scan.generation != after.generation
+        let mismatch = !scan.masks.complete || scan.masks.rects != after.masks.rects
+        if scan.ended_ms >= stamp.displayed_ms {
+            if changed { return "epoch" }
+            if mismatch { return "mask_changed" }
+            continue
+        }
+        latest = scan.ended_ms
+        reason = if changed { "epoch" } else if mismatch { "mask_changed" } else { "stale" }
+    }
+    reason
 }
 
 priv fn stream_now(rt: ObjcRt, display: u32, bounds: CgRect, width: u32, deadline: u64, probe_after: Option<u64>) -> StreamNowResult needs { CaptureSystem, std.Unsafe } {
@@ -165,53 +223,55 @@ priv fn stream_now(rt: ObjcRt, display: u32, bounds: CgRect, width: u32, deadlin
     let scope = stream_scope(display, capture_area(bounds), ax_blocked_entries())
     let epoch = input_epoch()
     let (image, stamp) = stream_latest(rt)
-    if probe_after is .Some(last) {
-        if image == 0 || stamp.displayed_ms <= last { capture_release_image(image); return StreamNowResult {} }
-    }
     let list = InputCgApi.window_info(sys_sym("CGWindowListCopyWindowInfo"), 17, 0)
     defer rt.cf_release_safe(list)
     let windows = stream_visible_window_check(rt, list, scope)
-    let active: Option<StreamKey> = stream_with(rt) { mut state =>
-        if image == 0 || stamp.generation != state.generation || !stream_can_reuse_warm(state, scope, width, windows, sys_now_ms()) { return .None }
-        state.key.clone()
+    let now = sys_now_ms()
+    let (health, retry_after, active) = stream_with(rt) { mut state =>
+        let health = stream_health(state, scope, width, windows, now)
+        let active: Option<StreamKey> = if health == .Ready && stamp.generation == state.generation { state.key.clone() } else { .None }
+        (health, state.retry_after, move active)
     }
-    // Polls may borrow an accepted frame, but must not pay discovery or rebuild costs.
-    if probe_after.is_some() && active.is_none() {
+    if health != .Ready {
         capture_release_image(image)
-        if !windows.allowed || !windows.complete { stream_reject(rt, windows.key) }
-        return StreamNowResult {}
+        return stream_miss(health, probe_after.is_some(), now, retry_after, { =>
+            let _ = stream_stop(rt, budget)
+            stream_reject(rt, windows.key)
+        }) {
+            let pid = rt.msg0_i32(ax_front(rt), rt.sel("processIdentifier"))
+            let content = capture_content(rt, capture_shared(rt), display, pid, !scope.blocked.is_empty(), budget)
+            stream_rebuild(rt, content, scope, bounds, width, budget, windows)
+        }
     }
-    let discovery = stream_discovery(active.is_some()) {
-        let pid = rt.msg0_i32(ax_front(rt), rt.sel("processIdentifier"))
-        capture_content(rt, capture_shared(rt), display, pid, !scope.blocked.is_empty(), budget)
+    let .Some(key) = active else { capture_release_image(image); return StreamNowResult { reason: "epoch" } }
+    if image == 0 { return StreamNowResult { reason: "warming" } }
+    if probe_after is .Some(last) {
+        if stamp.displayed_ms <= last { capture_release_image(image); return StreamNowResult { reason: "stale" } }
     }
-    if discovery is .Some(content) {
-        capture_release_image(image)
-        if !windows.allowed || !windows.complete { stream_reject(rt, windows.key) }
-        return stream_rebuild(rt, content, scope, bounds, width, budget, windows.key)
-    }
-    let .Some(key) = active else { capture_release_image(image); return StreamNowResult {} }
     let masks = ax_secret_rects_in(list, scope.bounds, sys_now_ms() + 25)
     let after = StreamScan { ended_ms: sys_now_ms(), generation: stamp.generation, epoch, masks }
     let valid = input_epoch() == epoch && capture_area(capture_bounds(display)) == scope.bounds &&
         (ax_with_state() { _rt, mut state => state.blocked == scope.blocked })
-    let accepted: Option<fall.core.SecretRects> = stream_with(rt) { mut state =>
-        if !valid || state.failed || stamp.generation != state.generation || state.inputs != 0 { return .None }
-        let ok: Option<fall.core.SecretRects> = stream_accept(stamp, state.scans, after, state.last_input_ms, sys_now_ms())
-        if state.scans.len() < 4 { state.scans.push(after.clone()) } else { state.scans[state.next_scan] = after.clone() }
-        state.next_scan = (state.next_scan + 1) % 4
-        ok
+    let (accepted, reason) = stream_with(rt) { mut state =>
+        if !valid || state.failed || stamp.generation != state.generation || state.inputs != 0 {
+            return (Option<fall.core.SecretRects>.None, "epoch")
+        }
+        let ok = stream_accept(stamp, state.scans, after, state.last_input_ms, sys_now_ms())
+        // An accepted scan can still miss if the image dimensions differ from the key.
+        let reason = if ok.is_some() { "replace" } else { stream_scan_miss(stamp, state.scans, after, state.last_input_ms) }
+        stream_store_scan(mut state, stamp, after)
+        (move ok, reason)
     }
     if accepted is .Some(before) {
         let (w, h) = capture_size(image)
         if w == key.width && h == key.height {
-            return StreamNowResult { hit: .Some(StreamHit { image, displayed_ms: stamp.displayed_ms, before,
+            return StreamNowResult { reason: "ready", hit: .Some(StreamHit { image, displayed_ms: stamp.displayed_ms, before,
                 after: move after.masks, excluded: move key.excluded, windows }) }
         }
     }
     if !after.masks.complete || !after.masks.rects.is_empty() { stream_reject(rt, windows.key) }
     capture_release_image(image)
-    StreamNowResult { fallback_scan: .Some(StreamFallbackScan { scan: move after.masks, input_epoch: epoch, scope }) }
+    StreamNowResult { reason, fallback_scan: .Some(StreamFallbackScan { scan: move after.masks, input_epoch: epoch, scope }) }
 }
 
 priv struct ScreenStreamState {
@@ -222,6 +282,8 @@ priv struct ScreenStreamState {
     image: u64 = 0
     displayed_ms: u64 = 0
     heartbeat: u64 = 0
+    started_ms: u64 = 0
+    retry_after: u64 = 0
     failed: bool = false
     busy: bool = false
     inputs: u64 = 0
@@ -303,6 +365,11 @@ priv fn stream_motion_probe(rt: ObjcRt, display: u32, bounds: CgRect, deadline: 
     StreamNowResult {}
 }
 
+priv fn stream_window_allowed(app: u64, name: str, layer: i32, bundle: str, title: str, blocked: Vec<str>) -> bool {
+    let system = app == 0 && name == "Window Server" && layer > 0
+    system || (app != 0 && fall.core.context_place_with_blocked(bundle, name, title, blocked).is_some())
+}
+
 priv fn stream_visible_window_check(rt: ObjcRt, list: u64, scope: StreamScope) -> StreamWindows needs { CaptureSystem, std.Unsafe } {
     if list == 0 { return StreamWindows {} }
     let front = ax_front(rt)
@@ -326,14 +393,16 @@ priv fn stream_visible_window_check(rt: ObjcRt, list: u64, scope: StreamScope) -
         let frame = capture_empty()
         if raw == 0 || AxApi.bounds(decode, raw, mut frame) == 0 { return result }
         if !ax_visible(capture_area(frame), scope.bounds) { continue }
-        if pid == active.pid && result.key.is_empty() && rt.msg0_i32(window_value(rt, info, "kCGWindowLayer"), rt.sel("intValue")) == 0 {
+        let layer = rt.msg0_i32(window_value(rt, info, "kCGWindowLayer"), rt.sel("intValue"))
+        if pid == active.pid && result.key.is_empty() && layer == 0 {
             let id = rt.msg0_u32(window_value(rt, info, "kCGWindowNumber"), rt.sel("unsignedIntValue"))
             result.key = "$pid:$id"
         }
         let app = rt.msg1_i32(rt.cls("NSRunningApplication"), rt.sel("runningApplicationWithProcessIdentifier:"), pid)
         let title = rt.from_ns_string(window_value(rt, info, "kCGWindowName"))
         let name = rt.from_ns_string(window_value(rt, info, "kCGWindowOwnerName"))
-        if app == 0 || fall.core.context_place_with_blocked(ax_text(rt, app, "bundleIdentifier"), name, title, scope.blocked).is_none() { result.allowed = false }
+        if app != 0 && !result.visible.contains(pid) { result.visible.push(pid) }
+        if !stream_window_allowed(app, name, layer, ax_text(rt, app, "bundleIdentifier"), title, scope.blocked) { result.allowed = false }
     }
     result.allowed = result.allowed && !result.key.is_empty()
     result.complete = true
@@ -473,6 +542,7 @@ priv fn stream_clear_state(mut state: ScreenStreamState) -> (u64, u64, u64) {
     state.key = .None
     state.scans = []
     state.next_scan = 0
+    state.started_ms = 0
     state.heartbeat = 0
     state.displayed_ms = 0
     old
@@ -523,6 +593,8 @@ priv fn stream_start(rt: ObjcRt, key: StreamKey, filter: u64, config: u64, deadl
     stream_with(rt) { mut state =>
         state.generation += 1
         state.stream = stream
+        state.started_ms = sys_now_ms()
+        state.retry_after = 0
         state.key = .Some(key.clone())
         state.failed = false
     }
@@ -531,15 +603,24 @@ priv fn stream_start(rt: ObjcRt, key: StreamKey, filter: u64, config: u64, deadl
     false
 }
 
+priv fn stream_failed(mut state: ScreenStreamState, stream: u64, now: u64) -> u64 {
+    if state.stream != stream || state.failed { return 0 }
+    state.failed = true
+    state.generation += 1
+    state.retry_after = now + 5000
+    let image = state.image
+    state.image = 0
+    image
+}
+
 @c_fn("bf_stream_stopped")
 pub fn bf_stream_stopped(_self: u64, _cmd: u64, stream: u64, _error: u64) {
     provide { std.Unsafe } {
         provide { CaptureSystem } {
             let rt = ObjcRt.open()
             rt.with_pool() {
-                stream_with(rt) { mut state =>
-                    if state.stream == stream { state.failed = true; state.generation += 1 }
-                }
+                let image = stream_with(rt) { mut state => stream_failed(mut state, stream, sys_now_ms()) }
+                capture_release_image(image)
             }
         }
     }
