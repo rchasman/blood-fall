@@ -38,11 +38,12 @@ priv struct Step {
     priv event: Telemetry
     priv surface: Option<str> = .None
     priv motion_capture: bool = false
+    priv sent_motion: bool = false
+    priv motion_wait_ms: u64 = 0
     priv pixel_changed: bool = false
     priv awaited_snap: Option<Snapshot> = .None
     priv countdown: str = ""
     priv observation_start_ms: u64 = 0
-    priv stream_start_ms: Option<u64> = .None
     priv snap: Snapshot
     priv frame: Option<Frame>
     priv ui: str
@@ -311,10 +312,19 @@ priv fn agent_dispatch(mut run: RunState, mut step: Step, batch: Vec<Action>, co
             .Scroll { dx, dy, at: .None } if run.policy.unattended => if step.frame is .Some(f) {
                 .Scroll { dx, dy, at: .Some(.Point(agent_unattended_scroll_point(step.snap, f))) }
             } else { action.clone() },
-            .Wait(ms) if run.policy.unattended => .Wait(agent_remaining(run, std.num.min(ms, 5000))),
+            .Wait(ms) if step.sent_motion || run.scene.motion_route => {
+                let budget = 900u64 - std.num.min(step.motion_wait_ms, 900u64)
+                let capped = agent_remaining(run, std.num.min(std.num.min(ms, 600u64), budget))
+                step.motion_wait_ms += capped
+                .Wait(capped)
+            },
+            .Wait(ms) if run.policy.unattended => {
+                let cap = if run.scene.regime.current == .Live || !step.countdown.is_empty() { 1500u64 } else { 5000u64 }
+                .Wait(agent_remaining(run, std.num.min(ms, cap)))
+            },
             .Wait(ms) => .Wait(agent_remaining(run, ms)),
             .AwaitText { text, ms } => .AwaitText { text: text.clone(), ms: agent_remaining(run, std.num.min(ms, 30_000)) },
-            .WaitChange(ms) if run.scene.motion_route => .WaitChange(agent_remaining(run, std.num.min(ms, 200))),
+            .WaitChange(ms) if step.sent_motion || run.scene.motion_route => .WaitChange(agent_remaining(run, std.num.min(ms, 200))),
             .WaitChange(ms) => .WaitChange(agent_remaining(run, if run.policy.unattended { std.num.min(ms, 10_000) } else { ms })),
             _ => action.clone(),
         }
@@ -632,12 +642,20 @@ priv fn agent_stream_messages(mut run: RunState, mut step: Step, config: AgentCo
 
 priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentConfig, move built: BuiltPrompt) -> StepOutcome needs { AgentExecutor, Desktop, Model, Clock, Ui, Trace } fails { ModelError } {
     let started = Clock.now_ms()
-    step.stream_start_ms = .Some(started)
+    let dispatch_ms = 0u64
+    defer {
+        if step.event.model_ms == 0.0 {
+            let now = Clock.now_ms()
+            step.event.model_ms = (now - std.num.min(now, started)).to_f64()
+        }
+        step.event.model_ms -= std.num.min(step.event.model_ms, dispatch_ms.to_f64())
+    }
     trace_observation(step.event, (started - step.observation_start_ms).to_f64())
     let planner = run.turn.tier == .Planner && !run.scene.motion_route
     Ui.signal(.Wait { planner, retry: false })
     if agent_expired(run) { return turn_fault(run, .Expired) }
-    let id = prompt_send(move built, config, run.scene.motion_route, planner)?
+    step.sent_motion = run.scene.motion_route
+    let id = prompt_send(move built, config, step.sent_motion, planner)?
     agent_regime_start(mut run, step, config)
     defer { if !step.streamed_say.is_empty() { Ui.say("") } }
     let parser = DslStreamParser.new()
@@ -669,7 +687,9 @@ priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentCon
             }
         }
         let poll = Model.poll_stream(id)
-        let elapsed = Clock.now_ms() - started
+        let now = Clock.now_ms()
+        let wall_ms = now - std.num.min(now, started)
+        let elapsed = wall_ms - std.num.min(wall_ms, dispatch_ms)
         if elapsed >= total_limit || (first_delta && elapsed >= first_limit) {
             Model.cancel_stream(id)
             fail ModelError { code: 408, message: "Model stream timed out" }
@@ -689,8 +709,13 @@ priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentCon
                 }
                 let batch = parser.feed(chunk)
                 if parser.runaway() is .Some(reason) { return agent_abort(id, .Retry("Model stream looped ($reason); escalating.")) }
-                let acted = agent_dispatch(mut run, mut step, batch, config)
-                if !(acted is .Continue) { return agent_abort(id, move acted) }
+                if !batch.is_empty() {
+                    let d0 = Clock.now_ms()
+                    let acted = agent_dispatch(mut run, mut step, batch, config)
+                    let d1 = Clock.now_ms()
+                    dispatch_ms += d1 - std.num.min(d1, d0)
+                    if !(acted is .Continue) { return agent_abort(id, move acted) }
+                }
                 if chunk.contains("\n") { step.streamed_say = "" }
                 if parser.partial_say() is .Some(partial) && partial.len() > step.streamed_say.len() {
                     let held = agent_hold_for_speech(mut run, mut step)
@@ -747,7 +772,6 @@ priv fn agent_step(mut run: RunState, config: AgentConfig) -> StepOutcome needs 
     }
     agent_prepare_model(mut run, mut step, config)
     let streamed = agent_stream_messages(mut run, mut step, config, .None)
-    if step.event.model_ms == 0.0 && step.stream_start_ms is .Some(started) { step.event.model_ms = (Clock.now_ms() - started).to_f64() }
     if run.turn.plan_once {
         let aborted = step.event.escalated && step.event.ttft_ms == 0.0 && run.scene.motion.active
         if aborted { run.turn.plan_aborts += 1 }
@@ -764,6 +788,19 @@ priv fn agent_step(mut run: RunState, config: AgentConfig) -> StepOutcome needs 
         let watched = agent_watch(mut run, config)
         return turn_finish(mut run, move watched, Clock.now_ms())
     }
+    // A probe can change motion_route after the request has already left.
+    match streamed {
+        .HumanActed | .Steered | .Yielded | .Parked | .Finished(_) | .Interrupted | .Merged => {},
+        _ => {
+            if step.sent_motion {
+                let acted_non_note = for action in step.actions {
+                    if !(action is .Note(_)) { break true }
+                } else { false }
+                if acted_non_note { run.scene.motion_fails = 0 }
+                else if streamed is .Retry(_) || streamed is .Continue || step.event.ttft_ms == 0.0 { run.scene.motion_fails += 1 }
+            } else if run.scene.motion_cooldown > 0 { run.scene.motion_cooldown -= 1 }
+        },
+    }
     let waiting = streamed is .AwaitHuman || streamed is .AwaitScreen
     if waiting { agent_record_turn(mut run, step) }
     let paced = agent_pace(mut run, mut step, move streamed)
@@ -774,6 +811,11 @@ priv fn agent_step(mut run: RunState, config: AgentConfig) -> StepOutcome needs 
     let steered = outcome is .Steered
     if !waiting && !failed && !steered && !step.actions.is_empty() { agent_record_turn(mut run, step) }
     let reviewed = turn_review(mut run, step, move outcome, Clock.now_ms())
+    if run.scene.motion_fails >= 2 {
+        run.scene.motion_fails = 0
+        run.scene.motion_cooldown = MOTION_COOLDOWN_TURNS
+        agent_fast(mut run)
+    }
     run.clicked_toggles = move step.clicked_toggles
     if reviewed is .Retry(_) && (!run.policy.unattended || run.turn.retries >= 1) { step.event.escalation_reason = run.turn.escalation_reason.clone() }
     agent_record(mut run.transcript.result, move step.event)
