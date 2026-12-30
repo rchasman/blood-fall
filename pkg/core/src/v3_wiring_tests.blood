@@ -1,0 +1,303 @@
+namespace fall.core
+
+test "v3_stream keeps a policy atomic across chunks and rejects incomplete or invalid commands" {
+    let parser = DslStreamParser.new()
+    assert parser.feed("policy 500 4\nview 0,0,20,10 2x1\nif 1 then press left\nen").is_empty()
+    assert parser.feed("d\nkey right\n") == [.Policy("policy 500 4\nview 0,0,20,10 2x1\nif 1 then press left\nend"), .Key("right")]
+    assert parser.feed("policy 1 2\nkey escape\n").is_empty()
+    assert parser.finish(true) == [.Rejected("unterminated policy block")]
+    assert parse_dsl_line("on change 0,0,20,10 then look") == .Some(.Rejected("on change is unsupported; use when instead"))
+    for cmd in ["on invalid", "arm 0", "policy"] { assert parse_dsl_line(cmd) is .Some(.Rejected(_)) }
+    for cmd in ["on gone \"X\" then look", "arm 50", "policy 1 1"] { assert parse_dsl_line("when \"ready\" then $cmd").is_none() }
+}
+
+test "v3_watch monitor loss during a trigger watch sets the safety stop" {
+    provide { Desktop.Fake, Model.Fake, Ui.Fake, Input.Fake, Confirm.Allow, Clock.Fake, Trace.Off, AgentExecutor.V3Gate } {
+        let config = watch_config()
+        let run = agent_start("Watch", .Drive, AgentThread.new(), Clock.now_ms(), agent_epochs())
+        run.policy = config.run_policy
+        assert agent_arm_trigger(mut run, .When { condition: "Ready", repeat: false, then_action: "key space" }, true)
+        Input.FakeControl.set_tap_operational(false)
+        assert agent_watch(mut run, config) is .Failed(reason) && reason == "Input monitor unavailable"
+        assert run.auth.safety_stop
+    }
+}
+
+priv layer AgentExecutor.V3Gate: AgentExecutor needs { Desktop, Input, Confirm, Clock, Ui } {
+    fn tap_ready() -> bool { Input.is_tap_operational() }
+    fn confirmation_change() -> Option<FocusIssue> { .None }
+    fn epoch() -> u64 { Input.current_epoch() }
+    fn stop_epoch() -> u64 { Input.stop_epoch() }
+    fn human_state() -> HumanState { Input.human_state() }
+    fn execute(action: Action, snapshot: Snapshot, frame: Option<Frame>, mode: Mode, origin: Origin, nonce: u64, expected: Option<WindowInfo>, epochs: RunEpochs, mut grants: GrantStore, run_id: u64, mut undo: UndoJournal, request_id: u64) -> ExecOutcome {
+        gate_checked(action.clone(), snapshot, frame, mode, origin, nonce, epochs, mut grants, run_id, expected, .None, mut undo, .Some(request_id))
+    }
+}
+
+priv layer Desktop.V3Peek(truncated: bool): Desktop needs { Desktop, Ui } {
+    fn peek_snapshot(_max: u64, _budget: u64) -> Snapshot {
+        Ui.status("peek")
+        let live = agent_window("Panel")
+        live.truncated = truncated
+        live.elements[0].title = "Accepted"
+        live
+    }
+    ..
+}
+
+test "v3_watch recaptures after peek, binds only a unique fresh control, and ends the batch" {
+    for scenario in ["unique", "visible", "duplicate", "expired"] {
+        provide { Desktop.Fake, Desktop.V3Peek(false), Model.Fake, Ui.Fake, Input.Fake, Confirm.Allow, Clock.Fake, Trace.Off, AgentExecutor.V3Gate } {
+            let run = agent_start("Check", .Drive, AgentThread.new(), Clock.now_ms(), agent_epochs())
+            let step = agent_step_new(agent_event(1, "ax", 0.0, false), agent_window("Panel"))
+            if scenario == "visible" { step.snap.elements[0].title = "Accepted" }
+            step.awaited_snap = .Some(step.snap.clone())
+            let fresh = agent_window("Panel")
+            fresh.id = 42
+            if scenario != "expired" { fresh.elements[0].title = "Accepted" }
+            fresh.elements[2].title = "Confirm"
+            if scenario == "duplicate" { fresh.elements[3].title = "Confirm" }
+            Desktop.FakeControl.set_snapshot(fresh)
+            let parser = DslStreamParser.new()
+            let cases = parser.feed("on text \"Failed\" then look\non text \"Accepted\" then click \"Confirm\"\n")
+            assert agent_dispatch(mut run, mut step, cases, agent_config(1)) is .Continue
+            assert agent_dispatch(mut run, mut step, parser.feed("arm 5000\nkey left\n"), agent_config(1)) is .Look
+            assert Ui.FakeControl.statuses().contains("peek") == (scenario != "visible")
+            if scenario == "unique" {
+                assert Input.FakeControl.performed_actions() == [.Click(.Element(3))]
+                assert step.snap.id == 42 && step.awaited_snap.is_none()
+                assert run.transcript.receipt.contains("matched case 2") && run.transcript.receipt.contains("fire")
+            } else {
+                assert Input.FakeControl.performed_count() == 0
+                if scenario == "visible" { assert run.transcript.receipt.contains("already visible") }
+                if scenario == "duplicate" { assert run.transcript.receipt.contains("ambiguous") }
+                if scenario == "expired" { assert run.transcript.receipt.contains("expired") }
+            }
+        }
+    }
+}
+
+test "v3_watch gone requires baseline presence and complete poll and recheck evidence" {
+    for scenario in ["missing", "partial poll", "partial recheck", "complete"] {
+        provide { Desktop.Fake, Desktop.V3Peek(scenario == "partial poll"), Model.Fake, Ui.Fake, Input.Fake, Confirm.Allow, Clock.Fake, Trace.Off, AgentExecutor.V3Gate } {
+            let run = agent_start("Check", .Drive, AgentThread.new(), Clock.now_ms(), agent_epochs())
+            let step = agent_step_new(agent_event(1, "ax", 0.0, false), agent_window("Panel"))
+            if scenario != "missing" { step.snap.elements[0].title = "Loading" }
+            let fresh = agent_window("Panel")
+            fresh.truncated = scenario == "partial recheck"
+            Desktop.FakeControl.set_snapshot(fresh)
+            let parser = DslStreamParser.new()
+            let actions = parser.feed("on gone \"Loading\" then key space\narm 500\n")
+            assert agent_dispatch(mut run, mut step, actions, agent_config(1)) is .Look
+            assert Ui.FakeControl.statuses().contains("peek") == (scenario != "missing")
+            if scenario == "complete" { assert Input.FakeControl.performed_actions() == [.Key("space")] }
+            else { assert Input.FakeControl.performed_count() == 0 }
+            if scenario == "partial poll" { assert run.transcript.receipt.contains("timed out") }
+            if scenario == "partial recheck" { assert run.transcript.receipt.contains("expired") }
+            if scenario == "missing" { assert run.transcript.receipt == "on gone text was not visible before arm" }
+        }
+    }
+}
+
+test "v3_stream bounds policy bytes and lines without dispatching the rejected body" {
+    for body in [std.text.join(["#" for _ in 0..64], "\n"), std.text.join(["é" for _ in 0..4096], "")] {
+        let parser = DslStreamParser.new()
+        assert parser.feed("policy 100 1\n$body\nkey left\nend\n") == [.Rejected("policy block exceeds limit")]
+        assert parser.finish(true).is_empty()
+    }
+}
+
+priv layer Desktop.V3Scaled: Desktop needs { Desktop, Ui, Ui.FakeControl, Clock } {
+    fn set_capture_scope(pid: i32) { Ui.status("scope $pid") }
+    fn capture_frame(max_width: u32, jpeg_quality: f64) -> Frame fails { DesktopError } {
+        if Ui.FakeControl.statuses().contains("scope 45") { Ui.status("scoped frame") }
+        Desktop.capture_frame(max_width, jpeg_quality)?
+    }
+    fn sample_shown(frame_id: u64, at: Vec<Point>) -> Vec<u32> {
+        if frame_id != 1 || at != [Point { x: 130.0, y: 70.0 }] { return [] }
+        Ui.status("sampled")
+        [16711680]
+    }
+    fn sense(view: Rect, cols: u32, rows: u32) -> Option<SenseGrid> {
+        if view != (Rect { x: 120.0, y: 60.0, width: 40.0, height: 20.0 }) || cols != 2 || rows != 1 { return .None }
+        .Some(SenseGrid { cols, rows, rgb: [255, 0, 0, 0, 0, 0], frame_id: Clock.now_ms(), captured_ms: Clock.now_ms() })
+    }
+    ..
+}
+
+priv fn v3_scaled_frame() -> Frame {
+    let frame = agent_frame()
+    frame.display.bounds = Rect { x: 100.0, y: 50.0, width: 400.0, height: 300.0 }
+    frame
+}
+
+priv fn v3_scaled_policy() -> str {
+    "policy 500 1\nview 40,20,80,40 2x1\ntrack ball at 60,40\nif ball.n then click ball.x,ball.y\nend"
+}
+
+test "v3_policy requires a frame even for literal colors" {
+    provide { Desktop.Fake, Ui.Fake, Clock.Fake, Model.Fake, Input.Fake, Confirm.Allow, Trace.Off, AgentExecutor.V3Gate } {
+        let run = agent_start("Play", .Drive, AgentThread.new(), Clock.now_ms(), agent_epochs())
+        let step = agent_step_new(agent_event(1, "ax", 0.0, false), agent_window("Panel"))
+        let src = "policy 80 1\nview 0,0,20,10 2x1\ntrack ball #FF0000\nif ball.n then wait\nend"
+        assert agent_dispatch(mut run, mut step, [.Policy(src)], agent_config(1)) is .Look
+        assert run.transcript.receipt == "Policy requires a visible frame"
+    }
+}
+
+test "v3_policy maps sense and samples to screen points but dispatches image clicks" {
+    provide { Desktop.Fake, Ui.Fake, Clock.Fake, Desktop.V3Scaled, Model.Fake, Input.Fake, Confirm.Allow, Trace.Off, AgentExecutor.V3Gate } {
+        let run = agent_start("Play", .Drive, AgentThread.new(), Clock.now_ms(), agent_epochs())
+        let step = agent_step_new(agent_event(1, "ax", 0.0, false), agent_window("Panel"))
+        step.frame = .Some(v3_scaled_frame())
+        Desktop.FakeControl.set_snapshot(step.snap)
+        assert agent_dispatch(mut run, mut step, [.Policy(v3_scaled_policy())], agent_config(1)) is .Look
+        assert Input.FakeControl.performed_actions() == [.Click(.Point(Point { x: 60.0, y: 40.0 }))]
+        assert step.actions == [.Note("Policy ran 1 actions: max actions reached")]
+    }
+}
+
+test "v3_policy samples the scoped frame on turn one" {
+    provide { Desktop.Fake, Ui.Fake, Clock.Fake, Desktop.V3Scaled, Model.Fake, Input.Fake, Confirm.Allow, Trace.Off } {
+        let config = unattended_config(1)
+        config.run_policy.stay_in_window = true
+        let snap = agent_window("Panel")
+        snap.pid = 45
+        Desktop.FakeControl.set_snapshot(snap)
+        Desktop.FakeControl.set_frame(v3_scaled_frame())
+        Model.FakeControl.set_script([v3_scaled_policy()], true)
+        let result = run_live("Track the ball", .Drive, config, AgentThread.new())
+        assert result.turns.len() == 1 && Ui.FakeControl.statuses().contains("scoped frame")
+        assert Ui.FakeControl.statuses().contains("sampled") && Ui.FakeControl.statuses().contains("scope 0")
+    }
+}
+
+priv layer Desktop.V3Sense(cancel: bool): Desktop needs { Desktop, Ui.FakeControl, Clock } {
+    fn sample_shown(frame_id: u64, at: Vec<Point>) -> Vec<u32> {
+        assert frame_id == 1 && at == [Point { x: 10.0, y: 8.0 }]
+        [16711680]
+    }
+    fn sense(view: Rect, cols: u32, rows: u32) -> Option<SenseGrid> {
+        assert view.width == 40.0 && view.height == 20.0 && cols == 2 && rows == 1
+        if cancel { Ui.FakeControl.cancel() }
+        .Some(SenseGrid { cols, rows, rgb: [255, 0, 0, 0, 0, 0], frame_id: Clock.now_ms(), captured_ms: Clock.now_ms() })
+    }
+    ..
+}
+
+test "v3_policy samples shown colors and stops on a rule, ttl, or interruption before dispatch" {
+    for scenario in ["stop", "ttl", "cancel"] {
+        provide { Desktop.Fake, Ui.Fake, Clock.Fake, Desktop.V3Sense(scenario == "cancel"), Model.Fake, Input.Fake, Confirm.Allow, Trace.Off, AgentExecutor.V3Gate } {
+            let run = agent_start("Play", .Drive, AgentThread.new(), Clock.now_ms(), agent_epochs())
+            let step = agent_step_new(agent_event(1, "ax", 0.0, false), agent_window("Panel"))
+            step.frame = .Some(agent_frame())
+            Desktop.FakeControl.set_snapshot(step.snap)
+            let rules = if scenario == "ttl" { "if 1 then wait" } else { "if seen then stop \"ready\"\nif ball.n == 1 then seen = 1\nif seen then press left" }
+            let src = "policy 80 4\nview 0,0,20,10 2x1\ntrack ball at 5,4\n$rules\nend"
+            let outcome = agent_dispatch(mut run, mut step, [.Policy(src), .Key("right")], agent_config(1))
+            if scenario == "cancel" { assert outcome is .Interrupted }
+            else { assert outcome is .Look }
+            if scenario == "stop" {
+                assert run.transcript.receipt == "Policy ran 1 actions: ready"
+                assert Input.FakeControl.performed_actions() == [.Key("left")]
+            } else {
+                assert Input.FakeControl.performed_count() == 0
+                if scenario == "ttl" { assert run.transcript.receipt == "Policy ran 0 actions: ttl expired" }
+            }
+        }
+    }
+}
+
+priv layer Model.V3Review: Model needs { Model, Ui } {
+    fn start_stream(config: AgentConfig, messages: Vec<ModelMessage>, use_planner: bool) -> u64 fails { ModelError } {
+        if messages[0].text.starts_with("Review progress") {
+            assert use_planner
+            Ui.status("review started")
+        }
+        Model.start_stream(config, messages, use_planner)?
+    }
+    ..
+}
+
+test "v3_supervisor starts on stall without a planner turn and polls before both prompt routes" {
+    for changed in [false, true] {
+        provide { Desktop.Fake, Ui.Fake, Clock.Fake, Model.Fake, Model.V3Review, Input.Fake, Confirm.Allow, Trace.Off, AgentExecutor.V3Gate } {
+            let config = unattended_config(4)
+            config.async_supervisor = true
+            let run = agent_start("Inspect", .Drive, AgentThread.new(), Clock.now_ms(), agent_epochs())
+            run.policy = config.run_policy
+            run.turn.stall.turns = 15
+            let snap = agent_window("Panel")
+            Desktop.FakeControl.set_snapshot(snap)
+            Desktop.FakeControl.set_frame(agent_frame())
+            Model.FakeControl.set_turns([["key tab"], ["VERIFIED: task opened\nNEXT: inspect heading"], ["key right"]])
+            assert agent_step(mut run, config) is .Continue
+            assert run.turn.schedule == .Fast && run.supervisor.job.is_some()
+            assert Ui.FakeControl.statuses().contains("review started")
+            if changed { snap.window_id = 77; Desktop.FakeControl.set_snapshot(snap) }
+            assert agent_step(mut run, config) is .Continue
+            assert run.supervisor.job.is_none()
+            let current = Model.FakeControl.requests()[2]
+            assert current.text.contains("Verified: task opened") == !changed
+            assert Model.FakeControl.cancelled_streams() == (if changed { 1u64 } else { 0u64 })
+            let step = agent_step_new(agent_event(3, "ax", 0.0, false), snap)
+            step.route = .Motion { lean: true }
+            assert agent_messages(mut run, step)[1].text.contains("Next: inspect heading") == !changed
+        }
+    }
+}
+
+priv layer Desktop.V3Scope: Desktop needs { Desktop, Ui } {
+    fn set_capture_scope(pid: i32) { Ui.status("scope $pid") }
+    ..
+}
+
+test "v3_supervisor cancels an unfinished review and releases capture scope on run exit" {
+    provide { Desktop.Fake, Ui.Fake, Desktop.V3Scope, Clock.Fake, Model.Fake, Model.V3Review, Input.Fake, Confirm.Allow, Trace.Off } {
+        let config = unattended_config(9)
+        config.async_supervisor = true
+        config.run_policy.stay_in_window = true
+        let snap = agent_window("Panel")
+        snap.pid = 45
+        Desktop.FakeControl.set_snapshot(snap)
+        Desktop.FakeControl.set_frame(agent_frame())
+        Model.FakeControl.set_script(["key tab"], true)
+        let result = run_live("Inspect the panel", .Drive, config, AgentThread.new())
+        assert result.turns.len() == 9 && Ui.FakeControl.statuses().contains("review started")
+        assert Model.FakeControl.cancelled_streams() == 1
+        assert Ui.FakeControl.statuses().contains("scope 45") && Ui.FakeControl.statuses().contains("scope 0")
+    }
+}
+
+priv layer Model.V3Pending: Model needs { Model, Ui } {
+    fn poll_stream(id: u64) -> StreamPoll {
+        if id == 2 { Ui.status("review pending"); return .Delta("") }
+        Model.poll_stream(id)
+    }
+    fn cancel_stream(id: u64) {
+        if id == 2 { Ui.status("review cancelled") }
+        Model.cancel_stream(id)
+    }
+    ..
+}
+
+test "v3_pending supervisor lets fast input continue and cancels on steering" {
+    provide { Desktop.Fake, Ui.Fake, Clock.Fake, Model.Fake, Model.V3Pending, Input.Fake, Confirm.Allow, Trace.Off, AgentExecutor.V3Gate } {
+        let config = unattended_config(4)
+        config.async_supervisor = true
+        let run = agent_start("Inspect", .Drive, AgentThread.new(), Clock.now_ms(), agent_epochs())
+        run.policy = config.run_policy
+        run.turn.stall.turns = 15
+        Desktop.FakeControl.set_snapshot(agent_window("Panel"))
+        Model.FakeControl.set_turns([["key tab"], [], ["key right"], ["key left"]])
+        assert agent_step(mut run, config) is .Continue
+        run.turn.stall.turns = 15
+        assert agent_step(mut run, config) is .Continue
+        assert run.turn.schedule == .Fast
+        assert Ui.FakeControl.statuses().contains("review pending") && run.supervisor.job.is_some()
+        assert Input.FakeControl.performed_actions() == [.Key("tab"), .Key("right")]
+        Ui.FakeControl.queue_barge_in("Change task")
+        assert agent_step(mut run, config) is .Steered
+        assert Ui.FakeControl.statuses().contains("review cancelled") && run.supervisor.job.is_none()
+    }
+}

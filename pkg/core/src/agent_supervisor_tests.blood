@@ -1,0 +1,158 @@
+namespace fall.core
+
+test "supervisor accepts only labeled guidance and clips sanitized Unicode values" {
+    let long = ""
+    for _ in 0..160 { long.push("é") }
+    let raw = "  - verified:  File\t  op"
+    std.text.push_char(mut raw, std.text.Char(27))
+    raw.push("en\r\n• REMAINING: $long!\n* Stop: if saved\nNeXt: Check: title")
+    let .Some(g) = guidance_parse(raw, 7, "editor") else { assert false; return }
+    assert g.verified == "File open" && g.remaining == long
+    assert g.stop == "if saved" && g.next == "Check: title"
+    assert g.turn == 7 && g.focus == "editor"
+    assert guidance_parse("say hello\nnot NEXT: click\nSTOP: \t", 1, "x").is_none()
+}
+
+test "supervisor strips bold labels and expires guidance after six turns" {
+    let .Some(g) = guidance_parse("**VERIFIED:** saved\n- **NEXT**: check\n**STOP: repeating**", 3, "editor") else { assert false; return }
+    assert g.verified == "saved" && g.next == "check" && g.stop == "repeating"
+    assert guidance_render(g, 9, "editor").contains("Verified: saved")
+    assert guidance_render(g, 10, "editor").is_empty()
+}
+
+test "supervisor processes completed guidance before timeout" {
+    provide { Model.Fake, Clock.Fake, Trace.Off } {
+        let sup = Supervisor {}
+        Model.FakeControl.set_script(["NEXT: inspect"], true)
+        assert supervisor_launch(mut sup, agent_config(10), [], 1, 1, "x")
+        Clock.sleep_ms(31000)
+        supervisor_poll(mut sup, "x", 1)
+        assert sup.guidance is .Some(g) && g.next == "inspect"
+        assert Model.FakeControl.cancelled_streams() == 0
+    }
+}
+
+test "supervisor rejects incomplete guidance" {
+    provide { Model.Fake, Clock.Fake, Trace.Off } {
+        let sup = Supervisor {}
+        Model.FakeControl.set_script(["NEXT: partial"], false)
+        assert supervisor_launch(mut sup, agent_config(10), [], 1, 1, "x")
+        supervisor_poll(mut sup, "x", 1)
+        assert sup.job.is_none() && sup.guidance.is_none()
+    }
+}
+
+test "supervisor renders only current focus and ages out the next action" {
+    let snap = Snapshot.empty()
+    snap.pid = 13
+    snap.bundle_id = "org.editor"
+    snap.window_id = 42
+    let focus = supervisor_focus_key(snap)
+    assert focus == "13|org.editor|42"
+    let .Some(g) = guidance_parse("Verified: open\nRemaining: save\nSTOP: on error\nNEXT: check", 4, focus) else { assert false; return }
+    let stable = "[Supervisor review from turn 4; verify against the screen]\nVerified: open\nRemaining: save\nStop: on error"
+    assert guidance_render(g, 6, focus) == "$stable\nNext: check"
+    assert guidance_render(g, 7, focus) == stable
+    assert guidance_render(g, 4, "other") == ""
+}
+
+test "supervisor prompt separates review instructions from screenshot and task context" {
+    let messages = supervisor_prompt_messages("export", "menu", "opened", ["save", "close"], [42])
+    assert messages.len() == 2 && messages[0].role == "system" && messages[1].role == "user"
+    for label in ["VERIFIED:", "REMAINING:", "STOP:", "NEXT:", "DSL", "tool calls"] { assert messages[0].text.contains(label) }
+    for part in ["export", "menu", "opened", "save", "close"] { assert messages[1].text.contains(part) }
+    assert messages[0].jpeg.is_empty() && messages[1].jpeg[0] == 42
+}
+
+test "supervisor limits concurrent launches, turn frequency and run budget" {
+    provide { Model.Fake, Clock.Fake, Trace.Off } {
+        let sup = Supervisor {}
+        let config = agent_config(50)
+        for turn in [1u64, 7u64, 13u64, 19u64] {
+            assert supervisor_launch(mut sup, config, [], turn, 1, "editor")
+            assert !supervisor_launch(mut sup, config, [], turn + 6, 1, "editor")
+            supervisor_cancel(mut sup)
+            assert sup.job.is_none() && !supervisor_can_launch(sup, turn + 5)
+        }
+        assert sup.launches == 4 && sup.last_turn == 19
+        assert !supervisor_launch(mut sup, config, [], 25, 1, "editor")
+        assert Model.FakeControl.cancelled_streams() == 4
+    }
+}
+
+test "supervisor yields on empty delta then completes from accumulated text" {
+    provide { Model.Fake, Clock.Fake, Trace.Off } {
+        let sup = Supervisor {}
+        Model.FakeControl.set_script(["VERI", "", "FIED: saved\nNEXT: close"], true)
+        assert supervisor_launch(mut sup, agent_config(10), [], 3, 1, "editor")
+        supervisor_poll(mut sup, "editor", 1)
+        assert sup.job is .Some(job) && job.text == "VERI"
+        assert sup.guidance.is_none()
+        supervisor_poll(mut sup, "editor", 1)
+        assert sup.job.is_none()
+        let .Some(g) = sup.guidance else { assert false; return }
+        assert g.verified == "saved" && g.next == "close" && g.turn == 3 && g.focus == "editor"
+        supervisor_poll(mut sup, "other", 1)
+        assert sup.guidance.is_none() && Model.FakeControl.cancelled_streams() == 0
+    }
+}
+
+priv layer Model.SupervisorRejected: Model needs { Model } {
+    fn start_stream(_config: AgentConfig, _messages: Vec<ModelMessage>, _use_planner: bool) -> u64 fails { ModelError } {
+        fail ModelError { code: 503, message: "Unavailable" }
+    }
+    ..
+}
+
+test "supervisor ignores rejected launches and releases failed planner streams" {
+    provide { Model.Fake, Clock.Fake, Trace.Off } {
+        let sup = Supervisor {}
+        provide { Model.SupervisorRejected } {
+            assert !supervisor_launch(mut sup, agent_config(10), [], 1, 1, "x")
+        }
+        assert sup.launches == 0 && sup.job.is_none()
+        assert supervisor_launch(mut sup, agent_config(10), [], 1, 1, "x")
+        let .Some(job) = sup.job else { assert false; return }
+        let .Done(result) = Model.poll_stream(job.id) else { assert false; return }
+        assert result.model == "planner"
+        // The stream is now inactive, so the next fake poll returns Failed.
+        supervisor_poll(mut sup, "x", 1)
+        assert sup.job.is_none() && sup.guidance.is_none()
+    }
+}
+
+test "supervisor yields after 32 ready chunks and resumes next turn" {
+    provide { Model.Fake, Clock.Fake, Trace.Off } {
+        let sup = Supervisor {}
+        let chunks: Vec<str> = ["NEXT: "]
+        for _ in 0..31 { chunks.push("a") }
+        chunks.push("!")
+        Model.FakeControl.set_script(chunks, true)
+        assert supervisor_launch(mut sup, agent_config(10), [], 1, 1, "x")
+        supervisor_poll(mut sup, "x", 1)
+        assert sup.job is .Some(job) && job.text.len() == 37
+        supervisor_poll(mut sup, "x", 1)
+        assert sup.guidance is .Some(g) && g.next.ends_with("!")
+    }
+}
+
+test "supervisor cancels pending jobs on timeout, focus change or request replacement" {
+    provide { Model.Fake, Clock.Fake, Trace.Off } {
+        let sup = Supervisor {}
+        let config = agent_config(20)
+        Model.FakeControl.set_script(["", "", "NEXT: stale"], true)
+        assert supervisor_launch(mut sup, config, [], 1, 1, "x")
+        Clock.sleep_ms(29998)
+        supervisor_poll(mut sup, "x", 1)
+        assert sup.job.is_some()
+        supervisor_poll(mut sup, "x", 1)
+        assert sup.job.is_none() && Model.FakeControl.cancelled_streams() == 1
+        assert supervisor_launch(mut sup, config, [], 7, 1, "x")
+        supervisor_poll(mut sup, "y", 1)
+        assert sup.job.is_none() && Model.FakeControl.cancelled_streams() == 2
+        assert supervisor_launch(mut sup, config, [], 13, 1, "y")
+        supervisor_poll(mut sup, "y", 2)
+        assert sup.job.is_none() && Model.FakeControl.cancelled_streams() == 3
+        assert sup.guidance.is_none()
+    }
+}

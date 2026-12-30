@@ -43,6 +43,8 @@ priv struct Step {
     priv last_act_ax: u64 = 0
     priv last_act_ms: u64 = 0
     priv pixel_changed: bool = false
+    priv pending_cases: Vec<WatchCase> = []
+    priv pending_cases_bad: bool = false
     priv awaited_snap: Option<Snapshot> = .None
     // A wait and its target may arrive in separate deltas of one reply.
     priv snap_stale: bool = false
@@ -69,6 +71,7 @@ priv struct Step {
 }
 
 priv struct RunState {
+    priv supervisor: Supervisor = Supervisor {}
     priv auth: Authority
     priv scene: Scene
     priv turn: TurnState
@@ -147,7 +150,7 @@ priv fn agent_start(prompt: str, mode: Mode, thread: AgentThread, start: u64, ep
         prompt: prompt.clone(), mode,
         auth: Authority { epochs: epochs.baseline(), started_ms: start, nonce: start },
         scene: Scene { last_ui: "", last_tiles: [] },
-        turn: TurnState { tier: .Fast, retries: 0, last_actions: [], loops: LoopRing.new() },
+        turn: TurnState { retries: 0, last_actions: [], loops: LoopRing.new() },
         transcript: Transcript {
             result: agent_new(), heard: [prompt.clone()], events: [.Heard { text: prompt.clone(), at_ms: start }],
             thread: thread.context_block(prompt, false, THREAD_HISTORY), thread_history: thread.history_messages(THREAD_HISTORY),
@@ -279,6 +282,23 @@ priv fn agent_dispatch(mut run: RunState, mut step: Step, batch: Vec<Action>, co
         if !(polled is .Continue) { return polled }
         let held = agent_hold_for_speech(mut run, mut step)
         if !(held is .Continue) { return held }
+        if raw is .Rejected(err) {
+            step.pending_cases = []
+            step.pending_cases_bad = true
+            return agent_look_receipt(mut run, "Invalid command: $err")
+        }
+        if raw is .OnCase(c) {
+            if !config.enable_watchers { return agent_look_receipt(mut run, "Watchers disabled") }
+            if !step.pending_cases_bad { step.pending_cases.push(c.clone()) }
+            continue
+        }
+        if raw is .Arm(ms) {
+            if !config.enable_watchers { return agent_look_receipt(mut run, "Watchers disabled") }
+            if step.pending_cases_bad { return agent_look_receipt(mut run, "Invalid watcher batch") }
+            if watch_cases_validate_batch(step.pending_cases) is .Err(err) { return agent_look_receipt(mut run, err) }
+            return agent_race(mut run, mut step, ms, config)
+        }
+        if raw is .Policy(src) { return agent_run_policy(mut run, mut step, src, config) }
         let mapped_action = match agent_map_action(raw, run.scene.shown_closeup, step.frame) {
             .Ok(mapped) => mapped.clone(),
             .Err(reason) => { run.transcript.receipt_ax = .None; run.transcript.receipt = reason.clone(); return .Look },
@@ -487,7 +507,7 @@ priv fn agent_act(mut run: RunState, mut step: Step, action: Action, config: Age
     if action is .Expect(_) {
         step.event.guard_ms += out.duration_ms - pre_ms
         step.event.guard_timeout = guard == .Missed
-        if guard == .Private { run.auth.safety_stop = true; return turn_fault(run, .Private) }
+        if guard == .Private { return turn_fatal(mut run, .Private) }
     }
     if !out.ok {
         if AgentExecutor.confirmation_change() is .Some(issue) {
@@ -498,8 +518,7 @@ priv fn agent_act(mut run: RunState, mut step: Step, action: Action, config: Age
         }
         run.transcript.receipt_ax = .None
         if status == .Private {
-            run.auth.safety_stop = true
-            return turn_fault(run, .Private)
+            return turn_fatal(mut run, .Private)
         }
         if out.denied && run.policy.unattended && !agent_cancelled(run.auth.epochs) {
             if status == .MonitorLost || !AgentExecutor.tap_ready() {
@@ -593,7 +612,7 @@ priv fn agent_regime_start(mut run: RunState, step: Step, config: AgentConfig) n
         motion_active: run.scene.motion.active,
         candidate: !config.motion_model.is_empty() && (run.scene.motion.active || motion_route_promoted(step.snap)),
         lease_left: run.scene.lease_left,
-        stalled: run.turn.escalation_reason == "stall review",
+        stalled: turn_stall_review(run.turn),
         route_available: route_ok,
     }
     if run.scene.regime.pending.is_some() || !regime_sparse_probe_due(run.scene.regime, step.snap, input) { return }
@@ -774,6 +793,7 @@ priv fn agent_drain(mut run: RunState, mut step: Step, res: ModelStreamResult, t
     step.event.model_ms = res.total_ms
     let acted = agent_dispatch(mut run, mut step, tail, config)
     if !(acted is .Continue) { return acted }
+    if !step.pending_cases.is_empty() { return agent_look_receipt(mut run, "Missing arm after on cases") }
     if !res.normal_stop {
         if !step.actions.is_empty() || step.previewed { return .Continue }
         return .Retry("Stream ended abnormally")
@@ -784,14 +804,21 @@ priv fn agent_drain(mut run: RunState, mut step: Step, res: ModelStreamResult, t
 }
 
 priv fn agent_step(mut run: RunState, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Model, Clock, Ui, Trace } {
+    let request_id = run.auth.request_id
+    defer {
+        if run.auth.request_id != request_id || run.auth.safety_stop {
+            supervisor_cancel(mut run.supervisor)
+            run.supervisor.guidance = .None
+        }
+    }
     // A completed decision must never change the model or AX lease mid-stream.
     agent_regime_poll(mut run)
     let step = match move agent_observe(mut run, config) {
         .Ok(observed) => observed,
         .Err(fault) => {
             Ui.error(fault_message(fault))
-            let event = agent_event(run.transcript.result.turns.len() + 1, "ax", 0.0, run.turn.tier == .Planner)
-            event.escalation_reason = run.turn.escalation_reason.clone()
+            let event = agent_event(run.transcript.result.turns.len() + 1, "ax", 0.0, turn_is_planner(run.turn))
+            event.escalation_reason = turn_plan_label(run.turn)
             agent_record(mut run.transcript.result, move event)
             run.turn.agent_steps_since_human += 1
             let failed = agent_transient(mut run, fault)
@@ -799,6 +826,7 @@ priv fn agent_step(mut run: RunState, config: AgentConfig) -> StepOutcome needs 
         },
     }
     agent_regime_observed(mut run.scene, step.snap, route_is_lean(step.route))
+    if config.async_supervisor { supervisor_poll(mut run.supervisor, supervisor_focus_key(step.snap), run.auth.request_id) }
     if !config.run_policy.unattended && run.transcript.result.turns.is_empty() && run.prompt.trim().starts_with("when") && parse_dsl_line(run.prompt) is .Some(action) {
         if agent_arm_trigger(mut run, action, false) {
             let watched = agent_watch(mut run, config)
@@ -807,7 +835,7 @@ priv fn agent_step(mut run: RunState, config: AgentConfig) -> StepOutcome needs 
     }
     agent_prepare_model(mut run, mut step, config)
     let streamed = agent_stream_messages(mut run, mut step, config, .None)
-    if run.turn.plan_once {
+    if turn_is_plan_once(run.turn) {
         let aborted = step.route == .Planner && step.event.ttft_ms == 0.0 && run.scene.motion.active
         if aborted { run.turn.plan_aborts += 1 }
         let pending = step.route != .Planner || aborted
@@ -844,14 +872,27 @@ priv fn agent_step(mut run: RunState, config: AgentConfig) -> StepOutcome needs 
     let failed = outcome is .Retry(_) || outcome is .Missed(_)
     let steered = outcome is .Steered
     if !waiting && !failed && !steered && !step.actions.is_empty() { agent_record_turn(mut run, step) }
-    let reviewed = turn_review(mut run, step, move outcome, Clock.now_ms())
+    let reviewed = turn_review(mut run, step, move outcome, Clock.now_ms(), config.async_supervisor)
+    if run.turn.launch_supervisor {
+        run.turn.launch_supervisor = false
+        let jpeg = if step.frame is .Some(f) && f.privacy_complete { f.jpeg.clone() } else { [] }
+        let messages = supervisor_prompt_messages(std.text.join(run.transcript.heard, "\n"), step.ui,
+            std.text.join(run.transcript.digest, "\n"), run.turn.recent_ui_actions, jpeg)
+        if supervisor_launch(mut run.supervisor, config, messages, run.transcript.result.turns.len(), run.auth.request_id, supervisor_focus_key(step.snap)) {
+            stall_after_plan(mut run.turn.stall)
+        } else {
+            turn_plan(mut run.turn, .StallReview, true)
+        }
+    }
     if run.scene.motion_fails >= 2 {
         run.scene.motion_fails = 0
         run.scene.motion_cooldown = MOTION_COOLDOWN_TURNS
         agent_fast(mut run)
     }
     run.clicked_toggles = move step.clicked_toggles
-    if reviewed is .Retry(_) && (!run.policy.unattended || run.turn.retries >= 1) { step.event.escalation_reason = run.turn.escalation_reason.clone() }
+    if reviewed is .Retry(_) && (!run.policy.unattended || run.turn.retries >= 1) {
+        step.event.escalation_reason = if run.scene.motion_cooldown == MOTION_COOLDOWN_TURNS { "" } else { plan_reason_label(.Retry) }
+    }
     agent_record(mut run.transcript.result, move step.event)
     reviewed
 }
@@ -878,11 +919,12 @@ priv fn agent_run(prompt: str, mode: Mode, config: AgentConfig, thread: AgentThr
     let run = agent_start(prompt, mode, thread, start, agent_epochs())
     run.transcript.annotations_seen = Ui.annotation_state().removal_version
     run.policy = config.run_policy
+    if run.policy.stay_in_window && Desktop.focused_context() is .Some(front) && front.pid > 0 {
+        Desktop.set_capture_scope(front.pid)
+    }
     run.auth.budget_ms = std.num.min(config.max_seconds, std.u64.MAX / 1000) * 1000
     if run.policy.unattended {
-        run.turn.tier = .Planner
-        run.turn.plan_once = true
-        run.turn.escalation_reason = "initial plan"
+        turn_plan(mut run.turn, .Initial, true)
     }
     let running = if !run.policy.unattended && agent_match_reflex(prompt) is .Some(plan) {
         let outcome = agent_reflex(mut run, plan)
@@ -891,9 +933,11 @@ priv fn agent_run(prompt: str, mode: Mode, config: AgentConfig, thread: AgentThr
     } else { true }
     while running {
         let outcome = agent_next(mut run, config)
-        Trace.line("step ${run.transcript.result.turns.len()} planner=${run.turn.tier == .Planner} -> ${agent_outcome_label(outcome)}")
+        Trace.line("step ${run.transcript.result.turns.len()} planner=${turn_is_planner(run.turn)} -> ${agent_outcome_label(outcome)}")
         running = agent_advance(mut run, outcome)
     }
     agent_regime_cancel(mut run.scene.regime)
+    supervisor_cancel(mut run.supervisor)
+    if run.policy.stay_in_window { Desktop.set_capture_scope(0) }
     agent_finish(move run)
 }

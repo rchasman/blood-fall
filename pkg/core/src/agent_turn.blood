@@ -1,9 +1,9 @@
 namespace fall.core
 
 priv struct TurnState {
-    priv tier: Tier
+    priv schedule: PlannerSchedule = .Fast
     priv last_route: TurnRoute = .Fast
-    priv plan_once: bool = false
+    priv launch_supervisor: bool = false
     priv plan_aborts: u64 = 0
     priv stall: StallTracker = StallTracker {}
     priv live_stall_warned: bool = false
@@ -15,7 +15,6 @@ priv struct TurnState {
     priv no_progress: u64 = 0
     priv acted_or_waited: bool = false
     priv done_challenged: bool = false
-    priv escalation_reason: str = ""
     priv attempts: AttemptLedger = AttemptLedger {}
     priv loops: LoopRing
     priv cycles: CycleTracker = CycleTracker {}
@@ -34,9 +33,45 @@ const MAX_RETRIES: u64 = 3
 const TILE_CHANGE_LEVEL: u8 = 5
 
 @derive(Copy, Eq)
-priv enum Tier {
+priv enum PlanReason { Initial, Retry, Missed, LoopWarning, StallReview }
+
+@derive(Copy, Eq)
+priv enum PlannerSchedule {
     Fast
-    Planner
+    Once(PlanReason)
+    Sustained(PlanReason)
+}
+
+priv fn turn_plan(mut turn: TurnState, reason: PlanReason, once: bool) {
+    turn.schedule = if once { .Once(reason) } else { .Sustained(reason) }
+}
+
+priv fn turn_is_planner(turn: TurnState) -> bool { turn.schedule != .Fast }
+
+priv fn turn_is_plan_once(turn: TurnState) -> bool { turn.schedule is .Once(_) }
+
+priv fn turn_stall_review(turn: TurnState) -> bool {
+    match turn.schedule {
+        .Once(.StallReview) | .Sustained(.StallReview) => true,
+        _ => false,
+    }
+}
+
+priv fn plan_reason_label(reason: PlanReason) -> str {
+    match reason {
+        .Initial => "initial plan",
+        .Retry => "retry",
+        .Missed => "missed",
+        .LoopWarning => "loop warning",
+        .StallReview => "stall review",
+    }
+}
+
+priv fn turn_plan_label(turn: TurnState) -> str {
+    match turn.schedule {
+        .Fast => "",
+        .Once(reason) | .Sustained(reason) => plan_reason_label(reason),
+    }
 }
 
 priv enum StepOutcome {
@@ -99,6 +134,11 @@ priv fn turn_fault(run: RunState, fault: Fault) -> StepOutcome needs {} {
         .Stale(reason) => if run.policy.unattended { .Look } else { .Retry(reason.clone()) },
         .Transient(reason) => if run.policy.unattended { .Look } else { .Failed(reason.clone()) },
     }
+}
+
+priv fn turn_fatal(mut run: RunState, fault: Fault) -> StepOutcome needs {} {
+    if fault is .MonitorLost || fault is .Private { run.auth.safety_stop = true }
+    turn_fault(run, fault)
 }
 
 priv fn turn_outside_window(run: RunState, action: Action) -> bool {
@@ -172,7 +212,10 @@ priv fn agent_check_loop(mut run: RunState, step: Step) -> StepOutcome {
             .Continue
         },
         .Warn(p) => {
-            if run.policy.unattended { run.turn.tier = .Planner; run.turn.plan_once = true }
+            if run.policy.unattended {
+                let reason: PlanReason = if turn_stall_review(run.turn) { .StallReview } else { .LoopWarning }
+                turn_plan(mut run.turn, reason, true)
+            }
             .Retry("You repeated a $p-step loop without changing the screen. Try a completely different approach or explain what is blocking you.")
         },
         .Halt(p) if turn_persists(run) => {
@@ -218,14 +261,8 @@ priv fn agent_failed_action(action: Action, actions: Vec<Action>) -> Action {
 }
 
 priv fn agent_fast(mut run: RunState) {
-    run.turn.tier = .Fast
-    run.turn.plan_once = false
+    run.turn.schedule = .Fast
     run.turn.progress = 0
-    run.turn.escalation_reason = ""
-}
-
-priv fn turn_stall_review(turn: TurnState) -> bool {
-    turn.tier == .Planner && turn.escalation_reason == "stall review"
 }
 
 priv fn agent_recover_loop(mut run: RunState, warning: str) {
@@ -233,9 +270,8 @@ priv fn agent_recover_loop(mut run: RunState, warning: str) {
     run.turn.retries = 0
     run.turn.loops.reset()
     run.turn.no_progress = 0
-    run.turn.tier = .Planner
-    run.turn.plan_once = true
-    run.turn.escalation_reason = if route_is_motion(run.turn.last_route) { "stall review" } else { "loop warning" }
+    let reason: PlanReason = if route_is_motion(run.turn.last_route) { .StallReview } else { .LoopWarning }
+    turn_plan(mut run.turn, reason, true)
     agent_ledger_entry(mut run, "Warning: $warning")
 }
 
@@ -257,7 +293,7 @@ priv fn turn_finish(mut run: RunState, move outcome: StepOutcome, at_ms: u64) ->
     outcome
 }
 
-priv fn turn_review(mut run: RunState, step: Step, move outcome: StepOutcome, at_ms: u64) -> StepOutcome needs {} {
+priv fn turn_review(mut run: RunState, step: Step, move outcome: StepOutcome, at_ms: u64, async_sup: bool = false) -> StepOutcome needs {} {
     if outcome is .Continue || outcome is .Missed(_) {
         let verdict = agent_check_loop(mut run, step)
         if outcome is .Missed(reason) && verdict is .Retry(warning) {
@@ -274,12 +310,9 @@ priv fn turn_review(mut run: RunState, step: Step, move outcome: StepOutcome, at
         }
         agent_ledger_entry(mut run, "failed: ${step.failed_action} ($reason)")
     }
-    if outcome is .Retry(_) && (!run.policy.unattended || run.turn.retries >= 1) {
-        run.turn.escalation_reason = "retry"
-    }
     if outcome is .Continue && step.ui_changed {
         relax_blocking(mut run.turn.attempts)
-        if run.turn.tier == .Planner { run.turn.progress += 1 }
+        if turn_is_planner(run.turn) { run.turn.progress += 1 }
     } else { run.turn.progress = 0 }
     if outcome is .Steered || outcome is .Missed(_) || outcome is .HumanActed { run.turn.last_actions = [] }
     else if step.ui_changed || (!(outcome is .Retry(_)) && !step.repeat_blocked) { run.turn.last_actions = step.actions.clone() }
@@ -316,18 +349,19 @@ priv fn turn_review(mut run: RunState, step: Step, move outcome: StepOutcome, at
             }
             // Keep counting urgent turns so review resumes as soon as the timer expires or deferral caps out.
             let due = stall_observe(mut run.turn.stall, key, has_countdown)
+            if async_sup && run.supervisor.job.is_some() { break }
             if stall_review_ready(mut run.turn.stall, due, urgent_countdown, obs_ms) {
                 if !turn_stall_review(run.turn) {
                     agent_ledger_entry(mut run, "Stall review: ${run.turn.stall.turns} UI turns (${run.turn.stall.revisits} revisits) without completion. Stop repeating the sequence and inspect the full screen.")
                 }
-                if regime_current(run.scene.regime) == .Live && !run.turn.live_stall_warned && !run.turn.plan_once {
+                if async_sup && supervisor_can_launch(run.supervisor, run.transcript.result.turns.len()) {
+                    run.turn.launch_supervisor = true
+                } else if regime_current(run.scene.regime) == .Live && !run.turn.live_stall_warned && !turn_is_plan_once(run.turn) {
                     run.turn.live_stall_warned = true
                     stall_after_plan(mut run.turn.stall)
                     agent_fast(mut run)
                 } else {
-                    run.turn.tier = .Planner
-                    run.turn.plan_once = true
-                    run.turn.escalation_reason = "stall review"
+                    turn_plan(mut run.turn, .StallReview, true)
                 }
             }
             break
@@ -350,8 +384,8 @@ priv fn agent_advance(mut run: RunState, outcome: StepOutcome) -> bool needs {} 
         },
         .Parked => return agent_close(mut run, true, "Paused. Speak to continue."),
         .Missed(_) => {
-            run.turn.tier = .Planner
-            run.turn.plan_once = run.policy.unattended
+            let reason: PlanReason = if turn_stall_review(run.turn) { .StallReview } else { .Missed }
+            turn_plan(mut run.turn, reason, run.policy.unattended)
             run.turn.retries = 0
             run.turn.misses += 1
             if run.turn.misses >= MAX_MISSES {
@@ -371,8 +405,7 @@ priv fn agent_advance(mut run: RunState, outcome: StepOutcome) -> bool needs {} 
             }
             if run.policy.unattended { run.turn.misses = 0 }
             if !run.policy.unattended || run.turn.retries >= 1 {
-                run.turn.tier = .Planner
-                run.turn.plan_once = run.policy.unattended
+                turn_plan(mut run.turn, .Retry, run.policy.unattended)
             }
             if run.turn.retries == MAX_RETRIES {
                 if !turn_persists(run) { return agent_close(mut run, false, reason) }

@@ -22,7 +22,7 @@ pub extern service StreamHooks {
 
 @derive(std.Eq)
 priv struct StreamScope {
-    display: u32, bounds: fall.core.Rect, blocklist_hash: u64, blocked: Vec<str>,
+    only_pid: i32 = 0, display: u32, bounds: fall.core.Rect, blocklist_hash: u64, blocked: Vec<str>,
 }
 
 priv fn stream_scope(display: u32, bounds: fall.core.Rect, blocked: Vec<str>) -> StreamScope {
@@ -34,6 +34,68 @@ priv fn stream_scope(display: u32, bounds: fall.core.Rect, blocked: Vec<str>) ->
     StreamScope { display, bounds, blocklist_hash: hash, blocked: blocked.clone() }
 }
 
+pub fn stream_set_capture_scope(pid: i32) needs { LibDl, ObjcApi, InputCgApi } {
+    if pid == 0 { ax_reset_quarantine() }
+    let rt = ObjcRt.open()
+    rt.with_pool() {
+        let images: Vec<u64> = stream_with(rt) { mut state =>
+            if state.capture_scope_pid == pid { return [] }
+            state.capture_scope_pid = pid
+            state.retry_after = 0
+            stream_drop(mut state)
+        }
+        stream_release_images(images)
+    }
+}
+
+pub fn stream_capture_scope_pid() -> i32 needs { LibDl, ObjcApi, InputCgApi } {
+    let rt = ObjcRt.open()
+    rt.with_pool() { stream_with(rt) { mut state => state.capture_scope_pid } }
+}
+
+// CG returns front-to-back order. Never use the app-filtered capture list for hit testing.
+priv fn stream_point_covered(pt: fall.core.Point, scoped_pid: i32, own: i32, count: u64, at: (u64) -> Option<StreamGeometry>) -> bool {
+    for i in 0..count {
+        let .Some(window) = at(i) else { return true }
+        if window.pid == own || window.layer < 0 { continue }
+        let r = window.bounds
+        if pt.x >= r.x && pt.y >= r.y && pt.x < r.x + r.width && pt.y < r.y + r.height {
+            return window.pid != scoped_pid
+        }
+    }
+    // Missing geometry cannot prove that the app will receive the event.
+    true
+}
+
+pub fn stream_point_covered_by_other(pt: fall.core.Point, scoped_pid: i32) -> bool needs { LibDl, ObjcApi, InputCgApi, std.Unsafe } {
+    if scoped_pid == 0 { return false }
+    let rt = ObjcRt.open()
+    rt.with_pool() {
+        if rt.msg0_i32(ax_front(rt), rt.sel("processIdentifier")) != scoped_pid { return true }
+        let list = InputCgApi.window_info(sys_sym("CGWindowListCopyWindowInfo"), 17, 0)
+        if list == 0 { return true }
+        defer rt.cf_release_safe(list)
+        let decode = sys_sym("CGRectMakeWithDictionaryRepresentation")
+        stream_point_covered(pt, scoped_pid, capture_pid(rt), rt.msg0(list, rt.sel("count"))) { i =>
+            let info = ax_at(rt, list, i)
+            let pid = rt.msg0_i32(window_value(rt, info, "kCGWindowOwnerPID"), rt.sel("intValue"))
+            let layer = rt.msg0_i32(window_value(rt, info, "kCGWindowLayer"), rt.sel("intValue"))
+            let bounds = ax_secret_bounds(decode, window_value(rt, info, "kCGWindowBounds"))?
+            .Some(StreamGeometry { id: 0, pid, layer, bounds })
+        }
+    }
+}
+
+priv fn stream_only_pid(rt: ObjcRt, front: i32) -> i32 needs { LibDl, ObjcApi, InputCgApi } {
+    stream_with(rt) { mut state => if front > 0 && state.capture_scope_pid == front { front } else { 0i32 } }
+}
+
+priv fn stream_live_scope(rt: ObjcRt, display: u32, bounds: fall.core.Rect) -> StreamScope needs { CaptureSystem, std.Unsafe } {
+    let scope = stream_scope(display, bounds, ax_blocked_entries())
+    scope.only_pid = stream_only_pid(rt, rt.msg0_i32(ax_front(rt), rt.sel("processIdentifier")))
+    scope
+}
+
 priv struct StreamKey {
     scope: StreamScope, max_width: u32, width: u64, height: u64, excluded: Vec<i32>,
 }
@@ -43,7 +105,11 @@ priv fn stream_key(rt: ObjcRt, scope: StreamScope, max_width: u32, config: u64, 
         excluded: excluded.clone() }
 }
 
+@derive(Copy)
+priv struct StreamGeometry { id: u32, pid: i32, layer: i32, bounds: fall.core.Rect }
+
 priv struct StreamWindows {
+    geometry: Vec<StreamGeometry> = []
     reason: str = "unsafe:incomplete", fingerprint: u64 = 0,
     key: str = "", allowed: bool = false, own: i32 = 0, protected: Vec<i32> = [], visible: Vec<i32> = [], complete: bool = false,
 }
@@ -67,14 +133,22 @@ priv struct StreamFrame {
     width: u32, height: u32, revision: u64 = 0, input_epoch: u64 = 0,
 }
 
-priv struct StreamHit { velocity: Option<StreamFrame> = .None, image: u64, displayed_ms: u64, before: fall.core.SecretRects, after: fall.core.SecretRects, excluded: Vec<i32>, windows: StreamWindows }
+priv struct StreamHit { only_pid: i32 = 0, velocity: Option<StreamFrame> = .None, image: u64, displayed_ms: u64, before: fall.core.SecretRects, after: fall.core.SecretRects, excluded: Vec<i32>, windows: StreamWindows }
 
 priv fn stream_enabled(value: str) -> bool { value != "0" }
 
 priv fn stream_accept(frame: StreamStamp, scans: Vec<StreamScan>, after: StreamScan, last_input_ms: u64, now: u64) -> Option<fall.core.SecretRects> {
-    if frame.generation != after.generation || !after.masks.complete || !(frame.displayed_ms > last_input_ms || frame.heartbeat > last_input_ms) ||
-        frame.heartbeat < frame.displayed_ms || frame.heartbeat > now || now - frame.heartbeat > 350 ||
-        after.ended_ms <= frame.displayed_ms || after.ended_ms > now || now - after.ended_ms > 350 { return .None }
+    if !stream_fresh(frame, after, now) { return .None }
+    stream_bracketed(frame, scans, after, last_input_ms)
+}
+
+priv fn stream_fresh(frame: StreamStamp, after: StreamScan, now: u64) -> bool {
+    frame.heartbeat <= now && now - frame.heartbeat <= 350 && after.ended_ms <= now && now - after.ended_ms <= 350
+}
+
+priv fn stream_bracketed(frame: StreamStamp, scans: Vec<StreamScan>, after: StreamScan, last_input_ms: u64) -> Option<fall.core.SecretRects> {
+    if frame.generation != after.generation || !after.masks.complete || frame.heartbeat <= last_input_ms ||
+        frame.heartbeat < frame.displayed_ms || after.ended_ms <= frame.displayed_ms { return .None }
     let latest = 0u64
     let matches: Option<fall.core.SecretRects> = .None
     for scan in scans {
@@ -91,20 +165,20 @@ priv fn stream_accept(frame: StreamStamp, scans: Vec<StreamScan>, after: StreamS
 }
 
 priv fn stream_velocity(state: ScreenStreamState, stamp: StreamStamp, after: StreamScan, now: u64) -> Option<StreamFrame> {
-    if stamp.fingerprint == 0 || stamp.fingerprint != state.fingerprint || stamp.revision != state.revision ||
+    if !stream_fresh(stamp, after, now) || stamp.fingerprint == 0 || stamp.fingerprint != state.fingerprint || stamp.revision != state.revision ||
         !after.masks.rects.is_empty() { return .None }
     let best: Option<StreamFrame> = .None
-    let distance = 51u64
+    let distance = 201u64
     for f in state.prev_frames {
         if f.displayed_ms >= stamp.displayed_ms { continue }
         let delta = stamp.displayed_ms - f.displayed_ms
-        if delta < 150 || delta > 250 || f.generation != stamp.generation || f.revision != stamp.revision ||
+        if delta < 90 || delta > 400 || f.generation != stamp.generation || f.revision != stamp.revision ||
             f.fingerprint != stamp.fingerprint || f.previous_fingerprint != stamp.fingerprint || f.image == 0 { continue }
         if state.key is .Some(key) && (f.width.to_u64() != key.width || f.height.to_u64() != key.height) { continue }
         let gap = if delta > 200 { delta - 200 } else { 200 - delta }
         if gap >= distance { continue }
         let older = StreamStamp { displayed_ms: f.displayed_ms, heartbeat: f.displayed_ms, generation: f.generation }
-        let .Some(before) = stream_accept(older, state.scans, after, state.last_input_ms, now) else { continue }
+        let .Some(before) = stream_bracketed(older, state.scans, after, state.last_input_ms) else { continue }
         if !before.rects.is_empty() { continue }
         let candidate = f
         candidate.input_epoch = after.epoch
@@ -128,6 +202,7 @@ priv fn stream_clear_velocity(mut state: ScreenStreamState) -> Vec<u64> {
     if state.velocity is .Some(f) { images.push(f.image) }
     state.velocity = .None
     state.revision += 1
+    state.clean_fingerprint = 0
     state.image_fingerprint = 0
     state.previous_fingerprint = 0
     state.fingerprint = 0
@@ -145,6 +220,14 @@ priv fn stream_observe(mut state: ScreenStreamState, fingerprint: u64) -> Vec<u6
     images
 }
 
+priv fn stream_invalidate_input(mut state: ScreenStreamState) -> Vec<u64> {
+    // Keep only the geometry baseline so the next sample can be checked against a fresh scan.
+    let geometry = state.fingerprint
+    let removed = stream_clear_velocity(mut state)
+    state.fingerprint = geometry
+    removed
+}
+
 priv fn stream_input(begin: bool) needs { LibDl, CoreSysApi, ObjcApi, InputCgApi } {
     let rt = ObjcRt.open()
     rt.with_pool() {
@@ -153,7 +236,7 @@ priv fn stream_input(begin: bool) needs { LibDl, CoreSysApi, ObjcApi, InputCgApi
                 state.inputs -= 1
                 state.last_input_ms = sys_now_ms()
             }
-            stream_clear_velocity(mut state)
+            stream_invalidate_input(mut state)
         }
         stream_release_images(removed)
     }
@@ -213,7 +296,7 @@ priv fn stream_rebuild(rt: ObjcRt, content: u64, scope: StreamScope, bounds: CgR
     }
     if content == 0 { return StreamNowResult {} }
     defer LibDl.call_ptr_void(rt.release, content)
-    let (filter, excluded, allowed) = capture_filter(rt, content, scope.display, scope.blocked)
+    let (filter, excluded, allowed) = capture_filter(rt, content, scope.display, scope.blocked, .Some(scope.only_pid))
     defer { if filter != 0 { LibDl.call_ptr_void(rt.release, filter) } }
     if !allowed { stream_reject(rt, windows.key); return StreamNowResult { reason: "unsafe:filter" } }
     if filter == 0 { return StreamNowResult {} }
@@ -224,9 +307,9 @@ priv fn stream_rebuild(rt: ObjcRt, content: u64, scope: StreamScope, bounds: CgR
     if capture_configure(rt, config, bounds, .None, scale, width, false).is_none() { return StreamNowResult {} }
     let key = stream_key(rt, scope, width, config, excluded)
     if !stream_key_usable(key, scope, width, windows) { return StreamNowResult {} }
-    stream_configure(rt, config)
+    stream_configure(rt, config, scope.only_pid)
     let epoch = input_epoch()
-    let prior = ax_secret_rects(scope.bounds, 25)
+    let prior = ax_secret_rects(scope.bounds, 25, .Some(excluded.clone()), .Some(scope.only_pid))
     stream_check_masks(rt, windows.key, prior)
     let ended = sys_now_ms()
     let history = stream_history_enabled(rt)
@@ -289,7 +372,7 @@ priv fn stream_now(rt: ObjcRt, display: u32, bounds: CgRect, width: u32, deadlin
         let _ = stream_stop(rt, budget)
         return StreamNowResult {}
     }
-    let scope = stream_scope(display, capture_area(bounds), ax_blocked_entries())
+    let scope = stream_live_scope(rt, display, capture_area(bounds))
     let epoch = input_epoch()
     let (image, stamp) = stream_latest(rt)
     let list = InputCgApi.window_info(sys_sym("CGWindowListCopyWindowInfo"), 17, 0)
@@ -320,16 +403,16 @@ priv fn stream_now(rt: ObjcRt, display: u32, bounds: CgRect, width: u32, deadlin
     if probe_after is .Some(last) {
         if stamp.displayed_ms <= last { capture_release_image(image); return StreamNowResult { reason: "stale" } }
     }
-    let masks = ax_secret_rects_in(list, scope.bounds, sys_now_ms() + 25)
+    let masks = ax_secret_rects_in(list, scope.bounds, std.num.min(budget, sys_now_ms() + 25), .Some(key.excluded.clone()), .Some(scope.only_pid))
     let after = StreamScan { ended_ms: sys_now_ms(), generation: stamp.generation, epoch, masks }
     let valid = input_epoch() == epoch && capture_area(capture_bounds(display)) == scope.bounds &&
-        (ax_with_state() { _rt, mut state => state.blocked == scope.blocked })
+        stream_live_scope(rt, display, scope.bounds) == scope
     let (w, h) = capture_size(image)
     let (accepted, reason, velocity) = stream_with(rt) { mut state =>
         if !valid || state.failed || stamp.generation != state.generation || state.inputs != 0 {
             return (Option<fall.core.SecretRects>.None, "epoch", Option<StreamFrame>.None)
         }
-        let ok = stream_accept(stamp, state.scans, after, state.last_input_ms, sys_now_ms())
+        let ok = stream_validate_sample(mut state, stamp, after, windows.fingerprint, sys_now_ms())
         // An accepted scan can still miss if the image dimensions differ from the key.
         let reason = if ok.is_some() { "replace" } else { stream_scan_miss(stamp, state.scans, after, state.last_input_ms) }
         let candidate = if probe_after.is_none() && ok.is_some() && w == key.width && h == key.height {
@@ -341,7 +424,7 @@ priv fn stream_now(rt: ObjcRt, display: u32, bounds: CgRect, width: u32, deadlin
     stream_check_masks(rt, windows.key, after.masks)
     if accepted is .Some(before) {
         if w == key.width && h == key.height {
-            return StreamNowResult { reason: "ready", hit: .Some(StreamHit { velocity, image, displayed_ms: stamp.displayed_ms, before,
+            return StreamNowResult { reason: "ready", hit: .Some(StreamHit { only_pid: scope.only_pid, velocity, image, displayed_ms: stamp.displayed_ms, before,
                 after: move after.masks, excluded: move key.excluded, windows }) }
         }
     }
@@ -350,6 +433,7 @@ priv fn stream_now(rt: ObjcRt, display: u32, bounds: CgRect, width: u32, deadlin
 }
 
 priv struct ScreenStreamState {
+    capture_scope_pid: i32 = 0
     delegate: u64 = 0
     stream: u64 = 0
     generation: u64 = 0
@@ -357,6 +441,8 @@ priv struct ScreenStreamState {
     image: u64 = 0
     fingerprint: u64 = 0
     revision: u64 = 0
+    clean_fingerprint: u64 = 0
+    shown: Vec<ShownFrame> = []
     image_fingerprint: u64 = 0
     previous_fingerprint: u64 = 0
     image_width: u32 = 0
@@ -395,6 +481,109 @@ priv fn stream_with<R>(rt: ObjcRt, work: (mut ScreenStreamState) -> R) -> R need
     let state = std.hot.box_take<ScreenStreamState>(slot)
     defer std.hot.box_put(slot, move state)
     work(mut state)
+}
+
+priv struct ShownFrame {
+    id: u64, bounds: fall.core.Rect, rgba: Vec<u8>, w: u64, h: u64, window: str, display: u32,
+}
+
+priv fn stream_shown_rgb(shown: Vec<ShownFrame>, frame_id: u64, at: Vec<fall.core.Point>) -> Vec<u32> {
+    for frame in shown {
+        if frame.id != frame_id { continue }
+        let b = frame.bounds
+        let w = frame.w
+        let h = frame.h
+        if !capture_valid_rect(b) || w == 0 || h == 0 || w > frame.rgba.len() / 4 / h { return [] }
+        let colors: Vec<u32> = []
+        for p in at {
+            if !(p.x >= b.x && p.y >= b.y && p.x < b.x + b.width && p.y < b.y + b.height) { return [] }
+            let x = std.num.min(w - 1, ((p.x - b.x) * w.to_f64() / b.width).to_u64())
+            let y = std.num.min(h - 1, ((p.y - b.y) * h.to_f64() / b.height).to_u64())
+            let r = 0u32
+            let g = 0u32
+            let blue = 0u32
+            let n = 0u32
+            for row in (std.num.max(1u64, y) - 1)..std.num.min(h, y + 2) {
+                for col in (std.num.max(1u64, x) - 1)..std.num.min(w, x + 2) {
+                    let i = (row * w + col) * 4
+                    r += frame.rgba[i].to_u32()
+                    g += frame.rgba[i + 1].to_u32()
+                    blue += frame.rgba[i + 2].to_u32()
+                    n += 1
+                }
+            }
+            colors.push((r / n) * 65536 + (g / n) * 256 + blue / n)
+        }
+        return move colors
+    }
+    []
+}
+
+priv fn stream_sample_shown(frame_id: u64, at: Vec<fall.core.Point>) -> Vec<u32> needs { CaptureSystem, std.Unsafe } {
+    let rt = ObjcRt.open()
+    rt.with_pool() {
+        let display = stream_with(rt) { mut state =>
+            for frame in state.shown { if frame.id == frame_id { return frame.display } }
+            0u32
+        }
+        if display == 0 { return [] }
+        let windows = stream_current_windows(rt, display)
+        let safe = capture_motion_ready(rt, display) && windows.complete && windows.allowed
+        stream_with(rt) { mut state =>
+            for frame in state.shown {
+                if frame.id == frame_id && (!safe || frame.window != windows.key) { state.shown = []; return [] }
+            }
+            stream_shown_rgb(state.shown, frame_id, at)
+        }
+    }
+}
+
+priv fn stream_validate_sample(mut state: ScreenStreamState, stamp: StreamStamp, after: StreamScan, fingerprint: u64, now: u64) -> Option<fall.core.SecretRects> {
+    let ok = stream_accept(stamp, state.scans, after, state.last_input_ms, now)
+    if ok.is_some() && after.masks.rects.is_empty() && stamp.fingerprint == fingerprint && stamp.revision == state.revision {
+        state.clean_fingerprint = stamp.fingerprint
+    }
+    ok
+}
+
+priv fn stream_sense_needs_probe(state: ScreenStreamState, only_pid: i32) -> bool {
+    only_pid == 0 && state.inputs == 0 && state.clean_fingerprint == 0
+}
+
+priv fn stream_sense_allowed(state: ScreenStreamState, only_pid: i32, fingerprint: u64) -> bool {
+    state.inputs == 0 && (only_pid != 0 || (fingerprint != 0 && state.clean_fingerprint == fingerprint && state.image_fingerprint == fingerprint))
+}
+
+priv fn stream_sense(view: fall.core.Rect, cols: u32, rows: u32) -> Option<fall.core.SenseGrid> needs { CaptureSystem, std.Unsafe } {
+    if cols == 0 || cols > 128 || rows == 0 || rows > 72 || !capture_valid_rect(view) { return .None }
+    let rt = ObjcRt.open()
+    rt.with_pool() {
+        let display = capture_display(rt, .Some(view))
+        if !capture_motion_ready(rt, display) || !core_check("CGPreflightScreenCaptureAccess") { return .None }
+        let bounds = capture_bounds(display)
+        let scope = stream_live_scope(rt, display, capture_area(bounds))
+        if (stream_with(rt) { mut state => stream_sense_needs_probe(state, scope.only_pid) }) {
+            let probe = stream_motion_probe(rt, display, bounds, sys_now_ms() + 25)
+            if probe.hit is .Some(hit) { capture_release_image(hit.image) }
+        }
+        let list = InputCgApi.window_info(sys_sym("CGWindowListCopyWindowInfo"), 17, 0)
+        defer rt.cf_release_safe(list)
+        let windows = stream_visible_window_check(rt, list, scope)
+        let now = sys_now_ms()
+        let (image, captured, revision) = stream_with(rt) { mut state =>
+            let denied = (0u64, 0u64, 0u64)
+            let .Some(key) = state.key else { return denied }
+            if !stream_sense_allowed(state, scope.only_pid, windows.fingerprint) ||
+                stream_health(state, scope, key.max_width, windows, now) != .Ready { return denied }
+            (LibDl.call_ptr_ptr(sys_sym("CGImageRetain"), state.image), state.displayed_ms, state.revision)
+        }
+        if image == 0 { return .None }
+        defer capture_release_image(image)
+        let rgb = capture_sense_rgb(rt, image, scope.bounds, view, cols, rows)?
+        if !capture_motion_ready(rt, display) || scope != stream_live_scope(rt, display, capture_area(capture_bounds(display))) ||
+            !(stream_with(rt) { mut state => state.revision == revision }) { return .None }
+        .Some(fall.core.SenseGrid { cols, rows, rgb, frame_id: captured, captured_ms: captured })
+    }
 }
 
 priv struct HistoryAnchor { now: fall.core.Frame, excluded: Vec<i32>, context: fall.core.HistoryAdmitContext }
@@ -459,6 +648,10 @@ priv fn stream_window_class(app: u64, name: str, layer: i32, bundle: str, title:
 
 priv fn stream_fingerprint(w: StreamWindows) -> u64 {
     let hash = fall.core.fnv1a_bytes(14695981039346656037u64, std.bytes.of_str("${w.own}:${w.allowed}:${w.complete}:${w.key}"))
+    for g in w.geometry {
+        let r = g.bounds
+        hash = fall.core.fnv1a_bytes(hash, std.bytes.of_str("w${g.pid}:${g.id}:${g.layer}:${r.x}:${r.y}:${r.width}:${r.height};"))
+    }
     for pid in w.visible { hash = fall.core.fnv1a_bytes(hash, std.bytes.of_str("v$pid")) }
     for pid in w.protected { hash = fall.core.fnv1a_bytes(hash, std.bytes.of_str("p$pid")) }
     hash
@@ -470,32 +663,36 @@ priv fn stream_visible_window_check(rt: ObjcRt, list: u64, scope: StreamScope) -
     let active = ax_context(rt, front)
     let own = capture_pid(rt)
     let result = StreamWindows { own, allowed: ax_allowed(rt, front) && roster_place(active.bundle_id, active.app_name, "", scope.blocked).is_some() }
+    if scope.only_pid != 0 && scope.only_pid != active.pid { return result }
+    let quarantine = ax_quarantined(active.pid)
     let apps = rt.msg0(ax_workspace(rt), rt.sel("runningApplications"))
     if apps == 0 { return result }
     for i in 0..rt.msg0(apps, rt.sel("count")) {
         let app = ax_at(rt, apps, i)
         let pid = rt.msg0_i32(app, rt.sel("processIdentifier"))
-        if pid == own { continue }
-        if capture_protected(rt, app) || fall.core.is_user_blocked(ax_text(rt, app, "bundleIdentifier"), "", scope.blocked) { result.protected.push(pid) }
+        if pid == own || (scope.only_pid != 0 && pid != scope.only_pid) { continue }
+        if quarantine.contains(pid) || capture_protected(rt, app) || fall.core.is_user_blocked(ax_text(rt, app, "bundleIdentifier"), "", scope.blocked) { result.protected.push(pid) }
     }
     let reason = if result.allowed { "ready" } else { "unsafe:front" }
     let decode = sys_sym("CGRectMakeWithDictionaryRepresentation")
     for i in 0..rt.msg0(list, rt.sel("count")) {
         let info = ax_at(rt, list, i)
         let pid = rt.msg0_i32(window_value(rt, info, "kCGWindowOwnerPID"), rt.sel("intValue"))
-        if pid == own { continue }
+        if pid == own || (scope.only_pid != 0 && pid != scope.only_pid) { continue }
         let raw = window_value(rt, info, "kCGWindowBounds")
         let frame = capture_empty()
-        if raw == 0 || AxApi.bounds(decode, raw, mut frame) == 0 { return result }
+        if raw == 0 || AxApi.bounds(decode, raw, mut frame) == 0 || !(frame.x + frame.w).is_finite() || !(frame.y + frame.h).is_finite() { return result }
         if !ax_visible(capture_area(frame), scope.bounds) { continue }
         let layer = rt.msg0_i32(window_value(rt, info, "kCGWindowLayer"), rt.sel("intValue"))
+        let id = rt.msg0_u32(window_value(rt, info, "kCGWindowNumber"), rt.sel("unsignedIntValue"))
+        result.geometry.push(StreamGeometry { id, pid, layer, bounds: capture_area(frame) })
         if pid == active.pid && result.key.is_empty() && layer == 0 {
-            let id = rt.msg0_u32(window_value(rt, info, "kCGWindowNumber"), rt.sel("unsignedIntValue"))
             if id != 0 { result.key = "$pid:$id" }
         }
         let app = rt.msg1_i32(rt.cls("NSRunningApplication"), rt.sel("runningApplicationWithProcessIdentifier:"), pid)
         let title = rt.from_ns_string(window_value(rt, info, "kCGWindowName"))
         let name = rt.from_ns_string(window_value(rt, info, "kCGWindowOwnerName"))
+        if quarantine.contains(pid) && !result.protected.contains(pid) { result.protected.push(pid) }
         if app != 0 && !result.visible.contains(pid) { result.visible.push(pid) }
         let kind = stream_window_class(app, name, layer, ax_text(rt, app, "bundleIdentifier"), title, scope.blocked, result.protected.contains(pid))
         if result.allowed && (kind == .Exposed || kind == .Unknown) {
@@ -512,7 +709,7 @@ priv fn stream_visible_window_check(rt: ObjcRt, list: u64, scope: StreamScope) -
 priv fn stream_current_windows(rt: ObjcRt, display: u32) -> StreamWindows needs { CaptureSystem, std.Unsafe } {
     let list = InputCgApi.window_info(sys_sym("CGWindowListCopyWindowInfo"), 17, 0)
     defer rt.cf_release_safe(list)
-    let windows = stream_visible_window_check(rt, list, stream_scope(display, capture_area(capture_bounds(display)), ax_blocked_entries()))
+    let windows = stream_visible_window_check(rt, list, stream_live_scope(rt, display, capture_area(capture_bounds(display))))
     let removed: Vec<u64> = stream_with(rt) { mut state =>
         if state.fingerprint != windows.fingerprint { return stream_clear_velocity(mut state) }
         []
@@ -560,6 +757,7 @@ priv fn stream_drop(mut state: ScreenStreamState) -> Vec<u64> {
 
 priv fn stream_reset_anchor(mut state: ScreenStreamState) -> Vec<u64> {
     state.anchor = .None
+    state.shown = []
     state.sampled_ms = 0
     stream_clear_velocity(mut state)
 }
@@ -660,11 +858,11 @@ priv fn stream_delegate(rt: ObjcRt) -> u64 needs { CaptureSystem } {
     rt.msg0(cls, rt.sel("new"))
 }
 
-priv fn stream_configure(rt: ObjcRt, config: u64) needs { StreamApi, ObjcApi } {
+priv fn stream_configure(rt: ObjcRt, config: u64, only_pid: i32 = 0) needs { StreamApi, ObjcApi } {
     rt.msg1_void(config, rt.sel("setPixelFormat:"), 1111970369)
     rt.msg1_void(config, rt.sel("setQueueDepth:"), 3)
     rt.msg1_u8_void(config, rt.sel("setShowsCursor:"), 0)
-    StreamApi.set_interval(rt.msg_send, config, rt.sel("setMinimumFrameInterval:"), CmTime { value: 1, timescale: 10, flags: 1, epoch: 0 })
+    StreamApi.set_interval(rt.msg_send, config, rt.sel("setMinimumFrameInterval:"), CmTime { value: 1, timescale: if only_pid != 0 { 20 } else { 10 }, flags: 1, epoch: 0 })
 }
 
 @c_fn("bf_stream_error_done")
@@ -692,6 +890,7 @@ priv fn stream_clear_state(mut state: ScreenStreamState) -> (u64, u64, Vec<u64>)
     if state.image != 0 { images.push(state.image) }
     let old = (state.stream, state.delegate, move images)
     state.stream = 0
+    state.shown = []
     state.generation += 1
     state.image = 0
     state.key = .None
@@ -831,7 +1030,10 @@ priv fn stream_sample(rt: ObjcRt, stream: u64, sample: u64, kind: i64) needs { C
         let images: Vec<u64> = []
         if image == 0 { images = stream_clear_velocity(mut state) }
         if state.image != 0 {
-            if state.image_fingerprint == 0 { images.push(state.image) } else {
+            let n = state.prev_frames.len()
+            if state.image_fingerprint == 0 || (n > 0 && state.displayed_ms < state.prev_frames[n - 1].displayed_ms + 90) {
+                images.push(state.image)
+            } else {
                 if state.prev_frames.len() == 3 {
                     images.push(state.prev_frames[0].image)
                     state.prev_frames = state.prev_frames.slice(1, 3)
