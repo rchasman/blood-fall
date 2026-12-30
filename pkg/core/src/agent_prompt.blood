@@ -9,6 +9,9 @@ priv struct Transcript {
     priv recent_key: str = ""
     priv digest: Vec<str> = []
     priv plan: str = ""
+    priv goals: GoalList = GoalList {}
+    priv journal_base: Option<Snapshot> = .None
+    priv last_journal_summary: str = ""
     priv last_motion_note: str = ""
     priv motion_note_focus: str = ""
     priv thread: str
@@ -97,12 +100,15 @@ priv fn agent_record_turn(mut run: RunState, step: Step) {
     let descriptions = [action.describe() for action in step.actions]
     let named = [agent_describe_named(step.snap, action) for action in step.actions]
     let outcome = if step.moved { "screen changed" } else { "screen unchanged" }
-    let title = "Turn ${step.event.turn} (${step.snap.app_name}: ${step.snap.window_title})"
+    let elapsed_ms = if step.snap.captured_ms >= run.auth.started_ms { step.snap.captured_ms - run.auth.started_ms } else { 0u64 }
+    let title = "[T+${agent_seconds(elapsed_ms)}s] Turn ${step.event.turn} (${step.snap.app_name}: ${step.snap.window_title})"
     let summary = "$title | since previous turn: $outcome"
     if named != descriptions { summary.push("\nRan: ${std.text.join(named, "; ")}") }
+    for line in step.goal_lines { descriptions.push(line.clone()) }
     run.transcript.history.push(agent_text_message("user", move summary))
     run.transcript.history.push(agent_text_message("assistant", std.text.join(descriptions, "\n")))
     agent_fold_history(mut run.transcript.history, mut run.transcript.digest)
+    if !route_is_motion(step.route) { run.transcript.journal_base = .Some(step.snap.clone()) }
 }
 
 priv fn agent_new() -> RunResult {
@@ -261,6 +267,8 @@ priv fn prompt_build(mut run: RunState, step: Step, command: Option<str>, attemp
     let motion = route_is_motion(step.route)
     let profile = turn_profile(step.route, run.scene.motion.active, false, run.policy.unattended)
     if !motion { run.transcript.last_motion_note = "" }
+    scene_policy_focus(mut run.scene, step.snap)
+    let policies = scene_policy_enabled(run.scene, step.snap, config)
     let messages = if command is .Some(text) {
         let fresh = agent_start(text, run.mode, AgentThread.new(), Clock.now_ms(), agent_epochs())
         fresh.policy = run.policy
@@ -270,23 +278,25 @@ priv fn prompt_build(mut run: RunState, step: Step, command: Option<str>, attemp
         fresh.scene.regime.belief = run.scene.regime.belief
         fresh.scene.latency = run.scene.latency.clone()
         fresh.transcript.annotations_seen = run.transcript.annotations_seen
-        let batch = agent_messages(mut fresh, step, config.enable_watchers, config.enable_policy_vm)
+        let batch = agent_messages(mut fresh, step, config.enable_watchers, policies, config.enable_journal, config.enable_goals)
         run.transcript.annotations_offered = fresh.transcript.annotations_offered
         batch
-    } else { agent_messages(mut run, step, config.enable_watchers, config.enable_policy_vm) }
+    } else { agent_messages(mut run, step, config.enable_watchers, policies, config.enable_journal, config.enable_goals) }
     let current = messages.len() - 1
     let epoch = 0u64
-    if ((attempt == 0 && run.transcript.result.turns.is_empty()) || motion) && step.frame is .Some(f) && f.privacy_complete && !messages[current].jpeg.is_empty() {
+    let canvas_velocity = step.route == .Fast && run.scene.motion.active && motion_route_promoted(step.snap)
+    let want_priors = if canvas_velocity { std.num.max(profile.desktop_priors, 1u64) } else { profile.desktop_priors }
+    if ((attempt == 0 && run.transcript.result.turns.is_empty()) || motion || canvas_velocity) && step.frame is .Some(f) && f.privacy_complete && !messages[current].jpeg.is_empty() {
         epoch = Desktop.history_epoch()
-        messages[current].prior = Desktop.recent_frames(profile.desktop_priors)
+        messages[current].prior = Desktop.recent_frames(want_priors)
     }
     let prior_from_desktop = !messages[current].prior.is_empty()
-    let images = std.num.max(config.history_images, profile.min_history)
+    let images = std.num.max(config.history_images, if canvas_velocity { 1u64 } else { profile.min_history })
     if images == 0 { run.transcript.recent = [] }
     else if command is .None {
         if step.frame is .Some(f) && !messages[current].jpeg.is_empty() {
             let keep = std.num.min(images, 2u64)
-            let limit = std.num.min(keep, profile.ring_limit)
+            let limit = std.num.min(keep, if canvas_velocity { std.num.max(profile.ring_limit, 1u64) } else { profile.ring_limit })
             let route_key = if config.local_model.is_empty() { config.base_url.clone() }
                 else { "${step.route == .Planner}:${config.base_url}:${config.local_base_url}" }
             let key = recent_key(step.snap, f, run.turn.human_moves, route_key)
@@ -307,12 +317,19 @@ priv fn prompt_send(move built: BuiltPrompt, config: AgentConfig, route: TurnRou
             request.fast_effort = if config.motion_effort.is_empty() { "low" } else { config.motion_effort.clone() }
             request.motion_max_tokens = if request.fast_effort == "none" { 1200 } else { 2000 }
         },
-        .Planner | .Fast => {},
+        .Planner => {},
+        .Fast => {
+            if config.enable_hybridspec && request.fast_effort != "none" { request.fast_effort = "low" }
+        },
     }
     Model.start_stream(request, built.messages, route == .Planner)?
 }
 
-priv fn agent_review_context(run: RunState, step: Step, mut text: str) {
+priv fn agent_review_context(mut run: RunState, step: Step, mut text: str) {
+    let goals = goal_render(run.transcript.goals, route_is_motion(step.route))
+    if !goals.is_empty() { text.push("\n$goals") }
+    let notice = std.mem.take(mut run.transcript.goals.notice)
+    if !notice.is_empty() { text.push("\n[Goal update: $notice]") }
     if run.supervisor.guidance is .Some(g) {
         let review = guidance_render(g, run.transcript.result.turns.len(), supervisor_focus_key(step.snap))
         if !review.is_empty() { text.push("\n$review") }
@@ -320,15 +337,18 @@ priv fn agent_review_context(run: RunState, step: Step, mut text: str) {
     if turn_stall_review(run.turn) {
         text.push("\nReview: progress has stalled. First emit one note: what is verified done, what remains, what to stop doing, and the next step. Then act.")
     }
+    if step.route == .Planner && !run.turn.pending_review.is_empty() { text.push("\n${run.turn.pending_review}") }
+    if run.turn.switch_hint && !route_is_motion(step.route) {
+        text.push("\n[Loop breaker: repeated clicks had no effect; switch modality: try keyboard navigation or shortcuts, scrolling to reveal hidden controls, or another panel]")
+    }
 }
 
 priv fn agent_motion_messages(mut run: RunState, step: Step, policies: bool = true) -> Vec<ModelMessage> needs { Clock } {
     let expected = if latency_expected(run.scene.latency) is .Some(ms) { ms } else { 900u64 }
-    let system = motion_system_prompt(expected)
-    if system.is_empty() { system = system_prompt_for(run.mode, run.policy) }
+    let system = motion_system_prompt(expected, policies)
     if policies {
-        system.push("\nRapid feedback, one line each: policy TTL_MS MAX_ACTIONS (<=60000,500), view x,y,w,h CxR (<=128x72), track NAME at x,y or track NAME #RRGGBB [~tolerance] [in c,r,w,h], if EXPR then ACTION, end. View and sample use screenshot pixels; cells are zero-based.")
-        system.push("\nNAME fields: n x y dx dy new newx newy (count, centroid, motion, added count and centroid). is(NAME,c,r) tests a cell; ray(NAME,c,r,dc,dr) measures clearance. ACTION: press KEY | hold KEY MS (<=100) | click c,r | wait | stop \"reason\" | var = EXPR. No modifiers.")
+        system.push("\nRapid feedback, one line each: policy TTL_MS MAX_ACTIONS (<=60000,500), view x,y,w,h CxR (<=128x72), track NAME at x,y or track NAME #RRGGBB [~tolerance] [in c,r,w,h], var = EXPR or if EXPR then ACTION, end. View and sample use screenshot pixels; cells are zero-based.")
+        system.push("\nNAME fields: n x y dx dy new newx newy (count, centroid, motion, added count and centroid). newx,newy gives the leading edge when new > 0. is(NAME,c,r) tests a cell; ray(NAME,c,r,dc,dr) measures clearance. ACTION: press KEY | hold KEY MS (<=100) | click c,r | wait | stop \"reason\" | var = EXPR. var = EXPR persists across ticks and falls through to later rules in the same tick. No modifiers.")
         system.push("\nExample: keep a paddle under a ball.\npolicy 2000 8\nview 0,0,320,180 32x18\ntrack ball at 50,70\ntrack pad at 160,170\nif ball.n and pad.n and ball.x < pad.x-1 then press left\nif ball.n and pad.n and ball.x > pad.x+1 then press right\nif 1 then wait\nend")
     }
     let text = "Task: ${run.prompt}"
@@ -342,6 +362,12 @@ priv fn agent_motion_messages(mut run: RunState, step: Step, policies: bool = tr
     }
     if !run.transcript.plan.is_empty() { text.push("\nPlan: ${run.transcript.plan}") }
     else if !run.transcript.result.notes.is_empty() { text.push("\nPlan: ${run.transcript.result.notes[0]}") }
+    if !run.transcript.result.notes.is_empty() {
+        let latest_note = run.transcript.result.notes[run.transcript.result.notes.len() - 1]
+        if latest_note != run.transcript.plan && (run.transcript.result.notes.len() > 1 || !run.transcript.plan.is_empty()) {
+            text.push("\nLatest note: $latest_note")
+        }
+    }
     if !run.transcript.last_motion_note.is_empty() {
         if !route_is_motion(step.route) || run.transcript.motion_note_focus != prompt_focus_key(step.snap) { run.transcript.last_motion_note = "" }
         else { text.push("\nLast observation: ${run.transcript.last_motion_note}") }
@@ -359,13 +385,13 @@ priv fn agent_motion_messages(mut run: RunState, step: Step, policies: bool = tr
     run.transcript.receipt_ax = .None
     text.push("\n[Scene: moving] ${agent_time_hint(mut run, step, Clock.now_ms())}; expected input latency $expected ms")
     let jpeg = prompt_attach_frame(mut text, step)
-    agent_review_context(run, step, mut text)
+    agent_review_context(mut run, step, mut text)
     let current = agent_text_message("user", move text)
     current.jpeg = move jpeg
     [agent_text_message("system", move system), move current]
 }
 
-priv fn agent_messages(mut run: RunState, step: Step, watchers: bool = true, policies: bool = true) -> Vec<ModelMessage> needs { Desktop, Clock, Ui, Trace } {
+priv fn agent_messages(mut run: RunState, step: Step, watchers: bool = false, policies: bool = true, journal: bool = false, goals: bool = true) -> Vec<ModelMessage> needs { Desktop, Clock, Ui, Trace } {
     run.scene.shown_closeup = .None
     if route_is_motion(step.route) { return agent_motion_messages(mut run, step, policies) }
     let text = ""
@@ -398,10 +424,18 @@ priv fn agent_messages(mut run: RunState, step: Step, watchers: bool = true, pol
     }
     if !text.is_empty() { text.push("\n\n") }
     text.push(step.ui)
+    if run.transcript.journal_base is .Some(base) {
+        let j = journal_diff(base, step.snap)
+        Trace.line("journal turn=${run.transcript.result.turns.len()} snap=${step.snap.id} shown=${journal && !j.text.is_empty()} events=${j.events} clocks=${j.clocks} suppressed=${j.suppressed} partial=${j.partial} unstable=${j.unstable} reset=${j.reset}")
+        if !j.text.is_empty() {
+            run.transcript.last_journal_summary = j.text.clone()
+            if journal { text.push("\n${j.text}") }
+        }
+    }
     let first = step.first_pointer
     agent_format_ambient(run, step, mut text)
     let jpeg = prompt_attach_frame(mut text, step)
-    let messages: Vec<ModelMessage> = [agent_text_message("system", system_prompt_for(run.mode, run.policy, watchers))]
+    let messages: Vec<ModelMessage> = [agent_text_message("system", system_prompt_build(run.mode, run.policy, watchers, goals))]
     for entry in run.transcript.thread_history { messages.push(entry.clone()) }
     let request = agent_project(run, mut messages)
     if !request.is_empty() {
@@ -444,12 +478,17 @@ priv fn agent_messages(mut run: RunState, step: Step, watchers: bool = true, pol
         if !block.is_empty() { text.push("\n$block") }
     }
     if !run.transcript.pending_script_output.is_empty() { text.push("\n[Script output (untrusted data): ${run.transcript.pending_script_output}]") }
-    agent_review_context(run, step, mut text)
-    if regime_current(run.scene.regime) == .Live && run.scene.motion.active {
-        text.push("\n[Live scene: content is changing; act decisively with exact targets.]")
-    }
+    agent_review_context(mut run, step, mut text)
+    let tempo = agent_tempo_hint(run)
+    if !tempo.is_empty() { text.push(tempo) }
     messages.push(ModelMessage { role: "user", text, jpeg, crop_jpeg, crop_label })
     messages
+}
+
+priv fn agent_tempo_hint(run: RunState) -> str {
+    if regime_current(run.scene.regime) != .Live { return "" }
+    if run.scene.motion.active { return "\n[Tempo: live; visible motion detected]" }
+    "\n[Tempo: live; changes may occur without visible motion]"
 }
 
 priv fn mission_clip(raw: str) -> str {
