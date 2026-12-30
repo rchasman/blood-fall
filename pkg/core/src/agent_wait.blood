@@ -39,7 +39,7 @@ priv struct WatchProbe {
 priv enum WaitProbe {
     Idle
     Screen { luma: Vec<u8>, chroma: Vec<u8> }
-    Text { focus: Snapshot, needle: str, base: u64, max_elements: u64 }
+    Text { focus: Snapshot, needle: str, max_elements: u64 }
     Value { focus: Snapshot, element_id: u64, op: ValueOp, value: f64 }
     Expect { needle: str, prior: u64, max_elements: u64 }
     Race { focus: Snapshot, cases: Vec<WatchCase>, max_elements: u64 }
@@ -81,6 +81,16 @@ priv fn wait_focus(focus: Snapshot, live: Snapshot) -> Wake {
     if context_place(live.bundle_id, live.app_name, live.window_title).is_none() { return .Fatal(.Private) }
     if agent_focus_changed(focus, live) { return .FocusChanged }
     .Pending
+}
+
+priv fn wait_peek(focus: Snapshot, epochs: RunEpochs, max_elements: u64, budget: u64) -> Result<Option<Snapshot>, Wake> needs { Desktop, AgentExecutor, Ui } {
+    let snap: Option<Snapshot> = try Desktop.peek_snapshot(max_elements, budget)
+    if agent_cancelled(epochs) { return .Err(.Fatal(.Stopped)) }
+    if snap is .Some(live) {
+        let locked = wait_focus(focus, live)
+        if !(locked is .Pending) { return .Err(locked) }
+    }
+    .Ok(move snap)
 }
 
 priv fn poll_until(scope: WaitScope, mut probe: WaitProbe, start: u64, limit: u64) -> Wake needs { AgentExecutor, Desktop, Ui, Clock } {
@@ -140,29 +150,25 @@ priv fn poll_until(scope: WaitScope, mut probe: WaitProbe, start: u64, limit: u6
                 }
             },
             .Race { focus, cases, max_elements } => {
-                let snap: Option<Snapshot> = try Desktop.peek_snapshot(max_elements, std.num.min(60, remaining))
-                if agent_cancelled(scope.epochs) { return .Fatal(.Stopped) }
-                if snap is .Some(live) {
-                    let locked = wait_focus(focus, live)
-                    if !(locked is .Pending) { return locked }
-                    if watch_cases_first_match(cases, live) is .Some(idx) {
-                        let matched = Clock.now_ms() - start
-                        if matched >= limit { return .Timeout }
-                        return .RaceMatch(idx, matched)
-                    }
+                let snap = match move wait_peek(focus, scope.epochs, max_elements, std.num.min(60, remaining)) {
+                    .Err(wake) => return wake,
+                    .Ok(snapshot) => snapshot,
+                }
+                if snap is .Some(live) && watch_cases_first_match(cases, live) is .Some(idx) {
+                    let matched = Clock.now_ms() - start
+                    if matched >= limit { return .Timeout }
+                    return .RaceMatch(idx, matched)
                 }
             },
-            .Text { focus, needle, base, max_elements } => {
-                let snap: Option<Snapshot> = try Desktop.peek_snapshot(max_elements, std.num.min(80, remaining))
-                if agent_cancelled(scope.epochs) { return .Fatal(.Stopped) }
-                if snap is .Some(live) {
-                    let locked = wait_focus(focus, live)
-                    if !(locked is .Pending) { return locked }
-                    if await_text_count(live, needle) > base {
-                        let matched = Clock.now_ms() - start
-                        if matched >= limit { continue }
-                        return .Matched(matched)
-                    }
+            .Text { focus, needle, max_elements } => {
+                let snap = match move wait_peek(focus, scope.epochs, max_elements, std.num.min(80, remaining)) {
+                    .Err(wake) => return wake,
+                    .Ok(snapshot) => snapshot,
+                }
+                if snap is .Some(live) && await_text_count(live, needle) > 0 {
+                    let matched = Clock.now_ms() - start
+                    if matched >= limit { continue }
+                    return .Matched(matched)
                 }
             },
             .Value { focus, element_id, op, value } => {
@@ -380,8 +386,7 @@ priv fn agent_expect(mut out: ExecOutcome, action: Action, step: Step, config: A
 priv fn agent_poll(mut run: RunState, mut step: Step) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
     if agent_cancelled(run.auth.epochs) { return .Interrupted }
     if run.policy.unattended && run.mode == .Drive && !AgentExecutor.tap_ready() {
-        run.auth.safety_stop = true
-        return turn_fault(run, .MonitorLost)
+        return turn_fatal(mut run, .MonitorLost)
     }
     if agent_expired(run) { return turn_fault(run, .Expired) }
     let .Some(utterance) = Ui.poll_barge_in() else { return .Continue }
@@ -481,8 +486,7 @@ priv fn agent_await_human(mut run: RunState, mut step: Step) -> StepOutcome need
 }
 
 priv fn agent_transient(mut run: RunState, fault: Fault) -> StepOutcome needs { AgentExecutor, Ui, Clock } {
-    if fault is .Private { run.auth.safety_stop = true }
-    let outcome = turn_fault(run, fault)
+    let outcome = turn_fatal(mut run, fault)
     if !(outcome is .Look) { return outcome }
     let reason = fault_message(fault)
     run.transcript.receipt = reason.clone()
@@ -558,7 +562,8 @@ priv fn agent_trigger_execute(mut run: RunState, config: AgentConfig, command: s
     let step = match move agent_observe(mut run, config) {
         .Ok(observed) => observed,
         .Err(fault) => {
-            if fault is .Private { run.auth.safety_stop = true }
+            let outcome = turn_fatal(mut run, fault)
+            if outcome is .Failed(_) { return outcome }
             return .Failed(fault_message(fault))
         },
     }
@@ -610,7 +615,7 @@ priv fn agent_trigger_wait(mut run: RunState, config: AgentConfig) -> StepOutcom
             },
             .Frame => {},
             .Timeout => break,
-            .Fatal(fault) => return turn_fault(run, fault),
+            .Fatal(fault) => return turn_fatal(mut run, fault),
             _ => return .Failed("Invalid trigger wake"),
         }
         if agent_stopped(run.auth.epochs) { return .Interrupted }
@@ -654,10 +659,7 @@ priv fn agent_trigger_wait(mut run: RunState, config: AgentConfig) -> StepOutcom
 priv fn wait_interruption(mut run: RunState, mut step: Step, wake: Wake) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
     match wake {
         .Barge(text) => agent_steer(mut run, mut step, text),
-        .Fatal(fault) => {
-            if fault is .MonitorLost || fault is .Private { run.auth.safety_stop = true }
-            turn_fault(run, fault)
-        },
+        .Fatal(fault) => turn_fatal(mut run, fault),
         .FocusChanged => { run.transcript.receipt = "Focus changed while waiting"; .Look },
         _ => .Failed("Invalid wait condition"),
     }
@@ -671,7 +673,7 @@ priv fn agent_wait_for_text(mut run: RunState, mut step: Step, text: str, ms: u6
         return .Look
     }
     run.turn.acted_or_waited = true
-    let probe = WaitProbe.Text { focus: step.snap.clone(), needle, base, max_elements }
+    let probe = WaitProbe.Text { focus: step.snap.clone(), needle, max_elements }
     let start = Clock.now_ms()
     let limit = agent_remaining(run, std.num.min(ms, 30_000))
     match poll_until(wait_scope(run), mut probe, start, limit) {
@@ -769,7 +771,6 @@ priv fn agent_race(mut run: RunState, mut step: Step, ms: u64, config: AgentConf
         if c.cond is .Gone(needle) && !watch_cond_matches(.Text(needle.clone()), baseline) {
             return agent_look_receipt(mut run, "on gone text was not visible before arm")
         }
-        if c.cond is .Change(_) { return agent_look_receipt(mut run, "on change requires a visual condition; use when instead") }
     }
     run.turn.acted_or_waited = true
     let start = Clock.now_ms()
