@@ -1,0 +1,716 @@
+namespace fall.core
+
+const HUMAN_QUIET_MS: u64 = 1200
+const SETTLE_MS: u64 = 180
+// One uncached capture takes 58 to 87 ms. A shorter wait expires before it can compare a frame.
+const WATCH_SLICE_MS: u64 = 150
+const WATCH_IDLE_MS: u64 = 600_000
+
+@derive(Copy)
+priv struct WaitScope {
+    priv epochs: RunEpochs
+    priv started_ms: u64
+    priv budget_ms: u64
+    priv monitor_required: bool
+}
+
+priv fn wait_scope(run: RunState) -> WaitScope {
+    WaitScope { epochs: run.auth.epochs, started_ms: run.auth.started_ms, budget_ms: run.auth.budget_ms,
+        monitor_required: run.policy.unattended && run.mode == .Drive }
+}
+
+priv fn wait_remaining(scope: WaitScope, limit: u64) -> u64 needs { Clock } {
+    if scope.budget_ms == 0 { return limit }
+    let elapsed = Clock.now_ms() - scope.started_ms
+    if elapsed >= scope.budget_ms { return 0 }
+    std.num.min(limit, scope.budget_ms - elapsed)
+}
+
+priv struct WatchProbe {
+    priv config: AgentConfig
+    priv trigger: TriggerMachine
+    priv luma: Vec<u8> = []
+    priv chroma: Vec<u8> = []
+    priv checked_frame: Option<(u64, u64)> = .None
+    priv privacy_skips: u64 = 0
+    priv sleep_before: bool = false
+}
+
+priv enum WaitProbe {
+    Idle
+    Screen { luma: Vec<u8>, chroma: Vec<u8> }
+    Text { focus: Snapshot, needle: str, base: u64, max_elements: u64 }
+    Value { focus: Snapshot, element_id: u64, op: ValueOp, value: f64 }
+    Expect { needle: str, prior: u64, max_elements: u64 }
+    Watch(WatchProbe)
+}
+
+priv enum Wake {
+    Pending
+    Timeout
+    Fatal(Fault)
+    Barge(str)
+    Matched(u64)
+    Value(f64, u64)
+    FocusChanged
+    Disappeared
+    Check(Vec<u8>)
+    Frame
+}
+
+priv fn wait_watch_frame(mut watch: WatchProbe, epochs: RunEpochs) -> Wake needs { Desktop, Clock, AgentExecutor, Ui } {
+    let capture = agent_clean_frame(watch.config)
+    if capture is .Err(.Privacy) { watch.privacy_skips += 1 }
+    let .Ok(frame) = capture else { return .Pending }
+    let changed = has_frame_change(watch.luma, frame.tiles, frame.dirty_count, TILE_CHANGE_LEVEL, 1)
+        || has_frame_change(watch.chroma, frame.chroma_tiles, 0, TILE_CHANGE_LEVEL, 1)
+    if agent_stopped(epochs) { return .Fatal(.Stopped) }
+    watch.luma = move frame.tiles
+    watch.chroma = move frame.chroma_tiles
+    let identity = (frame.id, frame.captured_ms)
+    if watch.checked_frame != .Some(identity) && watch.trigger.on_frame(changed, Clock.now_ms()) is .StartCheck {
+        watch.checked_frame = .Some(identity)
+        return .Check(move frame.jpeg)
+    }
+    .Frame
+}
+
+priv fn wait_focus(focus: Snapshot, live: Snapshot) -> Wake {
+    if context_place(live.bundle_id, live.app_name, live.window_title).is_none() { return .Fatal(.Private) }
+    if agent_focus_changed(focus, live) { return .FocusChanged }
+    .Pending
+}
+
+priv fn poll_until(scope: WaitScope, mut probe: WaitProbe, start: u64, limit: u64) -> Wake needs { AgentExecutor, Desktop, Ui, Clock } {
+    let watching = probe is .Watch(_)
+    let guarding = probe is .Expect { .. }
+    loop {
+        if watching {
+            if probe is .Watch(watch) && watch.sleep_before {
+                let elapsed = Clock.now_ms() - start
+                if elapsed >= limit { return .Timeout }
+                let delay = WATCH_SLICE_MS
+                if watch.trigger.phase == .Confirming {
+                    let spent = Clock.now_ms() - watch.trigger.last_check_ms
+                    delay = watch.trigger.spec.min_interval_ms - std.num.min(spent, watch.trigger.spec.min_interval_ms)
+                    if delay == 0 { delay = 25 }
+                }
+                Clock.sleep_ms(wait_remaining(scope, std.num.min(delay, limit - elapsed)))
+            }
+            if Clock.now_ms() - start >= limit { return .Timeout }
+            if wait_remaining(scope, 1) == 0 { return .Fatal(.Expired) }
+            if agent_stopped(scope.epochs) { return .Fatal(.Stopped) }
+        } else if agent_cancelled(scope.epochs) { return .Fatal(.Stopped) }
+        if scope.monitor_required && !AgentExecutor.tap_ready() { return .Fatal(.MonitorLost) }
+        if !watching && !guarding {
+            if wait_remaining(scope, 1) == 0 { return .Fatal(.Expired) }
+            if Ui.poll_barge_in() is .Some(text) { return .Barge(text.clone()) }
+        }
+        let before = Clock.now_ms()
+        let elapsed = before - start
+        if elapsed >= limit { return .Timeout }
+        let remaining = limit - elapsed
+        let cadence = if guarding { 50u64 } else { 60u64 }
+        match probe {
+            .Idle => return .Timeout,
+            .Watch(_) => {
+                let .Watch(watch) = std.mem.replace(mut probe, .Idle) else { return .Timeout }
+                let wake = wait_watch_frame(mut watch, scope.epochs)
+                watch.sleep_before = true
+                probe = .Watch(move watch)
+                if wake is .Pending { continue }
+                return wake
+            },
+            .Screen { luma, chroma } => {
+                cadence = wait_remaining(scope, std.num.min(WATCH_SLICE_MS, remaining))
+                if Desktop.wait_change_chroma(luma, chroma, cadence, 0).is_some() { return .Matched(0) }
+                if agent_cancelled(scope.epochs) { return .Fatal(.Stopped) }
+            },
+            .Expect { needle, prior, max_elements } => {
+                // Expectations follow focus and include a match exactly at the deadline.
+                let snap: Option<Snapshot> = try Desktop.peek_snapshot(max_elements, std.num.min(80, remaining))
+                if agent_cancelled(scope.epochs) { return .Fatal(.Stopped) }
+                let spent = Clock.now_ms() - start
+                if spent > limit { return .Timeout }
+                if snap is .Some(live) {
+                    if context_place(live.bundle_id, live.app_name, live.window_title).is_none() { return .Fatal(.Private) }
+                    if agent_match_count(live, needle) > prior { return .Matched(spent) }
+                }
+            },
+            .Text { focus, needle, base, max_elements } => {
+                let snap: Option<Snapshot> = try Desktop.peek_snapshot(max_elements, std.num.min(80, remaining))
+                if agent_cancelled(scope.epochs) { return .Fatal(.Stopped) }
+                if snap is .Some(live) {
+                    let locked = wait_focus(focus, live)
+                    if !(locked is .Pending) { return locked }
+                    if await_text_count(live, needle) > base {
+                        let matched = Clock.now_ms() - start
+                        if matched >= limit { continue }
+                        return .Matched(matched)
+                    }
+                }
+            },
+            .Value { focus, element_id, op, value } => {
+                let current = Desktop.revalidate(focus.id, element_id)
+                if agent_cancelled(scope.epochs) { return .Fatal(.Stopped) }
+                // Recheck focus after the blocking AX read, before accepting its result.
+                let context = Desktop.focused_context()
+                if agent_cancelled(scope.epochs) { return .Fatal(.Stopped) }
+                if context is .Some(live) {
+                    let locked = wait_focus(focus, live)
+                    if !(locked is .Pending) { return locked }
+                } else if agent_has_identity(focus) { return .FocusChanged }
+                let .Some(el) = current else { return .Disappeared }
+                let raw = if el.value.is_empty() { el.title } else { el.value }
+                if parse_unambiguous_number(raw) is .Some(actual) && value_op_matches(actual, op, value) {
+                    let matched = Clock.now_ms() - start
+                    if matched >= limit { continue }
+                    return .Value(actual, matched)
+                }
+            },
+        }
+        let spent = Clock.now_ms() - before
+        let slice = std.num.min(cadence, remaining)
+        if spent < slice { Clock.sleep_ms(wait_remaining(scope, slice - spent)) }
+    }
+}
+
+priv fn agent_human_settled(mut run: RunState, epoch: u64) -> bool needs { AgentExecutor, Ui, Clock } {
+    let human = AgentExecutor.human_state()
+    if human.idle_ms < run.turn.human_quiet_ms || human.buttons_down || AgentExecutor.epoch() != epoch || agent_stopped(run.auth.epochs) { return false }
+    run.auth.epochs.input_epoch = epoch
+    run.transcript.events.push(.HumanActed { at_ms: Clock.now_ms() })
+    run.floor = .Agent
+    run.turn.human_moves += 1
+    run.turn.agent_steps_since_human = 0
+    run.turn.misses = 0
+    run.turn.retries = 0
+    run.turn.last_actions = []
+    run.scene.closeup = .None
+    run.turn.loops.reset()
+    run.transcript.history.push(agent_text_message("user", "[User took a turn / interacted with the app]"))
+    agent_trim_history(mut run.transcript.history)
+    true
+}
+
+priv fn agent_resume(mut run: RunState) -> StepOutcome needs { AgentExecutor, Ui, Clock } {
+    Ui.signal(.Floor { human: true })
+    run.auth.grants.revoke_all()
+    let start = Clock.now_ms()
+    run.floor = .Human { since_ms: start }
+    while !agent_stopped(run.auth.epochs) && !agent_expired(run) && Clock.now_ms() - start < 30_000 {
+        let epoch = AgentExecutor.epoch()
+        if epoch != run.auth.epochs.input_epoch && agent_human_settled(mut run, epoch) { return .Yielded }
+        Clock.sleep_ms(50)
+    }
+    .Interrupted
+}
+
+// AX titles identify controls. Values can change while waiting and are not labels.
+priv fn agent_rebind_element(old_snap: Snapshot, fresh_snap: Snapshot, element_id: u64) -> Option<u64> needs {} {
+    let old_el = old_snap.find_element(element_id) ?? return .None
+    let label = std.text.lower(old_el.title.trim())
+    if label.is_empty() { return .None }
+    let role = old_el.short_role()
+    if agent_unique_control(old_snap, role, label).is_none() { return .None }
+    agent_unique_control(fresh_snap, role, label)
+}
+
+priv fn agent_unique_control(snap: Snapshot, role: str, label: str) -> Option<u64> needs {} {
+    let matched: Option<u64> = .None
+    for el in snap.elements {
+        if el.short_role() != role || std.text.lower(el.title.trim()) != label { continue }
+        if matched.is_some() { return .None }
+        matched = .Some(el.id)
+    }
+    matched
+}
+
+priv fn agent_rebind_target(old_snap: Snapshot, fresh_snap: Snapshot, target: Target) -> Option<Target> needs {} {
+    let .Element(id) = target else { return .Some(target) }
+    let rebound = agent_rebind_element(old_snap, fresh_snap, id) ?? return .None
+    .Some(.Element(rebound))
+}
+
+priv fn agent_rebind_action(old_snap: Snapshot, fresh_snap: Snapshot, action: Action) -> Option<Action> needs {} {
+    let rebound: Action = match action {
+        .Click(t) => .Click(agent_rebind_target(old_snap, fresh_snap, t) ?? return .None),
+        .DoubleClick(t) => .DoubleClick(agent_rebind_target(old_snap, fresh_snap, t) ?? return .None),
+        .RightClick(t) => .RightClick(agent_rebind_target(old_snap, fresh_snap, t) ?? return .None),
+        .Hover(t) => .Hover(agent_rebind_target(old_snap, fresh_snap, t) ?? return .None),
+        .LongPress { at, ms } => .LongPress { at: agent_rebind_target(old_snap, fresh_snap, at) ?? return .None, ms },
+        .Set { element_id, text } => .Set { element_id: agent_rebind_element(old_snap, fresh_snap, element_id) ?? return .None, text: text.clone() },
+        .Drag { from, to } => .Drag {
+            from: agent_rebind_target(old_snap, fresh_snap, from) ?? return .None,
+            to: agent_rebind_target(old_snap, fresh_snap, to) ?? return .None,
+        },
+        .Move(t) => .Move(agent_rebind_target(old_snap, fresh_snap, t) ?? return .None),
+        .AwaitValue { element_id, op, value, ms } => .AwaitValue {
+            element_id: agent_rebind_element(old_snap, fresh_snap, element_id) ?? return .None, op, value, ms,
+        },
+        .Scroll { dx, dy, at: .Some(t) } => .Scroll { dx, dy, at: .Some(agent_rebind_target(old_snap, fresh_snap, t) ?? return .None) },
+        .Confirm { ms, target, reason } => .Confirm { ms, target: agent_rebind_target(old_snap, fresh_snap, target) ?? return .None, reason: reason.clone() },
+        .AnnotateCircle { target, radius, label } => .AnnotateCircle {
+            target: agent_rebind_target(old_snap, fresh_snap, target) ?? return .None, radius, label: label.clone(),
+        },
+        .AnnotateArrow { from, to, label } => .AnnotateArrow {
+            from: agent_rebind_target(old_snap, fresh_snap, from) ?? return .None,
+            to: agent_rebind_target(old_snap, fresh_snap, to) ?? return .None, label: label.clone(),
+        },
+        .Scroll { at: .None, .. } | .Stroke { .. } | .Type(_) | .Key(_) | .HoldKey { .. } | .Combo(_) | .Hotkey(_)
+        | .Menu(_) | .OpenApp(_) | .OpenUrl(_) | .Wait(_) | .WaitChange(_) | .AwaitText { .. } | .Watch(_)
+        | .Arrange { .. } | .ArrangeWindow { .. } | .Clipboard | .Undo | .Zoom { .. } | .Expect(_)
+        | .AnnotateBox { .. } | .AnnotatePath { .. } | .AnnotateStyle { .. } | .AnnotateClear | .When { .. }
+        | .Say(_) | .Note(_) | .Script { .. } | .Remember { .. } | .Forget(_) | .NeedVision | .Done | .Ignore => action.clone(),
+    }
+    .Some(move rebound)
+}
+
+priv fn agent_match_count(snap: Snapshot, needle: str) -> u64 {
+    let count: u64 = if std.text.lower(snap.window_title).contains(needle) { 1 } else { 0 }
+    for el in snap.elements {
+        if std.text.lower(el.searchable_label()).contains(needle) || (!el.value.is_empty() && std.text.lower(el.value).contains(needle)) {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn agent_matches(snap: Snapshot, needle: str) -> bool {
+    agent_match_count(snap, needle) > 0
+}
+
+@derive(Copy, Eq)
+priv enum GuardOutcome { Passed, Missed, Unclear, Private }
+
+priv fn agent_guard(mut out: ExecOutcome, action: Action, before: Snapshot, limit: u64, epochs: RunEpochs, budget: u64 = 600) -> GuardOutcome needs { Desktop, Clock, AgentExecutor, Ui } {
+    let .Expect(expected) = action else { return .Passed }
+    if !out.ok { return .Passed }
+    let needle = std.text.lower(expected)
+    let prior = if expect_was_already_present(before, expected) { agent_match_count(before, needle) } else { 0 }
+    let start = Clock.now_ms()
+    let scope = WaitScope { epochs, started_ms: start, budget_ms: 0, monitor_required: false }
+    let probe = WaitProbe.Expect { needle, prior, max_elements: limit }
+    let wake = poll_until(scope, mut probe, start, budget)
+    if wake is .Matched(spent) {
+        out.duration_ms += spent.to_f64()
+        return .Passed
+    }
+    out.ok = false
+    out.duration_ms += (Clock.now_ms() - start).to_f64()
+    if wake is .Fatal(.Private) {
+        out.message = fault_message(.Private)
+        return .Private
+    }
+    if agent_cancelled(epochs) {
+        out.message = "Stopped (interrupted)"
+        return .Unclear
+    }
+    if prior > 0 {
+        out.message = "Expected '$expected' was already present"
+        return .Unclear
+    }
+    out.message = "Expected '$expected' did not appear"
+    .Missed
+}
+
+const VISUAL_MODEL: str = "typesafe-ai/jev-1.16.0"
+
+priv fn agent_decide(req: DecideRequest, epochs: RunEpochs, watching: bool) -> Option<DecideResponse> needs { AgentExecutor, Model, Clock, Ui } {
+    let start = Clock.now_ms()
+    if req.timeout_ms == 0 { return .None }
+    let id = Model.start_decide(req)
+    if id == 0 { return .None }
+    defer Model.cancel_decide(id)
+    while !agent_stopped(epochs) && (watching || AgentExecutor.epoch() == epochs.input_epoch) {
+        let elapsed = Clock.now_ms() - start
+        if elapsed >= req.timeout_ms { break }
+        match Model.poll_decide(id) {
+            .Pending => Clock.sleep_ms(std.num.min(25, req.timeout_ms - elapsed)),
+            .Done(resp) => return .Some(resp),
+            .Failed(_) | .Unavailable => return .None,
+        }
+    }
+    .None
+}
+
+priv fn agent_expect(mut out: ExecOutcome, action: Action, step: Step, config: AgentConfig, run: RunState) -> GuardOutcome needs { AgentExecutor, Desktop, Model, Clock, Ui } {
+    let epochs = run.auth.epochs
+    let guard = agent_guard(mut out, action, step.snap, config.ax_max_elements, epochs, agent_remaining(run, 600))
+    if guard != .Missed || agent_expired(run) { return guard }
+    let .Expect(expected) = action else { return guard }
+    let route = resolve_decider_route(config, "", config.jev_base_url)
+    if route == .Off { return guard }
+    let .Some(before) = step.frame else { return guard }
+    if !before.privacy_complete || before.jpeg.is_empty() { return guard }
+    let .Ok(after) = agent_clean_frame(config) else { return guard }
+    if agent_cancelled(epochs) { return guard }
+    let req = build_visual_expect_request(VisualExpectInput {
+        route, endpoint: config.jev_base_url.clone(), api_key: config.jev_api_key.clone(), model: VISUAL_MODEL,
+        condition: expected.clone(), before: DecideImage { media_type: "image/jpeg", bytes: before.jpeg.clone() },
+        after: DecideImage { media_type: "image/jpeg", bytes: move after.jpeg },
+    })
+    req.timeout_ms = agent_remaining(run, req.timeout_ms)
+    let .Some(resp) = agent_decide(req, epochs, false) else { return guard }
+    if !agent_cancelled(epochs) && evaluate_visual_expect(resp, 0.85) == .Verified {
+        out.ok = true
+        out.message = action.describe()
+        return .Passed
+    }
+    guard
+}
+
+/// Handles a cancel or one queued voice instruction. `Continue` means there was neither.
+priv fn agent_poll(mut run: RunState, mut step: Step) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
+    if agent_cancelled(run.auth.epochs) { return .Interrupted }
+    if run.policy.unattended && run.mode == .Drive && !AgentExecutor.tap_ready() {
+        run.auth.safety_stop = true
+        return turn_fault(run, .MonitorLost)
+    }
+    if agent_expired(run) { return turn_fault(run, .Expired) }
+    let .Some(utterance) = Ui.poll_barge_in() else { return .Continue }
+    agent_steer(mut run, mut step, utterance)
+}
+
+priv fn agent_steer(mut run: RunState, mut step: Step, utterance: str) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
+    run.auth.grants.revoke_all()
+    run.auth.request_id += 1
+    run.turn.loops.reset()
+    if agent_stopped(run.auth.epochs) { return .Interrupted }
+    run.transcript.heard.push(utterance.clone())
+    run.transcript.events.push(.Heard { text: utterance.clone(), at_ms: Clock.now_ms() })
+    Ui.signal(.Steer)
+    run.floor = .Agent
+    if run.transcript.result.executed.is_empty() && step.actions.is_empty() && !step.previewed && run.transcript.result.steered.is_empty() && Clock.now_ms() - run.auth.started_ms < 4000 {
+        run.prompt = "${run.prompt} $utterance"
+        return .Merged
+    }
+    Trace.line("steer ${redact_utterance(utterance)}")
+    run.transcript.result.steered.push(utterance.clone())
+    if !run.policy.unattended && agent_match_reflex(utterance) is .Some(plan) {
+        if agent_navigation(plan) {
+            let played = agent_play(mut run, mut step, plan.actions)
+            return if played is .Continue { .Steered } else { played }
+        }
+    }
+    .Steered
+}
+
+priv fn agent_hold_for_speech(mut run: RunState, mut step: Step) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
+    if run.held_for_speech || !run.transcript.result.executed.is_empty() || step.previewed || !Ui.user_speaking() { return .Continue }
+    run.held_for_speech = true
+    let start = Clock.now_ms()
+    loop {
+        let polled = agent_poll(mut run, mut step)
+        if !(polled is .Continue) { return polled }
+        let elapsed = Clock.now_ms() - start
+        if elapsed >= 2000 || !Ui.user_speaking() { return .Continue }
+        Clock.sleep_ms(std.num.min(25, 2000 - elapsed))
+    }
+}
+
+/// Lets the screen finish reacting to an input while still listening for the user.
+priv fn agent_settle(mut run: RunState, mut step: Step) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
+    for offset in 0..step.actions.len() {
+        let last = step.actions[step.actions.len() - 1 - offset]
+        if last is .Wait(_) || last is .WaitChange(_) || last is .AwaitText { .. } || last is .AwaitValue { .. } || last is .Watch(_) { return .Continue }
+        if run.scene.motion.active && (is_click_action(last) || last is .Key(_) || last is .HoldKey { .. } || last is .Combo(_)) { return .Continue }
+        if last.causes_ui_change() { break }
+    }
+    let before = Desktop.ax_change_count()
+    if before > 0 {
+        let polled = agent_poll(mut run, mut step)
+        if !(polled is .Continue) { return polled }
+        let _ = Desktop.wait_ax_quiet(before, 45, agent_remaining(run, 160))
+        return agent_poll(mut run, mut step)
+    }
+    let slices: u64 = 3
+    for _ in 0..slices {
+        let polled = agent_poll(mut run, mut step)
+        if !(polled is .Continue) { return polled }
+        Clock.sleep_ms(agent_remaining(run, SETTLE_MS / slices))
+    }
+    .Continue
+}
+
+priv fn agent_await_human(mut run: RunState, mut step: Step) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
+    Ui.signal(.Floor { human: true })
+    if run.waited_for_human { run.turn.human_quiet_ms = std.num.min(run.turn.human_quiet_ms * 2, 5000) }
+    let start = Clock.now_ms()
+    run.floor = .Human { since_ms: start }
+    while Clock.now_ms() - start < WATCH_IDLE_MS {
+        if agent_expired(run) { return turn_fault(run, .Expired) }
+        if agent_stopped(run.auth.epochs) { return .Interrupted }
+        let epoch = AgentExecutor.epoch()
+        if epoch == run.auth.epochs.input_epoch {
+            let polled = agent_poll(mut run, mut step)
+            if !(polled is .Continue) { return polled }
+        } else if agent_human_settled(mut run, epoch) {
+            run.waited_for_human = true
+            return .HumanActed
+        }
+        Clock.sleep_ms(50)
+    }
+    .Parked
+}
+
+priv fn agent_transient(mut run: RunState, fault: Fault) -> StepOutcome needs { AgentExecutor, Ui, Clock } {
+    if fault is .Private { run.auth.safety_stop = true }
+    let outcome = turn_fault(run, fault)
+    if !(outcome is .Look) { return outcome }
+    let reason = fault_message(fault)
+    run.transcript.receipt = reason.clone()
+    agent_ledger_entry(mut run, reason)
+    agent_backoff(run.auth.epochs, agent_remaining(run, 250))
+    .Look
+}
+
+priv fn agent_await_screen(mut run: RunState, mut step: Step) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
+    Ui.signal(.Floor { human: false })
+    let .Some(baseline) = step.frame else {
+        // Give queued steering priority over a missing screen.
+        if !run.policy.unattended {
+            Clock.sleep_ms(agent_remaining(run, 25))
+            let polled = agent_poll(mut run, mut step)
+            if !(polled is .Continue) { return polled }
+        }
+        return agent_transient(mut run, .Transient("Cannot watch the screen: ${step.capture_error}"))
+    }
+    let start = Clock.now_ms()
+    let probe = WaitProbe.Screen { luma: baseline.tiles.clone(), chroma: baseline.chroma_tiles.clone() }
+    match poll_until(wait_scope(run), mut probe, start, 10_000) {
+        .Matched(_) => .Continue,
+        .Timeout => { run.transcript.receipt = "No screen change in 10 seconds"; .Look },
+        wake => wait_interruption(mut run, mut step, wake),
+    }
+}
+
+priv fn agent_arm_trigger(mut run: RunState, action: Action, agent_armed: bool) -> bool needs { Ui, Clock } {
+    let .When { condition, repeat, then_action } = action else { return false }
+    run.auth.grants.revoke_all()
+    run.transcript.events.push(.Acted { label: action_log_label(action), outcome: "armed", at_ms: Clock.now_ms() })
+    run.trigger = .Some(TriggerMachine.new(TriggerSpec { condition: condition.clone(), repeat, then_action: then_action.clone(), mode: run.mode, agent_armed }))
+    Ui.status("Watching: $condition")
+    true
+}
+
+priv fn agent_trigger_check(move jpeg: Vec<u8>, condition: str, config: AgentConfig, epochs: RunEpochs, remaining: u64) -> f64 needs { AgentExecutor, Model, Clock, Ui } {
+    let req = DecideRequest {
+        route: resolve_decider_route(config, "", config.jev_base_url), endpoint: config.jev_base_url.clone(),
+        api_key: config.jev_api_key.clone(), model: VISUAL_MODEL, state: "Current screen",
+        images: [DecideImage { media_type: "image/jpeg", bytes: move jpeg }],
+        questions: [.Predicate { id: "trigger", instructions: "Is this condition true now? $condition" }],
+    }
+    req.timeout_ms = std.num.min(req.timeout_ms, remaining)
+    let .Some(resp) = agent_decide(req, epochs, true) else { return -1.0 }
+    decide_answer_predicate(resp, "trigger") ?? -1.0
+}
+
+priv fn agent_trigger_action(command: str, snap: Snapshot) -> Option<Action> {
+    let .Some(label) = dsl_exact_click_label(command) else { return parse_dsl_line(command) }
+    agent_exact_click(snap, label)
+}
+
+priv fn agent_exact_click(snap: Snapshot, label: str) -> Option<Action> {
+    let needle = normalize_policy_label(label)
+    if needle.is_empty() { return .None }
+    let hit: Option<Action> = .None
+    for el in snap.elements {
+        if !el.enabled || normalize_policy_label(el.searchable_label()) != needle { continue }
+        if hit.is_some() { return .None }
+        hit = .Some(.Click(.Element(el.id)))
+    }
+    hit
+}
+
+priv fn agent_trigger_execute(mut run: RunState, config: AgentConfig, command: str) -> StepOutcome needs { AgentExecutor, Desktop, Model, Ui, Clock, Trace } {
+    run.auth.grants.revoke_all()
+    run.auth.request_id += 1
+    run.turn.last_actions = []
+    run.scene.closeup = .None
+    run.scene.windows = []
+    let step = match move agent_observe(mut run, config) {
+        .Ok(observed) => observed,
+        .Err(fault) => {
+            if fault is .Private { run.auth.safety_stop = true }
+            return .Failed(fault_message(fault))
+        },
+    }
+    agent_regime_observed(mut run.scene, step.snap)
+    if agent_cancelled(run.auth.epochs) { return .Interrupted }
+    let outcome = if agent_trigger_action(command, step.snap) is .Some(action) {
+        if action is .When { .. } { return .Failed("Nested triggers are unavailable") }
+        agent_ambient(mut run, mut step)
+        agent_dispatch(mut run, mut step, [action.clone()], config)
+    } else {
+        agent_prepare_model(mut run, mut step, config)
+        agent_stream_messages(mut run, mut step, config, .Some(command.clone()))
+    }
+    agent_record(mut run.transcript.result, move step.event)
+    if std.mem.replace(mut run.trigger, .None).is_some() { return .Failed("Nested triggers are unavailable") }
+    match outcome {
+        .Look if step.ui_changed => .Continue,
+        .Continue | .Finished(_) => .Continue,
+        .Retry(reason) | .Missed(reason) => .Failed(reason.clone()),
+        .Interrupted | .Failed(_) | .Refused(_) => outcome,
+        _ => .Failed("Could not complete the trigger action"),
+    }
+}
+
+priv fn agent_trigger_wait(mut run: RunState, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Model, Ui, Clock, Trace } {
+    Ui.signal(.Floor { human: false })
+    let .Some(trigger) = std.mem.replace(mut run.trigger, .None) else { return .Failed("Missing trigger") }
+    if resolve_decider_route(config, "", config.jev_base_url) == .Off {
+        if trigger.spec.agent_armed { run.transcript.receipt = "Visual checks are unavailable"; return .Look }
+        return .Failed("Visual checks are unavailable")
+    }
+    let start = Clock.now_ms()
+    let watch = WatchProbe { config: config.clone(), trigger: move trigger }
+    let valid_checks = 0u64
+    let decider_errors = 0u64
+    let limit: u64 = if watch.trigger.spec.agent_armed { 30_000 } else { WATCH_IDLE_MS }
+    loop {
+        let probe = WaitProbe.Watch(move watch)
+        let wake = poll_until(wait_scope(run), mut probe, start, limit)
+        let .Watch(updated) = probe else { return .Failed("Missing trigger") }
+        watch = move updated
+        match move wake {
+            .Check(jpeg) => {
+                let elapsed = Clock.now_ms() - start
+                if elapsed >= limit { break }
+                let prob = agent_trigger_check(move jpeg, watch.trigger.spec.condition, config, run.auth.epochs, agent_remaining(run, limit - elapsed))
+                if prob < 0.0 { decider_errors += 1 } else { valid_checks += 1 }
+                watch.trigger.on_verdict(prob, Clock.now_ms())
+            },
+            .Frame => {},
+            .Timeout => break,
+            .Fatal(fault) => return turn_fault(run, fault),
+            _ => return .Failed("Invalid trigger wake"),
+        }
+        if agent_stopped(run.auth.epochs) { return .Interrupted }
+        if agent_expired(run) || Clock.now_ms() - start >= limit { break }
+        let epoch = AgentExecutor.epoch()
+        let human = AgentExecutor.human_state()
+        if AgentExecutor.epoch() != epoch { watch.sleep_before = false; continue }
+        match watch.trigger.on_human_state(human, Clock.now_ms()) {
+            .ShowMatch(condition) => {
+                Ui.say("Condition matched: $condition")
+                if watch.trigger.spec.agent_armed {
+                    run.transcript.receipt = "Condition matched: $condition"
+                    if watch.trigger.phase == .Done { return .Continue }
+                } else { return .Finished("Condition matched: $condition") }
+            },
+            .Execute(command) => {
+                run.auth.epochs.input_epoch = epoch
+                let outcome = agent_trigger_execute(mut run, config, command)
+                if watch.trigger.spec.agent_armed && outcome is .Failed(reason) {
+                    if run.auth.safety_stop { return outcome }
+                    run.transcript.receipt = "Trigger failed: $reason"
+                    return .Look
+                }
+                if !(outcome is .Continue) { return outcome }
+                if watch.trigger.phase == .Done { return if watch.trigger.spec.agent_armed { .Continue } else { .Finished("Done") } }
+            },
+            .Finished => return .Finished("Done"),
+            _ => {},
+        }
+    }
+    if agent_expired(run) { return turn_fault(run, .Expired) }
+    if watch.trigger.spec.agent_armed {
+        if watch.trigger.fires > 0 { return .Continue }
+        run.turn.acted_or_waited = true
+        run.transcript.receipt = "No confirmed match in 30 seconds (valid checks: $valid_checks, privacy skips: ${watch.privacy_skips}, decider errors: $decider_errors)"
+        return .Look
+    }
+    .Failed("Stopped watching after 10 minutes")
+}
+
+priv fn wait_interruption(mut run: RunState, mut step: Step, wake: Wake) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
+    match wake {
+        .Barge(text) => agent_steer(mut run, mut step, text),
+        .Fatal(fault) => {
+            if fault is .MonitorLost || fault is .Private { run.auth.safety_stop = true }
+            turn_fault(run, fault)
+        },
+        .FocusChanged => { run.transcript.receipt = "Focus changed while waiting"; .Look },
+        _ => .Failed("Invalid wait condition"),
+    }
+}
+
+priv fn agent_wait_for_text(mut run: RunState, mut step: Step, text: str, ms: u64, max_elements: u64) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
+    let needle = std.text.lower(text.trim())
+    let base = await_text_count(step.snap, needle)
+    if base > 0 || agent_matches(step.snap, needle) {
+        run.transcript.receipt = "Text '$text' was already present on screen; inspect before acting"
+        return .Look
+    }
+    let probe = WaitProbe.Text { focus: step.snap.clone(), needle, base, max_elements }
+    let start = Clock.now_ms()
+    let limit = agent_remaining(run, std.num.min(ms, 30_000))
+    match poll_until(wait_scope(run), mut probe, start, limit) {
+        .Timeout => { run.transcript.receipt = "No new '$text' in $limit ms (already present: $base)"; .Look },
+        .Matched(matched) => { run.transcript.receipt = "Matched '$text' after $matched ms"; .Continue },
+        wake => wait_interruption(mut run, mut step, wake),
+    }
+}
+
+priv fn agent_wait_for_value(mut run: RunState, mut step: Step, element_id: u64, op: ValueOp, value: f64, ms: u64) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
+    let probe = WaitProbe.Value { focus: step.snap.clone(), element_id, op, value }
+    let start = Clock.now_ms()
+    let limit = agent_remaining(run, std.num.min(ms, 30_000))
+    match poll_until(wait_scope(run), mut probe, start, limit) {
+        .Timeout => { run.transcript.receipt = "No match for #$element_id ${op.describe()} $value in $limit ms"; .Look },
+        .Disappeared => { run.transcript.receipt = "Element #$element_id disappeared while waiting"; .Look },
+        .Value(actual, matched) => { run.transcript.receipt = "Matched #$element_id = $actual (${op.describe()} $value) after $matched ms"; .Continue },
+        wake => wait_interruption(mut run, mut step, wake),
+    }
+}
+
+priv fn agent_await_condition(mut run: RunState, mut step: Step, action: Action, max_elements: u64) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
+    let start = Clock.now_ms()
+    run.turn.acted_or_waited = true
+    run.transcript.receipt_ax = .None
+    let waited = match action {
+        .AwaitText { text, ms } => agent_wait_for_text(mut run, mut step, text, ms, max_elements),
+        .AwaitValue { element_id, op, value, ms } => agent_wait_for_value(mut run, mut step, element_id, op, value, ms),
+        _ => return .Failed("Invalid wait condition"),
+    }
+    step.event.exec_ms += (Clock.now_ms() - start).to_f64()
+    step.event.action_count += 1
+    if waited is .Continue {
+        // Keep the original snapshot: the rest of this batch refers to its element IDs.
+        step.actions.push(action.clone())
+        agent_applied(mut run, action)
+    }
+    waited
+}
+
+priv fn agent_backoff(epochs: RunEpochs, delay: u64) needs { AgentExecutor, Clock, Ui } {
+    let remaining = delay
+    while remaining > 0 && !agent_cancelled(epochs) {
+        let slice = std.num.min(remaining, 25)
+        Clock.sleep_ms(slice)
+        remaining -= slice
+    }
+}
+
+priv fn agent_pace(mut run: RunState, mut step: Step, move outcome: StepOutcome) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
+    if outcome is .AwaitHuman { return agent_await_human(mut run, mut step) }
+    if outcome is .AwaitScreen { return agent_await_screen(mut run, mut step) }
+    if step.ui_changed {
+        if outcome is .Interrupted || outcome is .Failed(_) { return outcome }
+        let settled = agent_settle(mut run, mut step)
+        if !(settled is .Continue) { return settled }
+    }
+    outcome
+}
+
+priv fn agent_watch(mut run: RunState, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Model, Clock, Ui, Trace } {
+    let outcome = agent_trigger_wait(mut run, config)
+    if outcome is .Interrupted && !agent_stopped(run.auth.epochs) {
+        run.transcript.receipt = "Trigger disarmed after interruption."
+        run.transcript.receipt_ax = .None
+        return agent_resume(mut run)
+    }
+    outcome
+}

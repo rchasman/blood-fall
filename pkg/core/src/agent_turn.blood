@@ -1,0 +1,440 @@
+namespace fall.core
+
+priv struct TurnState {
+    priv tier: Tier
+    priv plan_once: bool = false
+    priv plan_aborts: u64 = 0
+    priv stall: StallTracker = StallTracker {}
+    priv misses: u64 = 0
+    priv retries: u64
+    priv progress: u64 = 0
+    priv no_progress: u64 = 0
+    priv acted_or_waited: bool = false
+    priv done_challenged: bool = false
+    priv escalation_reason: str = ""
+    priv attempts: AttemptLedger = AttemptLedger {}
+    priv loops: LoopRing
+    priv cycles: CycleTracker = CycleTracker {}
+    priv last_actions: Vec<Action>
+    priv control_clicks: Vec<Action> = []
+    priv recent_ui_actions: Vec<str> = []
+    priv refused: Vec<str> = []
+    priv human_moves: u64 = 0
+    priv agent_steps_since_human: u64 = 0
+    priv human_quiet_ms: u64 = HUMAN_QUIET_MS
+}
+
+const MAX_MISSES: u64 = 6
+const MAX_RETRIES: u64 = 3
+// A quiet screen drifts by up to 4 gray levels per tile between captures.
+const TILE_CHANGE_LEVEL: u8 = 5
+
+@derive(Copy, Eq)
+priv enum Tier {
+    Fast
+    Planner
+}
+
+priv enum StepOutcome {
+    Continue
+    Look
+    AwaitHuman
+    AwaitScreen
+    HumanActed
+    Parked
+    Steered
+    Merged
+    Refused(str)
+    Retry(str)
+    Missed(str)
+    Finished(str)
+    Failed(str)
+    Interrupted
+    Yielded
+}
+
+priv enum Fault {
+    Stopped
+    Expired
+    MonitorLost
+    Private
+    Unsafe(str)
+    Denied(str)
+    Stale(str)
+    Transient(str)
+}
+
+priv enum Admission {
+    Allow
+    Refuse(str)
+    NoHuman
+    Blocked(str)
+    Retry(str)
+    Repeat(str)
+}
+
+priv fn turn_persists(run: RunState) -> bool needs {} {
+    run.policy.unattended || run.scene.motion.active
+}
+
+priv fn fault_message(fault: Fault) -> str {
+    match fault {
+        .Stopped => "Stopped (interrupted)",
+        .Expired => "Time limit reached",
+        .MonitorLost => "Input monitor unavailable",
+        .Private => "Private window is protected",
+        .Unsafe(reason) | .Denied(reason) | .Stale(reason) | .Transient(reason) => reason.clone(),
+    }
+}
+
+priv fn turn_fault(run: RunState, fault: Fault) -> StepOutcome needs {} {
+    match fault {
+        .Stopped => .Interrupted,
+        .Expired | .MonitorLost | .Private | .Unsafe(_) => .Failed(fault_message(fault)),
+        .Denied(reason) => if run.policy.unattended { .Refused(reason.clone()) } else { .Failed(reason.clone()) },
+        .Stale(reason) => if run.policy.unattended { .Look } else { .Retry(reason.clone()) },
+        .Transient(reason) => if run.policy.unattended { .Look } else { .Failed(reason.clone()) },
+    }
+}
+
+priv fn turn_outside_window(run: RunState, action: Action) -> bool {
+    run.policy.stay_in_window && agent_leaves_window(action)
+}
+
+priv fn turn_admit(run: RunState, step: Step, action: Action) -> Admission needs {} {
+    if turn_outside_window(run, action) { return .Refuse("Stay in the current window") }
+    if run.policy.unattended {
+        if !run.turn.refused.is_empty() && run.turn.refused.contains(agent_refusal_key(step, action)) { return .Refuse("Previously denied") }
+        if action is .Script { .. } || action is .Clipboard || action is .Remember { .. } || action is .Forget(_) {
+            return .Refuse("Unavailable while unattended")
+        }
+        if action is .Watch(.Human) { return .NoHuman }
+    }
+    if attempt_point(action, step.snap, step.frame) is .Some(pt) {
+        if is_blocked_click(run.turn.attempts, step.snap.bundle_id, step.snap.window_title, pt) is .Some(reason) { return .Blocked(reason.clone()) }
+    }
+    // Command chords can commit a document operation even without a visible change.
+    if !run.policy.unattended && !step.moved && !step.ui_changed && action is .Key(chord) && chord.contains("cmd+") && run.turn.last_actions.contains(action) {
+        return .Retry("Blocked repeat of ${action.describe()}: the screen has not changed")
+    }
+    if agent_is_repeat(run, step, action) { return .Repeat("Blocked repeat of ${action.describe()}: the screen has not changed") }
+    .Allow
+}
+
+priv fn agent_loop_target(snap: Snapshot, target: Target) -> str {
+    let .Element(id) = target else { return target.describe() }
+    let .Some(el) = snap.find_element(id) else { return "unknown element" }
+    "${el.short_role()}:${el.searchable_label()}"
+}
+
+priv fn agent_loop_action(snap: Snapshot, action: Action) -> str {
+    match action {
+        .Click(t) => "click:${agent_loop_target(snap, t)}",
+        .DoubleClick(t) => "dclick:${agent_loop_target(snap, t)}",
+        .RightClick(t) => "rclick:${agent_loop_target(snap, t)}",
+        .Drag { from, to } => "drag:${agent_loop_target(snap, from)} -> ${agent_loop_target(snap, to)}",
+        .Stroke { points, .. } => "stroke:${std.text.join(["${p.x},${p.y}" for p in points], ";")}",
+        .Scroll { at: .Some(t), .. } => "${action.describe()}:${agent_loop_target(snap, t)}",
+        .Set { element_id, text } => "set:${agent_loop_target(snap, .Element(element_id))} (${text.len()} chars)",
+        _ => action.describe(),
+    }
+}
+
+priv fn agent_check_loop(mut run: RunState, step: Step) -> StepOutcome {
+    let parts: Vec<str> = []
+    for action in step.actions {
+        // Single repeated navigation inputs are intentional. Keep checking longer cycles and failed expectations.
+        if step.actions.len() == 1 && run.turn.last_actions.contains(action) &&
+            (action is .Key(_) || action is .HoldKey { .. } || action is .Combo(_) || action is .Scroll { .. }) { continue }
+        if action.causes_ui_change() { parts.push(agent_loop_action(step.snap, action)) }
+    }
+    if parts.is_empty() { return .Continue }
+    let key = "${step.snap.bundle_id}\n${step.snap.window_id}\n${std.text.join(parts, "\n")}"
+    match run.turn.loops.observe(key, run.scene.last_tiles, fnv1a_bytes(14695981039346656037u64, step.ui)) {
+        .Clear => {
+            if run.policy.unattended && !run.scene.motion.active {
+                if cycle_observe(mut run.turn.cycles, key, run.scene.last_tiles) is .Some(p) {
+                    agent_recover_loop(mut run, "Repeated a $p-step navigation cycle without progress. Stop repeating those clicks and inspect the screen for the actual controls.")
+                    return .Look
+                }
+            }
+            .Continue
+        },
+        .Warn(p) => {
+            if run.policy.unattended { run.turn.tier = .Planner; run.turn.plan_once = true }
+            .Retry("You repeated a $p-step loop without changing the screen. Try a completely different approach or explain what is blocking you.")
+        },
+        .Halt(p) if turn_persists(run) => {
+            agent_recover_loop(mut run, "Repeated a $p-step loop without progress. Try a different approach.")
+            .Look
+        },
+        .Halt(p) => .Failed("I stopped after repeating a $p-step loop without progress. What should I try instead?"),
+    }
+}
+
+priv fn agent_navigation(plan: ReflexPlan) -> bool {
+    let keys: Vec<str> = ["left", "right", "up", "down", "space", "return"]
+    for action in plan.actions {
+        match action {
+            .Key(key) if keys.contains(key) => {},
+            .Scroll { .. } => {},
+            _ => return false,
+        }
+    }
+    !plan.actions.is_empty()
+}
+
+priv fn agent_say_only(actions: Vec<Action>) -> bool {
+    let answered = false
+    for action in actions {
+        match action {
+            .Say(_) | .AnnotateCircle { .. } | .AnnotateBox { .. } | .AnnotateArrow { .. } | .AnnotatePath { .. } | .AnnotateStyle { .. } | .AnnotateClear => answered = true,
+            .Note(_) => {},
+            _ => return false,
+        }
+    }
+    answered
+}
+
+priv fn agent_failed_action(action: Action, actions: Vec<Action>) -> Action {
+    if action is .Expect(_) {
+        for offset in 0..actions.len() {
+            let prior = actions[actions.len() - 1 - offset]
+            if prior.causes_ui_change() { return prior.clone() }
+        }
+    }
+    action.clone()
+}
+
+priv fn agent_fast(mut run: RunState) {
+    run.turn.tier = .Fast
+    run.turn.plan_once = false
+    run.turn.progress = 0
+    run.turn.escalation_reason = ""
+}
+
+priv fn turn_stall_review(turn: TurnState) -> bool {
+    turn.tier == .Planner && turn.escalation_reason == "stall review"
+}
+
+priv fn agent_recover_loop(mut run: RunState, warning: str) {
+    run.turn.misses = 0
+    run.turn.retries = 0
+    run.turn.loops.reset()
+    run.turn.no_progress = 0
+    run.turn.tier = .Planner
+    run.turn.plan_once = true
+    run.turn.escalation_reason = if run.scene.motion_route { "stall review" } else { "loop warning" }
+    agent_ledger_entry(mut run, "Warning: $warning")
+}
+
+// A turn can finish without a model step (capture failure, trigger, or interruption).
+priv fn turn_finish(mut run: RunState, move outcome: StepOutcome, at_ms: u64) -> StepOutcome {
+    if run.policy.unattended {
+        if !run.turn.acted_or_waited && (outcome is .Look || outcome is .Refused(_)) {
+            run.turn.no_progress += 1
+            if run.turn.no_progress >= 3 { agent_recover_loop(mut run, "No progress in three turns. Reassess the visible state.") }
+        } else { run.turn.no_progress = 0 }
+        run.turn.acted_or_waited = false
+    }
+    match outcome {
+        .Refused(reason) | .Retry(reason) | .Missed(reason) | .Failed(reason) => {
+            if last_fault_summary(run.transcript.events) != reason { run.transcript.events.push(.Fault { kind: reason.clone(), at_ms }) }
+        },
+        _ => {},
+    }
+    outcome
+}
+
+priv fn turn_review(mut run: RunState, step: Step, move outcome: StepOutcome, at_ms: u64) -> StepOutcome needs {} {
+    if outcome is .Continue || outcome is .Missed(_) {
+        let verdict = agent_check_loop(mut run, step)
+        if outcome is .Missed(reason) && verdict is .Retry(warning) {
+            outcome = .Missed("$reason $warning")
+        } else if !(verdict is .Continue) { outcome = move verdict }
+    }
+    let failure: Option<str> = match outcome {
+        .Retry(reason) | .Failed(reason) | .Missed(reason) => .Some(reason.clone()),
+        _ => .None,
+    }
+    if failure is .Some(reason) {
+        for action in step.actions {
+            if !(action is .Note(_)) { agent_ledger_entry(mut run, "committed: ${action.describe()}") }
+        }
+        agent_ledger_entry(mut run, "failed: ${step.failed_action} ($reason)")
+    }
+    if outcome is .Retry(_) && (!run.policy.unattended || run.turn.retries >= 1) {
+        run.turn.escalation_reason = "retry"
+    }
+    if outcome is .Continue && step.ui_changed {
+        relax_blocking(mut run.turn.attempts)
+        if run.turn.tier == .Planner { run.turn.progress += 1 }
+    } else { run.turn.progress = 0 }
+    if outcome is .Steered || outcome is .Missed(_) || outcome is .HumanActed { run.turn.last_actions = [] }
+    else if step.ui_changed || (!(outcome is .Retry(_)) && !step.repeat_blocked) { run.turn.last_actions = step.actions.clone() }
+    if step.event.escalated && step.event.ttft_ms > 0.0 {
+        stall_after_plan(mut run.turn.stall)
+    } else if run.policy.unattended && !run.scene.motion.active && (outcome is .Continue || outcome is .Look) {
+        for action in step.actions {
+            if !action.causes_ui_change() { continue }
+            let key = match step.frame {
+                .Some(frame) => stall_key(step.ui, frame.tiles),
+                .None => stall_key(step.ui, []),
+            }
+            if stall_observe(mut run.turn.stall, key, !step.countdown.is_empty()) {
+                // A planner round trip can consume the last chance to act.
+                let seconds = timer_seconds(step.countdown)
+                let urgent_countdown = !step.countdown.is_empty() && seconds > 0 && seconds < 25
+                if !urgent_countdown {
+                    run.turn.tier = .Planner
+                    run.turn.plan_once = true
+                    run.turn.escalation_reason = "stall review"
+                }
+            }
+            break
+        }
+    }
+    turn_finish(mut run, move outcome, at_ms)
+}
+
+priv fn agent_advance(mut run: RunState, outcome: StepOutcome) -> bool needs {} {
+    if outcome is .Yielded || outcome is .Steered || outcome is .HumanActed { clear(mut run.turn.attempts) }
+    match outcome {
+        .Continue | .Merged | .Steered | .HumanActed | .Yielded => {
+            run.turn.misses = 0
+            run.turn.retries = 0
+        },
+        .Refused(reason) => {
+            if !run.policy.unattended { return agent_close(mut run, false, reason) }
+            run.turn.retries = 0
+            run.turn.misses = 0
+        },
+        .Parked => return agent_close(mut run, true, "Paused. Speak to continue."),
+        .Missed(_) => {
+            run.turn.tier = .Planner
+            run.turn.plan_once = run.policy.unattended
+            run.turn.retries = 0
+            run.turn.misses += 1
+            if run.turn.misses >= MAX_MISSES {
+                if !turn_persists(run) { return agent_close(mut run, false, "I tried several approaches and could not confirm that any worked") }
+                agent_recover_loop(mut run, "Repeated misses. Reassess the visible state.")
+            }
+        },
+        .Look | .AwaitHuman | .AwaitScreen => {
+            if run.policy.unattended { run.turn.retries = 0; run.turn.misses = 0 }
+        },
+        .Retry(reason) => {
+            if run.policy.unattended { run.turn.misses = 0 }
+            if !run.policy.unattended || run.turn.retries >= 1 {
+                run.turn.tier = .Planner
+                run.turn.plan_once = run.policy.unattended
+            }
+            if run.turn.retries == MAX_RETRIES {
+                if !turn_persists(run) { return agent_close(mut run, false, reason) }
+                agent_recover_loop(mut run, reason)
+            } else { run.turn.retries += 1 }
+        },
+        .Finished(summary) => return agent_close(mut run, true, summary),
+        .Failed(reason) => return agent_close(mut run, false, reason),
+        .Interrupted => return agent_close(mut run, false, "Stopped (interrupted)"),
+    }
+    true
+}
+
+priv fn agent_close(mut run: RunState, completed: bool, summary: str) -> bool {
+    run.floor = .Idle
+    run.transcript.result.completed = completed
+    run.transcript.result.summary = summary.clone()
+    false
+}
+
+priv fn agent_outcome_label(outcome: StepOutcome) -> str {
+    match outcome {
+        .Continue => "continue",
+        .Look => "look",
+        .Yielded => "yielded",
+        .AwaitHuman => "await human",
+        .AwaitScreen => "await screen",
+        .HumanActed => "human acted",
+        .Parked => "parked",
+        .Steered => "steered",
+        .Merged => "merged",
+        .Refused(_) => "refused",
+        .Retry(_) => "retry",
+        .Missed(_) => "missed",
+        .Finished(_) => "finished",
+        .Failed(_) => "failed",
+        .Interrupted => "interrupted",
+    }
+}
+
+priv fn agent_is_repeat(run: RunState, step: Step, action: Action) -> bool {
+    if step.moved || step.ui_changed || !run.turn.last_actions.contains(action) { return false }
+    match action {
+        .Click(_) | .DoubleClick(_) | .RightClick(_) => run.turn.control_clicks.contains(action),
+        // Interactive window layout requests are idempotent.
+        .ArrangeWindow { .. } | .Arrange { .. } => !run.policy.unattended,
+        _ => false,
+    }
+}
+
+priv fn agent_window_key(raw: str) -> bool {
+    let name = std.text.lower(raw.trim()).replace("_", " ")
+    let chord = match name {
+        "copy" => "cmd+c", "cut" => "cmd+x", "paste" => "cmd+v", "save" => "cmd+s",
+        "undo" => "cmd+z", "redo" => "cmd+shift+z", "select all" => "cmd+a", "find" => "cmd+f",
+        "new tab" => "cmd+t", "close" | "close tab" => "cmd+w", "quit" => "cmd+q",
+        "refresh" | "reload" => "cmd+r", "open location" => "cmd+l", "new window" => "cmd+n",
+        "back" => "cmd+[", "forward" => "cmd+]", "zoom in" => "cmd+=", "zoom out" => "cmd+-",
+        "spotlight" => "cmd+space", "screenshot" => "cmd+shift+3", "app switcher" => "cmd+tab",
+        _ => name.clone(),
+    }
+    let parts = policy_chord(chord)
+    if parts.contains("cmd") {
+        let safe: Vec<str> = ["cmd+a", "cmd+c", "cmd+v", "cmd+x", "cmd+z", "cmd+shift+z", "shift+cmd+z"]
+        return !safe.contains(std.text.join(parts, "+"))
+    }
+    parts.contains("f5") || (parts.contains("ctrl") && parts.contains("tab"))
+}
+
+priv fn agent_leaves_window(action: Action) -> bool {
+    match action {
+        .OpenApp(_) | .OpenUrl(_) | .Menu(_) => true,
+        .Key(key) | .Hotkey(key) | .HoldKey { key, .. } => agent_window_key(key),
+        .Combo(spans) => {
+            for span in spans { if agent_window_key(span.key) { return true } }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn agent_refusal_key(step: Step, action: Action) -> str {
+    let key = "${step.snap.bundle_id}|${step.snap.window_id}|${step.snap.window_title}|${agent_loop_action(step.snap, action)}"
+    let spatial = match action {
+        .Click(t) | .DoubleClick(t) | .RightClick(t) => !(t is .Element(_)),
+        .Drag { from, to } => !(from is .Element(_)) || !(to is .Element(_)),
+        _ => false,
+    }
+    if spatial && step.frame is .Some(frame) {
+        let luma = fnv1a_bytes(14695981039346656037u64, frame.tiles)
+        key.push("|${fnv1a_bytes(luma, frame.chroma_tiles)}:${frame.dirty_count}")
+    }
+    key
+}
+
+priv fn agent_refuse(mut run: RunState, step: Step, action: Action, reason: str, at_ms: u64) -> StepOutcome {
+    let key = agent_refusal_key(step, action)
+    if !run.turn.refused.contains(key) { run.turn.refused.push(key) }
+    run.transcript.receipt_ax = .None
+    run.transcript.receipt = "Refused ${action_log_label(action)}: $reason. Do not retry."
+    agent_ledger_entry(mut run, run.transcript.receipt)
+    if last_fault_summary(run.transcript.events) != reason {
+        run.transcript.events.push(.Acted { label: action_log_label(action), outcome: "denied", at_ms })
+    }
+    .Refused(reason.clone())
+}
+
+priv fn agent_turns_left(run: RunState, config: AgentConfig) -> bool {
+    run.floor == .Agent && run.turn.agent_steps_since_human < config.max_turns
+}
