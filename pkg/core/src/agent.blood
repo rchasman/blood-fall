@@ -55,6 +55,7 @@ priv struct Step {
     priv ui_changed: bool = false
     priv first_input: bool = true
     priv repeat_blocked: bool = false
+    priv clicked_toggles: Vec<Element> = []
     priv first_pointer: bool = false
     priv ambient: str = ""
     priv apps: str = ""
@@ -75,6 +76,8 @@ priv struct RunState {
     priv scripts_used: u32 = 0
     priv held_for_speech: bool = false
     priv waited_for_human: bool = false
+    // Action history stores IDs only. Keep the clicked controls across AX renumbering.
+    priv clicked_toggles: Vec<Element> = []
 }
 
 priv fn agent_dsl(lines: str, mode: Mode, origin: Origin) -> Vec<ExecOutcome> needs { Desktop, Clock, Ui, AgentExecutor } {
@@ -174,6 +177,58 @@ priv fn agent_reflex(mut run: RunState, plan: ReflexPlan) -> StepOutcome needs {
     }
 }
 
+priv fn agent_is_toggle_role(role: str) -> bool needs {} {
+    role == "chk" || role == "toggle" || role == "radio"
+}
+
+priv fn agent_repeated_toggle_click(run: RunState, snap: Snapshot, action: Action) -> Option<Element> needs {} {
+    let .Click(.Element(id)) = action else { return .None }
+    let .Some(el) = snap.find_element(id) else { return .None }
+    let role = el.short_role()
+    if !agent_is_toggle_role(role) { return .None }
+    if run.turn.last_actions.contains(action) || run.turn.control_clicks.contains(action) { return .Some(el.clone()) }
+    let title = std.text.lower(el.title.trim())
+    if title.is_empty() { return .None }
+    for prior in run.clicked_toggles {
+        let click: Action = .Click(.Element(prior.id))
+        if (run.turn.last_actions.contains(click) || run.turn.control_clicks.contains(click)) &&
+            prior.short_role() == role && std.text.lower(prior.title.trim()) == title { return .Some(el.clone()) }
+    }
+    .None
+}
+
+priv fn agent_scroll_modal_bounds(snap: Snapshot, frame: Frame) -> Option<Rect> needs {} {
+    let bounds: Option<Rect> = .None
+    for el in snap.elements {
+        let r = el.frame
+        if r.is_empty() { continue }
+        if el.id == snap.modal_id { return .Some(r) }
+        if el.role != "AXSheet" && el.role != "AXDialog" && el.role != "dialog" && el.role != "modal" &&
+            el.subrole != "AXDialog" && el.subrole != "AXSystemDialog" { continue }
+        if screen_to_picture(frame.mapper(), r.center()).is_none() { continue }
+        if bounds is .Some(b) {
+            let x = std.num.min(b.x, r.x)
+            let y = std.num.min(b.y, r.y)
+            bounds = .Some(Rect { x, y, width: std.num.max(b.x + b.width, r.x + r.width) - x,
+                height: std.num.max(b.y + b.height, r.y + r.height) - y })
+        } else { bounds = .Some(r) }
+    }
+    bounds
+}
+
+priv fn agent_unattended_scroll_point(snap: Snapshot, frame: Frame) -> Point needs {} {
+    if snap.modal_id != 0 && agent_scroll_modal_bounds(snap, frame) is .Some(modal) {
+        if screen_to_picture(frame.mapper(), modal.center()) is .Some(pt) { return pt }
+    }
+    for el in snap.elements {
+        if (el.role == "win" || el.role == "AXWindow") && !el.frame.is_empty() {
+            if screen_to_picture(frame.mapper(), el.frame.center()) is .Some(pt) { return pt }
+            break
+        }
+    }
+    Point { x: frame.width.to_f64() / 2.0, y: frame.height.to_f64() / 2.0 }
+}
+
 priv fn agent_dispatch(mut run: RunState, mut step: Step, batch: Vec<Action>, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Model, Ui, Clock, Trace } {
     for raw in batch {
         let polled = agent_poll(mut run, mut step)
@@ -243,9 +298,18 @@ priv fn agent_dispatch(mut run: RunState, mut step: Step, batch: Vec<Action>, co
                 return .Look
             }
         }
+        if agent_repeated_toggle_click(run, step.snap, action) is .Some(snap_el) {
+            if Desktop.revalidate(step.snap.id, snap_el.id) is .Some(live) && live.value != snap_el.value {
+                let label = action_log_label(action)
+                run.transcript.receipt_ax = .None
+                run.transcript.receipt = "Not sent: $label. Control already changed to ${live.value}."
+                run.transcript.events.push(.Acted { label, outcome: "already changed", delivery: .NotSent, at_ms: Clock.now_ms() })
+                return .Look
+            }
+        }
         let resolved: Action = match action {
             .Scroll { dx, dy, at: .None } if run.policy.unattended => if step.frame is .Some(f) {
-                .Scroll { dx, dy, at: .Some(.Point(Point { x: f.width.to_f64() / 2.0, y: f.height.to_f64() / 2.0 })) }
+                .Scroll { dx, dy, at: .Some(.Point(agent_unattended_scroll_point(step.snap, f))) }
             } else { action.clone() },
             .Wait(ms) if run.policy.unattended => .Wait(agent_remaining(run, std.num.min(ms, 5000))),
             .Wait(ms) => .Wait(agent_remaining(run, ms)),
@@ -258,6 +322,9 @@ priv fn agent_dispatch(mut run: RunState, mut step: Step, batch: Vec<Action>, co
         let mutates_ui = resolved.causes_ui_change()
         let acted = agent_act(mut run, mut step, resolved, config)
         if !(acted is .Continue) { return acted }
+        if action is .Click(.Element(id)) && step.snap.find_element(id) is .Some(el) && agent_is_toggle_role(el.short_role()) {
+            step.clicked_toggles.push(el.clone())
+        }
         if mutates_ui { regime_note_ui_action(mut run.scene.regime) }
         if is_await {
             let fresh = Desktop.capture_snapshot(config.ax_max_elements, 100) catch {
@@ -707,6 +774,7 @@ priv fn agent_step(mut run: RunState, config: AgentConfig) -> StepOutcome needs 
     let steered = outcome is .Steered
     if !waiting && !failed && !steered && !step.actions.is_empty() { agent_record_turn(mut run, step) }
     let reviewed = turn_review(mut run, step, move outcome, Clock.now_ms())
+    run.clicked_toggles = move step.clicked_toggles
     if reviewed is .Retry(_) && (!run.policy.unattended || run.turn.retries >= 1) { step.event.escalation_reason = run.turn.escalation_reason.clone() }
     agent_record(mut run.transcript.result, move step.event)
     reviewed
