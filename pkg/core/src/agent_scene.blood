@@ -2,18 +2,65 @@ namespace fall.core
 
 const MOTION_COOLDOWN_TURNS: u64 = 3
 
+@derive(Copy, Eq)
+priv enum TurnRoute {
+    Planner
+    Fast
+    Motion { lean: bool }
+}
+
+priv fn turn_route(motion: bool, lean: bool, tier: Tier) -> TurnRoute needs {} {
+    if motion { return .Motion { lean } }
+    match tier { .Planner => .Planner, .Fast => .Fast }
+}
+
+priv fn route_is_motion(route: TurnRoute) -> bool needs {} {
+    match route { .Motion { .. } => true, .Planner | .Fast => false }
+}
+
+priv fn route_is_lean(route: TurnRoute) -> bool needs {} {
+    match route { .Motion { lean: true } => true, _ => false }
+}
+
+@derive(Copy, Eq)
+priv struct TurnProfile {
+    priv desktop_priors: u64
+    priv min_history: u64
+    priv ring_limit: u64
+    priv ring_max_age_ms: u64
+    priv wait_each_ms: u64
+    priv wait_total_ms: u64
+    priv wait_change_ms: u64
+}
+
+priv fn turn_profile(route: TurnRoute, moving: bool, short_wait: bool, unattended: bool) -> TurnProfile needs {} {
+    match route {
+        .Motion { .. } => TurnProfile {
+            desktop_priors: 1, min_history: 1, ring_limit: 1, ring_max_age_ms: 4_000,
+            wait_each_ms: 600, wait_total_ms: 900, wait_change_ms: 200,
+        },
+        .Planner | .Fast => TurnProfile {
+            desktop_priors: 2, min_history: 0,
+            ring_limit: if moving { 1 } else { 2 },
+            ring_max_age_ms: if moving { 4_000 } else { 60_000 },
+            wait_each_ms: if !unattended { std.u64.MAX } else if short_wait { 1_500 } else { 5_000 },
+            wait_total_ms: std.u64.MAX,
+            wait_change_ms: if unattended { 10_000 } else { std.u64.MAX },
+        },
+    }
+}
+
 priv struct Scene {
     priv motion: MotionTracker = MotionTracker {}
-    priv motion_route: bool = false
     priv motion_fails: u64 = 0
     priv motion_cooldown: u64 = 0
     priv regime: RegimeState = RegimeState {}
     priv lease: Option<Snapshot> = .None
     priv lease_left: u64 = 0
-    priv lite: bool = false
     priv latency: LatencyTracker = LatencyTracker {}
     priv latency_model: str = ""
     priv last_ui: str
+    priv last_focus: Option<(i32, u64, u64)> = .None
     priv last_tiles: Vec<u8>
     priv last_chroma: Vec<u8> = []
     priv last_timers: Vec<str> = []
@@ -207,18 +254,17 @@ priv fn Scene.clear_lease(mut scene: Scene) {
     scene.lease_left = 0
 }
 
-priv fn agent_regime_commit(mut scene: Scene) {
-    let was_confirmed = scene.regime.confirmed_reflex
+priv fn agent_regime_commit(mut scene: Scene, lean: bool) {
+    let was_confirmed = regime_confirmed(scene.regime)
     if !regime_commit(mut scene.regime) { return }
-    if scene.regime.vetoed || (was_confirmed && !scene.regime.confirmed_reflex) { scene.clear_lease() }
-    else if !was_confirmed && scene.regime.confirmed_reflex && scene.lease.is_some() {
+    if regime_vetoed(scene.regime) || (was_confirmed && !regime_confirmed(scene.regime)) { scene.clear_lease() }
+    else if !was_confirmed && regime_confirmed(scene.regime) && scene.lease.is_some() {
         // The observation that received this confirmation already used one lean turn.
-        scene.lease_left = if scene.lite { 7 } else { 8 }
+        scene.lease_left = if lean { 7 } else { 8 }
     }
 }
 
-priv fn agent_snapshot(mut scene: Scene, config: AgentConfig) -> Result<Snapshot, Fault> needs { Desktop, Ui } {
-    scene.lite = false
+priv fn agent_snapshot(mut scene: Scene, config: AgentConfig) -> Result<(Snapshot, bool), Fault> needs { Desktop, Ui } {
     loop {
         let lean = scene.motion.active && scene.lease_left > 0 && scene.lease.is_some() && !config.motion_model.is_empty()
         if !lean { scene.clear_lease() }
@@ -235,7 +281,7 @@ priv fn agent_snapshot(mut scene: Scene, config: AgentConfig) -> Result<Snapshot
             return .Err(.Private)
         }
         if scene.lease is .Some(leased) {
-            let max_page = if scene.regime.promoted_reflex { 24u64 } else { 6u64 }
+            let max_page = if regime_promoted(scene.regime) { 24u64 } else { 6u64 }
             if snap.modal_id != 0 || agent_focus_changed(leased, snap) ||
                 regime_strip_digits(leased.window_title) != regime_strip_digits(snap.window_title) ||
                 motion_form_controls(snap) >= 1 || (snap.has_web_area && snap.page_elements > max_page) {
@@ -243,9 +289,8 @@ priv fn agent_snapshot(mut scene: Scene, config: AgentConfig) -> Result<Snapshot
                 continue
             }
             scene.lease_left -= 1
-            scene.lite = true
         }
-        return .Ok(move snap)
+        return .Ok((move snap, lean))
     }
 }
 
@@ -256,33 +301,35 @@ priv fn agent_observe(mut run: RunState, config: AgentConfig) -> Result<Step, Fa
     // A potential veto needs full AX, but cannot commit until we validate the surface.
     if run.scene.regime.pending is .Some(v) && regime_is_veto(v) { run.scene.clear_lease() }
     if turn_stall_review(run.turn) || run.scene.motion_cooldown > 0 { run.scene.clear_lease() }
-    let snap = agent_snapshot(mut run.scene, config)?
+    let (snap, lean) = agent_snapshot(mut run.scene, config)?
     let planner = run.turn.tier == .Planner
     let event = agent_event(run.transcript.result.turns.len() + 1, "ax", snap.capture_ms, planner)
     event.escalation_reason = run.turn.escalation_reason.clone()
     event.model = if planner { config.planner_model.clone() } else { config.fast_model.clone() }
     run.transcript.result.place = "${snap.app_name}: ${snap.window_title}"
+    let wants = agent_wants_motion(run, lean, snap, config)
     let step = agent_step_new(move event, move snap)
-    step.motion_capture = agent_use_motion_model(run, step, config)
-    if !step.motion_capture { step.surface = Desktop.surface_key() }
+    step.route = turn_route(wants, lean, run.turn.tier)
+    if !route_is_motion(step.route) { step.surface = Desktop.surface_key() }
     step.observation_start_ms = start
     .Ok(move step)
 }
 
 priv fn agent_capture(mut step: Step, config: AgentConfig) -> Option<Frame> needs { Desktop } {
-    let frame = Desktop.capture_frame(if step.motion_capture { motion_capture_width() } else { config.capture_max_width },
-        if step.motion_capture { motion_capture_quality() } else { config.jpeg_quality }) catch {
+    let frame = Desktop.capture_frame(if route_is_motion(step.route) { motion_capture_width() } else { config.capture_max_width },
+        if route_is_motion(step.route) { motion_capture_quality() } else { config.jpeg_quality }) catch {
         DesktopError { message, .. } => { step.capture_error = message.clone(); return .None },
     }
     .Some(move frame)
 }
 
-priv fn agent_use_motion_model(run: RunState, step: Step, config: AgentConfig) -> bool {
-    if !run.scene.lite && (run.scene.motion_cooldown > 0 || turn_stall_review(run.turn)) { return false }
-    // Stream probes can end motion mid-turn, but a partial AX tree cannot go to the web model.
-    let reflex = run.scene.regime.promoted_reflex && motion_route_promoted(step.snap)
-    let moving = run.scene.motion.active && motion_route_eligible(step.snap)
-    !config.motion_model.is_empty() && (run.scene.lite || (!run.scene.regime.vetoed && (reflex || moving)))
+priv fn agent_wants_motion(run: RunState, lean: bool, snap: Snapshot, config: AgentConfig) -> bool needs {} {
+    if config.motion_model.is_empty() { return false }
+    // A partial AX tree cannot go to the web model, even after demotion.
+    if lean { return true }
+    if run.scene.motion_cooldown > 0 || turn_stall_review(run.turn) || regime_vetoed(run.scene.regime) { return false }
+    (regime_promoted(run.scene.regime) && motion_route_promoted(snap)) ||
+        (run.scene.motion.active && motion_route_eligible(snap))
 }
 
 priv fn agent_prepare_model(mut run: RunState, mut step: Step, config: AgentConfig) needs { Desktop, Ui, Clock } {
@@ -299,7 +346,9 @@ priv fn agent_prepare_model(mut run: RunState, mut step: Step, config: AgentConf
         agent_tiles_moved(run.scene.last_tiles, f.tiles) || agent_tiles_moved(run.scene.last_chroma, f.chroma_tiles)
     } else { false }
     step.pixel_changed = changed
-    if !run.scene.lite {
+    let was_motion = route_is_motion(step.route)
+    let lean = route_is_lean(step.route)
+    if !lean {
         let pixels = Desktop.motion_luma()
         let sampled = if pixels.is_empty() { step.observation_start_ms } else { Clock.now_ms() }
         motion_probe(mut run.scene.motion, move pixels, sampled, .Some(changed))
@@ -315,31 +364,47 @@ priv fn agent_prepare_model(mut run: RunState, mut step: Step, config: AgentConf
     } else { changed }
     step.moved = !ui_same || changed_outside
     run.scene.last_ui = step.ui.clone()
-    if step.moved { run.turn.control_clicks = [] } else { run.turn.progress = 0 }
-    run.scene.motion_route = agent_use_motion_model(run, step, config)
+    // Background animation is not progress on a clicked AX control.
+    let focus = (step.snap.pid, step.snap.window_id, step.snap.modal_id)
+    if !ui_same || (run.scene.last_focus is .Some(prior) && focus != prior) { run.turn.control_clicks = [] }
+    run.scene.last_focus = .Some(focus)
+    if step.moved && !run.turn.control_clicks.is_empty() {
+        for action in run.turn.last_actions {
+            if run.turn.control_clicks.contains(action) && run.transcript.receipt == "Last action: ${action_log_label(action)} -> OK" {
+                run.transcript.receipt.push(" (controls unchanged despite screen motion; check the result before repeating the click)")
+                break
+            }
+        }
+    }
+    if !step.moved { run.turn.progress = 0 }
+    // Evaluate the stall veto before recovery clears it. Lock the route for this request.
+    let motion = agent_wants_motion(run, lean, step.snap, config)
+    let recovered = run.turn.tier == .Planner && !run.turn.plan_once && run.turn.progress >= 2
+    if recovered { agent_fast(mut run) }
+    step.route = turn_route(motion, lean, run.turn.tier)
+    run.turn.last_route = step.route
     let route_ok = resolve_decider_route(config, "", config.jev_base_url) != .Off
-    if route_ok && !run.scene.regime.disabled && run.scene.regime.in_flight_id == 0 {
+    if route_ok && !regime_disabled(run.scene.regime) && run.scene.regime.in_flight_id == 0 {
         if run.scene.regime.cooldown_turns > 0 { run.scene.regime.cooldown_turns -= 1 }
         run.scene.regime.turns_since_probe += 1
-        if run.scene.regime.current == .Reflex {
+        if regime_current(run.scene.regime) == .Reflex {
             if changed { run.scene.regime.unchanged_reflex_turns = 0 }
             else { run.scene.regime.unchanged_reflex_turns += 1 }
         } else { run.scene.regime.unchanged_reflex_turns = 0 }
     }
     if !run.scene.motion.active {
         run.scene.regime.moving_without_verdict = 0
-    } else if route_ok && !run.scene.regime.disabled && run.scene.regime.current != .Reflex && run.scene.regime.in_flight_id == 0 {
+    } else if route_ok && !regime_disabled(run.scene.regime) && regime_current(run.scene.regime) != .Reflex && run.scene.regime.in_flight_id == 0 {
         run.scene.regime.moving_without_verdict += 1
     }
-    if !run.scene.motion.active || !run.scene.motion_route {
+    if !run.scene.motion.active || !route_is_motion(step.route) {
         run.scene.clear_lease()
-    } else if !run.scene.lite {
+    } else if !lean {
         run.scene.lease = .Some(step.snap.clone())
         run.scene.lease_left = regime_lease_turns(run.scene.regime, route_ok)
     }
     // A full frame works on motion entry. Only upgrade a small frame on exit.
-    if step.motion_capture && !run.scene.motion_route {
-        step.motion_capture = false
+    if was_motion && !motion {
         if step.surface.is_none() { step.surface = Desktop.surface_key() }
         step.capture_error = ""
         step.frame = agent_capture(mut step, config)
@@ -354,17 +419,17 @@ priv fn agent_prepare_model(mut run: RunState, mut step: Step, config: AgentConf
         run.scene.last_chroma = []
     }
     Ui.signal(.Sealed(step.frame is .Some(frame) && !frame.privacy_complete && frame.jpeg.is_empty()))
-    if run.scene.motion_route { run.scene.windows = [] } else { agent_ambient(mut run, mut step) }
-    let recovered = run.turn.tier == .Planner && !run.turn.plan_once && run.turn.progress >= 2
-    if recovered { agent_fast(mut run) }
-    if recovered || run.scene.motion_route {
+    if route_is_motion(step.route) { run.scene.windows = [] } else { agent_ambient(mut run, mut step) }
+    if recovered || route_is_motion(step.route) {
         step.event.escalated = false
         step.event.tier = .Tier2Fast
-        step.event.model = if run.scene.motion_route { config.motion_model.clone() } else { config.fast_model.clone() }
+        step.event.model = if route_is_motion(step.route) { config.motion_model.clone() } else { config.fast_model.clone() }
         step.event.escalation_reason = ""
     }
-    if run.scene.latency_model != step.event.model {
-        run.scene.latency_model = step.event.model.clone()
+    let route = match step.route { .Motion { .. } => "motion", .Planner => "planner", .Fast => "fast" }
+    let latency_key = "${step.event.model}|$route"
+    if run.scene.latency_model != latency_key {
+        run.scene.latency_model = move latency_key
         run.scene.latency = LatencyTracker {}
     }
     agent_flush_clicks(mut run, if step.moved { .Changed } else { .Unchanged })
