@@ -243,6 +243,14 @@ function initPage() {
   replay();
 
   const toggle = byId('mic');
+  const hint = byId('mic-hint');
+  const idleLabel = toggle.textContent;
+  const idleHint = hint.textContent;
+  function setDemoActive(active) {
+    press(toggle, active);
+    toggle.textContent = active ? 'stop voice demo' : idleLabel;
+    hint.textContent = active ? 'say "play film", "run race", or point & ask "what is this?"' : idleHint;
+  }
   const pill = byId('bf-hud-pill');
   const status = byId('bf-mission');
   const overlay = byId('bf-ink-overlay');
@@ -271,8 +279,7 @@ function initPage() {
     clearTimeout(notice);
     clearMission();
     pill.hidden = true;
-    press(toggle, false);
-    toggle.textContent = 'Use Mic';
+    setDemoActive(false);
     if (!current) return;
     cancelAnimationFrame(current.frame);
     clearTimeout(current.restart);
@@ -407,7 +414,7 @@ function initPage() {
   async function startMic() {
     const current = {};
     session = current;
-    press(toggle, true);
+    setDemoActive(true);
     showStatus('Starting mic');
     try {
       current.context = new AudioContext();
@@ -425,7 +432,6 @@ function initPage() {
       await current.context.resume();
       if (current !== session) return;
       analyse(current);
-      toggle.textContent = 'Listening';
       showStatus('Listening');
       listen(current);
     } catch (error) {

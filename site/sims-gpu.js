@@ -13,24 +13,47 @@
   precision highp float;
   in vec4 printStyle;
   out vec4 color;
-  const vec3 paper = vec3(10.) / 255.;
-  const vec3 inks[4] = vec3[4](vec3(30,29,27), vec3(126,122,116), vec3(234,230,223), vec3(220,31,58));
+  uniform float dpr;
+  uniform vec2 resolution;
+  const vec3 ground = vec3(9,9,9);
+  const vec3 slate = vec3(25,24,27);
+  const vec3 oxblood = vec3(74,15,24);
+  const vec3 crimson = vec3(158,21,40);
+  const vec3 hot = vec3(255,42,61);
+  const vec3 bone = vec3(241,239,233);
+  const vec3 wires[4] = vec3[4](slate, crimson, bone, hot);
+  const vec3 ramp[6] = vec3[6](ground, slate, oxblood, crimson, hot, bone);
   const int bayer[16] = int[16](0,8,2,10,12,4,14,6,3,11,1,9,15,7,13,5);
   void main() {
-    ivec2 cell = ivec2(gl_FragCoord.xy) & 3;
-    float threshold = (float(bayer[cell.x + cell.y*4]) + .5) / 16.;
-    vec3 ink = inks[int(printStyle.x + .5)] / 255.;
-    float density = printStyle.y;
-    float width = printStyle.z;
-    float d = printStyle.w;
-    float aa = max(.001, .5 * fwidth(d));
-    float coverage = 1.;
-    if (width > 0.) coverage = 1. - smoothstep(width-aa, width+aa, abs(d));
-    if (density < 0.) {
-      vec2 hatch = mod(vec2(gl_FragCoord.x + gl_FragCoord.y, gl_FragCoord.x - gl_FragCoord.y), 14.);
-      density = min(hatch.x, hatch.y) < 2. ? .94 : -density;
+    int ink = int(printStyle.x + .5);
+    float radius = printStyle.z;
+    float offset = printStyle.w;
+    float pixel = length(vec2(dFdx(offset), dFdy(offset)));
+    if (radius > 0.) {
+      if (abs(offset) >= max(radius, .5 * pixel)) discard;
+      color = vec4(wires[ink] / 255., 1.);
+      return;
     }
-    color = vec4(mix(paper, ink, step(threshold, density)), coverage);
+    float cell = max(1., floor(dpr * 2.));
+    vec2 dotXY = floor(gl_FragCoord.xy / cell);
+    ivec2 index = ivec2(dotXY) & 3;
+    float threshold = (float(bayer[index.x + index.y*4]) + .5) / 16.;
+    vec2 uv = (dotXY + .5) * cell / resolution;
+    float tone = abs(printStyle.y);
+    if (printStyle.y < 0.) {
+      vec2 hatch = mod(vec2(dotXY.x + dotXY.y, dotXY.x - dotXY.y), 8.);
+      if (min(hatch.x, hatch.y) < 1.) tone = .94;
+    }
+    float light = .65 + .55 * uv.y + .22 * cos(19. * uv.x + 4. * uv.y);
+    float level = sqrt(tone) * light * 3.2;
+    if (ink == 0 && tone > 0.) {
+      vec2 p = (uv - vec2(.5,.23)) * vec2(2.,5.);
+      level = 1.45 * max(0., 1. - dot(p,p));
+    }
+    if (ink == 2) level = 5. * tone;
+    if (ink == 3) level = min(4.6, sqrt(tone) * (3. + 1.4 * light));
+    int shade = int(clamp(floor(level + 1. - threshold), 0., 5.));
+    color = vec4(ramp[shade] / 255., 1.);
   }`;
 
   const grid = 0, grey = 1, bone = 2, red = 3;
@@ -46,7 +69,7 @@
   const rect = (x, y, w, h) => [[x,y], [x+w,y], [x+w,y+h], [x,y+h]];
 
   function renderer(canvas, id) {
-    const gl = canvas.getContext('webgl2', { alpha: false, antialias: true, depth: false });
+    const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false });
     if (!gl) return null;
     const program = gl.createProgram();
     function attach(type, source) {
@@ -66,8 +89,9 @@
       return null;
     }
     gl.useProgram(program);
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.disable(gl.DITHER);
+    const dpr = gl.getUniformLocation(program, 'dpr');
+    const resolution = gl.getUniformLocation(program, 'resolution');
     gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
     gl.enableVertexAttribArray(0);
     gl.enableVertexAttribArray(1);
@@ -129,7 +153,7 @@
       }
     }
     function register() {
-      face(rect(0,0,640,260),grid,0,null);
+      face(rect(0,0,640,260),grid,1,null);
       for (let x = 0; x <= 640; x += 10) line([x,0],[x,260],grid,x%50 ? .48 : 1);
       for (let y = 0; y <= 260; y += 10) line([0,y],[640,y],grid,y%50 ? .48 : 1);
       for (const x of [12,628]) for (const y of [12,248]) cross(x,y,5);
@@ -372,11 +396,13 @@
       else face(range(6,j => polar(token,y,10,j*tau/6)),red,.84,bone,1.5);
     }
     const scene = { voice, memory, codemode, verify }[id];
-    return (clock, elapsed, [mode, option]) => {
+    return (clock, elapsed, [mode, option], pixelRatio) => {
       cursor = 0;
       register();
       scene(clock/1000,elapsed,mode,option);
       gl.viewport(0, 0, canvas.width, canvas.height);
+      gl.uniform1f(dpr, pixelRatio);
+      gl.uniform2f(resolution, canvas.width, canvas.height);
       gl.bufferData(gl.ARRAY_BUFFER, data.subarray(0,cursor), gl.STREAM_DRAW);
       gl.drawArrays(gl.TRIANGLES, 0, cursor/6);
     };
@@ -393,15 +419,15 @@
       codemode: () => repeat(48, i => `<rect x="${84+i%24*20}" y="${i<24?78:166}" width="11" height="29"/>`),
       verify: () => path('M102 108H538') + repeat(3, i => `<circle cx="${102+i*218}" cy="108" r="48"/><circle cx="${102+i*218}" cy="108" r="37"/>`)
     };
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 260" fill="#0A0A0A" stroke="#EAE6DF" stroke-width="1">${drawings[id]()}</svg>`;
-    canvas.style.background = `url("data:image/svg+xml,${encodeURIComponent(svg)}") center / contain no-repeat #0A0A0A`;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 260" fill="#090909" stroke="#f1efe9" stroke-width="1">${drawings[id]()}</svg>`;
+    canvas.style.background = `url("data:image/svg+xml,${encodeURIComponent(svg)}") center / contain no-repeat #090909`;
   }
 
   const motion = matchMedia('(prefers-reduced-motion: reduce)');
   function stage(id, update) {
     const canvas = document.querySelector(`#${id} canvas`);
     let render, frame, last, state, visible = false;
-    let elapsed = 0, duration = 0, clock = 0;
+    let elapsed = 0, duration = 0, clock = 0, pixelRatio;
     function draw(now) {
       const delta = last === undefined ? 0 : Math.max(0, now - last);
       last = now;
@@ -411,7 +437,7 @@
         elapsed = animate ? Math.min(duration, elapsed + delta) : duration;
         state = update(elapsed);
       }
-      render?.(clock, elapsed, state);
+      render?.(clock, elapsed, state, pixelRatio);
       if (animate && (elapsed < duration || id === 'voice' || id === 'verify')) {
         frame = requestAnimationFrame(draw);
       }
@@ -420,7 +446,8 @@
       cancelAnimationFrame(frame);
       last = undefined;
       if (!visible || document.hidden) return;
-      const scale = Math.min(3, canvas.clientWidth * devicePixelRatio / 640);
+      pixelRatio = Math.min(devicePixelRatio, 1920 / canvas.clientWidth);
+      const scale = canvas.clientWidth * pixelRatio / 640;
       const width = Math.round(640 * scale);
       if (canvas.width !== width) {
         canvas.width = width;
