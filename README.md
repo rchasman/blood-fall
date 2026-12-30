@@ -1,20 +1,22 @@
 <div align="center">
   <img src="assets/banner.png" width="960" alt="BLOOD-FALL">
 
-  <p><strong>Voice-first macOS desktop agent. 100% Pure Blood 0.0.26. Local or Hybrid.</strong></p>
+  <p><strong>Voice-first macOS desktop agent. 100% Pure Blood 0.0.27. 53.3% Pass@1 on Realtime-Bench 1.5.</strong></p>
 
   <p>
     <a href="https://blood-fall.vercel.app/">Website</a> ·
     <a href="#quick-start">Quickstart</a> ·
     <a href="#local-vs-hybrid">Local vs Hybrid</a> ·
     <a href="#benchmarks">Benchmarks</a> ·
+    <a href="docs/realtime-bench-1.5-report.md">Realtime-Bench Report</a> ·
     <a href="#architecture">Architecture</a> ·
     <a href="#mcp-over-stdio">MCP</a>
   </p>
 
   <p>
     <a href="https://github.com/rchasman/blood-fall/actions/workflows/ci.yml"><img src="https://github.com/rchasman/blood-fall/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-    <a href="https://blood-lang.org/"><img src="https://img.shields.io/badge/Blood-0.0.26-dc1f3a" alt="Blood 0.0.26"></a>
+    <a href="docs/realtime-bench-1.5-report.md"><img src="https://img.shields.io/badge/Realtime--Bench%201.5-53.3%25%20Pass%401-dc1f3a" alt="Realtime-Bench 1.5: 53.3% Pass@1"></a>
+    <a href="https://blood-lang.org/"><img src="https://img.shields.io/badge/Blood-0.0.27-dc1f3a" alt="Blood 0.0.27"></a>
     <img src="https://img.shields.io/badge/0-non--Blood%20files-dc1f3a" alt="0 non-Blood files">
     <img src="https://img.shields.io/badge/15%20MB-app-dc1f3a" alt="15 MB app">
     <a href="#project-checks"><img src="https://img.shields.io/badge/bandage-0%20findings-dc1f3a" alt="bandage: 0 findings"></a>
@@ -111,6 +113,23 @@ On the M5 Max with `--release`, **p95 raster time ranged from 1.01 to 1.16 ms** 
 
 ## Benchmarks
 
+### Realtime-Bench 1.5 (Frozen 3-Run Official Sweep)
+
+Evaluated on a real macOS desktop with live Google Chrome (`ScreenCaptureKit`, macOS AX, `CGEvent`; no headless MCP bridge) across three consecutive, uninterrupted, full-video runs on frozen commit `034b81d` (`f2e21b7` on `main`, Blood `0.0.27`). See the [full evaluation report and disclosure](docs/realtime-bench-1.5-report.md).
+
+| System | Pass@1 (3-run mean) | Per-Run Scores | Pass^3 | Time / Step | Track |
+| --- | ---: | --- | ---: | ---: | --- |
+| **Blood Fall (`034b81d`)** | **53.3% (24/45)** | **`[8, 6, 10]`** | **33.3% (5/15)** | **2.64 s** | **Real macOS desktop + Chrome** |
+| Skydive (OpenAI) | 46.7% (~21/45) | ~7.0 avg | 33.3% (5/15) | 2.16 s | Closed streaming |
+| FlashCUA (CMU) | 46.7% (21/45) | `[8, 7, 6]` | 26.7% (4/15) | 0.94 s | Open streaming |
+| GPT-6.3-Astra (OpenAI) | 42.2% (19/45) | `[7, 7, 5]` | 13.3% (2/15) | 4.10 s | Turn-based MCP |
+| Claude Opus 5.5 (Anthropic) | 24.4% (11/45) | `[4, 5, 2]` | 13.3% (2/15) | 4.14-4.71 s | Turn-based MCP |
+| Freefall / Open Skydive | 11.1% (5/45) | `[1,2,2]` / `[1,3,1]` | 6.7% (1/15) | - | Real desktop peers |
+
+Full-video arena receipts: [Run 1 (8/15)](https://arena.realtimeagents.org/results/34af6c4f471d41ec) · [Run 2 (6/15)](https://arena.realtimeagents.org/results/1d762a00d7f561f6) · [Run 3 (10/15)](https://arena.realtimeagents.org/results/8b16d11a7e8a7ffc) (`116 ms` capture p50, `164 ms` p95, async `typesafe-ai/jev-1.16.0` motion-gate autorouter + `530 ms` `deepseek-v4.1-flash-1214-ultrafast` Reflex tier).
+
+### Core microbenchmarks
+
 Apple M5 Max, `-O3`. Run `blood bench -O3` for the core operations.
 
 | Operation | Time | Throughput |
@@ -152,7 +171,7 @@ Measured on Apple M5 Max (128 GB, macOS 27.3) with zero desktop input posted:
 - **Compile-time checks:** `pkg/core` and `pkg/sim` declare `caps: []` for zero ambient capabilities. The `Guide` and `DryRun` paths omit `Input` from `needs`. A call to `Input.perform` there is a compile error.
 - **Single use:** `Input.perform` requires a linear `Approval` token for the exact action. Consumption occurs before checks for expiry, input epoch, action digest and target fingerprint. A stale token cannot be reused. `GrantStore` and `UndoJournal` bound standing grants and reversible actions in RAM.
 
-## Built-in Blood 0.0.26 packages
+## Built-in Blood 0.0.27 packages
 
 | Package | Use in blood-fall |
 | --- | --- |
@@ -164,7 +183,7 @@ Measured on Apple M5 Max (128 GB, macOS 27.3) with zero desktop input posted:
 
 ## Project checks
 
-On the M5 Max with Blood `0.0.26`, **1,000 native tests** passed with `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1`. **92 AddressSanitizer (ASan) tests** passed. The signed **15 MB** app passed strict `codesign` verification.
+On the M5 Max with Blood `0.0.27`, **1,243 native tests** passed with `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1`. **92 AddressSanitizer (ASan) tests** passed. The signed **15 MB** app passed strict `codesign` verification.
 
 - `blood lint`: **0 findings**.
 - `bandage`: **0 findings**, **0.0%** duplicated across 222 files.
