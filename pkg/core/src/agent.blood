@@ -38,6 +38,8 @@ priv struct Step {
     priv event: Telemetry
     priv surface: Option<str> = .None
     priv motion_capture: bool = false
+    priv pixel_changed: bool = false
+    priv awaited_snap: Option<Snapshot> = .None
     priv countdown: str = ""
     priv observation_start_ms: u64 = 0
     priv stream_start_ms: Option<u64> = .None
@@ -178,10 +180,22 @@ priv fn agent_dispatch(mut run: RunState, mut step: Step, batch: Vec<Action>, co
         if !(polled is .Continue) { return polled }
         let held = agent_hold_for_speech(mut run, mut step)
         if !(held is .Continue) { return held }
-        let action = match agent_map_action(raw, run.scene.shown_closeup, step.frame) {
+        let mapped_action = match agent_map_action(raw, run.scene.shown_closeup, step.frame) {
             .Ok(mapped) => mapped.clone(),
             .Err(reason) => { run.transcript.receipt_ax = .None; run.transcript.receipt = reason.clone(); return .Look },
         }
+        let action = if step.awaited_snap is .Some(old_snap) {
+            match agent_rebind_action(old_snap, step.snap, mapped_action) {
+                .Some(rebound) => rebound,
+                .None => {
+                    let label = action_log_label(mapped_action)
+                    run.transcript.receipt_ax = .None
+                    run.transcript.receipt = "Not sent: $label. Target changed after wait; inspect before acting."
+                    run.transcript.events.push(.Acted { label, outcome: "target shifted after wait", delivery: .NotSent, at_ms: Clock.now_ms() })
+                    return .Look
+                },
+            }
+        } else { move mapped_action }
         run.transcript.pending_script_output = ""
         if !step.streamed_say.is_empty() {
             let preview = std.mem.take(mut step.streamed_say)
@@ -229,7 +243,7 @@ priv fn agent_dispatch(mut run: RunState, mut step: Step, batch: Vec<Action>, co
                 return .Look
             }
         }
-        let bounded: Action = match action {
+        let resolved: Action = match action {
             .Scroll { dx, dy, at: .None } if run.policy.unattended => if step.frame is .Some(f) {
                 .Scroll { dx, dy, at: .Some(.Point(Point { x: f.width.to_f64() / 2.0, y: f.height.to_f64() / 2.0 })) }
             } else { action.clone() },
@@ -240,8 +254,23 @@ priv fn agent_dispatch(mut run: RunState, mut step: Step, batch: Vec<Action>, co
             .WaitChange(ms) => .WaitChange(agent_remaining(run, if run.policy.unattended { std.num.min(ms, 10_000) } else { ms })),
             _ => action.clone(),
         }
-        let acted = agent_act(mut run, mut step, bounded, config)
+        let is_await = resolved is .AwaitText { .. } || resolved is .AwaitValue { .. }
+        let mutates_ui = resolved.causes_ui_change()
+        let acted = agent_act(mut run, mut step, resolved, config)
         if !(acted is .Continue) { return acted }
+        if mutates_ui { regime_note_ui_action(mut run.scene.regime) }
+        if is_await {
+            let fresh = Desktop.capture_snapshot(config.ax_max_elements, 100) catch {
+                DesktopError { .. } => return .Look,
+            }
+            if context_place(fresh.bundle_id, fresh.app_name, fresh.window_title).is_none() {
+                Ui.signal(.Sealed(true))
+                return turn_fault(run, .Private)
+            }
+            if agent_focus_changed(step.snap, fresh) { return .Look }
+            if step.awaited_snap.is_none() { step.awaited_snap = .Some(step.snap.clone()) }
+            step.snap = move fresh
+        }
         step.failed_action = "stream"
     }
     .Continue
@@ -438,10 +467,26 @@ priv fn agent_regime_focus(mut state: RegimeState, snap: Snapshot) needs { Model
     state.probed_modal_id = 0
 }
 
+priv fn agent_regime_observed(mut scene: Scene, snap: Snapshot) needs { Model } {
+    agent_regime_focus(mut scene.regime, snap)
+    if !scene.lite && regime_check_navigation(mut scene.regime, snap) {
+        agent_regime_cancel(mut scene.regime)
+        scene.regime.pending = .None
+    }
+    agent_regime_commit(mut scene)
+}
+
 priv fn agent_regime_start(mut run: RunState, step: Step, config: AgentConfig) needs { Model, Trace } {
     let route_ok = resolve_decider_route(config, "", config.jev_base_url) != .Off
-    if run.scene.regime.pending.is_some() || !regime_probe_due(run.scene.regime, step.snap, run.scene.motion.active,
-        run.scene.lease_left, run.turn.escalation_reason == "stall review", route_ok) { return }
+    let input = RegimeProbeInput {
+        pixel_changed: step.pixel_changed,
+        motion_active: run.scene.motion.active,
+        candidate: !config.motion_model.is_empty() && (run.scene.motion.active || motion_route_promoted(step.snap)),
+        lease_left: run.scene.lease_left,
+        stalled: run.turn.escalation_reason == "stall review",
+        route_available: route_ok,
+    }
+    if run.scene.regime.pending.is_some() || !regime_sparse_probe_due(run.scene.regime, step.snap, input) { return }
     let .Some(frame) = step.frame else { return }
     let .Some(req) = build_regime_request(config, step.snap, frame) else { return }
     let id = Model.start_decide(req)
@@ -451,7 +496,7 @@ priv fn agent_regime_start(mut run: RunState, step: Step, config: AgentConfig) n
         return
     }
     Trace.line("regime start id=$id page=${step.snap.page_elements} els=${step.snap.elements.len()}")
-    regime_mark_started(mut run.scene.regime, id, step.snap)
+    regime_mark_started(mut run.scene.regime, id, step.snap, run.scene.lite)
 }
 
 priv fn agent_regime_poll(mut run: RunState) needs { Model, Trace } {
@@ -462,7 +507,7 @@ priv fn agent_regime_poll(mut run: RunState) needs { Model, Trace } {
         .Done(resp) => {
             Model.cancel_decide(id)
             if parse_regime_response(resp) is .Some(verdict) {
-                Trace.line("regime verdict=${regime_name(verdict.regime)} conf=${verdict.confidence} blocker=${verdict.modal_blocker} ms=${verdict.latency_ms}")
+                Trace.line("regime verdict=${regime_name(verdict.regime)} conf=${verdict.confidence} p_r=${verdict.p_reflex} p_l=${verdict.p_live} p_w=${verdict.p_work} blocker=${verdict.modal_blocker} ms=${verdict.latency_ms}")
                 regime_store_pending(mut run.scene.regime, verdict)
             } else {
                 Trace.line("regime parse failed")
@@ -483,7 +528,6 @@ priv fn agent_regime_poll(mut run: RunState) needs { Model, Trace } {
 }
 
 priv fn agent_stream_messages(mut run: RunState, mut step: Step, config: AgentConfig, command: Option<str>) -> StepOutcome needs { AgentExecutor, Desktop, Model, Clock, Ui, Trace } {
-    if command.is_some() { agent_regime_focus(mut run.scene.regime, step.snap) }
     let attempt: u64 = 0
     while !agent_cancelled(run.auth.epochs) {
         let built = prompt_build(mut run, step, command, attempt, config)
@@ -509,7 +553,7 @@ priv fn agent_stream_messages(mut run: RunState, mut step: Step, config: AgentCo
                     .Ok(fresh) => fresh,
                     .Err(fault) => return agent_transient(mut run, fault),
                 }
-                agent_regime_focus(mut run.scene.regime, step.snap)
+                agent_regime_observed(mut run.scene, step.snap)
                 agent_prepare_model(mut run, mut step, config)
                 attempt += 1
                 continue
@@ -615,7 +659,6 @@ priv fn agent_drain(mut run: RunState, mut step: Step, res: ModelStreamResult, t
 priv fn agent_step(mut run: RunState, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Model, Clock, Ui, Trace } {
     // A completed decision must never change the model or AX lease mid-stream.
     agent_regime_poll(mut run)
-    agent_regime_commit(mut run.scene)
     let step = match move agent_observe(mut run, config) {
         .Ok(observed) => observed,
         .Err(fault) => {
@@ -628,7 +671,7 @@ priv fn agent_step(mut run: RunState, config: AgentConfig) -> StepOutcome needs 
             return turn_finish(mut run, move failed, Clock.now_ms())
         },
     }
-    agent_regime_focus(mut run.scene.regime, step.snap)
+    agent_regime_observed(mut run.scene, step.snap)
     if !config.run_policy.unattended && run.transcript.result.turns.is_empty() && run.prompt.trim().starts_with("when") && parse_dsl_line(run.prompt) is .Some(action) {
         if agent_arm_trigger(mut run, action, false) {
             let watched = agent_watch(mut run, config)
