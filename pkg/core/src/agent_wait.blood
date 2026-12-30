@@ -42,6 +42,7 @@ priv enum WaitProbe {
     Text { focus: Snapshot, needle: str, base: u64, max_elements: u64 }
     Value { focus: Snapshot, element_id: u64, op: ValueOp, value: f64 }
     Expect { needle: str, prior: u64, max_elements: u64 }
+    Race { focus: Snapshot, cases: Vec<WatchCase>, max_elements: u64 }
     Watch(WatchProbe)
 }
 
@@ -50,6 +51,7 @@ priv enum Wake {
     Timeout
     Fatal(Fault)
     Barge(str)
+    RaceMatch(u64, u64)
     Matched(u64)
     Value(f64, u64)
     FocusChanged
@@ -135,6 +137,19 @@ priv fn poll_until(scope: WaitScope, mut probe: WaitProbe, start: u64, limit: u6
                 if snap is .Some(live) {
                     if context_place(live.bundle_id, live.app_name, live.window_title).is_none() { return .Fatal(.Private) }
                     if agent_match_count(live, needle) > prior { return .Matched(spent) }
+                }
+            },
+            .Race { focus, cases, max_elements } => {
+                let snap: Option<Snapshot> = try Desktop.peek_snapshot(max_elements, std.num.min(60, remaining))
+                if agent_cancelled(scope.epochs) { return .Fatal(.Stopped) }
+                if snap is .Some(live) {
+                    let locked = wait_focus(focus, live)
+                    if !(locked is .Pending) { return locked }
+                    if watch_cases_first_match(cases, live) is .Some(idx) {
+                        let matched = Clock.now_ms() - start
+                        if matched >= limit { return .Timeout }
+                        return .RaceMatch(idx, matched)
+                    }
                 }
             },
             .Text { focus, needle, base, max_elements } => {
@@ -258,6 +273,7 @@ priv fn agent_rebind_action(old_snap: Snapshot, fresh_snap: Snapshot, action: Ac
             to: agent_rebind_target(old_snap, fresh_snap, to) ?? return .None, label: label.clone(),
         },
         .Scroll { at: .None, .. } | .Stroke { .. } | .Type(_) | .Key(_) | .HoldKey { .. } | .Combo(_) | .Hotkey(_)
+        | .OnCase(_) | .Arm(_) | .Policy(_) | .Rejected(_)
         | .Menu(_) | .OpenApp(_) | .OpenUrl(_) | .Wait(_) | .WaitChange(_) | .AwaitText { .. } | .Watch(_)
         | .Arrange { .. } | .ArrangeWindow { .. } | .Clipboard | .Undo | .Zoom { .. } | .Expect(_)
         | .AnnotateBox { .. } | .AnnotatePath { .. } | .AnnotateStyle { .. } | .AnnotateClear | .When { .. }
@@ -724,4 +740,76 @@ priv fn agent_watch(mut run: RunState, config: AgentConfig) -> StepOutcome needs
         return agent_resume(mut run)
     }
     outcome
+}
+
+priv fn agent_look_receipt(mut run: RunState, text: str) -> StepOutcome {
+    run.transcript.receipt_ax = .None
+    run.transcript.receipt = text.clone()
+    .Look
+}
+
+priv fn watch_click_id(snap: Snapshot, label: str) -> Option<u64> {
+    let id: Option<u64> = .None
+    for el in snap.elements {
+        if !el.enabled || (!el.has_press && el.short_role() != "btn" && el.short_role() != "link") { continue }
+        if el.title.trim() != label.trim() { continue }
+        if id.is_some() { return .None }
+        id = .Some(el.id)
+    }
+    id
+}
+
+priv fn agent_race(mut run: RunState, mut step: Step, ms: u64, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Model, Ui, Clock, Trace } {
+    let cases = std.mem.take(mut step.pending_cases)
+    let baseline = step.awaited_snap.clone() ?? step.snap.clone()
+    for c in cases {
+        if c.cond is .Text(_) && watch_cond_matches(c.cond, baseline) {
+            return agent_look_receipt(mut run, "on text already visible before arm; choose text not yet on screen")
+        }
+        if c.cond is .Gone(needle) && !watch_cond_matches(.Text(needle.clone()), baseline) {
+            return agent_look_receipt(mut run, "on gone text was not visible before arm")
+        }
+        if c.cond is .Change(_) { return agent_look_receipt(mut run, "on change requires a visual condition; use when instead") }
+    }
+    run.turn.acted_or_waited = true
+    let start = Clock.now_ms()
+    let limit = agent_remaining(run, std.num.min(ms, 30_000))
+    let probe = WaitProbe.Race { focus: baseline.clone(), cases: move cases, max_elements: config.ax_max_elements }
+    let wake = poll_until(wait_scope(run), mut probe, start, limit)
+    let .RaceMatch(idx, elapsed) = wake else {
+        if wake is .Timeout { return agent_look_receipt(mut run, "Watcher timed out after $limit ms") }
+        return wait_interruption(mut run, mut step, wake)
+    }
+    let .Race { cases: matched, .. } = probe else { return .Failed("Missing watcher batch") }
+    let fresh = Desktop.capture_snapshot(config.ax_max_elements, 100) catch {
+        DesktopError { message, .. } => {
+            if message == fault_message(.Private) { return wait_interruption(mut run, mut step, .Fatal(.Private)) }
+            return agent_look_receipt(mut run, "Watcher could not refresh controls")
+        },
+    }
+    let polled = agent_poll(mut run, mut step)
+    if !(polled is .Continue) { return polled }
+    let locked = wait_focus(baseline, fresh)
+    if !(locked is .Pending) { return wait_interruption(mut run, mut step, locked) }
+    if Clock.now_ms() - start >= limit || !watch_cond_matches(matched[idx].cond, fresh) {
+        return agent_look_receipt(mut run, "Watcher match expired before dispatch")
+    }
+    let message = "Watcher matched case ${idx + 1}"
+    let action: Action = match matched[idx].then_do {
+        .Look => return agent_look_receipt(mut run, message),
+        .Key(key) => .Key(key.clone()),
+        .ClickPoint(point) => .Click(.Point(point)),
+        .ClickLabel(label) => {
+            let .Some(id) = watch_click_id(fresh, label) else { return agent_look_receipt(mut run, "Watcher target missing or ambiguous: $label") }
+            .Click(.Element(id))
+        },
+    }
+    step.snap = move fresh
+    step.awaited_snap = .None
+    step.snap_stale = false
+    let fired = Clock.now_ms() - start
+    let result = agent_dispatch(mut run, mut step, [move action], config)
+    if !(result is .Continue) { return result }
+    run.transcript.receipt = "$message (event ${elapsed}ms, fire ${fired}ms). ${run.transcript.receipt}"
+    .Look
 }
