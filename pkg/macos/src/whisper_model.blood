@@ -1,0 +1,252 @@
+namespace fall.macos
+
+// Adapted from whisper.blood. See whisper_kernels.blood for the MIT license.
+priv const HEAD_MAX: u64 = 4194304
+priv const FILTERS_AT: u64 = 56
+priv const N_FFT: u32 = 201
+priv const DFT_ROWS: u32 = 402
+priv const DFT_COLS: u32 = 416
+/// conv1 rows are padded from 3 * 80 FP16 values to 256, so its n_in is a multiple of 32.
+priv const CONV1_ROW_BYTES: u32 = 512
+
+priv struct WhisperAttn { ln: WhisperNorm, q: WhisperMat, k: WhisperMat, v: WhisperMat, out: WhisperMat }
+
+priv struct WhisperBlock { self_attn: WhisperAttn, cross: Option<WhisperAttn>, mlp_ln: WhisperNorm, fc1: WhisperMat, fc2: WhisperMat }
+
+/// One entry of the weight buffer: `n_rows` rows of `row_len` values, `row_bytes` apart, at byte
+/// `off` in either the mapped file or the aligned weight buffer.
+@derive(Copy)
+priv struct WhisperEntry { off: u64, row_len: u64, n_rows: u64, row_bytes: u64, mapped: bool }
+priv struct WhisperModel {
+    config: fall.core.WhisperConfig
+    file: MetalBuf
+    weights: MetalBuf
+    vocab: Vec<Vec<u8>>
+    enc: Vec<WhisperBlock>
+    dec: Vec<WhisperBlock>
+    conv1: WhisperMat
+    conv2: WhisperMat
+    filters: u64
+    dft: WhisperMat
+    enc_pos: u64
+    dec_pos: u64
+    embed: WhisperMat
+    enc_ln: WhisperNorm
+    dec_ln: WhisperNorm
+}
+
+priv fn whisper_align256(x: u64) -> u64 { (x + 255) / 256 * 256 }
+
+priv fn whisper_word(b: [u8], at: u64) -> u32 { std.bytes.load_u32_le(b, at) }
+
+/// The type and dims every tensor must have, in file order of dims.
+priv fn whisper_spec(config: fall.core.WhisperConfig, name: str, mut ty: u32) -> Vec<u64> {
+    let d = config.n_audio_state.to_u64()
+    ty = 0
+    if name == "encoder.conv1.weight" { ty = 1; return [3, config.n_mels.to_u64(), d] }
+    if name == "encoder.conv2.weight" { ty = 1; return [3, d, d] }
+    if name == "encoder.conv1.bias" || name == "encoder.conv2.bias" { return [1, d] }
+    if name == "encoder.positional_embedding" { return [d, config.n_audio_ctx.to_u64()] }
+    if name == "decoder.positional_embedding" { return [d, config.n_text_ctx.to_u64()] }
+    if name == "decoder.token_embedding.weight" { ty = 1; return [d, config.n_vocab.to_u64()] }
+    if name.ends_with("mlp.0.weight") { ty = 1; return [d, 4 * d] }
+    if name.ends_with("mlp.0.bias") { return [4 * d] }
+    if name.ends_with("mlp.2.weight") { ty = 1; return [4 * d, d] }
+    if name.ends_with(".weight") && !name.ends_with("ln.weight") && !name.ends_with("ln_post.weight") { ty = 1; return [d, d] }
+    [d]
+}
+
+/// Every tensor name the model needs, in a fixed order.
+priv fn whisper_names(config: fall.core.WhisperConfig) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in ["encoder.conv1.weight", "encoder.conv1.bias", "encoder.conv2.weight", "encoder.conv2.bias",
+              "encoder.positional_embedding", "encoder.ln_post.weight", "encoder.ln_post.bias",
+              "decoder.token_embedding.weight", "decoder.positional_embedding", "decoder.ln.weight", "decoder.ln.bias"] {
+        out.push(n.clone())
+    }
+    let attn = ["attn_ln.weight", "attn_ln.bias", "attn.query.weight", "attn.query.bias", "attn.key.weight",
+                "attn.value.weight", "attn.value.bias", "attn.out.weight", "attn.out.bias",
+                "mlp_ln.weight", "mlp_ln.bias", "mlp.0.weight", "mlp.0.bias", "mlp.2.weight", "mlp.2.bias"]
+    let cross = ["cross_attn_ln.weight", "cross_attn_ln.bias", "cross_attn.query.weight", "cross_attn.query.bias",
+                 "cross_attn.key.weight", "cross_attn.value.weight", "cross_attn.value.bias",
+                 "cross_attn.out.weight", "cross_attn.out.bias"]
+    for i in 0u32..config.n_audio_layer { for s in attn { out.push("encoder.blocks.$i.$s") } }
+    for i in 0u32..config.n_text_layer {
+        for s in attn { out.push("decoder.blocks.$i.$s") }
+        for s in cross { out.push("decoder.blocks.$i.$s") }
+    }
+    out
+}
+priv fn whisper_find(index: Vec<WhisperEntry>, at: Map<str, u64>, name: str) -> WhisperEntry fails { MetalError } {
+    let .Some(i) = at.lookup(name) else { fail MetalError { message: "missing tensor $name" } }
+    index[i]
+}
+
+priv fn whisper_off_of(index: Vec<WhisperEntry>, at: Map<str, u64>, name: str) -> u64 fails { MetalError } { whisper_find(index, at, name)?.off }
+
+priv fn whisper_mat(index: Vec<WhisperEntry>, at: Map<str, u64>, w: str, b: str) -> WhisperMat fails { MetalError } {
+    let e = whisper_find(index, at, w)?
+    let bias: Option<u64> = if b == "" { .None } else { .Some(whisper_off_of(index, at, b)?) }
+    WhisperMat { mapped: e.mapped, off: e.off, n_in: e.row_len.to_u32(), n_out: e.n_rows.to_u32(), row_bytes: e.row_bytes.to_u32(), bias: bias }
+}
+
+priv fn whisper_norm(index: Vec<WhisperEntry>, at: Map<str, u64>, p: str) -> WhisperNorm fails { MetalError } {
+    WhisperNorm { w: whisper_off_of(index, at, "$p.weight")?, b: whisper_off_of(index, at, "$p.bias")? }
+}
+
+priv fn whisper_attn(index: Vec<WhisperEntry>, at: Map<str, u64>, p: str, ln: str) -> WhisperAttn fails { MetalError } {
+    WhisperAttn {
+        ln: whisper_norm(index, at, ln)?,
+        q: whisper_mat(index, at, "$p.query.weight", "$p.query.bias")?,
+        k: whisper_mat(index, at, "$p.key.weight", "")?,
+        v: whisper_mat(index, at, "$p.value.weight", "$p.value.bias")?,
+        out: whisper_mat(index, at, "$p.out.weight", "$p.out.bias")?,
+    }
+}
+
+priv fn whisper_block(index: Vec<WhisperEntry>, at: Map<str, u64>, p: str, decoder: bool) -> WhisperBlock fails { MetalError } {
+    let cross: Option<WhisperAttn> = if decoder { .Some(whisper_attn(index, at, "$p.cross_attn", "$p.cross_attn_ln")?) } else { .None }
+    WhisperBlock {
+        self_attn: whisper_attn(index, at, "$p.attn", "$p.attn_ln")?,
+        cross: cross,
+        mlp_ln: whisper_norm(index, at, "$p.mlp_ln")?,
+        fc1: whisper_mat(index, at, "$p.mlp.0.weight", "$p.mlp.0.bias")?,
+        fc2: whisper_mat(index, at, "$p.mlp.2.weight", "$p.mlp.2.bias")?,
+    }
+}
+
+/// 402 x 416 FP32 DFT matrix: Hann-windowed cosines, then sines.
+priv fn whisper_dft_bytes() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for row in 0u32..DFT_ROWS {
+        let k = if row < N_FFT { row } else { row - N_FFT }
+        for n in 0u32..DFT_COLS {
+            let v: f64 = 0.0
+            if n < 400 {
+                let hann = 0.5 - 0.5 * std.f64.cos(2.0 * std.f64.PI * n.to_f64() / 400.0)
+                let ang = 2.0 * std.f64.PI * ((k * n) % 400).to_f64() / 400.0
+                v = hann * (if row < N_FFT { std.f64.cos(ang) } else { std.f64.sin(ang) })
+            }
+            out.push_u32_le(std.f64.to_f32(v).to_bits())
+        }
+    }
+    out
+}
+
+// GGML has no directory. Read only the bounded vocabulary prefix and each interleaved
+// tensor header. Never materialize a host copy of the mapped tensor payloads.
+priv fn whisper_header(file: MetalBuf, mut pos: u64) -> fall.core.WhisperParsedHeader needs { MetalSystem } fails { MetalError } {
+    let head: Vec<u8> = Vec.filled(if file.length < HEAD_MAX { file.length } else { HEAD_MAX }, 0u8)
+    file.read(0, mut head)?
+    pos = FILTERS_AT + 80 * N_FFT.to_u64() * 4
+    if head.len() < pos + 4 || whisper_word(head, 48) != 80 || whisper_word(head, 52) != N_FFT || whisper_word(head, pos) != fall.core.WHISPER_SOT {
+        fail MetalError { message: "Unsupported English Whisper vocabulary or mel filters" }
+    }
+    pos += 4
+    for _i in 0u32..fall.core.WHISPER_SOT {
+        if pos + 4 > head.len() { fail MetalError { message: "Truncated token size" } }
+        pos += 4 + whisper_word(head, pos).to_u64()
+        if pos > head.len() { fail MetalError { message: "Truncated vocabulary" } }
+    }
+    let .Ok(header) = fall.core.whisper_parse_ggml(head[0..pos]) else { fail MetalError { message: "Invalid GGML header" } }
+    let c = header.config
+    if c.n_vocab != fall.core.WHISPER_N_VOCAB || c.ftype != 1 || c.n_audio_ctx != CTX || c.n_text_ctx != 448 ||
+        c.n_audio_head == 0 || c.n_audio_head > 16 || c.n_audio_head * 64 != c.n_audio_state ||
+        c.n_audio_state != c.n_text_state || c.n_audio_head != c.n_text_head ||
+        c.n_audio_layer == 0 || c.n_audio_layer > 64 || c.n_text_layer == 0 || c.n_text_layer > 64 {
+        fail MetalError { message: "Unsupported Whisper architecture" }
+    }
+    header
+}
+
+priv fn whisper_load_model(gpu: MetalGpu, path: str) -> WhisperModel needs { MetalSystem } fails { MetalError } {
+    let (file, file_len) = gpu.map_file(path)?
+    errdefer file.release()
+    let pos: u64 = 0
+    let header = whisper_header(file, mut pos)?
+    let config = header.config
+    let want = whisper_names(config)
+    let index: Vec<WhisperEntry> = []
+    let sources: Vec<u64> = []
+    let at: Map<str, u64> = Map.new()
+    let cursor: u64 = 0
+    for _i in 0..want.len() {
+        let hdr: Vec<u8> = Vec.filled(12, 0u8)
+        file.read(pos, mut hdr)?
+        let nd = whisper_word(hdr, 0).to_u64()
+        let len = whisper_word(hdr, 4).to_u64()
+        let ty = whisper_word(hdr, 8)
+        if nd == 0 || nd > 3 || len == 0 || len > 256 { fail MetalError { message: "Invalid tensor header" } }
+        pos += 12
+        let rest: Vec<u8> = Vec.filled(nd * 4 + len, 0u8)
+        file.read(pos, mut rest)?
+        pos += rest.len()
+        let name = std.text.from_utf8_slice(rest[nd * 4..rest.len()]) ?? fail MetalError { message: "Invalid tensor name" }
+        let expected: u32 = 0
+        let dims = whisper_spec(config, name, mut expected)
+        if at.contains(name) || ty != expected || dims.len() != nd { fail MetalError { message: "Invalid tensor $name" } }
+        let count: u64 = 1
+        for j in 0..nd {
+            if dims[j] != whisper_word(rest, 4 * j).to_u64() { fail MetalError { message: "Invalid shape for $name" } }
+            count *= dims[j]
+        }
+        let size: u64 = if ty == 0 { 4 } else { 2 }
+        let n_rows: u64 = if nd == 1 || dims[0] == 1 { 1 } else { dims[nd - 1] }
+        let row_len = count / n_rows
+        let pad = name == "encoder.conv1.weight"
+        let row_bytes = if pad { CONV1_ROW_BYTES.to_u64() } else { row_len * size }
+        // Only directly bind naturally aligned matrix payloads. GGML often starts a
+        // half matrix at an odd byte, which is not a legal Metal buffer offset.
+        let mapped = ty == 1 && !pad && pos % 4 == 0
+        let off = if mapped { pos } else { whisper_align256(cursor) }
+        if !mapped { cursor = off + n_rows * row_bytes }
+        at.insert(move name, index.len())
+        sources.push(pos)
+        index.push(WhisperEntry { off, row_len, n_rows, row_bytes, mapped })
+        pos += count * size
+        if pos > file_len { fail MetalError { message: "Truncated Whisper tensor" } }
+    }
+    if pos != file_len { fail MetalError { message: "Unexpected GGML data" } }
+    for name in want { if !at.contains(name) { fail MetalError { message: "Missing tensor $name" } } }
+    let filters = whisper_align256(cursor)
+    let filters_len = header.mel_filters.len() * 4
+    let dft_off = whisper_align256(filters + filters_len)
+    let weights = gpu.buffer(dft_off + DFT_ROWS.to_u64() * DFT_COLS.to_u64() * 4)?
+    errdefer weights.release()
+    let conv_index = at.lookup("encoder.conv1.weight") ?? fail MetalError { message: "Missing convolution" }
+    for i in 0..index.len() {
+        let entry = index[i]
+        if entry.mapped { continue }
+        if i == conv_index {
+            let len = entry.row_len * 2
+            for j in 0..entry.n_rows { file.copy_to(sources[i] + j * len, weights, entry.off + j * entry.row_bytes, len)? }
+        } else {
+            file.copy_to(sources[i], weights, entry.off, entry.n_rows * entry.row_bytes)?
+        }
+    }
+    file.copy_to(FILTERS_AT, weights, filters, filters_len)?
+    weights.write(dft_off, whisper_dft_bytes())?
+    let enc: Vec<WhisperBlock> = []
+    for i in 0u32..config.n_audio_layer { enc.push(whisper_block(index, at, "encoder.blocks.$i", false)?) }
+    let dec: Vec<WhisperBlock> = []
+    for i in 0u32..config.n_text_layer { dec.push(whisper_block(index, at, "decoder.blocks.$i", true)?) }
+    let c1 = whisper_find(index, at, "encoder.conv1.weight")?
+    let conv1 = WhisperMat { mapped: false, off: c1.off, n_in: CONV1_ROW_BYTES / 2, n_out: config.n_audio_state, row_bytes: CONV1_ROW_BYTES, bias: .Some(whisper_off_of(index, at, "encoder.conv1.bias")?) }
+    WhisperModel {
+        config: config,
+        file: file,
+        weights: weights,
+        vocab: move header.vocab,
+        enc: enc,
+        dec: dec,
+        conv1: conv1,
+        conv2: whisper_mat(index, at, "encoder.conv2.weight", "encoder.conv2.bias")?,
+        filters: filters,
+        dft: WhisperMat { mapped: false, off: dft_off, n_in: DFT_COLS, n_out: DFT_ROWS, row_bytes: DFT_COLS * 4, bias: .None },
+        enc_pos: whisper_off_of(index, at, "encoder.positional_embedding")?,
+        dec_pos: whisper_off_of(index, at, "decoder.positional_embedding")?,
+        embed: whisper_mat(index, at, "decoder.token_embedding.weight", "")?,
+        enc_ln: whisper_norm(index, at, "encoder.ln_post")?,
+        dec_ln: whisper_norm(index, at, "decoder.ln")?,
+    }
+}

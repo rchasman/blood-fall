@@ -1,0 +1,342 @@
+namespace fall.macos
+
+// Use the package's existing @indirect grant for libSystem, like the framework APIs.
+priv extern service MetalPosix {
+    @indirect fn open(f: u64, @ptr path: [u8], flags: i32) -> i32
+    @indirect fn close(f: u64, fd: i32) -> i32
+    @indirect fn lseek(f: u64, fd: i32, offset: i64, whence: i32) -> i64
+    @indirect fn getpagesize(f: u64) -> i32
+    @indirect fn mmap(f: u64, addr: u64, len: u64, prot: i32, flags: i32, fd: i32, offset: i64) -> u64
+    @indirect fn munmap(f: u64, addr: u64, len: u64) -> i32
+    @indirect fn memcpy(f: u64, dst: u64, src: u64, n: u64) -> u64
+    @indirect fn memmove(f: u64, dst: u64, src: u64, n: u64) -> u64
+}
+
+@repr(C) @derive(Copy)
+pub struct MtlSize { pub width: u64, pub height: u64, pub depth: u64 }
+
+pub extern service MetalObjcApi {
+    @indirect fn new_with_error(f: u64, obj: u64, sel: u64, arg: u64, @ptr mut err: [u64]) -> u64
+    @indirect fn new_with_options(f: u64, obj: u64, sel: u64, arg: u64, options: u64, @ptr mut err: [u64]) -> u64
+    @indirect fn no_copy(f: u64, obj: u64, sel: u64, ptr: u64, len: u64, options: u64, deallocator: u64) -> u64
+    @indirect fn set_words(f: u64, obj: u64, sel: u64, @ptr words: [u32], kind_or_len: u64, index: u64)
+    @indirect fn set_buffer(f: u64, obj: u64, sel: u64, buffer: u64, offset: u64, index: u64)
+    // Darwin arm64 passes each 24-byte aggregate indirectly. Let the C ABI lower both values.
+    @indirect fn dispatch(f: u64, obj: u64, sel: u64, move grid: MtlSize, move tg: MtlSize)
+}
+
+pub bundle MetalSystem = { LibDl, ObjcApi, MetalPosix, MetalObjcApi }
+
+pub struct MetalError { pub message: str }
+
+@derive(Copy)
+pub struct MetalSpan { pub start_ns: u64, pub end_ns: u64 }
+
+@derive(Copy)
+pub struct MetalBuf { pub raw: u64, pub length: u64, priv map_ptr: u64, priv map_len: u64 }
+
+@derive(Copy)
+pub struct MetalPipe { pub raw: u64 }
+
+@derive(Copy)
+pub struct MetalGpu { pub dev: u64, pub queue: u64, pub lib: u64 }
+
+@derive(Copy)
+pub struct MetalEnc { pub cb: u64, pub enc: u64 }
+
+priv fn metal_error(rt: ObjcRt, err: u64, fallback: str) -> MetalError needs { ObjcApi, std.Unsafe } {
+    if err != 0 {
+        let message = rt.from_ns_string(rt.msg0(err, rt.sel("localizedDescription")))
+        if !message.is_empty() { return MetalError { message } }
+    }
+    MetalError { message: fallback.clone() }
+}
+
+pub fn MetalGpu.open(msl_source: str) -> MetalGpu needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let h = dl_open("/System/Library/Frameworks/Metal.framework/Metal", false)
+    if h == 0 { fail MetalError { message: "Cannot load Metal.framework" } }
+    defer { let _ = LibDl.call_ptr_i32(sys_sym("dlclose"), h) }
+    let copy_devices = dl_sym(h, "MTLCopyAllDevices")
+    if copy_devices == 0 { fail MetalError { message: "Missing MTLCopyAllDevices" } }
+    let rt = ObjcRt.open()
+    let pool = LibDl.call_void_ptr(rt.pool_push)
+    defer LibDl.call_ptr_void(rt.pool_pop, pool)
+    // Avoid the default device's WindowServer round trip. Own the device before dropping the array.
+    let devices = LibDl.call_void_ptr(copy_devices)
+    let dev = LibDl.call_ptr_ptr(rt.retain, rt.msg0(devices, rt.sel("firstObject")))
+    LibDl.call_ptr_void(rt.release, devices)
+    if dev == 0 { fail MetalError { message: "No Metal device" } }
+    errdefer LibDl.call_ptr_void(rt.release, dev)
+    let queue = rt.msg0(dev, rt.sel("newCommandQueue"))
+    if queue == 0 { fail MetalError { message: "Cannot create Metal command queue" } }
+    errdefer LibDl.call_ptr_void(rt.release, queue)
+    let options = rt.msg0(rt.cls("MTLCompileOptions"), rt.sel("new"))
+    defer LibDl.call_ptr_void(rt.release, options)
+    rt.msg1_void(options, rt.sel("setLanguageVersion:"), 0x30002)
+    let err = [0u64]
+    let sel = rt.sel("newLibraryWithSource:options:error:")
+    let lib = MetalObjcApi.new_with_options(rt.msg_send, dev, sel, rt.ns_string(msl_source), options, mut err)
+    if lib == 0 { fail metal_error(rt, err[0], "Metal shader compilation failed") }
+    MetalGpu { dev, queue, lib }
+}
+
+pub fn MetalGpu.close(g: MetalGpu) needs { MetalSystem } {
+    let rt = ObjcRt.open()
+    LibDl.call_ptr_void(rt.release, g.lib)
+    LibDl.call_ptr_void(rt.release, g.queue)
+    LibDl.call_ptr_void(rt.release, g.dev)
+}
+
+pub fn MetalGpu.info(g: MetalGpu, what: u32) -> u64 needs { MetalSystem } {
+    let rt = ObjcRt.open()
+    match what {
+        0 => rt.msg0(g.dev, rt.sel("maxBufferLength"))
+        1 => rt.msg0(g.dev, rt.sel("recommendedMaxWorkingSetSize"))
+        2 => rt.msg0(g.dev, rt.sel("currentAllocatedSize"))
+        3 => rt.msg1_u8(g.dev, rt.sel("supportsFamily:"), 1009).to_u64()
+        5 => MetalPosix.getpagesize(sys_sym("getpagesize")).to_u64()
+        _ => 0
+    }
+}
+
+/// The Metal allocation spans whole pages. Only the file's actual bytes are readable.
+/// Keep the backing file intact and never bind this read-only allocation for GPU writes.
+pub fn MetalGpu.map_file(g: MetalGpu, path: str) -> (MetalBuf, u64) needs { MetalSystem } fails { MetalError } {
+    if path.contains("\0") { fail MetalError { message: "Invalid Metal file path" } }
+    let name = nul_bytes(path)
+    let fd = MetalPosix.open(sys_sym("open"), name.view_of(), 0x1000000) // O_RDONLY | O_CLOEXEC
+    if fd < 0 { fail MetalError { message: "Cannot open Metal buffer file" } }
+    defer { let _ = MetalPosix.close(sys_sym("close"), fd) }
+    let seek = sys_sym("lseek")
+    let end = MetalPosix.lseek(seek, fd, 0, 2)
+    if end <= 0 || MetalPosix.lseek(seek, fd, 0, 0) != 0 {
+        fail MetalError { message: "Empty or unseekable Metal buffer file" }
+    }
+    let length = end.to_u64()
+    let page = g.info(5)
+    let map_len = ((length + page - 1) / page) * page
+    if map_len > g.info(0) { fail MetalError { message: "File exceeds Metal maxBufferLength" } }
+    let map_ptr = MetalPosix.mmap(sys_sym("mmap"), 0, map_len, 1, 1, fd, 0) // PROT_READ, MAP_SHARED
+    if map_ptr == 18446744073709551615u64 { fail MetalError { message: "Metal buffer mmap failed" } }
+    errdefer { let _ = MetalPosix.munmap(sys_sym("munmap"), map_ptr, map_len) }
+    let rt = ObjcRt.open()
+    let raw = rt.with_pool() {
+        let sel = rt.sel("newBufferWithBytesNoCopy:length:options:deallocator:")
+        MetalObjcApi.no_copy(rt.msg_send, g.dev, sel, map_ptr, map_len, 0, 0)
+    }
+    if raw == 0 { fail MetalError { message: "Metal newBufferWithBytesNoCopy failed" } }
+    (MetalBuf { raw, length, map_ptr, map_len }, length)
+}
+
+pub fn MetalGpu.buffer(g: MetalGpu, len: u64) -> MetalBuf needs { MetalSystem } fails { MetalError } {
+    if len == 0 || len > g.info(0) { fail MetalError { message: "Invalid Metal buffer length" } }
+    let rt = ObjcRt.open()
+    let raw = rt.with_pool() { rt.msg2(g.dev, rt.sel("newBufferWithLength:options:"), len, 0) }
+    if raw == 0 { fail MetalError { message: "Metal newBufferWithLength failed" } }
+    MetalBuf { raw, length: len, map_ptr: 0, map_len: 0 }
+}
+
+priv fn MetalBuf.check_range(b: MetalBuf, off: u64, len: u64, writing: bool) fails { MetalError } {
+    if off > b.length || len > b.length - off { fail MetalError { message: "Metal buffer range out of bounds" } }
+    if writing && b.map_ptr != 0 { fail MetalError { message: "Mapped Metal buffer is read-only" } }
+}
+
+// Even `contents` can leave an autoreleased reference to the buffer on this thread.
+pub fn MetalBuf.write(b: MetalBuf, off: u64, src: [u8]) needs { MetalSystem } fails { MetalError } {
+    b.check_range(off, src.len(), true)?
+    if src.is_empty() { return }
+    let rt = ObjcRt.open()
+    rt.with_pool() {
+        let dst = rt.msg0(b.raw, rt.sel("contents")) + off
+        let _ = MetalPosix.memcpy(sys_sym("memcpy"), dst, bytes_addr(src), src.len())
+    }
+}
+
+pub fn MetalBuf.read(b: MetalBuf, off: u64, mut dst: [u8]) needs { MetalSystem } fails { MetalError } {
+    b.check_range(off, dst.len(), false)?
+    if dst.is_empty() { return }
+    let rt = ObjcRt.open()
+    rt.with_pool() {
+        let src = rt.msg0(b.raw, rt.sel("contents")) + off
+        let _ = MetalPosix.memcpy(sys_sym("memcpy"), bytes_addr(dst), src, dst.len())
+    }
+}
+
+pub fn MetalBuf.copy_to(src: MetalBuf, src_off: u64, dst: MetalBuf, dst_off: u64, len: u64) needs { MetalSystem } fails { MetalError } {
+    src.check_range(src_off, len, false)?
+    dst.check_range(dst_off, len, true)?
+    if len == 0 { return }
+    let rt = ObjcRt.open()
+    rt.with_pool() {
+        let contents = rt.sel("contents")
+        let from = rt.msg0(src.raw, contents) + src_off
+        let to = rt.msg0(dst.raw, contents) + dst_off
+        let _ = MetalPosix.memmove(sys_sym("memmove"), to, from, len)
+    }
+}
+
+/// Release once, after all commands and residency sets using this buffer have finished.
+pub fn MetalBuf.release(b: MetalBuf) needs { MetalSystem } {
+    let rt = ObjcRt.open()
+    LibDl.call_ptr_void(rt.release, b.raw)
+    if b.map_ptr != 0 { let _ = MetalPosix.munmap(sys_sym("munmap"), b.map_ptr, b.map_len) }
+}
+
+// MTLDataType.h: 33 is scalar UInt. 30 is Int2 and would read two words.
+priv const MTL_DATA_TYPE_UINT: u64 = 33
+
+pub fn MetalGpu.pipeline(g: MetalGpu, name: str, consts: [u32]) -> MetalPipe needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let rt = ObjcRt.open()
+    let pool = LibDl.call_void_ptr(rt.pool_push)
+    defer LibDl.call_ptr_void(rt.pool_pop, pool)
+    let values = rt.msg0(rt.cls("MTLFunctionConstantValues"), rt.sel("new"))
+    defer LibDl.call_ptr_void(rt.release, values)
+    let set_value = rt.sel("setConstantValue:type:atIndex:")
+    for i in 0..consts.len() {
+        MetalObjcApi.set_words(rt.msg_send, values, set_value, consts[i..i + 1], MTL_DATA_TYPE_UINT, i)
+    }
+    let err = [0u64]
+    let specialize = rt.sel("newFunctionWithName:constantValues:error:")
+    let kernel = MetalObjcApi.new_with_options(rt.msg_send, g.lib, specialize, rt.ns_string(name), values, mut err)
+    if kernel == 0 { fail metal_error(rt, err[0], "Metal kernel not found: $name") }
+    defer LibDl.call_ptr_void(rt.release, kernel)
+    err[0] = 0
+    let create = rt.sel("newComputePipelineStateWithFunction:error:")
+    let raw = MetalObjcApi.new_with_error(rt.msg_send, g.dev, create, kernel, mut err)
+    if raw == 0 { fail metal_error(rt, err[0], "Metal pipeline failed: $name") }
+    MetalPipe { raw }
+}
+
+pub fn MetalPipe.info(p: MetalPipe, what: u32) -> u64 needs { MetalSystem } {
+    let rt = ObjcRt.open()
+    match what {
+        0 => rt.msg0(p.raw, rt.sel("maxTotalThreadsPerThreadgroup"))
+        1 => rt.msg0(p.raw, rt.sel("threadExecutionWidth"))
+        2 => rt.msg0(p.raw, rt.sel("staticThreadgroupMemoryLength"))
+        _ => 0
+    }
+}
+
+pub fn MetalPipe.release(p: MetalPipe) needs { MetalSystem } {
+    LibDl.call_ptr_void(ObjcRt.open().release, p.raw)
+}
+
+pub fn MetalGpu.resident(g: MetalGpu, bufs: [MetalBuf]) -> u64 needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let rt = ObjcRt.open()
+    let pool = LibDl.call_void_ptr(rt.pool_push)
+    defer LibDl.call_ptr_void(rt.pool_pop, pool)
+    let desc = rt.msg0(rt.cls("MTLResidencySetDescriptor"), rt.sel("new"))
+    if desc == 0 { fail MetalError { message: "Metal residency sets unavailable" } }
+    defer LibDl.call_ptr_void(rt.release, desc)
+    rt.msg1_void(desc, rt.sel("setInitialCapacity:"), bufs.len())
+    let err = [0u64]
+    let create = rt.sel("newResidencySetWithDescriptor:error:")
+    let set = MetalObjcApi.new_with_error(rt.msg_send, g.dev, create, desc, mut err)
+    if set == 0 { fail metal_error(rt, err[0], "Cannot create Metal residency set") }
+    let add = rt.sel("addAllocation:")
+    for b in bufs { rt.msg1_void(set, add, b.raw) }
+    rt.msg0_void(set, rt.sel("commit"))
+    rt.msg0_void(set, rt.sel("requestResidency"))
+    rt.msg1_void(g.queue, rt.sel("addResidencySet:"), set)
+    set
+}
+
+pub fn MetalGpu.release_residency(g: MetalGpu, set: u64) needs { MetalSystem } {
+    let rt = ObjcRt.open()
+    rt.with_pool() {
+        rt.msg1_void(g.queue, rt.sel("removeResidencySet:"), set)
+        rt.msg0_void(set, rt.sel("endResidency"))
+        LibDl.call_ptr_void(rt.release, set)
+    }
+}
+
+priv const MTL_DISPATCH_CONCURRENT: u64 = 1
+priv const MTL_BARRIER_BUFFERS: u64 = 1
+priv const MTL_COMMAND_COMPLETED: u64 = 4
+priv const MTL_LAST_BUFFER_INDEX: u32 = 30
+
+/// Commands do not retain their resources. Keep buffers and pipelines alive through wait.
+/// A binding or dispatch failure discards the entire command buffer. Do not reuse its handles.
+pub fn MetalGpu.begin(g: MetalGpu) -> MetalEnc needs { MetalSystem } fails { MetalError } {
+    let rt = ObjcRt.open()
+    let pool = LibDl.call_void_ptr(rt.pool_push)
+    defer LibDl.call_ptr_void(rt.pool_pop, pool)
+    let cb = rt.msg0(g.queue, rt.sel("commandBufferWithUnretainedReferences"))
+    let enc = rt.msg1(cb, rt.sel("computeCommandEncoderWithDispatchType:"), MTL_DISPATCH_CONCURRENT)
+    if enc == 0 { fail MetalError { message: "Cannot create Metal compute encoder" } }
+    MetalEnc { cb: LibDl.call_ptr_ptr(rt.retain, cb), enc: LibDl.call_ptr_ptr(rt.retain, enc) }
+}
+
+pub fn MetalEnc.pipeline(e: MetalEnc, p: MetalPipe) needs { MetalSystem } {
+    let rt = ObjcRt.open()
+    rt.msg1_void(e.enc, rt.sel("setComputePipelineState:"), p.raw)
+}
+
+pub fn MetalEnc.buffer(e: MetalEnc, index: u32, b: MetalBuf, off: u64) needs { MetalSystem } fails { MetalError } {
+    errdefer e.finish(false)
+    if index > MTL_LAST_BUFFER_INDEX || b.raw == 0 || off >= b.length { fail MetalError { message: "Invalid Metal buffer binding" } }
+    let rt = ObjcRt.open()
+    MetalObjcApi.set_buffer(rt.msg_send, e.enc, rt.sel("setBuffer:offset:atIndex:"), b.raw, off, index.to_u64())
+}
+
+pub fn MetalEnc.u32s(e: MetalEnc, index: u32, src: [u32]) needs { MetalSystem } fails { MetalError } {
+    errdefer e.finish(false)
+    if index > MTL_LAST_BUFFER_INDEX || src.is_empty() || src.len() > 1024 { fail MetalError { message: "Invalid Metal parameter binding" } }
+    let rt = ObjcRt.open()
+    MetalObjcApi.set_words(rt.msg_send, e.enc, rt.sel("setBytes:length:atIndex:"), src, src.len() * 4, index.to_u64())
+}
+
+pub fn MetalEnc.threadgroup_mem(e: MetalEnc, index: u32, bytes: u64) needs { MetalSystem } fails { MetalError } {
+    errdefer e.finish(false)
+    if index > MTL_LAST_BUFFER_INDEX || bytes % 16 != 0 { fail MetalError { message: "Invalid Metal threadgroup index or memory alignment" } }
+    let rt = ObjcRt.open()
+    rt.msg2_void(e.enc, rt.sel("setThreadgroupMemoryLength:atIndex:"), bytes, index.to_u64())
+}
+
+pub fn MetalEnc.dispatch(e: MetalEnc, gx: u32, gy: u32, gz: u32, tx: u32, ty: u32, tz: u32) needs { MetalSystem } fails { MetalError } {
+    errdefer e.finish(false)
+    if gx == 0 || gy == 0 || gz == 0 || tx == 0 || ty == 0 || tz == 0 {
+        fail MetalError { message: "Empty Metal dispatch dimension" }
+    }
+    let grid = MtlSize { width: gx.to_u64(), height: gy.to_u64(), depth: gz.to_u64() }
+    let tg = MtlSize { width: tx.to_u64(), height: ty.to_u64(), depth: tz.to_u64() }
+    let rt = ObjcRt.open()
+    MetalObjcApi.dispatch(rt.msg_send, e.enc, rt.sel("dispatchThreadgroups:threadsPerThreadgroup:"), move grid, move tg)
+}
+
+pub fn MetalEnc.barrier(e: MetalEnc) needs { MetalSystem } {
+    let rt = ObjcRt.open()
+    rt.msg1_void(e.enc, rt.sel("memoryBarrierWithScope:"), MTL_BARRIER_BUFFERS)
+}
+
+priv fn MetalEnc.finish(e: MetalEnc, submit: bool) needs { MetalSystem } {
+    let rt = ObjcRt.open()
+    rt.with_pool() {
+        rt.msg0_void(e.enc, rt.sel("endEncoding"))
+        LibDl.call_ptr_void(rt.release, e.enc)
+        if submit {
+            rt.msg0_void(e.cb, rt.sel("commit"))
+        } else {
+            LibDl.call_ptr_void(rt.release, e.cb)
+        }
+    }
+}
+
+/// Finish encoding once. Only wait may use the handle after commit.
+pub fn MetalEnc.commit(e: MetalEnc) needs { MetalSystem } {
+    e.finish(true)
+}
+
+pub fn MetalEnc.wait(e: MetalEnc) -> MetalSpan needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let rt = ObjcRt.open()
+    let pool = LibDl.call_void_ptr(rt.pool_push)
+    defer LibDl.call_ptr_void(rt.pool_pop, pool)
+    defer LibDl.call_ptr_void(rt.release, e.cb)
+    rt.msg0_void(e.cb, rt.sel("waitUntilCompleted"))
+    if rt.msg0(e.cb, rt.sel("status")) != MTL_COMMAND_COMPLETED {
+        fail metal_error(rt, rt.msg0(e.cb, rt.sel("error")), "Metal command buffer failed")
+    }
+    let start = ObjcApi.msg0_f64(rt.msg_send, e.cb, rt.sel("GPUStartTime"))
+    let end = ObjcApi.msg0_f64(rt.msg_send, e.cb, rt.sel("GPUEndTime"))
+    MetalSpan { start_ns: (start * 1000000000.0).to_u64(), end_ns: (end * 1000000000.0).to_u64() }
+}

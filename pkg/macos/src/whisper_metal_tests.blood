@@ -1,0 +1,118 @@
+namespace fall.macos
+
+test "test_whisper_metal_compiles_msl" {
+    provide { std.Unsafe } { provide { MetalSystem } {
+        let gpu = MetalGpu.open(whisper_msl_source())?
+        defer gpu.close()
+        let pipe = gpu.pipeline("pcm_unfold", [0u32, 0u32, 0u32, 0u32])?
+        defer pipe.release()
+        whisper_validate_pipeline(pipe, "pcm_unfold", 256)?
+        let rejected = try {
+            whisper_validate_pipeline(pipe, "pcm_unfold", pipe.info(0).to_u32() + 1)?
+            false
+        } catch { MetalError { .. } => true }
+        assert rejected
+    } }
+}
+
+priv fn whisper_test_speech() -> Vec<f32> needs { std.sys.Host } {
+    let temp = std.r#test.TempDir.new() ?? return []
+    defer std.r#test.TempDir.close(move temp) ?? ()
+    let aiff = temp.join("speech.aiff") ?? return []
+    let wav = temp.join("speech.wav") ?? return []
+    let say = std.sys.command("/usr/bin/say")
+    say.args = ["-v", "Samantha", "-o", aiff.clone(), "Open Safari now."]
+    let _ = std.sys.Process.run(say) ?? return []
+    let convert = std.sys.command("/usr/bin/afconvert")
+    convert.args = ["-f", "WAVE", "-d", "LEI16@16000", "-c", "1", move aiff, wav.clone()]
+    let _ = std.sys.Process.run(convert) ?? return []
+    audio_read_wav_16k(wav) ?? []
+}
+
+test "test_whisper_metal_transcribes_speech_and_silence" {
+    provide { std.Unsafe, std.sys.Host } { provide { MetalSystem } {
+        let pcm = whisper_test_speech()
+        assert !pcm.is_empty()
+        let engine = WhisperMetalEngine.open(whisper_lite_model_path(), 0) ?? fail NotFound {}
+        defer engine.close()
+        let .Ok(first) = engine.run(pcm) else { fail NotFound {} }
+        let text = std.text.lower(first)
+        assert text.contains("open") && text.contains("safari")
+        let start = std.perf.now_ns()
+        let warm = engine.run(pcm)
+        let elapsed = std.perf.now_ns() - start
+        std.sys.Stdio.eprintln("Whisper warm run: ${elapsed.to_f64() / 1000000.0} ms")
+        assert warm == .Ok(first)
+        assert engine.run(Vec.filled(16000, 0.0f32)) == .Ok("")
+
+        // The second command starts after even the stock model's 30 s window.
+        let dictation: Vec<f32> = Vec.filled(480000, 0.0f32)
+        for i in 0..pcm.len() { dictation[i] = pcm[i] }
+        for sample in pcm { dictation.push(sample) }
+        let .Ok(batched) = engine.run(dictation) else { fail NotFound {} }
+        assert std.text.count(std.text.lower(batched), "safari") == 2
+    } }
+}
+
+test "test_whisper_metal_abort_preempts_decode" {
+    provide { std.Unsafe, std.sys.Host } { provide { MetalSystem } {
+        let pcm = whisper_test_speech()
+        assert !pcm.is_empty()
+        let id = std.hot.box_new_shared(false)
+        defer std.hot.box_drop<bool>(id)
+        let engine = WhisperMetalEngine.open(whisper_lite_model_path(), id) ?? fail NotFound {}
+        defer engine.close()
+        transcribe_set_abort(id, true)
+        assert engine.run(pcm) == .Err(TRANSCRIBE_ERR_ABORTED)
+        transcribe_set_abort(id, false)
+        let .Ok(text) = engine.run(pcm) else { fail NotFound {} }
+        assert std.text.lower(text).contains("safari")
+    } }
+}
+
+test "whisper_metal refuses a cancelled load" {
+    provide { std.Unsafe, std.sys.Host } { provide { MetalSystem } {
+        let id = std.hot.box_new_shared(true)
+        defer std.hot.box_drop<bool>(id)
+        assert WhisperMetalEngine.open(whisper_lite_model_path(), id) is .None
+    } }
+}
+
+test "whisper_metal nonfinite logits terminate instead of indexing outside the vocabulary" {
+    provide { std.Unsafe } { provide { MetalSystem } {
+        let gpu = MetalGpu.open(whisper_msl_source())?
+        defer gpu.close()
+        let pipe = gpu.pipeline("pick_text", [0u32, 0u32, 0u32, 0u32])?
+        defer pipe.release()
+        whisper_validate_pipeline(pipe, "pick_text", 1024)?
+        let n = fall.core.WHISPER_N_VOCAB
+        let logits = gpu.buffer(n.to_u64() * 4)?
+        defer logits.release()
+        let mask = gpu.buffer(fall.core.WHISPER_MASK_WORDS.to_u64() * 4)?
+        defer mask.release()
+        mask.write(0, fall.core.whisper_text_mask())?
+        let token = gpu.buffer(4)?
+        defer token.release()
+        let log = gpu.buffer(16)?
+        defer log.release()
+        let slot = gpu.buffer(4)?
+        defer slot.release()
+        for bits in [0x7fc00000u32, 0xff800000u32] {
+            logits.write(0, whisper_words(bits, n.to_u64()))?
+            let cmd = gpu.begin()?
+            cmd.pipeline(pipe)
+            cmd.buffer(0, logits, 0)?
+            cmd.buffer(1, mask, 0)?
+            cmd.buffer(2, token, 0)?
+            cmd.buffer(3, log, 0)?
+            cmd.u32s(4, [n, 1u32, 1u32, 0u32])?
+            cmd.buffer(5, slot, 0)?
+            cmd.dispatch(1, 1, 1, 1024, 1, 1)?
+            cmd.commit()
+            let _span = cmd.wait()?
+            let raw = [0u8, 0u8, 0u8, 0u8]
+            token.read(0, mut raw)?
+            assert std.bytes.load_u32_le(raw, 0) == fall.core.WHISPER_EOT
+        }
+    } }
+}
