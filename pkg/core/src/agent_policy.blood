@@ -52,32 +52,64 @@ priv fn policy_zero_receipt(mut run: RunState, text: str) -> StepOutcome {
     agent_look_receipt(mut run, text)
 }
 
+@derive(Copy)
+priv struct PolicyTiming {
+    priv started: u64
+    priv ticks: u64 = 0
+    priv inputs: u64 = 0
+}
+
+priv fn policy_done(t: PolicyTiming, reason: str, move outcome: StepOutcome) -> StepOutcome needs { Clock, Trace } {
+    // Stop payloads may be model-authored. Only emit stable categories to Trace.
+    let stop = if outcome is .Interrupted { "interrupted" } else { match reason {
+        "ttl expired" => "ttl",
+        "no actions fired in 2000 ms" => "no_actions",
+        "max actions reached" => "max_actions",
+        "sensor unavailable" => "sensor_unavailable",
+        "click outside view" => "click_oob",
+        "action not admitted" => "not_admitted",
+        "arithmetic error" => "arithmetic",
+        "grid size mismatch" => "grid_size",
+        "all tracks matched 0 cells" => "no_tracks",
+        "breaker" | "parse" | "no_frame" | "sample_shown" | "start" | "view_oob" | "not_ready" | "timeout" | "private" | "monitor_lost" | "fault" => reason.clone(),
+        _ => if reason.starts_with("track '") { "track_coverage" } else { "rule" },
+    } }
+    Trace.line("policy done stop=$stop ticks=${t.ticks} inputs=${t.inputs} elapsed_ms=${Clock.now_ms() - t.started}")
+    outcome
+}
+
+priv fn policy_pace(run: RunState, start: u64) needs { Clock } {
+    let spent = Clock.now_ms() - start
+    if spent < 33 { Clock.sleep_ms(agent_remaining(run, 33 - spent)) }
+}
+
 priv fn agent_run_policy(mut run: RunState, mut step: Step, src: str, config: AgentConfig) -> StepOutcome needs { Desktop, AgentExecutor, Clock, Ui, Trace } {
+    let timing = PolicyTiming { started: Clock.now_ms() }
     scene_policy_focus(mut run.scene, step.snap)
     if !scene_policy_enabled(run.scene, step.snap, config) {
         Trace.line("policy reject stage=breaker")
-        return agent_look_receipt(mut run, "Policy disabled on this surface after repeated zero-action failures; use direct key, hold, or combo actions.")
+        return policy_done(timing, "breaker", agent_look_receipt(mut run, "Policy disabled on this surface after repeated zero-action failures; use direct key, hold, or combo actions."))
     }
     let prog = match move policy_parse(src) {
         .Ok(p) => p,
         .Err(e) => {
             Trace.line("policy reject stage=parse reason=$e")
-            return policy_zero_receipt(mut run, "Policy rejected after 0 actions: $e")
+            return policy_done(timing, "parse", policy_zero_receipt(mut run, "Policy rejected after 0 actions: $e"))
         },
     }
     let .Some(frame) = step.frame else {
         Trace.line("policy reject stage=no_frame")
-        return policy_zero_receipt(mut run, "Policy requires a visible frame")
+        return policy_done(timing, "no_frame", policy_zero_receipt(mut run, "Policy requires a visible frame"))
     }
     let .Some(colors) = policy_colors(prog, frame) else {
         Trace.line("policy reject stage=sample_shown frame_id=${frame.id} tracks=${prog.tracks.len()}")
-        return policy_zero_receipt(mut run, "Policy rejected after 0 actions: could not sample colors from frame")
+        return policy_done(timing, "sample_shown", policy_zero_receipt(mut run, "Policy rejected after 0 actions: could not sample colors from frame"))
     }
     let state = match move policy_start(prog, colors, Clock.now_ms()) {
         .Ok(s) => s,
         .Err(e) => {
             Trace.line("policy reject stage=start reason=$e")
-            return policy_zero_receipt(mut run, "Policy rejected after 0 actions: $e")
+            return policy_done(timing, "start", policy_zero_receipt(mut run, "Policy rejected after 0 actions: $e"))
         },
     }
     run.turn.acted_or_waited = true
@@ -90,57 +122,55 @@ priv fn agent_run_policy(mut run: RunState, mut step: Step, src: str, config: Ag
     let vy1 = std.num.min(fh, v.y + v.h)
     if vx1 <= vx0 || vy1 <= vy0 {
         Trace.line("policy reject stage=view_oob view=${v.x},${v.y},${v.w},${v.h} frame=${frame.width}x${frame.height}")
-        return policy_zero_receipt(mut run, "Policy rejected after 0 actions: view outside ${frame.width}x${frame.height} screenshot")
+        return policy_done(timing, "view_oob", policy_zero_receipt(mut run, "Policy rejected after 0 actions: view outside ${frame.width}x${frame.height} screenshot"))
     }
     let mapper = frame.mapper()
     let start_pt = mapper.picture_to_screen(Point { x: vx0, y: vy0 })
     let end_pt = mapper.picture_to_screen(Point { x: vx1, y: vy1 })
     let rect = Rect { x: start_pt.x, y: start_pt.y, width: end_pt.x - start_pt.x, height: end_pt.y - start_pt.y }
     Trace.line("policy start view=${vx0},${vy0},${vx1 - vx0},${vy1 - vy0} frame=${frame.width}x${frame.height} screen=${rect.x},${rect.y},${rect.width},${rect.height} grid=${v.cols}x${v.rows}")
-    let applied = 0u64
     let reason = loop {
-        let ready = policy_ready(mut run, mut step)
-        if !(ready is .Continue) { return ready }
         let start = Clock.now_ms()
+        let ready = policy_ready(mut run, mut step)
+        if !(ready is .Continue) { return policy_done(timing, if agent_expired(run) { "timeout" } else { "not_ready" }, move ready) }
         let .Some(grid) = Desktop.sense(rect, v.cols, v.rows) else { break "sensor unavailable" }
+        timing.ticks += 1
         let act = policy_tick(prog, mut state, grid, Clock.now_ms())
         let action: Action = match act {
             .Stop(why) => break why.clone(),
-            .Idle => { Clock.sleep_ms(agent_remaining(run, 33)); continue },
+            .Idle => { policy_pace(run, start); continue },
             .Press(key) => .Key(key.clone()),
             .Hold { key, ms } => .HoldKey { key: key.clone(), ms },
             .Click { col, row } => {
-                if col < 0.0 || row < 0.0 || col >= v.cols.to_f64() || row >= v.rows.to_f64() { break "click outside view" }
-                .Click(.Point(Point { x: v.x + (col + 0.5) * v.w / v.cols.to_f64(), y: v.y + (row + 0.5) * v.h / v.rows.to_f64() }))
+                if col < 0.0 || row < 0.0 || col + 0.5 >= v.cols.to_f64() || row + 0.5 >= v.rows.to_f64() { break "click outside view" }
+                .Click(.Point(Point { x: vx0 + (col + 0.5) * (vx1 - vx0) / v.cols.to_f64(), y: vy0 + (row + 0.5) * (vy1 - vy0) / v.rows.to_f64() }))
             },
         }
         let checked = policy_ready(mut run, mut step)
-        if !(checked is .Continue) { return checked }
+        if !(checked is .Continue) { return policy_done(timing, if agent_expired(run) { "timeout" } else { "not_ready" }, move checked) }
         if !(turn_admit(run, step, action) is .Allow) { break "action not admitted" }
         let out = agent_execute_timed(mut run, mut step, action, .Agent)
         let status = agent_log_action(mut run, action, out)
         if !out.ok {
             if status == .Private || status == .MonitorLost {
                 let failed = turn_fatal(mut run, if status == .Private { .Private } else { .MonitorLost })
-                if agent_cancelled(run.auth.epochs) { return .Interrupted }
-                return failed
+                if agent_cancelled(run.auth.epochs) { return policy_done(timing, "fault", .Interrupted) }
+                return policy_done(timing, if status == .Private { "private" } else { "monitor_lost" }, move failed)
             }
-            return agent_fault(run, out, status)
+            return policy_done(timing, if status == .Timeout { "timeout" } else { "fault" }, agent_fault(run, out, status))
         }
         agent_applied(mut run, action)
-        applied += 1
+        timing.inputs += 1
         run.scene.policy_zero_fails = 0
         regime_note_ui_action(mut run.scene.regime)
-        let spent = Clock.now_ms() - start
-        if spent < 33 { Clock.sleep_ms(agent_remaining(run, 33 - spent)) }
+        policy_pace(run, start)
     }
-    let summary = "Policy ran $applied actions: $reason"
+    let summary = "Policy ran ${timing.inputs} actions: $reason"
     for i in 0..prog.tracks.len() {
         let count = if state.scanned { "${state.tracks[i].n}" } else { "?" }
         summary.push("; ${prog.tracks[i].name}=${policy_hex(colors[i])}(n=$count)")
     }
-    Trace.line("policy done $summary")
     step.actions.push(.Note(summary.clone()))
-    if applied == 0 { return policy_zero_receipt(mut run, summary) }
-    agent_look_receipt(mut run, summary)
+    let outcome = if timing.inputs == 0 { policy_zero_receipt(mut run, summary) } else { agent_look_receipt(mut run, summary) }
+    policy_done(timing, reason, move outcome)
 }
