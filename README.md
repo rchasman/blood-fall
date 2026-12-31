@@ -9,6 +9,7 @@
     <a href="#local-vs-hybrid">Local vs Hybrid</a> ·
     <a href="#benchmarks">Benchmarks</a> ·
     <a href="docs/realtime-bench-1.5-report.md">Realtime-Bench Report</a> ·
+    <a href="#philosophy">Philosophy</a> ·
     <a href="#architecture">Architecture</a> ·
     <a href="#mcp-over-stdio">MCP</a>
   </p>
@@ -44,6 +45,15 @@ After setup, you can run speech recognition and planning on your Mac without an 
 Set `AI_GATEWAY_API_KEY` and `BLOODFALL_LOCAL=1` to use local oMLX with the AI Gateway planner. Routine clicks, typing and menu selections stay on the fast path. On the M5 Max, a reflex match took **33.8 ns**, local transcription took **69.3 ms** at p50, and a warm fast turn took as little as **222 ms**.
 
 Hard multi-step tasks can escalate automatically to the frontier planner, `google/gemini-4-neon-fast`. This keeps routine actions fast and adds cloud reasoning for complex tasks. Cloud requests can include screen content. See [Any Brain](#any-brain-byob) and [voice privacy settings](#voice).
+
+## Philosophy
+
+Blood Fall models desktop automation on how a person actually achieves a goal in a live, changing system: a tight, continuous closed loop rather than a turn-based script.
+
+1. **Sensory input (perceive reality):** Continuously perceive what is true on the desktop right now through ScreenCaptureKit frames, Accessibility (AX) structure, live window and modal identity, and voice. Perception stays cheap and evidence-driven, waking on real changes instead of sleeping blind across fixed delays.
+2. **System input (modify the system):** Act on the desktop through explicit, bounded inputs (clicks, key chords, typing, drags, window placement). Every action requires a single-use linear `Approval` token checked against live focus, window, and modal identity so an outdated command never lands on the wrong surface.
+3. **Judgement (goals, dependencies, and execution mode):** Track what the current goal is, check whether its prerequisites hold, and match the execution mode to the time budget: nanoseconds for deterministic reflex, milliseconds for local policy and watchers, hundreds of milliseconds for local oMLX inference, and cloud reasoning only when complexity demands it. Respect causal clock ordering across environment change, observation, decision, and action receipt so only post-receipt evidence counts as verification.
+4. **Adaptation (shift when the system changes):** Real desktops keep moving while an agent deliberates. When a modal opens, focus changes, a target moves, or a dependency breaks, discard stale reasoning immediately, update the goal tree, and adapt to current reality instead of replaying an obsolete plan.
 
 ## Architecture
 
