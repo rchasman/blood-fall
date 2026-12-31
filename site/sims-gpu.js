@@ -158,6 +158,134 @@
       for (let y = 0; y <= 260; y += 10) line([0,y],[640,y],grid,y%50 ? .48 : 1);
       for (const x of [12,628]) for (const y of [12,248]) cross(x,y,5);
     }
+    function panel(x,y,w,h,edge) {
+      block(x,y,w,h,17,grey,.045,edge);
+      face(rect(x,y,w,27),red,.16,edge);
+      for (let i = 0; i < 3; i++) circle(x+11+i*9,y+14,2.5,i ? grey : bone,1,null);
+      for (let i = 0; i < 5; i++) line([x+w-25+i*4,y+10],[x+w-25+i*4,y+17],edge);
+    }
+    function background(time,ms,yielded,{ pinMs, researchMs }) {
+      const t = 3000-pinMs, scroll = ease((t-2000)/800);
+      panel(319,25,277,159,red);
+      face(rect(340,68,229,35),grid,0,red);
+      for (let i = 0; i < 6; i++) {
+        const y = 117+i*17-scroll*34;
+        if (y < 111 || y > 172) continue;
+        face(rect(343,y-4,8,8),red,i%2 ? .2 : .9,bone);
+        line([361,y],[381+(i*47+61)%143,y],grey,3);
+        line([514,y],[552,y],i%2 ? red : bone,2);
+      }
+      block(576,110+scroll*40,5,22,3,red,.9);
+      if (pinMs) {
+        const x = 354+185*ease((t-200)/600), y = 85+45*scroll;
+        circle(x,y,9,red,0,red);
+        cross(x,y,13,bone);
+        burst(354,85,t-100);
+        line([358,98],[358+185*unit((t-1000)/880),98],red,3);
+      }
+      panel(30,49,295,160,bone);
+      line([61,76],[61,209],grey);
+      for (let i = 0; i < 7; i++) {
+        const y = 92+i*17;
+        line([41,y],[50,y],grey,2);
+        const indent = 72+16*(i%3);
+        line([indent,y],[indent+24,y],red,4);
+        const end = indent+55+(i*89)%110;
+        if (i === 4) {
+          const caret = indent+34+Math.floor(time*7%16)*7;
+          line([indent+31,y],[caret,y],bone,3);
+          line([caret+3,y-7],[caret+3,y+7],red,2);
+        } else {
+          line([indent+31,y],[end,y],bone,3);
+          line([end+6,y],[end+26,y],grey,3);
+        }
+      }
+      const x = 199+64*Math.sin(time*1.5)+Number(yielded)*35, y = 128+31*Math.cos(time*2);
+      const pointer = [[0,0],[5,31],[12,23],[20,36],[26,32],[18,19],[30,17],[0,0]].map(([u,v]) => [x+u,y+v]);
+      face([pointer[0],pointer[1],pointer[2],pointer[5],pointer[6]],bone,1,null);
+      face(pointer.slice(2,6),bone,1,null);
+      path(pointer,grid,2);
+      if (yielded) {
+        burst(x,y,ms);
+        circle(289,97,12,red,.65,bone);
+        for (const dx of [-3,3]) line([289+dx,92],[289+dx,102],bone,2);
+      }
+      line([376,243],[583,243],grey,2);
+      if (researchMs) line([376,243],[376+207*(1-researchMs/3000),243],red,3);
+    }
+
+    function layoutLabels(count) {
+      return range(count,i => {
+        const side = i%2 ? 1 : -1, angle = (Math.floor(i/2)-(count/4-.5))*.65;
+        const anchor = [474+side*68*Math.cos(angle),132+68*Math.sin(angle)];
+        return { anchor, x: 474+side*106, y: 82+angle*10 };
+      }).reduce((placed,label) => {
+        const y = range(5,i => label.y+i*32).find(y => placed.every(other =>
+          Math.abs(other.x-label.x) >= 28 || Math.abs(other.y-y) >= 28));
+        return [...placed, { ...label, y }];
+      }, []);
+    }
+    let lastLayout;
+    const labels = id === 'draws' ? layoutLabels(8).map((position,i) => {
+      const badge = document.createElement('span');
+      badge.className = 'hud number';
+      badge.textContent = i+1;
+      badge.hidden = true;
+      canvas.after(badge);
+      return { ...position, badge };
+    }) : [];
+    function draws(time,ms,mode,{ packed, lesson }) {
+      const reveal = mode === 'draw' ? ease((ms-240)/950) : 1;
+      const leak = mode === 'leak', blocked = leak && ms >= 520;
+      panel(27,46,266,165,lesson === 1 ? bone : grey);
+      block(288,74,9,136,11,red,blocked ? -.85 : -.21,red);
+      for (let i = 0; i < 8; i++) line([293,85+i*16],[298,80+i*16],bone);
+      const phase = mode === 'draw' && ms < 1500 ? ms/1500 : time*.5%1;
+      const y = 98+62*phase*phase;
+      const orbit = a => polar(154,133,33,a,2.85);
+      path(range(100,i => orbit(i*tau/99)),grey,1.4);
+      path(range(32,i => orbit(time*2-i*.032)),red,2);
+      circle(...orbit(time*2),4,bone,1);
+      circle(154,177,4,red,.5,grey,9-phase*5);
+      for (const dx of [-8,8]) circle(154+dx,y,15,red,.87,red,1.12);
+      path([[153,y-10],[154,y-19],[150,y-24]],bone,2);
+      face([[155,y-17],[164,y-24],[174,y-24],[166,y-17]],bone,1,null);
+      path([[137,y],[139,y-6],[143,y-8]],bone,2);
+      if (leak) {
+        const end = 179+109*unit(ms/520);
+        line([179,136],[end,136],red,3);
+        path([[end-9,128],[end,136],[end-9,144]],bone,2);
+        burst(288,136,ms-520);
+      }
+      const ring = a => polar(474,132,68+1.5*Math.sin(3*a),a);
+      for (let i = 0; i < 128*reveal; i++) {
+        const a = i*tau/128;
+        line(ring(a),ring(a+tau/128+.005),bone,1.6+1.2*Math.cos(a*2));
+      }
+      const arrow = t => [438+72*t,153+86*t*(1-t)];
+      const stroke = unit((reveal-.5)*2);
+      for (let i = 0; i < 48*stroke; i++) line(arrow(i/48),arrow((i+1)/48),red,1+i/12);
+      if (stroke === 1) face([[493,152],[516,146],[508,170]],red,1,null);
+      if (lesson === 2) path(range(49,i => arrow(i/48)),bone,2);
+      if (lesson === 3) line([432,147],[516,147],red,3);
+      const spread = mode === 'pack' ? ease(ms/720) : 1;
+      const layout = `${packed}:${spread}:${reveal >= .7}`;
+      for (const [i,{ anchor,x,y,badge }] of labels.entries()) {
+        const visible = (packed || i === 0 || i === 7) && reveal >= .7;
+        if (lastLayout !== layout) badge.hidden = !visible;
+        if (!visible) continue;
+        const u = 474+(x-474)*spread, v = 132+(y-132)*spread;
+        line(anchor,[u,v],bone);
+        circle(...anchor,3,red,1,bone);
+        if (lastLayout !== layout) {
+          badge.textContent = packed || !i ? i+1 : 2;
+          badge.style.setProperty('--x', u/6.4);
+          badge.style.setProperty('--y', v/2.6);
+        }
+      }
+      lastLayout = layout;
+    }
+
     function voice(time,ms,mode,media) {
       const pass = mode === 'admit', hit = mode === 'reject' && ms >= 720;
       const open = pass ? ease((ms-610)/340) : 0;
@@ -395,7 +523,7 @@
       if (stopped || failed) burst(end,y,ms-(safe ? 1020 : 1300));
       else face(range(6,j => polar(token,y,10,j*tau/6)),red,.84,bone,1.5);
     }
-    const scene = { voice, memory, codemode, verify }[id];
+    const scene = { background, draws, voice, memory, codemode, verify }[id];
     return (clock, elapsed, [mode, option], pixelRatio) => {
       cursor = 0;
       register();
@@ -412,6 +540,8 @@
     const path = d => `<path d="${d}"/>`;
     const repeat = (n, draw) => Array.from({ length: n }, (_, i) => draw(i)).join('');
     const drawings = {
+      background: () => '<rect x="319" y="25" width="277" height="159"/><rect x="30" y="49" width="295" height="160"/>' + path('M190 125l4 30 8-10 14-2Z'),
+      draws: () => '<rect x="27" y="46" width="266" height="165"/><circle cx="154" cy="132" r="20" fill="#ff2a3d"/><circle cx="474" cy="132" r="68"/>',
       voice: () => repeat(8, i => path(`M0 125 Q70 ${40+i*24} 120 125 T240 125 T352 125`)) +
         '<ellipse cx="352" cy="125" rx="28" ry="75"/><rect x="504" y="74" width="56" height="94"/>',
       memory: () => repeat(2, i => `<rect x="20" y="${56+i*96}" width="336" height="54" rx="14"/><circle cx="75" cy="${83+i*96}" r="14"/>`) +
@@ -438,7 +568,7 @@
         state = update(elapsed);
       }
       render?.(clock, elapsed, state, pixelRatio);
-      if (animate && (elapsed < duration || id === 'voice' || id === 'verify')) {
+      if (animate && (elapsed < duration || ['voice', 'verify', 'background', 'draws'].includes(id))) {
         frame = requestAnimationFrame(draw);
       }
     }

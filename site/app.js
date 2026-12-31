@@ -97,6 +97,81 @@ function initPage() {
     output.classList.toggle('alarm', alarm);
   }
 
+  let pinEnd, researchEnd, yielded = false, elapsed = 0;
+  const desktop = stage('background', ms => {
+    elapsed = ms;
+    const pinMs = Math.max(0, (pinEnd ?? 0) - ms);
+    const researchMs = Math.max(0, (researchEnd ?? 0) - ms);
+    if (pinEnd !== undefined) {
+      const typed = 'gravity'.slice(0, Math.floor((2000 - pinMs) / 130));
+      const actions = ['AX · click', `type: ${typed}`, 'scroll', '✓ saved'];
+      report(byId('pin-action'), actions[Math.floor((3000 - pinMs) / 1000)]);
+    }
+    if (researchEnd !== undefined) report(byId('research-time'), researchMs ? `0:0${Math.ceil(researchMs / 1000)}` : 'Ready');
+    return [yielded, { pinMs, researchMs }];
+  });
+  function work(message) {
+    report(byId('drive'), message);
+    if (pinEnd !== undefined) pinEnd = Math.max(0, pinEnd - elapsed);
+    if (researchEnd !== undefined) researchEnd = Math.max(0, researchEnd - elapsed);
+    elapsed = 0;
+    desktop(Math.max(pinEnd ?? 0, researchEnd ?? 0, 550));
+  }
+  byId('pin-window').onclick = () => {
+    pinEnd = elapsed + 3000;
+    yielded = false;
+    work('AX · CGWindowID 123 · click, type, scroll');
+  };
+  byId('yield-drive').onclick = () => {
+    yielded = true;
+    work('mouse moved · input_epoch changed · foreground drive yielded');
+  };
+  byId('research').onclick = () => {
+    researchEnd = elapsed + 3000;
+    work('background research · keep working in Editor');
+  };
+
+  const steps = ['watch the apple fall', 'follow the force arrow', 'multiply mass by gravity'];
+  let lesson = 1, drawing = 'idle', packed = false;
+  const illustrate = stage('draws', ms => {
+    const blocked = drawing === 'leak' && ms >= 520;
+    report(byId('proxy'), blocked ? 'SRCDOC + DEAD PROXY BLOCKED' : 'srcdoc · SOCKSv5 127.0.0.1:1', blocked);
+    if (drawing === 'leak') report(byId('lesson'), blocked ? 'fetch() · blocked before leaving the mini-app' : 'fetch() → dead proxy', blocked);
+    if (drawing === 'pack') report(byId('lesson'), ms < 720 ? 'layout_labels · separating labels' : 'layout_labels · 8 labels · 0 overlap');
+    return [drawing, { packed, lesson }];
+  });
+  function guide(step, mode) {
+    lesson = step;
+    drawing = mode;
+    byId('step').textContent = step;
+    report(byId('lesson'), `${step} / 3 · ${steps[step - 1]}`);
+    illustrate(1500);
+  }
+  byId('animate').onclick = () => guide(1, 'draw');
+  byId('guide').onclick = () => guide(lesson % 3 + 1, 'guide');
+  byId('pack').onclick = () => {
+    packed = true;
+    drawing = 'pack';
+    illustrate(720);
+  };
+  const sandboxFrame = document.createElement('iframe');
+  sandboxFrame.hidden = true;
+  sandboxFrame.sandbox = 'allow-scripts';
+  byId('leak').onclick = () => {
+    sandboxFrame.srcdoc = `<meta http-equiv="Content-Security-Policy" content="connect-src 'none'">
+      <script>
+        fetch('https://example.invalid/', { signal: AbortSignal.abort() })
+          .catch(() => parent.postMessage('blocked', '*'));
+      </script>`;
+    byId('draws').append(sandboxFrame);
+  };
+  window.addEventListener('message', event => {
+    if (!sandboxFrame.isConnected || event.source !== sandboxFrame.contentWindow || event.data !== 'blocked') return;
+    sandboxFrame.remove();
+    drawing = 'leak';
+    illustrate(1100);
+  });
+
   const media = byId('media');
   const voices = [...document.querySelectorAll('[data-score]')];
   let selected;
@@ -511,6 +586,9 @@ function initPage() {
   }
 
   const routes = [
+    [/\b(?:background hands|pin (?:the )?window)\b/, '#pin-window', 'Pinning window 123', 'Your cursor stays yours.'],
+    [/\bguide\b/, '#guide', 'Advancing the guide', 'One step at a time.'],
+    [/\b(?:draws?|mini ?app)\b/, '#animate', 'Drawing gravity', 'Watch the apple fall.'],
     [/\b(?:pause|stop (?:the )?(?:video|film))\b/, 'video', 'Pausing launch film', 'Freeze frame.', () => video.pause()],
     [/\b(?:play|watch) (?:the )?(?:launch )?(?:film|video)\b/, '#play-film', 'Playing launch film', 'Roll the film.'],
     [/\b(?:co ?worker|delete prod(?:uction)?)\b/, '[data-score="0.14"]', 'Testing coworker hijack', 'Nice try. Prod lives.'],
@@ -543,11 +621,13 @@ function initPage() {
     '#poke': '64-particle liquid ruby. Click to shatter it, hold to pull.',
     '.film': '136 BPM launch film built natively in Blood.',
     '#fast': '69.3 ms Metal ASR, 19.1 ms voiceprint, 273 tok/s local.',
+    '#background': 'Pin a window and keep working in the editor.',
+    '#draws': 'Draw a diagram, run an offline mini-app or follow a guide.',
     '#voice': 'Pure-Blood Accelerate voiceprint. Blocks calls, videos, and coworkers.',
     '#memory': "Local 0600 preferences.json. Hidden web text can't touch it.",
     '#codemode': 'Sandboxed JXA and shell. Zero network, zero API keys, 142 ms.',
     '#verify': '29 formal VM proofs. Stale epochs never land a click.',
-    '#pure': 'Zero C, Obj-C, Swift, or Python. 100% Blood 0.0.26.',
+    '#pure': 'Zero C, Obj-C, Swift, or Python. 100% Blood 0.0.27.',
     '.clone-btn': '100% open source MIT. Clone and run on Apple Silicon.',
     '.install': 'Copy the setup prompt for your agent or the git command for Terminal.',
   };
@@ -557,7 +637,7 @@ function initPage() {
     [/\b(?:garlic|daylight|vampire)\b/, 'Keep garlic and daylight away. Strictly O-negative.'],
     [/\bblood type\b/, 'O-negative. Universal giver, runs every Mac app.'],
     [/\b(?:how big|size)\b/, '15 MB signed app. Models download separately.'],
-    [/\bwho made\b/, 'Built by Roey in 100% pure Blood 0.0.26.'],
+    [/\bwho made\b/, 'Built by Roey in 100% pure Blood 0.0.27.'],
     [/\b(?:hello|hi|hey)\b/, 'Listening. Point at anything and ask, or smash the blood.'],
   ];
   function pointAndAsk(command, asking) {
