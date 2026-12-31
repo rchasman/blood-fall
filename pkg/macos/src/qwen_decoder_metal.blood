@@ -92,6 +92,7 @@ pub struct QwenDecoderMetal {
     priv residency: u64, priv embed: MetalPipe, priv chained: MetalPipe, priv copy_audio: MetalPipe,
     priv gemm: MetalPipe, priv gemm32: MetalPipe, priv gemv: MetalPipe, priv gate_up: MetalPipe, priv rms: MetalPipe,
     priv norm_gemv: MetalPipe, priv norm_gate: MetalPipe, priv split_down: MetalPipe, priv add: MetalPipe,
+    priv prefill_split: MetalPipe, priv sum2: MetalPipe, priv sum3: MetalPipe,
     priv attend_step: MetalPipe, priv prefill_gate: MetalPipe, priv hidden2: MetalBuf,
     priv rope: MetalPipe, priv store: MetalPipe, priv sdpa: MetalPipe, priv add_norm: MetalPipe,
     priv swiglu: MetalPipe, priv head: MetalPipe, priv reduce: MetalPipe,
@@ -151,6 +152,8 @@ pub fn QwenDecoderMetal.new(gpu: MetalGpu, weights: MetalBuf, config: QwenDecode
         hidden2: pool.buffer(config.hidden.to_u64() * 4)?, add: pool.pipe("add_vec", [], 128)?,
         norm_gemv: pool.pipe("gemv_q8_norm", [], 64)?, norm_gate: pool.pipe("gemv_q8_gate_up_swiglu_norm", [], 64)?,
         split_down: pool.pipe("gemv_q8_splitk", [], 128)?, attend_step: pool.pipe("attend_step", [], 32)?,
+        prefill_split: pool.pipe("gemm_q8_32h_splitk", [], 128)?,
+        sum2: pool.pipe("add_rmsnorm_sum2", [], 32)?, sum3: pool.pipe("add_rmsnorm_sum3", [], 32)?,
         prefill_gate: pool.pipe("gemm_q8_32h_gate_up_swiglu", [], 128)?,
         gemm32: pool.pipe("gemm_q8_32h", [], 128)?, gate_up: pool.pipe("gemv_q8_gate_up_swiglu", [], 64)?,
         gemv: pool.pipe("gemv_q8_r8", [0u32], 64)?, rms: pool.pipe("rmsnorm", [], 32)?,
@@ -208,10 +211,10 @@ priv fn QwenDecoderMetal.project(d: QwenDecoderMetal, e: MetalEnc, x: MetalBuf, 
     }
 }
 
-priv fn QwenDecoderMetal.add_rms(d: QwenDecoderMetal, e: MetalEnc, residual: MetalBuf, off: u64, w: u64, rows: u32) needs { MetalSystem } fails { MetalError } {
-    e.pipeline(d.add_norm)
+priv fn QwenDecoderMetal.add_rms(d: QwenDecoderMetal, e: MetalEnc, residual: MetalBuf, off: u64, w: u64, rows: u32, parts: u32 = 1) needs { MetalSystem } fails { MetalError } {
+    e.pipeline(if parts == 3 { d.sum3 } else if parts == 2 { d.sum2 } else { d.add_norm })
     e.buffer(0, residual, off)?
-    e.buffer(1, d.q, 0)?
+    e.buffer(1, if parts == 1 { d.q } else { d.up }, 0)?
     e.buffer(2, d.weights, w)?
     e.buffer(3, d.normed, 0)?
     e.u32s(4, [rows, d.config.hidden, 1e-6f32.to_bits()])?
@@ -286,14 +289,43 @@ priv fn QwenDecoderMetal.token_block(d: QwenDecoderMetal, e: MetalEnc, layer: u3
     d.add_row(e, d.hidden, d.q, d.hidden2)?
     e.barrier()
     let last = layer + 1 == c.n_layers
+    d.down_row(e, l.down, if last { d.q } else { d.attn_out })?
+    if last { d.add_rms(e, d.hidden2, 0, d.offsets.output_norm, 1)? }
+}
+
+priv fn QwenDecoderMetal.down_row(d: QwenDecoderMetal, e: MetalEnc, w: u64, out: MetalBuf) needs { MetalSystem } fails { MetalError } {
+    let h = d.config.hidden
     e.pipeline(d.split_down)
     e.buffer(0, d.gate, 0)?
-    e.buffer(1, d.weights, l.down)?
-    e.buffer(2, if last { d.q } else { d.attn_out }, 0)?
-    e.u32s(3, [h, c.inter])?
+    e.buffer(1, d.weights, w)?
+    e.buffer(2, out, 0)?
+    e.u32s(3, [h, d.config.inter])?
     e.dispatch((h + 3) / 4, 1, 1, 128, 1, 1)?
     e.barrier()
-    if last { d.add_rms(e, d.hidden2, 0, d.offsets.output_norm, 1)? }
+}
+
+// Fused gate/up leaves up unused for large batches. Each split writes one
+// complete residual plane there, consumed by the existing normalization phase.
+priv fn QwenDecoderMetal.project_residual(d: QwenDecoderMetal, e: MetalEnc, x: MetalBuf, w: u64, m: u32, k: u32, parts: u32, off: u64, norm: u64) needs { MetalSystem } fails { MetalError } {
+    let h = d.config.hidden
+    if m > 16 && d.config.inter / parts >= h && k % (parts * 32) == 0 {
+        e.pipeline(d.prefill_split)
+        e.buffer(0, x, 0)?
+        e.buffer(1, d.weights, w)?
+        e.buffer(2, d.up, 0)?
+        e.u32s(3, [m, h, k / 32, k / (parts * 32)])?
+        e.dispatch((h + 31) / 32, (m + 31) / 32, parts, 128, 1, 1)?
+        e.barrier()
+        d.add_rms(e, d.hidden, off, norm, m, parts)?
+        return
+    }
+    if m == 1 && parts == 3 {
+        d.down_row(e, w, d.q)?
+    } else {
+        d.project(e, x, w, d.q, m, h, k)?
+        e.barrier()
+    }
+    d.add_rms(e, d.hidden, off, norm, m)?
 }
 
 priv fn QwenDecoderMetal.block(d: QwenDecoderMetal, e: MetalEnc, layer: u32, pos: u32, rows: u32) needs { MetalSystem } fails { MetalError } {
@@ -355,9 +387,7 @@ priv fn QwenDecoderMetal.block(d: QwenDecoderMetal, e: MetalEnc, layer: u32, pos
     e.u32s(4, [c.n_heads, c.n_kv_heads, c.head_dim, pos + rows, pos + rows - m, base])?
     e.dispatch(c.n_heads, m, 1, 32, 1, 1)?
     e.barrier()
-    d.project(e, d.attn_out, l.o, d.q, m, h, h)?
-    e.barrier()
-    d.add_rms(e, d.hidden, off, l.norm_ffn, m)?
+    d.project_residual(e, d.attn_out, l.o, m, h, 2, off, l.norm_ffn)?
     if m == 1 {
         e.pipeline(d.gate_up)
         e.buffer(0, d.normed, 0)?
@@ -386,11 +416,8 @@ priv fn QwenDecoderMetal.block(d: QwenDecoderMetal, e: MetalEnc, layer: u32, pos
         e.dispatch((m * c.inter + 127) / 128, 1, 1, 128, 1, 1)?
     }
     e.barrier()
-    d.project(e, d.gate, l.down, d.q, m, h, c.inter)?
-    e.barrier()
-    // The last FFN projects only the final prompt row into q[0].
     let next = if layer + 1 == c.n_layers { d.offsets.output_norm } else { d.offsets.layers[layer.to_u64() + 1].norm_attn }
-    d.add_rms(e, d.hidden, off, next, m)?
+    d.project_residual(e, d.gate, l.down, m, c.inter, 3, off, next)?
 }
 
 priv fn QwenDecoderMetal.pick(d: QwenDecoderMetal, e: MetalEnc, pos: u64) needs { MetalSystem } fails { MetalError } {

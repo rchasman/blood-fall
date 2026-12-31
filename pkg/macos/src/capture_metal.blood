@@ -1,0 +1,171 @@
+namespace fall.macos
+
+priv extern service CaptureMetalApi {
+    @indirect fn format(f: u64, pb: u64) -> u32
+    @indirect fn descriptor(f: u64, cls: u64, sel: u64, format: u64, width: u64, height: u64, mipmapped: u8) -> u64
+    @indirect fn bind(f: u64, encoder: u64, sel: u64, texture: u64, index: u64)
+}
+
+// The two result grids precede the variable-length RGBA thumbnail in shared memory.
+priv const CAPTURE_RGBA_OFFSET: u64 = 9984 // 256 Y + 512 UV + 128 * 72 motion
+priv const CAPTURE_MSL: str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void bgra_downsample_box(texture2d<float, access::read> source [[texture(0)]],
+                      device uchar4 *rgba [[buffer(0)]], constant uint2 &size [[buffer(1)]],
+                      uint2 pos [[thread_position_in_grid]]) {
+    if (any(pos >= size)) return;
+    uint2 input = uint2(source.get_width(), source.get_height());
+    uint2 lo = pos * input / size, hi = (pos + 1) * input / size;
+    uint3 sum = 0;
+    for (uint y = lo.y; y < hi.y; ++y)
+        for (uint x = lo.x; x < hi.x; ++x)
+            sum += uint3(round(source.read(uint2(x, y)).rgb * 255.0f));
+    rgba[pos.y * size.x + pos.x] = uchar4(uchar3(sum / ((hi.x - lo.x) * (hi.y - lo.y))), 255);
+}
+
+// Match capture_tiles_and_chroma and capture_motion_luma_from_rgba, including
+// empty tiles and replicated motion cells when the source is smaller than a grid.
+kernel void rgba_tiles_256(device const uchar4 *rgba [[buffer(0)]], constant uint2 &size [[buffer(1)]],
+                           device uchar *out [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    uint2 cell = uint2(i % 16, i / 16);
+    uint2 lo = cell * size / 16, hi = (cell + 1) * size / 16;
+    ulong3 sum = 0;
+    for (uint y = lo.y; y < hi.y; ++y)
+        for (uint x = lo.x; x < hi.x; ++x)
+            sum += ulong3(rgba[y * size.x + x].rgb);
+    ulong n = max(1u, (hi.x - lo.x) * (hi.y - lo.y));
+    out[i] = (299 * sum.r + 587 * sum.g + 114 * sum.b) / (1000 * n);
+    ulong bias = 256 * n - sum.g;
+    out[256 + 2 * i] = (bias + sum.r) / (2 * n);
+    out[257 + 2 * i] = (bias + sum.b) / (2 * n);
+}
+
+kernel void rgba_motion_luma_128x72(device const uchar4 *rgba [[buffer(0)]], constant uint2 &size [[buffer(1)]],
+                                    device uchar *out [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    uint2 cell = uint2(i % 128, i / 128), grid = uint2(128, 72);
+    uint2 lo = cell * size / grid, hi = max(lo + 1, (cell + 1) * size / grid);
+    uint sum = 0;
+    for (uint y = lo.y; y < hi.y; ++y)
+        for (uint x = lo.x; x < hi.x; ++x) {
+            uint3 rgb = uint3(rgba[y * size.x + x].rgb);
+            sum += 299 * rgb.r + 587 * rgb.g + 114 * rgb.b;
+        }
+    out[768 + i] = sum / (1000 * (hi.x - lo.x) * (hi.y - lo.y));
+}
+"#
+
+// One owner serializes probes. Never cache a borrowed CVPixelBuffer or IOSurface.
+pub struct CaptureMetal {
+    gpu: MetalGpu, scale_pipe: MetalPipe, grid_pipe: MetalPipe, motion_pipe: MetalPipe, scratch: MetalBuf,
+    cv: u64, get_surface: u64,
+}
+
+pub fn CaptureMetal.open() -> CaptureMetal needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let cv = dl_open("/System/Library/Frameworks/CoreVideo.framework/CoreVideo", false)
+    if cv == 0 { fail MetalError { message: "Cannot load CoreVideo" } }
+    errdefer { let _ = LibDl.call_ptr_i32(sys_sym("dlclose"), cv) }
+    let get_surface = dl_sym(cv, "CVPixelBufferGetIOSurface")
+    if get_surface == 0 { fail MetalError { message: "Missing CVPixelBufferGetIOSurface" } }
+    let gpu = MetalGpu.open(CAPTURE_MSL)?
+    errdefer gpu.close()
+    let thumbnail = gpu.pipeline("bgra_downsample_box", [])?
+    errdefer thumbnail.release()
+    let reduce = gpu.pipeline("rgba_tiles_256", [])?
+    errdefer reduce.release()
+    let motion_pipe = gpu.pipeline("rgba_motion_luma_128x72", [])?
+    errdefer motion_pipe.release()
+    let scratch = gpu.buffer(CAPTURE_RGBA_OFFSET + 256 * 1024 * 4)?
+    CaptureMetal { gpu, scale_pipe: thumbnail, grid_pipe: reduce, motion_pipe, scratch, cv, get_surface }
+}
+
+pub fn CaptureMetal.close(m: CaptureMetal) needs { MetalSystem } {
+    m.scratch.release()
+    m.motion_pipe.release()
+    m.grid_pipe.release()
+    m.scale_pipe.release()
+    m.gpu.close()
+    let _ = LibDl.call_ptr_i32(sys_sym("dlclose"), m.cv)
+}
+
+priv fn CaptureMetal.run(m: CaptureMetal, surface: u64, w: u64, h: u64, width: u32, height: u32) -> MetalSpan
+    needs { MetalSystem, CaptureMetalApi, std.Unsafe } fails { MetalError } {
+    let rt = ObjcRt.open()
+    let pool = LibDl.call_void_ptr(rt.pool_push)
+    defer LibDl.call_ptr_void(rt.pool_pop, pool)
+    // Factory returns an autoreleased descriptor. Only the new texture is owned.
+    let selector = rt.sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:")
+    let desc = CaptureMetalApi.descriptor(rt.msg_send, rt.cls("MTLTextureDescriptor"), selector, 80, w, h, 0)
+    if desc == 0 { fail MetalError { message: "Cannot create BGRA8Unorm capture descriptor" } }
+    rt.msg1_void(desc, rt.sel("setStorageMode:"), 0) // shared
+    rt.msg1_void(desc, rt.sel("setUsage:"), 1) // shader read
+    let texture = rt.msg3(m.gpu.dev, rt.sel("newTextureWithDescriptor:iosurface:plane:"), desc, surface, 0)
+    if texture == 0 { fail MetalError { message: "Cannot wrap capture IOSurface" } }
+    defer LibDl.call_ptr_void(rt.release, texture)
+    let enc = m.gpu.begin()?
+    enc.pipeline(m.scale_pipe)
+    CaptureMetalApi.bind(rt.msg_send, enc.enc, rt.sel("setTexture:atIndex:"), texture, 0)
+    enc.buffer(0, m.scratch, CAPTURE_RGBA_OFFSET)?
+    enc.u32s(1, [width, height])?
+    enc.dispatch((width + 15) / 16, (height + 7) / 8, 1, 16, 8, 1)?
+    enc.barrier()
+    enc.pipeline(m.grid_pipe)
+    enc.buffer(2, m.scratch, 0)?
+    enc.dispatch(2, 1, 1, 128, 1, 1)?
+    enc.pipeline(m.motion_pipe)
+    enc.dispatch(72, 1, 1, 128, 1, 1)?
+    enc.commit()
+    enc.wait()?
+}
+
+priv fn capture_metal_read(buf: MetalBuf, offset: u64, length: u64) -> Vec<u8> needs { MetalSystem } fails { MetalError } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.resize(length, 0)
+    buf.read(offset, mut bytes.slice_mut(0, length))?
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+pub fn CaptureMetal.reduce(m: CaptureMetal, pb: u64) -> (CaptureProbe, MetalSpan)
+    needs { MetalSystem, CaptureMetalApi, std.Unsafe } fails { MetalError } {
+    if pb == 0 || CaptureMetalApi.format(sys_sym("CVPixelBufferGetPixelFormatType"), pb) != 0x42475241 {
+        fail MetalError { message: "Expected BGRA capture buffer" }
+    }
+    let _ = LibDl.call_ptr_ptr(sys_sym("CFRetain"), pb)
+    defer LibDl.call_ptr_void(sys_sym("CFRelease"), pb)
+    let surface = LibDl.call_ptr_ptr(m.get_surface, pb)
+    let w = LibDl.call_ptr_ptr(sys_sym("CVPixelBufferGetWidth"), pb)
+    let h = LibDl.call_ptr_ptr(sys_sym("CVPixelBufferGetHeight"), pb)
+    if surface == 0 || w == 0 || h == 0 || w > 16384 || h > 16384 ||
+        LibDl.call_ptr_ptr(sys_sym("IOSurfaceGetWidth"), surface) != w ||
+        LibDl.call_ptr_ptr(sys_sym("IOSurfaceGetHeight"), surface) != h ||
+        LibDl.call_ptr_ptr(sys_sym("IOSurfaceGetBytesPerElement"), surface) != 4 ||
+        CaptureMetalApi.format(sys_sym("IOSurfaceGetPixelFormat"), surface) != 0x42475241 {
+        fail MetalError { message: "Incompatible capture IOSurface" }
+    }
+    let width = std.num.min(256u64, w)
+    let height = std.num.max(1u64, (h * width + w / 2) / w)
+    if height > 1024 { fail MetalError { message: "Capture thumbnail exceeds scratch capacity" } }
+    let span = m.run(surface, w, h, width.to_u32(), height.to_u32())?
+    let tiles = capture_metal_read(m.scratch, 0, 256)?
+    let chroma = capture_metal_read(m.scratch, 256, 512)?
+    let motion = capture_metal_read(m.scratch, 768, 9216)?
+    (CaptureProbe { tiles, chroma, motion, rgba: [], width: width.to_u32(), height: height.to_u32() }, span)
+}
+
+// Only valid for the last successful reduction, before the next call to reduce.
+pub fn CaptureMetal.thumbnail(m: CaptureMetal, w: u32, h: u32) -> Vec<u8> needs { CaptureApi, LibDl } fails { MetalError } {
+    if w == 0 || h == 0 || w > 256 || h > 1024 || m.scratch.contents == 0 {
+        fail MetalError { message: "Invalid capture thumbnail" }
+    }
+    let length = w.to_u64() * h.to_u64() * 4
+    if CAPTURE_RGBA_OFFSET + length > m.scratch.length { fail MetalError { message: "Capture thumbnail out of bounds" } }
+    capture_bytes(m.scratch.contents + CAPTURE_RGBA_OFFSET, length)
+}
+
+pub fn CaptureMetal.probe(m: CaptureMetal, pb: u64) -> (CaptureProbe, MetalSpan)
+    needs { MetalSystem, CaptureMetalApi, CaptureApi, std.Unsafe } fails { MetalError } {
+    let (probe, span) = m.reduce(pb)?
+    probe.rgba = m.thumbnail(probe.width, probe.height)?
+    (move probe, span)
+}

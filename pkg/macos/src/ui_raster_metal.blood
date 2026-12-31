@@ -1,0 +1,520 @@
+namespace fall.macos
+
+// MetalGpu.open selects MSL 3.2. Keep intermediate rounding at the same
+// boundaries used by the CPU, especially before histogram and LUT quantization.
+priv const RASTER_MSL: str = r#"
+#include <metal_stdlib>
+using namespace metal;
+#pragma clang fp contract(off)
+#pragma clang fp reassociate(off)
+
+struct Point { float x, y, rho, theta; uint ray; float fraction, window; };
+struct Ray { float radius, slope, membrane; };
+struct Rip { float pull, angle, bend, tip, width, structure; };
+struct Spot { float x, y, radius, strength; };
+struct Ridge { float x, y, dx, dy, strength; };
+struct Scene {
+    uint n, wet, particles, spatter, waves, fibrin, corpuscles, clots;
+    float step, gain, crack, cs, sn, flow, pullX, pullY;
+    float pulse, clarity, rimR, rimG, rimB, rimGain, specGain;
+    float gx, gy, gw, gg, red, green, blue;
+    float dripX, dripY, rx, ry;
+    Rip lead, trail;
+    Spot drops[16];
+    float wave[8];
+    Ridge ridge[5];
+    Spot cells[14], clot[8];
+};
+struct Particle {
+    float x, y, radius, density, solid, dx, dy, support, invSupport;
+    float ax, ay, bx, by;
+    uint left, top, right, bottom;
+};
+struct Field { float phi, solid, radius, ux, uy, psi, film, distance; };
+struct Histogram { atomic_uint target, below, bins[60]; float delta; };
+struct Surface { float d, h, absorption, crest; };
+
+inline float smoothUnit(float x) {
+    float t = saturate(x);
+    return t*t*(3.0f-2.0f*t);
+}
+inline float joinDistance(float a, float b, float k) {
+    float h = max(k-abs(a-b),0.0f);
+    return min(a,b)-0.25f*h*h/k;
+}
+inline float coreDistance(Point p, Ray a, Ray b) {
+    float radius = a.radius + p.fraction*(b.radius-a.radius);
+    return (p.rho-radius)*(a.slope+p.fraction*(b.slope-a.slope));
+}
+inline float drip(Point p, float d, constant Scene &s) {
+    if (s.rx<=0 || s.ry<=0) return d;
+    float x=(p.x-s.dripX)/s.rx, y=(p.y-s.dripY)/s.ry;
+    return joinDistance(d,(sqrt(x*x+y*y)-1.0f)*min(s.rx,s.ry),2.5f);
+}
+inline float rip(float d, Point p, Rip r, constant float *gauss) {
+    if (r.pull<=0 || r.tip<=22) return d;
+    float cap=max(0.0f,max(22.0f-p.rho,p.rho-r.tip));
+    if (cap>=min(d,4.0f)+max(1.1f,r.width)+3.5f) return d;
+    float s=saturate((p.rho-22.0f)/(r.tip-22.0f));
+    float delta=p.theta-r.angle-r.bend*s*s;
+    float offset=p.rho*(delta-round(delta/6.2831853f)*6.2831853f);
+    float width=r.width*(1.0f-0.85f*s);
+    if (abs(offset)>=d+max(1.1f,width)+3.5f) return d;
+    float q=(s-0.68f)/0.12f;
+    float neck=gauss[uint(min(1024.0f,q*q*128.0f+0.5f))];
+    float w=max(1.1f,width*(1.0f-0.35f*r.pull*(1.0f-r.structure)*neck));
+    return joinDistance(d,sqrt(offset*offset+cap*cap)-w,3.5f);
+}
+
+// R and A gather in stamp_liquid particle order. A's bounds
+// preserve the CPU's 15-unit cap even on the fastest stretched particles.
+inline Field gatherField(Point p, uint i, constant Scene &s, constant Particle *drops, bool rest) {
+    Field f={};
+    uint x=i%s.n, y=i/s.n;
+    for (uint j=0;j<s.particles;j++) {
+        constant Particle &a=drops[j];
+        if (!rest && (x<a.left || y<a.top || x>=a.right || y>=a.bottom)) continue;
+        float dx=p.x-(rest ? a.x-a.dx : a.x), dy=p.y-(rest ? a.y-a.dy : a.y);
+        float d2=dx*dx+dy*dy;
+        if (d2<144) {
+            float wide=1.0f-d2*(1.0f/144.0f);
+            f.psi+=a.density*wide*wide;
+        }
+        if (!rest) {
+            float along=dx*a.ax+dy*a.ay, across=dx*a.bx+dy*a.by;
+            d2=along*along+across*across;
+        }
+        if (d2>=a.support) continue;
+        float t=1.0f-d2*a.invSupport, w=t*t;
+        f.phi+=w; f.radius+=w*a.radius; f.solid+=w*a.solid;
+        f.ux+=w*a.dx; f.uy+=w*a.dy;
+    }
+    if (f.phi<=0.0001f) f.distance=4.0f;
+    else {
+        float g=1.35f*f.radius/f.phi;
+        float v=f.phi-(0.58f+0.28f*smoothUnit((f.psi-0.30f)/0.45f));
+        float e=v*g, deep=11.0f*smoothUnit((f.psi-0.44f)/0.42f)*smoothUnit(v/0.28f);
+        f.distance=v<0 ? min(4.0f,-e) : -min(11.0f,e/(1.0f+e/3.5f)+deep);
+    }
+    return f;
+}
+kernel void rasterRest(constant Scene &s [[buffer(0)]], device const Point *points [[buffer(1)]],
+                       constant Particle *drops [[buffer(5)]], device float2 *rest [[buffer(6)]],
+                       uint i [[thread_position_in_grid]]) {
+    if (i>=s.n*s.n) return;
+    Field f=gatherField(points[i],i,s,drops,true);
+    rest[i]=float2(f.phi,f.distance);
+}
+kernel void rasterWet(constant Scene &s [[buffer(0)]], device const Point *points [[buffer(1)]],
+                      constant Ray *rays [[buffer(4)]], constant Particle *drops [[buffer(5)]],
+                      device const float2 *rest [[buffer(6)]], device Field *field [[buffer(7)]],
+                      device Histogram &hist [[buffer(8)]], uint i [[thread_position_in_grid]]) {
+    if (i>=s.n*s.n) return;
+    Point p=points[i];
+    Field f=gatherField(p,i,s,drops,false);
+    float core=coreDistance(p,rays[p.ray],rays[(p.ray+1)%512]);
+    float star=clamp(drip(p,core,s),-11.0f,4.0f);
+    if (star<0) atomic_fetch_add_explicit(&hist.target,1u,memory_order_relaxed);
+    float w=f.solid/max(0.0001f,max(f.phi,rest[i].x));
+    f.distance+=w*(star-rest[i].y);
+    f.film=(1.0f-w)*(1.0f-smoothUnit((f.psi-0.5f)/0.45f));
+    field[i]=f;
+    if (f.distance < -3) atomic_fetch_add_explicit(&hist.below,1u,memory_order_relaxed);
+    else if (f.distance<3) {
+        uint bin=min(59u,uint(30.0f+f.distance*10.0f));
+        atomic_fetch_add_explicit(&hist.bins[bin],1u,memory_order_relaxed);
+    }
+}
+kernel void rasterSolve(device Histogram &hist [[buffer(8)]]) {
+    uint target=atomic_exchange_explicit(&hist.target,0u,memory_order_relaxed);
+    uint below=atomic_exchange_explicit(&hist.below,0u,memory_order_relaxed);
+    float delta=below>=target ? -3.0f : 2.2f;
+    for (uint i=0;i<60;i++) {
+        uint count=atomic_exchange_explicit(&hist.bins[i],0u,memory_order_relaxed);
+        if (below<target && below+count>=target)
+            delta=min(2.2f,(float(i)+float(target-below)/float(count)-30.0f)*0.1f);
+        below+=count;
+    }
+    hist.delta=delta;
+}
+
+kernel void rasterSurface(constant Scene &s [[buffer(0)]], device const Point *points [[buffer(1)]],
+                          constant float *gauss [[buffer(2)]], constant Ray *rays [[buffer(4)]],
+                          device const Field *field [[buffer(7)]], device Histogram &hist [[buffer(8)]],
+                          device Surface *surf [[buffer(9)]], uint i [[thread_position_in_grid]]) {
+    if (i>=s.n*s.n) return;
+    Point p=points[i];
+    Ray a=rays[p.ray], b=rays[(p.ray+1)%512];
+    float d=s.wet ? field[i].distance-hist.delta : coreDistance(p,a,b);
+    d=rip(rip(d,p,s.lead,gauss),p,s.trail,gauss);
+    if (!s.wet) d=drip(p,d,s);
+    for (uint j=0;j<s.spatter;j++) {
+        Spot drop=s.drops[j];
+        float x=p.x-drop.x, y=p.y-drop.y;
+        d=joinDistance(d,sqrt(x*x+y*y)-drop.radius,2.2f);
+    }
+    if (d>=0) { surf[i]=Surface{d,0,0,0}; return; }
+    float v=1.0f-saturate(-d/11.0f);
+    float h=9.0f*sqrt(1.0f-v*v)+(a.membrane+p.fraction*(b.membrane-a.membrane))*saturate(p.rho/31.0f);
+    float crest=0;
+    for (uint j=0;j<s.waves;j++) {
+        float age=s.wave[2*j], front=p.rho/31.0f-3.2f*age;
+        float att=front*front/0.018f+4.0f*age;
+        if (att<8) crest+=s.wave[2*j+1]*gauss[uint(att*128.0f+0.5f)];
+    }
+    h+=1.6f*crest;
+    for (uint j=0;j<s.fibrin;j++) {
+        Ridge f=s.ridge[j];
+        float x=p.x-f.x, y=p.y-f.y;
+        float t=saturate((x*f.dx+y*f.dy)/max(f.dx*f.dx+f.dy*f.dy,0.0001f));
+        float u=x-t*f.dx, w=y-t*f.dy, sep=u*u+w*w;
+        if (sep<4) h+=f.strength*gauss[uint(sep*256.0f+0.5f)];
+    }
+    if (s.crack>0) {
+        float line=p.x-0.3f*p.y+0.8f*abs(p.y-4.0f)-0.9f*abs(p.y+3.0f);
+        h-=6.0f*s.crack*saturate(1.0f-abs(line));
+    }
+    h=max(0.0f,h);
+    float absorption=0;
+    for (uint j=0;j<s.corpuscles+s.clots;j++) {
+        bool raised=j<s.corpuscles;
+        Spot c=raised ? s.cells[j] : s.clot[j-s.corpuscles];
+        if (c.radius<=0) continue;
+        float x=p.x-c.x, y=p.y-c.y, q=(x*x+y*y)/(c.radius*c.radius);
+        if (q>=1) continue;
+        if (raised) {
+            float bump=6.75f*q*(1.0f-q)*(1.0f-q)*c.strength;
+            h+=bump; absorption+=0.08f*bump;
+        } else absorption+=c.strength*(1.0f-q);
+    }
+    surf[i]=Surface{d,h,absorption,crest};
+}
+
+inline float plasmaSin(float angle) {
+    float x=angle*0.15915494f, t=x-round(x);
+    float y=8.0f*t*(1.0f-2.0f*abs(t));
+    return y*(0.775f+0.225f*abs(y));
+}
+kernel void rasterShade(constant Scene &s [[buffer(0)]], device const Point *points [[buffer(1)]],
+                        device const Field *field [[buffer(7)]], device const Surface *surf [[buffer(9)]],
+                        device float3 *hdr [[buffer(10)]], device float3 *bright [[buffer(11)]],
+                        uint i [[thread_position_in_grid]]) {
+    uint n=s.n;
+    if (i>=n*n) return;
+    Surface a=surf[i];
+    float d=a.d;
+    if (d>=0.75f*s.step || i<n || i>=n*n-n || i%n==0 || i%n==n-1) {
+        bright[i]=float3(0); hdr[i]=float3(0); return;
+    }
+    float scale=0.5f/s.step;
+    float dx=(surf[i-1].h-surf[i+1].h)*scale, dy=(surf[i-n].h-surf[i+n].h)*scale;
+    float nz=1.0f/sqrt(1.0f+dx*dx+dy*dy), nx=dx*nz, ny=dy*nz;
+    Point p=points[i];
+    float key=-0.54986255f*nx-0.61984506f*ny+0.55986005f*nz;
+    float diffuse=0.05f+0.18f*saturate((key+0.35f)/1.35f);
+    float grazing=(1.0f-nz)*(1.0f-nz);
+    float depth=smoothUnit(-d/9.0f)*(1.0f-grazing);
+    float stretch=smoothUnit((p.x*s.pullX+p.y*s.pullY+24.0f)/52.0f);
+    float u=p.x-12.0f*stretch*s.pullX, v=p.y-12.0f*stretch*s.pullY;
+    if (s.wet && field[i].phi>0.05f) {
+        u-=field[i].ux/field[i].phi; v-=field[i].uy/field[i].phi;
+    }
+    float ra=0.14f*(s.cs*u-s.sn*v), rb=0.14f*(s.sn*u+s.cs*v);
+    float swirl=plasmaSin(ra+1.4f*plasmaSin(rb+s.flow));
+    float curl=plasmaSin(rb-1.7f*swirl-s.flow);
+    float pocket=plasmaSin(ra+rb+2.2f*curl+s.flow);
+    float eddy=smoothUnit(0.48f+0.36f*pocket-0.38f*swirl);
+    float fold=plasmaSin(3.2f*ra-2.8f*rb+2.1f*pocket+curl);
+    float strand=1.0f-abs(plasmaSin(2.4f*rb+1.8f*swirl+1.3f*curl+0.58f*pocket+0.32f*fold+s.flow));
+    float pair=strand*strand, vein=pair*pair*pair;
+    float light=saturate(0.92f-0.00065f*((p.x+9)*(p.x+9)+(p.y+8)*(p.y+8)));
+    float trans=s.clarity*depth/(1.0f+1.55f*a.absorption);
+    float core=trans*(0.32f+0.68f*light)*(1.0f-0.94f*eddy);
+    float glow=core*(0.72f+0.65f*s.pulse+0.5f*a.crest);
+    float ribbon=trans*(vein+0.32f*pair*fold*fold)*(0.58f+0.35f*s.pulse);
+    float x=saturate(-0.31131233f*nx-0.35093390f*ny+0.88313647f*nz);
+    float x2=x*x, x4=x2*x2, x8=x4*x4, x16=x8*x8, x32=x16*x16;
+    float across=(s.gy*p.x-s.gx*p.y)*s.gw;
+    float arc=(s.gx*p.x+s.gy*p.y+23.0f-2.6f*across*across)*0.52f;
+    float crescent=saturate(1.0f-arc*arc-across*across)*smoothUnit(-d*0.45f);
+    float flash=crescent*crescent, spec=x32*x32*x32*s.specGain+s.gg*flash;
+    float sheen=x16*0.25f*(0.65f+0.35f*s.clarity);
+    float rim=grazing*(1.0f-nz)*saturate(0.68f*nx+0.73f*ny)*s.rimGain;
+    float3 rgb=float3(
+        0.06f+s.red*diffuse+1.35f*glow+ribbon+1.55f*spec+sheen+s.rimR*rim,
+        0.002f+s.green*diffuse+0.045f*glow+0.24f*ribbon+0.96f*spec+0.92f*flash+0.52f*sheen+s.rimG*rim,
+        0.006f+s.blue*diffuse+0.035f*glow+0.16f*ribbon+0.94f*spec+0.88f*flash+0.55f*sheen+s.rimB*rim);
+    if (s.wet && field[i].film>0) {
+        float thin=field[i].film*(0.22f+0.78f*(1.0f-nz)), thick=a.h/9.0f;
+        rgb+=thin*float3(0.24f,0.012f,0.016f)*exp(float3(-1.6f,-5.0f,-7.0f)*thick);
+    }
+    hdr[i]=rgb;
+    bright[i]=rgb*(smoothUnit(0.5f-d/(1.3f*s.step))*smoothUnit(rgb.r/0.55f));
+}
+
+// E/F: fuse both separable filters without changing their addition order.
+inline float3 filter4(float3 a,float3 b,float3 c,float3 d) {
+    return (a+d+3.0f*(b+c))*0.125f;
+}
+inline float3 row4(device const float3 *src,uint n,uint x,uint y) {
+    device const float3 *row=src+y*n;
+    return filter4(row[x==0?0:x-1],row[x],row[x+1],row[min(x+2,n-1)]);
+}
+inline float3 down(device const float3 *src,uint n,uint i) {
+    uint x=2*(i%(n/2)), y=2*(i/(n/2));
+    return filter4(row4(src,n,x,y==0?0:y-1),row4(src,n,x,y),
+                   row4(src,n,x,y+1),row4(src,n,x,min(y+2,n-1)));
+}
+kernel void rasterHalf(constant Scene &s [[buffer(0)]], device const float3 *bright [[buffer(11)]],
+                       device float3 *mid [[buffer(12)]], uint i [[thread_position_in_grid]]) {
+    if (i<(s.n/2)*(s.n/2)) mid[i]=down(bright,s.n,i);
+}
+kernel void rasterQuarter(constant Scene &s [[buffer(0)]], device const float3 *mid [[buffer(12)]],
+                          device float3 *small [[buffer(13)]], uint i [[thread_position_in_grid]]) {
+    if (i<(s.n/4)*(s.n/4)) small[i]=down(mid,s.n/2,i);
+}
+inline float3 up(device const float3 *src,uint n,uint i) {
+    uint x=i%n, y=i/n, m=n/2;
+    uint l=min(x/2,m-1), r=min((x+1)/2,m-1);
+    uint t=min(y/2,m-1)*m, b=min((y+1)/2,m-1)*m;
+    return ((src[t+l]+src[t+r])+(src[b+l]+src[b+r]))*0.25f;
+}
+kernel void rasterCombine(constant Scene &s [[buffer(0)]], device float3 *mid [[buffer(12)]],
+                          device const float3 *small [[buffer(13)]], uint i [[thread_position_in_grid]]) {
+    if (i<(s.n/2)*(s.n/2)) mid[i]=(mid[i]+up(small,s.n/2,i))*0.5f;
+}
+kernel void rasterComposite(constant Scene &s [[buffer(0)]], device const Point *points [[buffer(1)]],
+                            constant float *gauss [[buffer(2)]], constant float *gamma [[buffer(3)]],
+                            device const Surface *surf [[buffer(9)]], device const float3 *hdr [[buffer(10)]],
+                            device const float3 *mid [[buffer(12)]], device uchar4 *rgba [[buffer(14)]],
+                            uint i [[thread_position_in_grid]]) {
+    if (i>=s.n*s.n) return;
+    float3 bloom=up(mid,s.n,i);
+    float d=surf[i].d;
+    if (d>=0.65f*s.step && bloom.r<=0.01f) { rgba[i]=uchar4(0); return; }
+    float k=smoothUnit(0.5f-d/(1.3f*s.step)), energy=max(bloom.r-0.01f,0.0f);
+    float halo=0;
+    if (k!=1 && energy>0) {
+        float decay=gauss[uint(min(1024.0f,230.4f*energy+0.5f))];
+        halo=min(0.30f,s.gain*(1.0f-decay))*points[i].window;
+    }
+    float under=(1.0f-k)*halo;
+    uchar alpha=uchar((k+under)*255.0f+0.5f);
+    float3 body=0;
+    if (k!=0) {
+        float3 c=max(hdr[i]+0.22f*bloom-0.012f,0.0f);
+        c=c*c/(c+0.16f);
+        float peak=max(c.r,max(c.g,c.b)), scale=1.0f/(1.0f+0.32f*peak);
+        float p2=peak*scale;
+        if (p2>1) scale/=p2;
+        uint3 q=uint3(saturate(c*scale)*1023.0f+0.5f);
+        body=float3(gamma[q.r],gamma[q.g],gamma[q.b]);
+    }
+    float3 rgb=k*body+under*float3(0.72f,0.025f,0.055f);
+    rgba[i]=uchar4(min(uchar3(rgb*255.0f+0.5f),uchar3(alpha)),alpha);
+}
+"#
+
+pub struct BloodRasterMetal {
+    gpu: MetalGpu, pipes: Vec<MetalPipe> = [], buffers: Vec<MetalBuf> = [],
+    stage: std.bytes.Bytes = std.bytes.Bytes.with_capacity(6144), rays: Vec<RasterRay> = [],
+    n: u64 = 0, rest_serial: Option<u64> = .None, closed: bool = false,
+    pub span: MetalSpan = MetalSpan { start_ns: 0, end_ns: 0 }
+}
+
+priv fn raster_metal_create() -> BloodRasterMetal needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let m = BloodRasterMetal { gpu: MetalGpu.open(RASTER_MSL)? }
+    errdefer m.close()
+    for name in ["rasterRest", "rasterWet", "rasterSolve", "rasterSurface", "rasterShade",
+                 "rasterHalf", "rasterQuarter", "rasterCombine", "rasterComposite"] {
+        m.pipes.push(m.gpu.pipeline(name, [])?)
+    }
+    move m
+}
+
+pub fn BloodRasterMetal.open() -> Option<BloodRasterMetal> needs { MetalSystem, std.Unsafe } {
+    let m = raster_metal_create() ?? return .None
+    .Some(move m)
+}
+
+priv fn BloodRasterMetal.free_buffers(mut m: BloodRasterMetal) needs { MetalSystem } {
+    for b in m.buffers { b.release() }
+    m.buffers.clear()
+    m.n = 0
+    m.rest_serial = .None
+}
+
+pub fn BloodRasterMetal.close(mut m: BloodRasterMetal) needs { MetalSystem } {
+    if m.closed { return }
+    m.free_buffers()
+    for p in m.pipes { p.release() }
+    m.pipes.clear()
+    m.gpu.close()
+    m.closed = true
+}
+
+priv fn BloodRasterMetal.resize(mut m: BloodRasterMetal, n: u64) needs { MetalSystem } fails { MetalError } {
+    if m.n == n { return }
+    m.free_buffers()
+    let pixels = n*n
+    // Binding order: scene, points, Gaussian, gamma, rays, particles, rest, field,
+    // histogram, surface, HDR, bright, half, quarter and RGBA. MSL float3 strides 16.
+    for bytes in [1024u64, pixels*28, 1025*4, 1024*4, 512*12, 64*68, pixels*8, pixels*32,
+                  63*4, pixels*16, pixels*16, pixels*16, (n/2)*(n/2)*16, (n/4)*(n/4)*16, pixels*4] {
+        m.buffers.push(m.gpu.buffer(bytes)?)
+    }
+    let points: Vec<RasterPoint> = []
+    raster_points(mut points, n)
+    let packed = std.bytes.Bytes.with_capacity(pixels*28)
+    for p in points {
+        packed.push_u32_le(p.x.to_bits())
+        packed.push_u32_le(p.y.to_bits())
+        packed.push_u32_le(p.rho.to_bits())
+        packed.push_u32_le(p.theta.to_bits())
+        packed.push_u32_le(p.lut_idx.to_u32())
+        packed.push_u32_le(p.fraction.to_bits())
+        packed.push_u32_le(p.edge_window_w.to_bits())
+    }
+    m.buffers[1].write(0, packed)?
+    let gamma: Vec<f32> = []
+    let gaussian: Vec<f32> = []
+    raster_tables(mut gamma, mut gaussian, mut m.rays)
+    packed.clear()
+    for x in gaussian { packed.push_u32_le(x.to_bits()) }
+    m.buffers[2].write(0, packed)?
+    packed.clear()
+    for x in gamma { packed.push_u32_le(x.to_bits()) }
+    m.buffers[3].write(0, packed)?
+    let zero: [u8; 252] = [0; 252]
+    m.buffers[8].write(0, zero)?
+    m.n = n
+}
+
+priv fn pack_rip(mut dst: std.bytes.Bytes, rip: RipDesc) {
+    let pull = if rip.active { rip.pull } else { 0.0 }
+    for v in [pull, rip.angle, rip.bend, rip.tip, rip.base_w, rip.structure] { dst.push_u32_le(v.to_f32().to_bits()) }
+}
+
+priv fn pack_spot(mut dst: std.bytes.Bytes, x: f32, y: f32, radius: f64, strength: f64) {
+    dst.push_u32_le(x.to_bits())
+    dst.push_u32_le(y.to_bits())
+    dst.push_u32_le(radius.to_f32().to_bits())
+    dst.push_u32_le(strength.to_f32().to_bits())
+}
+
+// Scene contains only 32-bit scalars. Pad unused array entries so every
+// descriptor starts at the same word on both sides of the Metal ABI.
+priv fn pack_scene(mut dst: std.bytes.Bytes, n: u64, s: BloodRasterScene, wet: bool) {
+    dst.clear()
+    let spatter = std.num.min(s.spatter.len(), 16)
+    let waves = std.num.min(s.waves.len(), 4)
+    let fibrin = std.num.min(s.fibrin.len(), 5)
+    let cells = std.num.min(s.corpuscles.len(), 14)
+    let clots = std.num.min(s.clots.len(), 8)
+    let liquid = if wet { 1u64 } else { 0u64 }
+    for count in [n, liquid, s.liquid.len(), spatter, waves, fibrin, cells, clots] { dst.push_u32_le(count.to_u32()) }
+    let l = raster_lighting(s)
+    let gain = raster_gain(s, wet)
+    let rx = if s.drip.active { s.drip.rx } else { 0.0 }
+    for v in [EMBLEM_WORLD.to_f32()/n.to_f32(), gain, s.error_crack.to_f32(), l.cs, l.sn, l.flow, l.pull_x, l.pull_y,
+              l.energy_pulse, l.clarity, l.rim_r, l.rim_g, l.rim_b, l.rim_gain, l.spec_gain,
+              l.gx, l.gy, l.gw, l.gg, l.albedo_r, l.albedo_g, l.albedo_b,
+              s.drip.x.to_f32(), s.drip.y.to_f32(), rx.to_f32(), s.drip.ry.to_f32()] { dst.push_u32_le(v.to_bits()) }
+    pack_rip(mut dst, s.lead)
+    pack_rip(mut dst, s.trail)
+    for i in 0..spatter {
+        let p = s.spatter[i]
+        pack_spot(mut dst, p.x.to_f32(), p.y.to_f32(), p.r, 0.0)
+    }
+    for _ in spatter..16 { for _ in 0..4 { dst.push_u32_le(0) } }
+    for i in 0..waves {
+        dst.push_u32_le(s.waves[i].age.to_f32().to_bits())
+        dst.push_u32_le(s.waves[i].strength.to_f32().to_bits())
+    }
+    for _ in waves..4 { dst.push_u64_le(0) }
+    for i in 0..fibrin {
+        let f = s.fibrin[i]
+        for v in [f.x1, f.y1, f.x2-f.x1, f.y2-f.y1, f.strength] { dst.push_u32_le(v.to_f32().to_bits()) }
+    }
+    for _ in fibrin..5 { for _ in 0..5 { dst.push_u32_le(0) } }
+    for i in 0..cells {
+        let c = s.corpuscles[i]
+        let (x, y) = raster_advect(c, s, wet)
+        pack_spot(mut dst, x, y, c.r, c.strength)
+    }
+    for _ in cells..14 { for _ in 0..4 { dst.push_u32_le(0) } }
+    for i in 0..clots {
+        let c = s.clots[i]
+        pack_spot(mut dst, c.x.to_f32(), c.y.to_f32(), c.r, s.clot*c.strength)
+    }
+}
+
+priv fn pack_particles(mut dst: std.bytes.Bytes, n: u64, scene: BloodRasterScene) {
+    dst.clear()
+    let scale = n.to_f32()/EMBLEM_WORLD.to_f32()
+    for a in scene.liquid {
+        let p = liquid_stamp(a, false, scale, n)
+        for v in [a.x, a.y, a.r, p.density, a.s, a.dx, a.dy, p.support, p.inv_sup, p.ax, p.ay, p.bx, p.by] {
+            dst.push_u32_le(v.to_bits())
+        }
+        for edge in [p.left, p.top, p.right, p.bottom] { dst.push_u32_le(edge.to_u32()) }
+    }
+}
+
+priv fn raster_dispatch(enc: MetalEnc, pipe: MetalPipe, count: u64) needs { MetalSystem } fails { MetalError } {
+    enc.pipeline(pipe)
+    enc.dispatch(((count+127)/128).to_u32(), 1, 1, 128, 1, 1)?
+    enc.barrier()
+}
+
+priv fn BloodRasterMetal.frame(mut m: BloodRasterMetal, n: u64, scene: BloodRasterScene, mut rgba: Vec<u8>) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    m.resize(n)?
+    let wet = raster_wet(scene)
+    let rest = !scene.liquid.is_empty() && m.rest_serial != .Some(scene.liquid_serial)
+    pack_scene(mut m.stage, n, scene, wet)
+    m.buffers[0].write(0, m.stage)?
+    prepare_rays(mut m.rays, scene)
+    m.stage.clear()
+    for ray in m.rays {
+        m.stage.push_u32_le(ray.radius.to_bits())
+        m.stage.push_u32_le(ray.slope_scale.to_bits())
+        m.stage.push_u32_le(ray.membrane.to_bits())
+    }
+    m.buffers[4].write(0, m.stage)?
+    if wet || rest {
+        pack_particles(mut m.stage, n, scene)
+        m.buffers[5].write(0, m.stage)?
+    }
+    let enc = m.gpu.begin()?
+    for i in 0..m.buffers.len() { enc.buffer(i.to_u32(), m.buffers[i], 0)? }
+    if rest { raster_dispatch(enc, m.pipes[0], n*n)? }
+    if wet {
+        raster_dispatch(enc, m.pipes[1], n*n)?
+        enc.pipeline(m.pipes[2])
+        enc.dispatch(1, 1, 1, 1, 1, 1)?
+        enc.barrier()
+    }
+    raster_dispatch(enc, m.pipes[3], n*n)?
+    raster_dispatch(enc, m.pipes[4], n*n)?
+    raster_dispatch(enc, m.pipes[5], (n/2)*(n/2))?
+    raster_dispatch(enc, m.pipes[6], (n/4)*(n/4))?
+    raster_dispatch(enc, m.pipes[7], (n/2)*(n/2))?
+    enc.pipeline(m.pipes[8])
+    enc.dispatch(((n*n+127)/128).to_u32(), 1, 1, 128, 1, 1)?
+    enc.commit()
+    m.span = enc.wait()?
+    if rest { m.rest_serial = .Some(scene.liquid_serial) }
+    if rgba.len() != n*n*4 { rgba = Vec.filled(n*n*4, 0) }
+    m.buffers[14].read(0, mut rgba)?
+}
+
+pub fn BloodRasterMetal.render(mut m: BloodRasterMetal, size: u64, scene: BloodRasterScene, mut rgba: Vec<u8>) -> bool needs { MetalSystem, std.Unsafe } {
+    if m.closed || scene.contour_r.len() != 512 || scene.liquid.len() > 64 { return false }
+    try {
+        m.frame(std.num.clamp(size, 64, 288), scene, mut rgba)?
+        true
+    } catch {
+        // A failed command can leave a partial histogram or rest field.
+        MetalError { .. } => { m.free_buffers(); false }
+    }
+}

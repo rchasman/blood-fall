@@ -210,6 +210,7 @@ priv fn stream_clear_velocity(mut state: ScreenStreamState) -> Vec<u64> {
     if state.velocity is .Some(f) { images.push(f.image) }
     state.velocity = .None
     state.revision += 1
+    state.probe = .None
     state.clean_fingerprint = 0
     state.image_fingerprint = 0
     state.previous_fingerprint = 0
@@ -451,6 +452,10 @@ priv struct ScreenStreamState {
     generation: u64 = 0
     key: Option<StreamKey> = .None
     image: u64 = 0
+    // Single process-lifetime pipeline and private scratch, never an SCK surface.
+    metal_started: bool = false
+    metal: Option<CaptureMetal> = .None
+    probe: Option<CaptureProbe> = .None
     fingerprint: u64 = 0
     revision: u64 = 0
     clean_fingerprint: u64 = 0
@@ -519,6 +524,7 @@ priv fn vision_clear(mut state: ScreenStreamState, mut removed: Vec<u64>) {
     state.shown = []
     state.privacy = .None
     state.memo = .None
+    state.probe = .None
     state.vision_epoch += 1
 }
 
@@ -1134,8 +1140,104 @@ priv fn stream_bitmap(rt: ObjcRt, pb: u64) -> u64 needs { CaptureSystem } {
     ctx
 }
 
-priv fn stream_pixels(rt: ObjcRt, sample: u64) -> u64 needs { CaptureSystem } {
-    let pb = LibDl.call_ptr_ptr(sys_sym("CMSampleBufferGetImageBuffer"), sample)
+priv fn stream_probe_matches(state: ScreenStreamState, stamp: StreamStamp, image: u64) -> bool {
+    image != 0 && image == state.image && !state.failed && state.inputs == 0 && stamp.generation == state.generation &&
+        stamp.sequence == state.sequence && stamp.revision == state.revision && stamp.vision_epoch == state.vision_epoch
+}
+
+// Check out the last reduction only after the caller has validated both scans.
+// A concurrent callback misses rather than racing a thumbnail read or waiting under the monitor.
+priv fn stream_read_probe(rt: ObjcRt, stamp: StreamStamp, image: u64, caret: bool) -> Option<CaptureProbe> needs { CaptureSystem } {
+    let (cached, metal) = stream_with(rt) { mut state =>
+        if !stream_probe_matches(state, stamp, image) || state.probe.is_none() {
+            return (Option<CaptureProbe>.None, Option<CaptureMetal>.None)
+        }
+        (std.mem.replace(mut state.probe, .None), std.mem.replace(mut state.metal, .None))
+    }
+    let .Some(probe) = cached else { return .None }
+    let result = probe.clone()
+    if caret && metal is .Some(gpu) {
+        result.rgba = gpu.thumbnail(probe.width, probe.height) catch { MetalError { .. } => [] }
+    }
+    let valid = stream_with(rt) { mut state =>
+        state.metal = std.mem.replace(mut metal, .None)
+        if !stream_probe_matches(state, stamp, image) { return false }
+        state.probe = std.mem.replace(mut cached, .None)
+        true
+    }
+    if !valid || (caret && result.rgba.is_empty()) { return .None }
+    .Some(move result)
+}
+
+// CGContextDrawImage resamples differently from bgra_downsample_box. A cache
+// miss on the same owned BGRA image must not manufacture a visual transition.
+priv fn stream_capture_probe(rt: ObjcRt, stamp: StreamStamp, image: u64, caret: bool) -> Option<CaptureProbe> needs { CaptureSystem, std.Unsafe } {
+    if stream_read_probe(rt, stamp, image, caret) is .Some(probe) { return .Some(move probe) }
+    if image == 0 { return .None }
+    let (w, h) = capture_size(image)
+    if w == 0 || h == 0 || w > 16384 || h > 16384 || LibDl.call_ptr_i32(sys_sym("CGImageGetBitmapInfo"), image) != 8198 ||
+        LibDl.call_ptr_ptr(sys_sym("CGImageGetBitsPerPixel"), image) != 32 { return capture_tiles(rt, image) }
+    let provider = LibDl.call_ptr_ptr(sys_sym("CGImageGetDataProvider"), image)
+    if provider == 0 { return .None }
+    let data = LibDl.call_ptr_ptr(sys_sym("CGDataProviderCopyData"), provider)
+    if data == 0 { return .None }
+    defer rt.cf_release_safe(data)
+    let base = LibDl.call_ptr_ptr(sys_sym("CFDataGetBytePtr"), data)
+    let stride = LibDl.call_ptr_ptr(sys_sym("CGImageGetBytesPerRow"), image)
+    if base == 0 || stride < w * 4 || stride > LibDl.call_ptr_ptr(sys_sym("CFDataGetLength"), data) / h { return .None }
+    let src: std.ffi.Ptr<u8> = std.ffi.Ptr.from_raw(base)
+    let width = std.num.min(256u64, w)
+    let height = std.num.max(1u64, (h * width + w / 2) / w)
+    let bytes = std.bytes.Bytes.new()
+    for row in 0..height {
+        let top = row * h / height
+        let bottom = (row + 1) * h / height
+        for col in 0..width {
+            let left = col * w / width
+            let right = (col + 1) * w / width
+            let red = 0u64
+            let green = 0u64
+            let blue = 0u64
+            for y in top..bottom {
+                for x in left..right {
+                    let i = y * stride + x * 4
+                    red += std.ffi.Ptr.read_at(src, i + 2).to_u64()
+                    green += std.ffi.Ptr.read_at(src, i + 1).to_u64()
+                    blue += std.ffi.Ptr.read_at(src, i).to_u64()
+                }
+            }
+            let n = (bottom - top) * (right - left)
+            bytes.push_byte((red / n).to_u8())
+            bytes.push_byte((green / n).to_u8())
+            bytes.push_byte((blue / n).to_u8())
+            bytes.push_byte(255)
+        }
+    }
+    let rgba = std.bytes.Bytes.into_vec(move bytes)
+    let (tiles, chroma) = capture_tiles_and_chroma(rgba, width, height)
+    .Some(CaptureProbe { tiles, chroma, rgba, width: width.to_u32(), height: height.to_u32() })
+}
+
+// One writer owns the scratch through GPU completion. Metal initialization, waits
+// and pixel copies must run outside stream_with. Failed initialization is sticky.
+priv fn capture_metal_probe_pixel_buffer(pb: u64) -> Option<(CaptureMetal, Option<CaptureProbe>)>
+    needs { CaptureSystem, MetalSystem, CaptureMetalApi, std.Unsafe } {
+    let rt = ObjcRt.open()
+    let (first, cached) = stream_with(rt) { mut state =>
+        let first = !state.metal_started
+        state.metal_started = true
+        state.probe = .None
+        (first, std.mem.replace(mut state.metal, .None))
+    }
+    let gpu = if first { CaptureMetal.open() catch { MetalError { .. } => return .None } } else { cached ?? return .None }
+    let reduced: Option<CaptureProbe> = try {
+        let (probe, _) = gpu.reduce(pb)?
+        .Some(move probe)
+    } catch { MetalError { .. } => .None }
+    .Some((move gpu, move reduced))
+}
+
+priv fn stream_pixels(rt: ObjcRt, pb: u64) -> u64 needs { CaptureSystem } {
     if pb == 0 || StreamApi.lock(sys_sym("CVPixelBufferLockBaseAddress"), pb, 1) != 0 { return 0 }
     let ctx = stream_bitmap(rt, pb)
     let unlocked = StreamApi.lock(sys_sym("CVPixelBufferUnlockBaseAddress"), pb, 1)
@@ -1145,10 +1247,9 @@ priv fn stream_pixels(rt: ObjcRt, sample: u64) -> u64 needs { CaptureSystem } {
     LibDl.call_ptr_ptr(sys_sym("CGBitmapContextCreateImage"), ctx)
 }
 
-priv fn stream_sample(rt: ObjcRt, stream: u64, sample: u64, kind: i64) needs { CaptureSystem, std.Unsafe } {
-    let displayed = sys_now_ms()
-    let (generation, revision) = stream_with(rt) { mut state =>
-        (if state.stream == stream && !state.failed { state.generation } else { 0u64 }, state.revision)
+priv fn stream_sample(rt: ObjcRt, stream: u64, sample: u64, kind: i64, displayed: u64) needs { CaptureSystem, MetalSystem, CaptureMetalApi, std.Unsafe } {
+    let (generation, revision, vision_epoch) = stream_with(rt) { mut state =>
+        (if state.stream == stream && !state.failed { state.generation } else { 0u64 }, state.revision, state.vision_epoch)
     }
     if generation == 0 || kind != 0 || sample == 0 { return }
     let array = StreamApi.attachments(sys_sym("CMSampleBufferGetSampleAttachmentsArray"), sample, 0)
@@ -1156,9 +1257,25 @@ priv fn stream_sample(rt: ObjcRt, stream: u64, sample: u64, kind: i64) needs { C
     let status = rt.msg1(info, rt.sel("objectForKey:"), core_constant("SCStreamFrameInfoStatus"))
     if status == 0 { return }
     let code = rt.msg0_i32(status, rt.sel("intValue"))
-    let image = if code == 0 { stream_pixels(rt, sample) } else { 0u64 }
+    let pb = if code == 0 { LibDl.call_ptr_ptr(sys_sym("CMSampleBufferGetImageBuffer"), sample) } else { 0u64 }
+    let stamp = StreamStamp { generation, revision, vision_epoch, displayed_ms: displayed, heartbeat: displayed }
+    stream_sample_pixels(rt, stream, stamp, code, pb)
+}
+
+priv fn stream_sample_pixels(rt: ObjcRt, stream: u64, stamp: StreamStamp, code: i32, pb: u64)
+    needs { CaptureSystem, MetalSystem, CaptureMetalApi, std.Unsafe } {
+    let generation = stamp.generation
+    let revision = stamp.revision
+    let displayed = stamp.displayed_ms
+    let image = stream_pixels(rt, pb)
     let (w, h) = if image != 0 { capture_size(image) } else { (0u64, 0u64) }
+    let reduction: Option<(CaptureMetal, Option<CaptureProbe>)> = if image != 0 { capture_metal_probe_pixel_buffer(pb) } else { .None }
     let removed: Vec<u64> = stream_with(rt) { mut state =>
+        let probe: Option<CaptureProbe> = .None
+        if move std.mem.replace(mut reduction, .None) is .Some((gpu, result)) {
+            state.metal = .Some(move gpu)
+            probe = move result
+        }
         if state.stream != stream || state.generation != generation { return [image] }
         if code == 1 { state.heartbeat = displayed; return [] }
         let images: Vec<u64> = []
@@ -1183,6 +1300,7 @@ priv fn stream_sample(rt: ObjcRt, stream: u64, sample: u64, kind: i64) needs { C
         state.image_height = h.to_u32()
         state.sequence += 1
         state.image = image
+        state.probe = if revision == state.revision && stamp.vision_epoch == state.vision_epoch && state.inputs == 0 { move probe } else { .None }
         state.displayed_ms = displayed
         state.heartbeat = displayed
         images
@@ -1193,9 +1311,10 @@ priv fn stream_sample(rt: ObjcRt, stream: u64, sample: u64, kind: i64) needs { C
 @c_fn("bf_stream_sample")
 pub fn bf_stream_sample(_self: u64, _cmd: u64, stream: u64, sample: u64, kind: i64) {
     provide { std.Unsafe } {
-        provide { CaptureSystem } {
+        provide { CaptureSystem, MetalPosix, MetalObjcApi, CaptureMetalApi } {
+            let displayed = sys_now_ms()
             let rt = ObjcRt.open()
-            rt.with_pool() { stream_sample(rt, stream, sample, kind) }
+            rt.with_pool() { stream_sample(rt, stream, sample, kind, displayed) }
         }
     }
 }

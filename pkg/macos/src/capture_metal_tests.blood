@@ -1,0 +1,144 @@
+namespace fall.macos
+
+priv fn capture_metal_fixture(rt: ObjcRt, format: u32, shared: bool, width: u64 = 1280, height: u64 = 720) -> u64
+    needs { VisionFixture, LibDl, ObjcApi, std.Unsafe } {
+    let dict = rt.cls("NSDictionary")
+    let attributes = if shared {
+        rt.msg2(dict, rt.sel("dictionaryWithObject:forKey:"), rt.msg0(dict, rt.sel("dictionary")),
+            core_constant("kCVPixelBufferIOSurfacePropertiesKey"))
+    } else { 0u64 }
+    let pb = 0u64
+    assert VisionFixture.buffer(sys_sym("CVPixelBufferCreate"), 0, width, height, format, attributes, mut pb) == 0
+    pb
+}
+
+// Each 5x5 block has one bright corner. Its contribution to blue is exactly
+// 250 / 25 = 10; sampling just the center or an edge cannot pass this test.
+priv fn capture_metal_fill(pb: u64, phase: u64) -> Vec<u8> needs { StreamApi, LibDl, std.Unsafe } {
+    assert StreamApi.lock(sys_sym("CVPixelBufferLockBaseAddress"), pb, 0) == 0
+    let base = LibDl.call_ptr_ptr(sys_sym("CVPixelBufferGetBaseAddress"), pb)
+    let stride = LibDl.call_ptr_ptr(sys_sym("CVPixelBufferGetBytesPerRow"), pb) / 4
+    let pixels: std.ffi.MutPtr<u32> = std.ffi.MutPtr.from_raw(base)
+    let expected = std.bytes.Bytes.new()
+    for y in 0..144 {
+        for x in 0..256 {
+            let r = (x + phase) % 256
+            let g = (y * 7 + x * 3) % 256
+            let word = 0x33000000u32 + r.to_u32() * 65536 + g.to_u32() * 256
+            for row in 0..5 {
+                for col in 0..5 {
+                    let b = if row == 0 && col == 0 { 250u32 } else { 0u32 }
+                    std.ffi.MutPtr.write_at(pixels, (y * 5 + row) * stride + x * 5 + col, word + b)
+                }
+            }
+            expected.push_u32_le(0xff0a0000u32 + g.to_u32() * 256 + r.to_u32())
+        }
+    }
+    assert StreamApi.lock(sys_sym("CVPixelBufferUnlockBaseAddress"), pb, 0) == 0
+    std.bytes.Bytes.into_vec(move expected)
+}
+
+test "capture_metal 1280x720 IOSurface exactly matches thumbnail, tiles, chroma and motion" {
+    provide { std.Unsafe } { provide { std.sys.Host, MetalSystem, CaptureMetalApi, CaptureApi, StreamApi, VisionFixture } {
+        let rt = ObjcRt.open()
+        let pool = LibDl.call_void_ptr(rt.pool_push)
+        defer LibDl.call_ptr_void(rt.pool_pop, pool)
+        let gpu = CaptureMetal.open()?
+        defer gpu.close()
+        let pb = capture_metal_fixture(rt, 0x42475241, true)
+        defer rt.cf_release_safe(pb)
+        let expected = capture_metal_fill(pb, 0)
+        let (first, _) = gpu.probe(pb)?
+        assert first.width == 256 && first.height == 144 && first.rgba.len() == 147456
+        assert first.rgba == expected && first.rgba[3] == 255 // source alpha is 0x33
+        let next = capture_metal_fill(pb, 123)
+        let (tiles, chroma) = capture_tiles_and_chroma(next, 256, 144)
+        let motion = capture_motion_luma_from_rgba(next, 256, 144)
+        let times: Vec<u64> = []
+        for _ in 0..11 {
+            let (probe, span) = gpu.reduce(pb)?
+            assert probe.width == 256 && probe.height == 144 && probe.rgba.is_empty()
+            assert probe.tiles.len() == 256 && probe.tiles == tiles
+            assert probe.chroma.len() == 512 && probe.chroma == chroma
+            assert probe.motion.len() == 9216 && probe.motion == motion
+            assert span.start_ns > 0 && span.end_ns > span.start_ns
+            times.push(span.end_ns - span.start_ns)
+        }
+        assert gpu.thumbnail(256, 144)? == next && first.rgba == expected
+        times.sort()
+        std.sys.Stdio.eprintln("capture_metal 1280x720 warm GPU span (11 runs): p50 ${times[5].to_f64() / 1000000.0} ms")
+    } }
+}
+
+test "capture_metal stream cache miss preserves box pixels and cannot manufacture motion" {
+    provide { std.Unsafe } { provide { CaptureSystem, VisionFixture } {
+        let rt = ObjcRt.open()
+        let pool = LibDl.call_void_ptr(rt.pool_push)
+        defer LibDl.call_ptr_void(rt.pool_pop, pool)
+        let pb = capture_metal_fixture(rt, 0x42475241, false)
+        let expected = capture_metal_fill(pb, 123)
+        let image = stream_pixels(rt, pb)
+        rt.cf_release_safe(pb)
+        assert image != 0
+        defer capture_release_image(image)
+        let stamp = StreamStamp { generation: 0, heartbeat: 0, displayed_ms: 0 }
+        let assert .Some(probe) = stream_capture_probe(rt, stamp, image, true)
+        assert probe.rgba == expected
+        let (tiles, chroma) = capture_tiles_and_chroma(expected, 256, 144)
+        assert probe.tiles == tiles && probe.chroma == chroma
+        assert capture_motion_luma_from_rgba(probe.rgba, probe.width, probe.height) == capture_motion_luma_from_rgba(expected, 256, 144)
+    } }
+}
+
+test "capture_metal tiny and odd IOSurfaces match the owned stream image at every floor edge" {
+    provide { std.Unsafe } { provide { CaptureSystem, MetalObjcApi, MetalPosix, CaptureMetalApi, VisionFixture } {
+        let rt = ObjcRt.open()
+        let pool = LibDl.call_void_ptr(rt.pool_push)
+        defer LibDl.call_ptr_void(rt.pool_pop, pool)
+        let gpu = CaptureMetal.open()?
+        defer gpu.close()
+        for (w, h) in [(13u64, 9u64), (317u64, 113u64)] {
+            let pb = capture_metal_fixture(rt, 0x42475241, true, w, h)
+            defer rt.cf_release_safe(pb)
+            assert StreamApi.lock(sys_sym("CVPixelBufferLockBaseAddress"), pb, 0) == 0
+            let base = LibDl.call_ptr_ptr(sys_sym("CVPixelBufferGetBaseAddress"), pb)
+            let stride = LibDl.call_ptr_ptr(sys_sym("CVPixelBufferGetBytesPerRow"), pb) / 4
+            let pixels: std.ffi.MutPtr<u32> = std.ffi.MutPtr.from_raw(base)
+            for y in 0..h {
+                for x in 0..w {
+                    let word = ((x * 65537 + y * 67153) % 16777216).to_u32()
+                    std.ffi.MutPtr.write_at(pixels, y * stride + x, word)
+                }
+            }
+            assert StreamApi.lock(sys_sym("CVPixelBufferUnlockBaseAddress"), pb, 0) == 0
+            let image = stream_pixels(rt, pb)
+            defer capture_release_image(image)
+            let stamp = StreamStamp { generation: 0, heartbeat: 0, displayed_ms: 0 }
+            let assert .Some(cpu) = stream_capture_probe(rt, stamp, image, true)
+            let (probe, _) = gpu.probe(pb)?
+            assert probe.rgba == cpu.rgba && probe.tiles == cpu.tiles && probe.chroma == cpu.chroma
+            assert probe.motion == capture_motion_luma_from_rgba(cpu.rgba, cpu.width, cpu.height)
+        }
+    } }
+}
+
+test "capture_metal rejects null, non-BGRA and non-IOSurface buffers" {
+    provide { std.Unsafe } { provide { MetalSystem, CaptureMetalApi, CaptureApi, VisionFixture } {
+        let rt = ObjcRt.open()
+        let pool = LibDl.call_void_ptr(rt.pool_push)
+        defer LibDl.call_ptr_void(rt.pool_pop, pool)
+        let gpu = CaptureMetal.open()?
+        defer gpu.close()
+        let mono = capture_metal_fixture(rt, 0x4c303038, true) // 'L008'
+        defer rt.cf_release_safe(mono)
+        let heap = capture_metal_fixture(rt, 0x42475241, false)
+        defer rt.cf_release_safe(heap)
+        for pb in [0u64, mono, heap] {
+            let reason = try {
+                let _ = gpu.probe(pb)?
+                ""
+            } catch { MetalError { message } => message }
+            assert reason == if pb == heap { "Incompatible capture IOSurface" } else { "Expected BGRA capture buffer" }
+        }
+    } }
+}

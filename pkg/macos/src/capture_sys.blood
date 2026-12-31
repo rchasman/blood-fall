@@ -48,7 +48,7 @@ priv fn capture_bitmap(rt: ObjcRt, w: u64, h: u64, gray: bool) -> u64 needs { Ca
     CaptureApi.bitmap(sys_sym("CGBitmapContextCreate"), 0, w, h, 8, stride, space, flags)
 }
 
-priv fn capture_bytes(addr: u64, length: u64) -> Vec<u8> needs { CaptureSystem } {
+priv fn capture_bytes(addr: u64, length: u64) -> Vec<u8> needs { CaptureApi, LibDl } {
     if addr == 0 || length == 0 { return [] }
     let data = std.bytes.Bytes.new()
     data.resize(length, 0)
@@ -197,6 +197,7 @@ pub fn is_only_caret_diff(before_rgba: [u8], after_rgba: [u8], width: u32, heigh
 }
 
 priv struct CaptureProbe {
+    motion: Vec<u8> = []
     tiles: Vec<u8>, chroma: Vec<u8>, rgba: Vec<u8>, width: u32, height: u32,
 }
 
@@ -1009,14 +1010,15 @@ priv fn capture_motion_stable(before: StreamWindows, after: StreamWindows, exclu
 }
 
 // Record the original frame, never the ephemeral local motion sample or its denial sentinel.
-priv fn capture_record_motion(mut frame: fall.core.Frame, rgba: Vec<u8>, w: u32, h: u32,
+priv fn capture_record_motion(mut frame: fall.core.Frame, probe: CaptureProbe,
     ctx: fall.core.HistoryAdmitContext, windows: StreamWindows, excluded: Vec<i32>, stable: bool,
     cancel: Option<u64>, epoch: () -> u64, record: (fall.core.Frame) -> ()) {
     record(frame)
     let safe = stable && frame.redacted_count == 0 && ctx.pre_secrets == 0 && ctx.post_secrets == 0 &&
         ctx.all_visible_windows_allowed && stream_motion_allowed(windows, excluded) && cancel == .Some(epoch()) &&
         !ctx.locked && !ctx.asleep && !ctx.secure_input
-    frame.motion_luma = .Some(if safe { capture_motion_luma_from_rgba(rgba, w, h) } else { [] })
+    frame.motion_luma = .Some(if !safe { [] } else if probe.motion.len() == 9216 { probe.motion.clone() }
+        else { capture_motion_luma_from_rgba(probe.rgba, probe.width, probe.height) })
 }
 
 // Move the single memo out of the monitor. The newest shown slot owns the
@@ -1033,14 +1035,14 @@ priv fn vision_take(rt: ObjcRt, epoch: u64, key: VisionKey) -> Option<(u64, Vec<
     }
 }
 
-priv fn vision_render(rt: ObjcRt, image: u64, key: VisionKey, masks: Vec<fall.core.Rect>, epoch: u64)
+priv fn vision_render(rt: ObjcRt, image: u64, key: VisionKey, masks: Vec<fall.core.Rect>, epoch: u64, stamp: Option<StreamStamp> = .None)
     -> Option<(u64, Vec<u8>, CaptureProbe)> needs { CaptureSystem, std.Unsafe } {
     if !key.crop && masks.is_empty() && key.sequence != 0 {
         if vision_take(rt, epoch, key) is .Some(hit) { return .Some(move hit) }
     }
-    let probe = if !key.crop { capture_tiles(rt, image)? } else {
-        CaptureProbe { tiles: [], chroma: [], rgba: [], width: 0, height: 0 }
-    }
+    let probe = if key.crop { CaptureProbe { tiles: [], chroma: [], rgba: [], width: 0, height: 0 } }
+        else if stamp is .Some(frame) && masks.is_empty() { stream_capture_probe(rt, frame, image, false)? }
+        else { capture_tiles(rt, image)? }
     let output = capture_output(rt, image, key.area, key.limit, key.marker, key.crop, masks)?
     let jpeg = capture_jpeg(rt, output, key.quality)
     if jpeg.is_empty() { capture_release_image(output); return .None }
@@ -1164,15 +1166,17 @@ priv fn capture_frame_from_source(rt: ObjcRt, display: u32, deadline: u64, width
         !capture_cancelled(source.cancel) && capture_motion_ready(rt, display) && vision_access(rt)
     if !safe { vision_purge(rt) }
     let key = VisionKey { generation: 0, sequence: 0, privacy: privacy.clone(), area, limit: width, quality, marker, crop: crop.is_some() }
+    let stamp: Option<StreamStamp> = .None
     if safe && !key.crop && source.buffered.hit is .Some(hit) {
         key.generation = hit.stamp.generation
         key.sequence = hit.stamp.sequence
+        stamp = .Some(hit.stamp)
     }
-    let (output, jpeg, probe) = vision_render(rt, image, key, masks, vision_epoch)?
+    let (output, jpeg, probe) = vision_render(rt, image, key, masks, vision_epoch, stamp)?
     defer capture_release_image(output)
     let memo: Option<VisionMemo> = if key.sequence != 0 { .Some(VisionMemo { key: move key, jpeg: jpeg.clone(), probe: probe.clone() }) } else { .None }
-    let tiles = move probe.tiles
-    let chroma_tiles = move probe.chroma
+    let tiles = std.mem.replace(mut probe.tiles, [])
+    let chroma_tiles = std.mem.replace(mut probe.chroma, [])
     // Delta depends on the previous delivered frame, not the immutable source.
     let (w, h) = capture_size(output)
     if observation_scope != stream_live_scope(rt, display, area) { vision_purge(rt); return .None }
@@ -1191,7 +1195,7 @@ priv fn capture_frame_from_source(rt: ObjcRt, display: u32, deadline: u64, width
         }
         stream_guards(rt, display, windows, excluded, mut ctx)
         let velocity: Option<StreamFrame> = if source.buffered.hit is .Some(hit) && retry == 0 { hit.velocity } else { .None }
-        capture_record_motion(mut frame, probe.rgba, probe.width, probe.height, ctx, windows, excluded,
+        capture_record_motion(mut frame, probe, ctx, windows, excluded,
             stable && retry == 0 && masks.is_empty(), source.cancel, { => input_epoch() }) { original =>
             if ctx.enabled { stream_record(rt, original, ctx, excluded, source.epoch, velocity) }
             else { stream_disable_history(rt) }
@@ -1260,7 +1264,7 @@ priv fn capture_wait_sample(rt: ObjcRt, display: u32, deadline: u64, last: u64, 
         defer capture_release_image(hit.image)
         if input_epoch() != epoch { return .None }
         if hit.before.rects.is_empty() && hit.after.rects.is_empty() {
-            if capture_tiles(rt, hit.image) is .Some(probe) { return .Some(move probe) }
+            if stream_capture_probe(rt, hit.stamp, hit.image, true) is .Some(probe) { return .Some(move probe) }
         }
     }
     if input_epoch() != epoch { return .None }
@@ -1319,7 +1323,10 @@ priv fn capture_motion_sample(rt: ObjcRt, display: u32, deadline: u64) -> Vec<u8
     if buffered.hit is .Some(hit) {
         defer capture_release_image(hit.image)
         if input_epoch() != epoch || !stream_motion_allowed(hit.windows, hit.excluded) { return [] }
-        return capture_live_luma(rt, hit.image, hit.before, hit.after)
+        if !hit.before.rects.is_empty() || !hit.after.rects.is_empty() { return [] }
+        let .Some(probe) = stream_capture_probe(rt, hit.stamp, hit.image, false) else { return [] }
+        if probe.motion.len() == 9216 { return move probe.motion }
+        return capture_motion_luma_from_rgba(probe.rgba, probe.width, probe.height)
     }
     if buffered.fallback_scan is .Some(prior) {
         if !prior.scan.rects.is_empty() { return [] }
@@ -1406,11 +1413,21 @@ priv fn capture_find_window(rt: ObjcRt, content: u64, pid: i32, wid: u32) -> u64
     0
 }
 
+priv struct PinnedSample {
+    clean: u64
+    probe: CaptureProbe
+    area: fall.core.Rect
+    masks: Vec<fall.core.Rect>
+    wid: u32
+    start: u64
+    captured_ms: u64
+    epoch: u64
+}
+
 // No stream fallback: even a single display sample can disclose an overlapping window.
-priv fn capture_pinned(rt: ObjcRt, pid: i32, wid: u32, width: u32, quality: f64, marker: Option<fall.core.Point>, crop: Option<fall.core.Rect>, deadline: u64) -> Option<fall.core.Frame> needs { CaptureSystem, std.Unsafe } {
+priv fn capture_pinned_clean(rt: ObjcRt, pid: i32, wid: u32, width: u32, crop: Option<fall.core.Rect>, deadline: u64, epoch: u64) -> Option<PinnedSample> needs { CaptureSystem, std.Unsafe } {
     let start = sys_now_ms()
     if !core_check("CGPreflightScreenCaptureAccess") { return .None }
-    let epoch = input_stop_epoch()
     for _ in 0..2 {
         let frame = bg_window_frame(pid, wid) ?? return .None
         if frame.width <= 1.0 || frame.height <= 1.0 { return .None }
@@ -1441,21 +1458,63 @@ priv fn capture_pinned(rt: ObjcRt, pid: i32, wid: u32, width: u32, quality: f64,
         if image == 0 || input_stop_epoch() != epoch { return .None }
         capture_merge_masks(mut masks, ax_window_masks(rt, pid, wid, frame) ?? return .None)
         if capture_find_window(rt, content, pid, wid) == 0 { return .None }
-        let clean = capture_output(rt, image, area, width, .None, false, masks) ?? return .None
-        defer capture_release_image(clean)
-        let probe = capture_tiles(rt, clean) ?? return .None
-        let output = capture_output(rt, clean, area, width, marker, false, masks) ?? return .None
-        defer capture_release_image(output)
-        let jpeg = capture_jpeg(rt, output, quality)
-        if jpeg.is_empty() || input_stop_epoch() != epoch { return .None }
-        let (w, h) = capture_size(output)
-        let display = fall.core.Display { display_id: wid, bounds: area, scale: w.to_f64() / area.width,
-            primary_height: capture_bounds(capture_main()).h }
-        return .Some(fall.core.Frame { id: captured_ms, captured_ms, display, jpeg, width: w.to_u32(), height: h.to_u32(),
-            tiles: move probe.tiles, chroma_tiles: move probe.chroma, dirty_count: 0, privacy_complete: true,
-            redacted_count: masks.len().to_u32(), capture_ms: (sys_now_ms() - start).to_f64() })
+        return capture_pinned_prepare(rt, image, area, width, move masks, wid, start, captured_ms, epoch)
     }
     .None
+}
+
+// The caller owns clean, including when capture_output only retained the input.
+priv fn capture_pinned_prepare(rt: ObjcRt, image: u64, area: fall.core.Rect, width: u32, move masks: Vec<fall.core.Rect>,
+    wid: u32, start: u64, captured_ms: u64, epoch: u64) -> Option<PinnedSample> needs { CaptureSystem, std.Unsafe } {
+    let clean = capture_output(rt, image, area, width, .None, false, masks)?
+    let .Some(probe) = capture_tiles(rt, clean) else { capture_release_image(clean); return .None }
+    if input_stop_epoch() != epoch { capture_release_image(clean); return .None }
+    .Some(PinnedSample { clean, probe, area, masks, wid, start, captured_ms, epoch })
+}
+
+priv fn capture_pinned_encode(rt: ObjcRt, move sample: PinnedSample, marker: Option<fall.core.Point>,
+    encode: (u64) -> Vec<u8>) -> Option<fall.core.Frame> needs { CaptureSystem, std.Unsafe } {
+    if input_stop_epoch() != sample.epoch { return .None }
+    // The clean image is already width-limited. Reapply masks over the marker.
+    let output = capture_output(rt, sample.clean, sample.area, 0, marker, false, sample.masks)?
+    defer capture_release_image(output)
+    let jpeg = encode(output)
+    if jpeg.is_empty() || input_stop_epoch() != sample.epoch { return .None }
+    let (w, h) = capture_size(output)
+    let display = fall.core.Display { display_id: sample.wid, bounds: sample.area, scale: w.to_f64() / sample.area.width,
+        primary_height: capture_bounds(capture_main()).h }
+    .Some(fall.core.Frame { id: sample.captured_ms, captured_ms: sample.captured_ms, display, jpeg, width: w.to_u32(), height: h.to_u32(),
+        tiles: move sample.probe.tiles, chroma_tiles: move sample.probe.chroma, dirty_count: 0, privacy_complete: true,
+        redacted_count: sample.masks.len().to_u32(), capture_ms: (sys_now_ms() - sample.start).to_f64() })
+}
+
+priv fn capture_pinned(rt: ObjcRt, pid: i32, wid: u32, width: u32, quality: f64, marker: Option<fall.core.Point>, crop: Option<fall.core.Rect>, deadline: u64) -> Option<fall.core.Frame> needs { CaptureSystem, std.Unsafe } {
+    let sample = capture_pinned_clean(rt, pid, wid, width, crop, deadline, input_stop_epoch())?
+    let clean = sample.clean
+    defer capture_release_image(clean)
+    capture_pinned_encode(rt, move sample, marker) { output => capture_jpeg(rt, output, quality) }
+}
+
+priv enum PinnedPoll { Pending, Ready(fall.core.Frame), Stop }
+
+priv fn capture_pinned_step(rt: ObjcRt, move sample: PinnedSample, mut previous: CaptureProbe, mut tracker: fall.core.ChangeSettleTracker,
+    marker: Option<fall.core.Point>, now: u64, encode: (u64) -> Vec<u8>) -> PinnedPoll needs { CaptureSystem, std.Unsafe } {
+    let clean = sample.clean
+    defer capture_release_image(clean)
+    if input_stop_epoch() != sample.epoch { return .Stop }
+    let changed = fall.core.has_frame_change(previous.tiles, sample.probe.tiles, 0, 5, 1) || has_chroma_tile_change(previous.chroma, sample.probe.chroma, 5, 1)
+    match tracker.step(changed, now) {
+        .Settled => {
+            let frame = capture_pinned_encode(rt, move sample, marker, encode) ?? return .Stop
+            .Ready(move frame)
+        },
+        .TimedOut => .Stop,
+        _ => {
+            previous.tiles = move sample.probe.tiles
+            previous.chroma = move sample.probe.chroma
+            .Pending
+        },
+    }
 }
 
 pub fn capture_frame_window(pid: i32, window_number: u32, max_width: u32, jpeg_quality: f64, last_click: Option<fall.core.Point>) -> Option<fall.core.Frame> needs { CaptureSystem, std.Unsafe } {
@@ -1480,16 +1539,18 @@ pub fn capture_wait_change_chroma_window(pid: i32, window_number: u32, baseline_
     let previous = capture_wait_baseline(baseline_tiles, baseline_chroma) { [] }
     let rt = ObjcRt.open()
     while sys_now_ms() < deadline && input_stop_epoch() == epoch {
-        let frame = rt.with_pool() { capture_pinned(rt, pid, window_number, 1280, 0.75, last_click, .None, deadline) } ?? return .None
-        if input_stop_epoch() != epoch { return .None }
-        let changed = fall.core.has_frame_change(previous.tiles, frame.tiles, 0, 5, 1) || has_chroma_tile_change(previous.chroma, frame.chroma_tiles, 5, 1)
-        match tracker.step(changed, sys_now_ms()) {
-            .Settled => return .Some(move frame),
-            .TimedOut => return .None,
-            _ => {},
+        let result = rt.with_pool() {
+            let sample = capture_pinned_clean(rt, pid, window_number, 1280, .None, deadline, epoch) ?? return PinnedPoll.Stop
+            capture_pinned_step(rt, move sample, mut previous, mut tracker, last_click, sys_now_ms()) { output =>
+                capture_jpeg(rt, output, 0.75)
+            }
         }
-        previous.tiles = move frame.tiles
-        previous.chroma = move frame.chroma_tiles
+        if input_stop_epoch() != epoch { return .None }
+        match result {
+            .Ready(frame) => return .Some(move frame),
+            .Stop => return .None,
+            .Pending => {},
+        }
         let now = sys_now_ms()
         if now >= deadline { break }
         std.sys.Clock.sleep(std.time.millis(std.num.min(40u64, deadline - now).to_i64()))
