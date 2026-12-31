@@ -164,24 +164,48 @@
       for (let i = 0; i < 3; i++) circle(x+11+i*9,y+14,2.5,i ? grey : bone,1,null);
       for (let i = 0; i < 5; i++) line([x+w-25+i*4,y+10],[x+w-25+i*4,y+17],edge);
     }
-    function background(time,ms,yielded,{ pinMs, researchMs }) {
-      const t = 3000-pinMs, scroll = ease((t-2000)/800);
+    function background(time,ms,mode,progress) {
+      const yielded = mode === 'yield', recording = mode === 'record';
+      const scroll = mode === 'pin' ? ease((ms-2000)/800) : 0;
       panel(319,25,277,159,red);
       face(rect(340,68,229,35),grid,0,red);
-      for (let i = 0; i < 6; i++) {
-        const y = 117+i*17-scroll*34;
-        if (y < 111 || y > 172) continue;
-        face(rect(343,y-4,8,8),red,i%2 ? .2 : .9,bone);
-        line([361,y],[381+(i*47+61)%143,y],grey,3);
-        line([514,y],[552,y],i%2 ? red : bone,2);
-      }
-      block(576,110+scroll*40,5,22,3,red,.9);
-      if (pinMs) {
-        const x = 354+185*ease((t-200)/600), y = 85+45*scroll;
-        circle(x,y,9,red,0,red);
-        cross(x,y,13,bone);
-        burst(354,85,t-100);
-        line([358,98],[358+185*unit((t-1000)/880),98],red,3);
+      if (recording || mode === 'compile') {
+        for (let i = 0; i < 4; i++) {
+          const x = 350+i*54;
+          const ready = recording ? ms >= i*440 : progress*4 >= i;
+          block(x,120,40,47,8,ready ? red : grey,.22);
+          for (let j = 0; j < 7; j++) {
+            const h = ready ? 3+10*Math.abs(Math.sin(time*6+j*2+i)) : 2;
+            line([x+5+j*5,143-h],[x+5+j*5,143+h],bone,2);
+          }
+        }
+      } else if (mode === 'agent') {
+        for (let i = 0; i < 3; i++) {
+          const y = 120+i*15;
+          const added = i > 0;
+          line([353,y],[361,y],added ? bone : red,2);
+          if (added) line([357,y-4],[357,y+4],bone,2);
+          line([373,y],[536-i*37,y],added ? bone : red,3);
+        }
+        line([351,170],[564,170],grey,4);
+        line([351,170],[351+213*progress,170],red,4);
+        if (progress === 1) path([[541,141],[550,150],[569,124]],red,4);
+      } else {
+        for (let i = 0; i < 6; i++) {
+          const y = 117+i*17-scroll*34;
+          if (y < 111 || y > 172) continue;
+          face(rect(343,y-4,8,8),red,i%2 ? .2 : .9,bone);
+          line([361,y],[381+(i*47+61)%143,y],grey,3);
+          line([514,y],[552,y],i%2 ? red : bone,2);
+        }
+        block(576,110+scroll*40,5,22,3,red,.9);
+        if (mode === 'pin' && ms < 3000) {
+          const x = 354+185*ease((ms-200)/600), y = 85+45*scroll;
+          circle(x,y,9,red,0,red);
+          cross(x,y,13,bone);
+          burst(354,85,ms-100);
+          line([358,98],[358+185*unit((ms-1000)/880),98],red,3);
+        }
       }
       panel(30,49,295,160,bone);
       line([61,76],[61,209],grey);
@@ -200,7 +224,12 @@
           line([end+6,y],[end+26,y],grey,3);
         }
       }
-      const x = 199+64*Math.sin(time*1.5)+Number(yielded)*35, y = 128+31*Math.cos(time*2);
+      const x = recording ? 124+80*ease(ms/1500) : 199+64*Math.sin(time*1.5)+Number(yielded)*35;
+      const y = recording ? 127 : 128+31*Math.cos(time*2);
+      if (recording) {
+        line([101,132],[213,132],red,2);
+        circle(x,y,12,red,.3,bone);
+      }
       const pointer = [[0,0],[5,31],[12,23],[20,36],[26,32],[18,19],[30,17],[0,0]].map(([u,v]) => [x+u,y+v]);
       face([pointer[0],pointer[1],pointer[2],pointer[5],pointer[6]],bone,1,null);
       face(pointer.slice(2,6),bone,1,null);
@@ -210,8 +239,6 @@
         circle(289,97,12,red,.65,bone);
         for (const dx of [-3,3]) line([289+dx,92],[289+dx,102],bone,2);
       }
-      line([376,243],[583,243],grey,2);
-      if (researchMs) line([376,243],[376+207*(1-researchMs/3000),243],red,3);
     }
 
     function layoutLabels(count) {
@@ -234,10 +261,10 @@
       canvas.after(badge);
       return { ...position, badge };
     }) : [];
-    function draws(time,ms,mode,{ packed, lesson }) {
+    function draws(time,ms,mode,packed) {
       const reveal = mode === 'draw' ? ease((ms-240)/950) : 1;
       const leak = mode === 'leak', blocked = leak && ms >= 520;
-      panel(27,46,266,165,lesson === 1 ? bone : grey);
+      panel(27,46,266,165,bone);
       block(288,74,9,136,11,red,blocked ? -.85 : -.21,red);
       for (let i = 0; i < 8; i++) line([293,85+i*16],[298,80+i*16],bone);
       const phase = mode === 'draw' && ms < 1500 ? ms/1500 : time*.5%1;
@@ -266,8 +293,6 @@
       const stroke = unit((reveal-.5)*2);
       for (let i = 0; i < 48*stroke; i++) line(arrow(i/48),arrow((i+1)/48),red,1+i/12);
       if (stroke === 1) face([[493,152],[516,146],[508,170]],red,1,null);
-      if (lesson === 2) path(range(49,i => arrow(i/48)),bone,2);
-      if (lesson === 3) line([432,147],[516,147],red,3);
       const spread = mode === 'pack' ? ease(ms/720) : 1;
       const layout = `${packed}:${spread}:${reveal >= .7}`;
       for (const [i,{ anchor,x,y,badge }] of labels.entries()) {
@@ -353,61 +378,6 @@
       }
     }
 
-    function memory(time,ms,mode) {
-      const bad = mode === 'reject', good = mode === 'admit';
-      const locked = bad && ms >= 360, saved = good && ms >= 900;
-      for (const lower of [false,true]) {
-        const y = lower ? 187 : 85, danger = lower && locked;
-        const steel = danger ? red : grey;
-        block(29,y-32,297,68,30,steel,.12);
-        face(rect(37,y-24,280,48),steel,danger ? -.32 : 0,grey);
-        for (let x = 42; x < 315; x += 23) {
-          path([[x,y+23],[x+14,y+14],[x+14,y-18]],steel,.65);
-          line([x,y-30],[x+5,y-30],bone,2);
-          circle(x,y+30,1.5,bone,1,null);
-        }
-        for (const dy of [-15,15]) {
-          block(38,y+dy-2,272,4,4,steel,.2,grey);
-          for (const x of [56,118,243,290]) block(x,y+dy-4,5,8,3,steel,.5);
-        }
-        path([[310,y],[351,y],[368,y+(lower ? -17 : 17)],[389,y+(lower ? -17 : 17)]],grey,7);
-        path([[310,y],[351,y],[368,y+(lower ? -17 : 17)],[389,y+(lower ? -17 : 17)]],grid,4);
-        for (const x of [109,132,232,255,278,301,340]) path([[x-4,y-4],[x,y],[x-4,y+4]],danger ? red : bone);
-        const gap = lower ? 11*(1-ease((ms-250)/110)*Number(bad)) : 14*Number(good)*(ease((ms-160)/210)-ease((ms-600)/230));
-        for (const x of [150,206]) block(x,y-36,8,74,14,grey,.35);
-        for (const side of [-1,1]) {
-          const top = y+side*gap+(side < 0 ? -23 : 0);
-          block(158,top,46,23,14,steel,danger ? -.64 : .32);
-          block(162,top+5,38,13,3,steel,.14);
-          for (const x of [166,196]) circle(x,top+11,2.5,bone,.25);
-          for (let i = 0; i < 4; i++) line([174+i*4,top+8],[174+i*4,top+15],grey);
-          line([158,y+side*gap],[204,y+side*gap],red,2);
-        }
-        const gx = 310, gy = y-28;
-        circle(gx,gy,16,grey,.14,bone);
-        circle(gx,gy,13,grid,0,grey);
-        for (let i = 0; i < 15; i++) {
-          const a = 2.4+i*.33;
-          line(polar(gx,gy,i%3 ? 10 : 8,a),polar(gx,gy,12,a),i>10 ? red : bone);
-        }
-        line([gx,gy],polar(gx,gy,9,danger ? 6 : 3.6+gap*.1),red,2);
-        const x = lower ? 72+82*unit(ms/360)*Number(bad) : 72+310*unit(ms/900)*Number(good);
-        if (lower) {
-          for (let i = 0; i < 6; i++) {
-            const dx = x-13+i*4;
-            line([dx,y-7+i%3],[dx,y+6-i%2],danger ? red : bone,2);
-            line([dx,y-11],[dx+2,y-11],bone);
-          }
-          if (locked) burst(154,y,ms-360);
-        } else if (!saved) block(x-10,y-7,19,14,6,red,.86);
-      }
-      block(379,37,235,192,25,grey,.15);
-      block(385,43,223,180,7,saved ? red : grey,.25);
-      face(rect(395,50,208,166),grid,0,bone);
-      for (const y of [65,115,165]) block(376,y,13,29,6,grey,.44);
-      for (let i = 0; i < 25; i++) line([614,48+i*7],[i%5 ? 620 : 625,44+i*7],saved ? red : bone);
-      for (let i = 0; i < 5; i++) line([590,70+31*i],[596,70+31*i],saved ? red : grey,3);
-    }
     function codemode(time,ms,mode,latched) {
       const racing = mode === 'race', holding = mode === 'holding';
       const locked = holding || (mode === 'blocked' && (ms >= 450 || latched));
@@ -464,66 +434,7 @@
       }
     }
 
-    function verify(time,ms,mode) {
-      const safe = mode === 'proved', stopped = safe && ms >= 1020, failed = !safe && ms >= 1300;
-      const shift = safe ? ease((ms-650)/335) : 0;
-      const nodes = range(29,i => {
-        const y = (i-14)/14.5, r = Math.sqrt(1-y*y), a = i*2.4+time*.14;
-        const z = r*Math.sin(a), scale = 1/(1-z*.23);
-        return { p: [320+284*r*Math.cos(a)*scale,125+110*y*scale], z };
-      });
-      for (const [i,node] of nodes.entries()) {
-        for (const step of [3,5,8]) {
-          const next = nodes[i+step];
-          if (next) line(node.p,next.p,grey,.48+.2*node.z);
-        }
-        circle(...node.p,2.1+node.z*.65,node.z > 0 ? bone : grey,1,null);
-      }
-      const y = 107;
-      for (const side of [-1,1]) line([30,y+side*7],[610,y+side*7],grey);
-      for (const i of [-1,0,1]) {
-        const x = 320+i*216, scale = i ? .86 : .97;
-        const error = i === 1 && failed;
-        const at = (radius,a) => polar(x,y,radius,a,scale);
-        const turn = time*.12*(i || 1)+Number(i === 0)*shift*1.12;
-        const rim = (r,angle,z) => {
-          const [u,v] = at(r,angle);
-          return [u+i*z*.64,v-z*.43];
-        };
-        circle(x+i*8,y-5,69,grey,.28,bone,scale);
-        for (let j = 0; j < 48; j++) line(rim(69,j*tau/48,0),rim(69,j*tau/48,12),grey);
-        circle(x,y,69,grey,.06,bone,scale);
-        circle(x,y,56,grey,.25,bone,scale);
-        circle(x,y,48,grey,0,bone,scale);
-        for (let j = 0; j < 72; j++) {
-          const a = j*tau/72;
-          line(at(j%6 ? 62 : 57,a),at(67,a),j%6 ? grey : bone,j%6 ? .9 : 1.7);
-        }
-        for (let j = 0; j < 12; j++) {
-          const a = j*tau/12+turn, b = a+.46;
-          const tooth = [at(48,a),at(54,a+.05),at(54,b-.06),at(48,b),at(39,b),at(39,a)];
-          face(tooth,j%4 ? grey : red,.48,grey,.7);
-          const active = j < 3+i || error || (stopped && i === 0);
-          face([at(38,a),at(38,b),at(19,b+.49),at(19,a+.49)],active ? red : grey,active ? .76 : .22,bone,.78);
-        }
-        circle(x,y,19,red,error ? -.75 : 0,bone,scale);
-        for (const a of [.8,2.36,3.94,5.5]) circle(...at(59,a),2.3,grey,1,bone);
-        if (error) {
-          circle(x,y,39,red,-.54,bone,scale);
-          for (const sign of [-1,1]) line([x-11,y-11*sign],[x+11,y+11*sign],bone,3);
-        }
-      }
-      const end = safe ? 320 : 536;
-      const token = 104+(end-104)*unit(ms/(safe ? 1020 : 1300));
-      line([104,y],[token,y],red,2);
-      const detent = a => polar(320,y-18,23,a);
-      const angle = .22+shift*1.35;
-      face([[315,y-18],detent(angle+.18),detent(angle-.18),[325,y-18]],red,.82,bone);
-      circle(320,y-18,4,grey,.5,bone);
-      if (stopped || failed) burst(end,y,ms-(safe ? 1020 : 1300));
-      else face(range(6,j => polar(token,y,10,j*tau/6)),red,.84,bone,1.5);
-    }
-    const scene = { background, draws, voice, memory, codemode, verify }[id];
+    const scene = { background, draws, voice, codemode }[id];
     return (clock, elapsed, [mode, option], pixelRatio) => {
       cursor = 0;
       register();
@@ -544,10 +455,7 @@
       draws: () => '<rect x="27" y="46" width="266" height="165"/><circle cx="154" cy="132" r="20" fill="#ff2a3d"/><circle cx="474" cy="132" r="68"/>',
       voice: () => repeat(8, i => path(`M0 125 Q70 ${40+i*24} 120 125 T240 125 T352 125`)) +
         '<ellipse cx="352" cy="125" rx="28" ry="75"/><rect x="504" y="74" width="56" height="94"/>',
-      memory: () => repeat(2, i => `<rect x="20" y="${56+i*96}" width="336" height="54" rx="14"/><circle cx="75" cy="${83+i*96}" r="14"/>`) +
-        '<rect x="376" y="35" width="240" height="190" rx="18"/>',
       codemode: () => repeat(48, i => `<rect x="${84+i%24*20}" y="${i<24?78:166}" width="11" height="29"/>`),
-      verify: () => path('M102 108H538') + repeat(3, i => `<circle cx="${102+i*218}" cy="108" r="48"/><circle cx="${102+i*218}" cy="108" r="37"/>`)
     };
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 260" fill="#090909" stroke="#f1efe9" stroke-width="1">${drawings[id]()}</svg>`;
     canvas.style.background = `url("data:image/svg+xml,${encodeURIComponent(svg)}") center / contain no-repeat #090909`;
@@ -568,7 +476,7 @@
         state = update(elapsed);
       }
       render?.(clock, elapsed, state, pixelRatio);
-      if (animate && (elapsed < duration || ['voice', 'verify', 'background', 'draws'].includes(id))) {
+      if (animate && (elapsed < duration || ['voice', 'background', 'draws'].includes(id))) {
         frame = requestAnimationFrame(draw);
       }
     }
