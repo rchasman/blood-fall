@@ -1,0 +1,128 @@
+namespace fall.core
+
+pub struct ServoState {
+    pub swapped: bool = false
+    pub gain: f64 = 0.0
+    pub latency_ms: u64 = 0
+    pub aligned_frames: u64 = 0
+    pub goals_reached: u64 = 0
+    pub velocity: f64 = 0.0
+    priv clock: FeedbackClock = FeedbackClock {}
+    priv started: bool = false
+    priv probes: u64 = 0
+    priv probe_at: u64 = 0
+    priv probe_position: Option<f64> = .None
+    priv best_error: Option<f64> = .None
+    priv last_goal: Option<f64> = .None
+    priv last_goal_ms: u64 = 0
+    priv me_missing_since: Option<u64> = .None
+    priv last_fire: Option<u64> = .None
+    priv next_pulse: u64 = 0
+}
+
+priv fn servo_grid_point(spec: ControlSpec, grid: SenseGrid, p: Point) -> Point needs {} {
+    Point { x: (p.x - spec.view.x) * grid.cols.to_f64() / spec.view.width - 0.5,
+        y: (p.y - spec.view.y) * grid.rows.to_f64() / spec.view.height - 0.5 }
+}
+
+priv fn servo_position(spec: ControlSpec, grid: SenseGrid, p: Point) -> Option<f64> needs {} {
+    match spec.axis {
+        .X => .Some(p.x),
+        .Y => .Some(p.y),
+        .Angle { px, py } => {
+            let pivot = servo_grid_point(spec, grid, Point { x: px, y: py })
+            if p == pivot { return .None }
+            .Some(std.f64.atan2(p.y - pivot.y, p.x - pivot.x))
+        },
+    }
+}
+
+priv fn servo_centroid(spec: ControlSpec, grid: SenseGrid, protos: Vec<ColorProto>, radius: u32) -> Option<f64> needs {} {
+    let blobs = control_find_blobs(grid, protos, radius, 1)
+    if blobs.is_empty() { return .None }
+    servo_position(spec, grid, Point { x: blobs[0].cx, y: blobs[0].cy })
+}
+
+// Taking the principal angle also handles a goal crossing the +/-pi seam.
+priv fn servo_delta(axis: ServoAxis, delta: f64) -> f64 needs {} {
+    if axis is .Angle { .. } { return std.f64.atan2(std.f64.sin(delta), std.f64.cos(delta)) }
+    delta
+}
+
+priv fn servo_align(mut s: ServoState, spec: ControlSpec, now: u64) -> ControlStep needs {} {
+    s.aligned_frames += 1
+    s.clock.last_progress_ms = now
+    if s.aligned_frames < 2 { return .Idle }
+    if spec.fire_key.is_empty() {
+        if s.aligned_frames == 2 { s.goals_reached += 1 }
+        if spec.until_goals > 0 && s.goals_reached >= spec.until_goals { return feedback_stop(.Done) }
+        return .Idle
+    }
+    if s.last_fire is .Some(last) && now - last < 250 { return .Idle }
+    s.last_fire = .Some(now)
+    s.aligned_frames = 0
+    s.goals_reached += 1
+    .Emit(.Key(spec.fire_key.clone()))
+}
+
+pub fn servo_tick(mut s: ServoState, spec: ControlSpec, cal: ControlCalibration, grid: SenseGrid, now_ms: u64) -> ControlStep needs {} {
+    let status = feedback_status(mut s.clock, spec, cal, grid, now_ms, s.goals_reached)
+    if status != .Running { return feedback_stop(status) }
+    if s.me_missing_since is .Some(since) && now_ms - since > 400 { return feedback_stop(.MeLost) }
+    if !feedback_fresh(mut s.clock, grid) { return .Idle }
+    if !s.started && !spec.start_key.is_empty() {
+        s.started = true
+        return .Emit(.Key(spec.start_key.clone()))
+    }
+    let player = servo_centroid(spec, grid, cal.me_protos, cal.radius)
+    let goal = if spec.fixed_to is .Some(p) { servo_position(spec, grid, servo_grid_point(spec, grid, p)) }
+        else { servo_centroid(spec, grid, cal.goal_protos, cal.radius) }
+    if player.is_none() {
+        if s.me_missing_since.is_none() { s.me_missing_since = .Some(now_ms) }
+    } else { s.me_missing_since = .None }
+    if goal.is_none() {
+        if s.clock.goal_missing_since.is_none() { s.clock.goal_missing_since = .Some(now_ms) }
+    } else { s.clock.goal_missing_since = .None }
+    let (.Some(me), .Some(target)) = (player, goal) else {
+        s.aligned_frames = 0
+        s.last_goal = .None
+        s.probe_position = .None
+        return .Idle
+    }
+    let observed = if grid.captured_ms > 0 { grid.captured_ms } else { now_ms }
+    s.velocity = 0.0
+    if s.last_goal is .Some(last) && observed > s.last_goal_ms {
+        s.velocity = servo_delta(spec.axis, target - last) / (observed - s.last_goal_ms).to_f64()
+    }
+    s.last_goal = .Some(target)
+    s.last_goal_ms = observed
+    if s.gain == 0.0 {
+        let elapsed = now_ms - s.probe_at
+        let delta = if s.probe_position is .Some(origin) { servo_delta(spec.axis, me - origin) } else { 0.0 }
+        if delta.abs() > 0.000001 && elapsed > 0 && elapsed <= 250 {
+            s.swapped = delta < 0.0
+            s.gain = delta.abs() / 50.0
+            s.latency_ms = elapsed
+        } else {
+            if s.probes > 0 && elapsed < 250 { return .Idle }
+            if s.probes >= 3 { return feedback_stop(.KeysNoEffect) }
+            s.probes += 1
+            s.probe_at = now_ms
+            s.probe_position = .Some(me)
+            return .Emit(.HoldKey { key: spec.key_pos.clone(), ms: 50 })
+        }
+    }
+    let error = servo_delta(spec.axis, target + s.velocity * s.latency_ms.to_f64() - me)
+    let band = if spec.axis is .Angle { .. } { 0.045 } else { 1.2 }
+    if error.abs() <= band { s.best_error = .None; return servo_align(mut s, spec, now_ms) }
+    if s.best_error.is_none() || (s.best_error is .Some(best) && error.abs() < best) {
+        s.best_error = .Some(error.abs())
+        s.clock.last_progress_ms = now_ms
+    }
+    s.aligned_frames = 0
+    if now_ms < s.next_pulse { return .Idle }
+    let ms = std.num.clamp(error.abs() / s.gain + 0.5, 25.0, 100.0).to_u64()
+    let key = if (error > 0.0) != s.swapped { spec.key_pos.clone() } else { spec.key_neg.clone() }
+    s.next_pulse = now_ms + std.num.max(ms, s.latency_ms)
+    .Emit(.HoldKey { key, ms })
+}

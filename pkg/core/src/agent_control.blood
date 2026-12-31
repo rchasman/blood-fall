@@ -12,7 +12,6 @@ priv fn agent_control_end(mut run: RunState, mut step: Step, timing: ControlTimi
     let elapsed = Clock.now_ms() - timing.started
     step.event.exec_ms = std.num.max(step.event.exec_ms, timing.prior_exec_ms + elapsed.to_f64())
     run.rollup.control_ms += elapsed
-    step.trace.controller = "route"
     // Only controller-owned stop/reject labels enter the structured summary.
     let fields = std.text.split_whitespace(receipt)
     if fields.len() > 1 {
@@ -67,6 +66,7 @@ priv fn agent_control_loop(mut run: RunState, mut step: Step, mut vm: ControlVmS
             live
         }
         let last_sent = vm.route.last_dir_sent
+        let prior_fires = vm.servo.goals_reached
         let decision = control_vm_tick(mut vm, grid, Clock.now_ms())
         durations.push(Clock.now_ms() - start)
         let action = match move decision {
@@ -79,13 +79,19 @@ priv fn agent_control_loop(mut run: RunState, mut step: Step, mut vm: ControlVmS
         vm.inputs -= 1
         let proposed = vm.route.last_dir_sent
         vm.route.last_dir_sent = last_sent
+        let fires = vm.servo.goals_reached
+        vm.servo.goals_reached = prior_fires
         let checked = policy_ready(mut run, mut step)
         if !(checked is .Continue) { outcome = move checked; break "not_ready" }
         if Clock.now_ms() - vm.start_ms >= vm.spec.ttl_ms { break "budget" }
         if !(turn_admit(run, step, action) is .Allow) { break "not_admitted" }
         let out = agent_execute_timed(mut run, mut step, action, .Agent)
         let status = agent_log_action(mut run, action, out)
-        if out.delivery != .NotSent { vm.inputs += 1; vm.route.last_dir_sent = proposed }
+        if out.delivery != .NotSent {
+            vm.inputs += 1
+            vm.route.last_dir_sent = proposed
+            vm.servo.goals_reached = fires
+        }
         if !out.ok {
             if status == .Private || status == .MonitorLost {
                 outcome = turn_fatal(mut run, if status == .Private { .Private } else { .MonitorLost })
@@ -96,12 +102,24 @@ priv fn agent_control_loop(mut run: RunState, mut step: Step, mut vm: ControlVmS
             break if status == .Timeout { "timeout" } else { "fault" }
         }
         if out.delivery == .NotSent { break "not_sent" }
+        // A frame captured before delivery cannot confirm a probe or a hit.
+        if vm.spec.kind == .Intercept {
+            vm.intercept.clock.last_capture = std.num.max(vm.intercept.clock.last_capture, out.delivered_ms)
+            if out.duration_ms > 0.0 { vm.intercept.latency_ms = std.num.max(1u64, out.duration_ms.to_u64()) }
+        } else if vm.spec.kind == .Servo {
+            vm.servo.clock.last_capture = std.num.max(vm.servo.clock.last_capture, out.delivered_ms)
+        }
         if vm.inputs == 1 && !vm.spec.start_key.is_empty() {
             let delivered = Clock.now_ms()
             vm.start_ms = delivered
-            vm.route.last_progress_ms = delivered
-            vm.route.last_step_ms = delivered
-            if !vm.seen_me_yet { vm.route.me_missing_since = .Some(delivered) }
+            if vm.spec.kind == .Servo {
+                vm.servo.clock.start = .Some(delivered)
+                vm.servo.clock.last_progress_ms = delivered
+            } else {
+                vm.route.last_progress_ms = delivered
+                vm.route.last_step_ms = delivered
+                if !vm.seen_me_yet { vm.route.me_missing_since = .Some(delivered) }
+            }
         }
         agent_applied(mut run, action)
         regime_note_ui_action(mut run.scene.regime)
@@ -115,10 +133,15 @@ priv fn agent_run_control(mut run: RunState, mut step: Step, src: str, _config: 
     let timing = ControlTiming { started: Clock.now_ms(), prior_exec_ms: step.event.exec_ms }
     let spec = match move control_parse(src) {
         .Ok(parsed) => parsed,
-        .Err(detail) => return agent_control_end(mut run, mut step, timing, "control reject=parse detail=$detail inputs=0", .Look),
+        .Err(detail) => {
+            let words = std.text.split_whitespace(src)
+            if words.len() > 1 && control_kind(words[1]) is .Some(kind) { step.trace.controller = kind.name() }
+            return agent_control_end(mut run, mut step, timing, "control reject=parse detail=$detail inputs=0", .Look)
+        },
     }
+    step.trace.controller = spec.kind.name()
     let .Some(frame) = step.frame else { return agent_control_end(mut run, mut step, timing, "control reject=no_frame inputs=0", .Look) }
-    if frame.jpeg.is_empty() || !frame.privacy_complete { return agent_control_end(mut run, mut step, timing, "control reject=no_frame inputs=0", .Look) }
+    if frame.redacted_count > 0 || frame.width == 0 || frame.height == 0 { return agent_control_end(mut run, mut step, timing, "control reject=no_frame inputs=0", .Look) }
     let v = spec.view
     if v.x < 0.0 || v.y < 0.0 || v.x + v.width > frame.width.to_f64() || v.y + v.height > frame.height.to_f64() {
         return agent_control_end(mut run, mut step, timing, "control reject=view_oob inputs=0", .Look)
@@ -130,10 +153,12 @@ priv fn agent_run_control(mut run: RunState, mut step: Step, src: str, _config: 
     let a = mapper.picture_to_screen(Point { x: v.x, y: v.y })
     let b = mapper.picture_to_screen(Point { x: v.x + v.width, y: v.y + v.height })
     let view = Rect { x: a.x, y: a.y, width: b.x - a.x, height: b.y - a.y }
-    let sx = std.num.max(1u32, std.num.min(4u32, 128u32 / spec.cols))
-    let sy = std.num.max(1u32, std.num.min(4u32, 72u32 / spec.rows))
-    let cols = spec.cols * sx
-    let rows = spec.rows * sy
+    let cols = spec.cols
+    let rows = spec.rows
+    if spec.kind == .Route {
+        cols *= std.num.max(1u32, std.num.min(4u32, 128u32 / spec.cols))
+        rows *= std.num.max(1u32, std.num.min(4u32, 72u32 / spec.rows))
+    }
     let .Some(grid) = Desktop.sense(view, cols, rows) else { return agent_control_end(mut run, mut step, timing, "control reject=sensor_unavailable inputs=0", .Look) }
     let cal = match move control_calibrate(spec, samples, grid) {
         .Reject { receipt, .. } => return agent_control_end(mut run, mut step, timing, receipt, .Look),
