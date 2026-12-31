@@ -588,12 +588,12 @@ function initPage() {
   const descriptions = {
     '#poke': '64-particle liquid ruby. Click to shatter it, hold to pull.',
     '.film': '136 BPM launch film built natively in Blood.',
-    '#fast': '76.6 ms Metal ASR, 19.1 ms voiceprint, 273 tok/s local.',
+    '#fast': '47.7 ms Pure Blood Metal ASR, 9.1 µs VAD, 19.1 ms voiceprint, 273 tok/s local.',
     '#background': 'Pin a window or send a bug walkthrough to a coding agent.',
     '#draws': 'Draw a diagram or run an offline mini-app.',
     '#voice': 'Pure-Blood Accelerate voiceprint. Blocks calls, videos, and coworkers.',
     '#codemode': 'Sandboxed JXA and shell. Zero network, zero API keys, 142 ms.',
-    '#pure': 'Zero C, Obj-C, Swift, or Python. 100% Blood 0.0.27.',
+    '#pure': 'Zero C, Obj-C, Swift, Python, or vendored dylibs. 100% Blood 0.0.27.',
     '.clone-btn': '100% open source MIT. Clone and run on Apple Silicon.',
     '.install': 'Copy the setup prompt for your agent or the git command for Terminal.',
   };
@@ -602,7 +602,7 @@ function initPage() {
     [/\b(?:internet|offline|local)\b/, 'Runs 100% offline on Apple Metal. Hybrid only if you want it.'],
     [/\b(?:garlic|daylight|vampire)\b/, 'Keep garlic and daylight away. Strictly O-negative.'],
     [/\bblood type\b/, 'O-negative. Universal giver, runs every Mac app.'],
-    [/\b(?:how big|size)\b/, '8.9 MB signed app. Models download separately.'],
+    [/\b(?:how big|size)\b/, '8.8 MB signed app, zero vendored dylibs. Models download separately.'],
     [/\bwho made\b/, 'Built by Roey in 100% pure Blood 0.0.27.'],
     [/\b(?:hello|hi|hey)\b/, 'Listening. Point at anything and ask, or smash the blood.'],
   ];

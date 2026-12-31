@@ -58,30 +58,23 @@ pub fn silero_stft_magnitude(stft_raw: [f32], mut mag: [f32]) {
     }
 }
 
-// Expand [out][in][3] into row-major [t_out * c_out][t_in * c_in].
-// Reject malformed weights or dimensions outside the Silero encoder before
-// multiplying sizes. Padding taps leave their columns at zero.
-pub fn silero_unroll_conv1d(weight: [f32], c_in: u64, c_out: u64, t_in: u64, stride: u64) -> Vec<f32> {
-    if t_in == 0 || t_in > SILERO_STFT_FRAMES || stride == 0 { return [] }
+// Pack [out][in][tap] once into [out][tap][in]. The last two layers
+// produce only one frame, so omit their always-padded left (and right) taps.
+pub fn silero_pack_conv1d(weight: [f32], c_in: u64, c_out: u64, t_in: u64) -> Vec<f32> {
+    if t_in == 0 || t_in > SILERO_STFT_FRAMES { return [] }
     if c_in == 0 || c_in > SILERO_STFT_BINS || c_out == 0 || c_out > SILERO_LSTM_HIDDEN { return [] }
     if weight.len() != 3 * c_in * c_out { return [] }
-    let t_out = (t_in - 1) / stride + 1
-    let columns = t_in * c_in
-    let dense = Vec.filled(t_out * c_out * columns, 0.0f32)
-    for t in 0..t_out {
-        for oc in 0..c_out {
-            let row = (t * c_out + oc) * columns
-            for k in 0..3 {
-                let shifted = t * stride + k
-                if shifted == 0 || shifted > t_in { continue }
-                let column = (shifted - 1) * c_in
-                for ic in 0..c_in {
-                    dense[row + column + ic] = weight[(oc * c_in + ic) * 3 + k]
-                }
+    let taps = if t_in < 3 { t_in } else { 3u64 }
+    let first = if t_in < 3 { 1u64 } else { 0u64 }
+    let packed = Vec.filled(c_out * taps * c_in, 0.0f32)
+    for oc in 0..c_out {
+        for k in 0..taps {
+            for ic in 0..c_in {
+                packed[(oc * taps + k) * c_in + ic] = weight[(oc * c_in + ic) * 3 + first + k]
             }
         }
     }
-    dense
+    packed
 }
 
 pub fn silero_relu_bias(mut data: [f32], bias: [f32], t_out: u64, c_out: u64) {
@@ -105,18 +98,48 @@ priv fn silero_tanh(x: f32) -> f32 {
     if x < 0.0f32 { -magnitude } else { magnitude }
 }
 
+// Cephes range reduction: split ln(2) to preserve the residual at large |x|.
+@inline
+priv fn silero_fast_exp(x: f32) -> f32 {
+    if x != x { return x }
+    let cx = x.max(-87.0f32).min(88.0f32)
+    let n = (cx * 1.4426950408889634f32 + 0.5f32).floor()
+    let r = (cx - n * 0.693359375f32) + n * 2.12194440e-4f32
+    let p = ((((1.9875691500e-4f32 * r + 1.3981999507e-3f32) * r + 8.3334519073e-3f32) * r + 4.1665795894e-2f32) * r + 1.6666665459e-1f32) * r + 5.0000001201e-1f32
+    let scale = std.f32.from_bits(((n.to_i32() + 127) << 23).to_u32())
+    (1.0f32 + r + r * r * p) * scale
+}
+
+@inline
+priv fn silero_fast_tanh(x: f32) -> f32 {
+    if x != x { return x }
+    let e = silero_fast_exp(-2.0f32 * x.abs())
+    let m = (1.0f32 - e) / (1.0f32 + e)
+    if x < 0.0f32 { -m } else { m }
+}
+
+// Reuse the input projection as IFGO scratch; the scalar path below stays on libm.
+pub fn silero_lstm_step_cephes(mut gates: [f32], recurrent: [f32], bias: [f32], mut h: [f32], mut c: [f32]) {
+    for j in 0..SILERO_GATES { gates[j] = gates[j] + bias[j] + recurrent[j] }
+    for j in 0..256 { gates[j] = 1.0f32 / (1.0f32 + silero_fast_exp(-gates[j])) }
+    for j in 256..384 { gates[j] = silero_fast_tanh(gates[j]) }
+    for j in 384..512 { gates[j] = 1.0f32 / (1.0f32 + silero_fast_exp(-gates[j])) }
+    for j in 0..SILERO_LSTM_HIDDEN { c[j] = gates[128 + j] * c[j] + gates[j] * gates[256 + j] }
+    for j in 0..SILERO_LSTM_HIDDEN { h[j] = gates[384 + j] * silero_fast_tanh(c[j]) }
+}
+
 // The projections are unbiased W_ih x and W_hh h from the previous step.
-// Fold both biases into the input term before adding the recurrent term.
-pub fn silero_lstm_step(gates_ih: [f32], gates_hh: [f32], bias_ih: [f32], bias_hh: [f32], mut h: [f32], mut c: [f32]) {
+// Bias is the sum of the input and recurrent biases, computed at load.
+pub fn silero_lstm_step(gates_ih: [f32], gates_hh: [f32], bias: [f32], mut h: [f32], mut c: [f32]) {
     for j in 0..SILERO_LSTM_HIDDEN {
         let ji = j
         let jf = SILERO_LSTM_HIDDEN + j
         let jg = 2 * SILERO_LSTM_HIDDEN + j
         let jo = 3 * SILERO_LSTM_HIDDEN + j
-        let input = silero_sigmoid(gates_ih[ji] + (bias_ih[ji] + bias_hh[ji]) + gates_hh[ji])
-        let forget = silero_sigmoid(gates_ih[jf] + (bias_ih[jf] + bias_hh[jf]) + gates_hh[jf])
-        let candidate = silero_tanh(gates_ih[jg] + (bias_ih[jg] + bias_hh[jg]) + gates_hh[jg])
-        let output = silero_sigmoid(gates_ih[jo] + (bias_ih[jo] + bias_hh[jo]) + gates_hh[jo])
+        let input = silero_sigmoid(gates_ih[ji] + bias[ji] + gates_hh[ji])
+        let forget = silero_sigmoid(gates_ih[jf] + bias[jf] + gates_hh[jf])
+        let candidate = silero_tanh(gates_ih[jg] + bias[jg] + gates_hh[jg])
+        let output = silero_sigmoid(gates_ih[jo] + bias[jo] + gates_hh[jo])
         c[j] = forget * c[j] + input * candidate
         h[j] = output * silero_tanh(c[j])
     }
@@ -135,8 +158,7 @@ pub fn silero_head_prob(h: [f32], head_weight: [f32], head_bias: f32) -> f32 {
     silero_sigmoid(logit)
 }
 
-// Shared scalar / GEMV representation. Only the four convolution kernels
-// need packing; all other rows are contiguous in the source GGML layout.
+// Shared scalar / GEMV representation. Convolutions are row-major.
 pub struct SileroConv {
     pub dense: Vec<f32>
     pub bias: Vec<f32>
@@ -145,25 +167,25 @@ pub struct SileroConv {
 pub struct SileroPackedWeights {
     pub stft_basis: Vec<f32>
     pub encoder: Vec<SileroConv>
+    // Projections are column-major: [input][gate].
     pub lstm_weight_ih: Vec<f32>
     pub lstm_weight_hh: Vec<f32>
-    pub lstm_bias_ih: Vec<f32>
-    pub lstm_bias_hh: Vec<f32>
+    pub lstm_bias: Vec<f32>
     pub head_weight: Vec<f32>
     pub head_bias: f32
 }
 
-priv fn SileroConv.fits(layer: SileroConv, columns: u64, t_out: u64, c_out: u64) -> bool {
-    layer.dense.len() == columns * t_out * c_out && layer.bias.len() == c_out
+priv fn SileroConv.fits(layer: SileroConv, columns: u64, c_out: u64) -> bool {
+    layer.dense.len() == columns * c_out && layer.bias.len() == c_out
 }
 
 pub fn SileroPackedWeights.valid(w: SileroPackedWeights) -> bool {
     if w.stft_basis.len() != 2 * SILERO_STFT_BINS * SILERO_N_FFT || w.encoder.len() != 4 { return false }
-    if !w.encoder[0].fits(SILERO_STFT_FRAMES * SILERO_STFT_BINS, 4, 128) || !w.encoder[1].fits(4 * 128, 2, 64) { return false }
-    if !w.encoder[2].fits(2 * 64, 1, 64) || !w.encoder[3].fits(64, 1, 128) { return false }
+    if !w.encoder[0].fits(3 * SILERO_STFT_BINS, 128) || !w.encoder[1].fits(3 * 128, 64) { return false }
+    if !w.encoder[2].fits(2 * 64, 64) || !w.encoder[3].fits(64, 128) { return false }
     let projection = SILERO_GATES * SILERO_LSTM_HIDDEN
     if w.lstm_weight_ih.len() != projection || w.lstm_weight_hh.len() != projection { return false }
-    w.lstm_bias_ih.len() == SILERO_GATES && w.lstm_bias_hh.len() == SILERO_GATES && w.head_weight.len() == SILERO_LSTM_HIDDEN
+    w.lstm_bias.len() == SILERO_GATES && w.head_weight.len() == SILERO_LSTM_HIDDEN
 }
 
 // Round once per dot product. Serial f32 accumulation introduces enough
@@ -190,20 +212,38 @@ pub fn silero_forward_scalar(mut state: SileroState, frame: [f32], weights: Sile
         let dest = t * width
         silero_matvec(weights.stft_basis, padded[start..start + SILERO_N_FFT], mut raw[dest..dest + width])
     }
-    let x = Vec.filled(SILERO_STFT_FRAMES * SILERO_STFT_BINS, 0.0f32)
-    silero_stft_magnitude(raw, mut x)
-    for layer in weights.encoder {
-        let rows = layer.dense.len() / x.len()
-        let y = Vec.filled(rows, 0.0f32)
-        silero_matvec(layer.dense, x, mut y)
-        silero_relu_bias(mut y, layer.bias, rows / layer.bias.len(), layer.bias.len())
+    let x = Vec.filled(6 * SILERO_STFT_BINS, 0.0f32)
+    silero_stft_magnitude(raw, mut x[SILERO_STFT_BINS..5 * SILERO_STFT_BINS])
+    for i in 0u64..4 {
+        let layer = weights.encoder[i]
+        let channels = layer.bias.len()
+        let columns = layer.dense.len() / channels
+        let frames = if i == 0 { 4u64 } else if i == 1 { 2u64 } else { 1u64 }
+        let step = if i == 0 { SILERO_STFT_BINS } else { 256u64 }
+        let pad = if i == 0 { channels } else { 0u64 }
+        let y = Vec.filled(frames * channels + 2 * pad, 0.0f32)
+        for t in 0..frames {
+            let start = t * step
+            let dest = pad + t * channels
+            silero_matvec(layer.dense, x[start..start + columns], mut y[dest..dest + channels])
+        }
+        silero_relu_bias(mut y[pad..pad + frames * channels], layer.bias, frames, channels)
         x = y
     }
     let ih = Vec.filled(SILERO_GATES, 0.0f32)
     let hh = Vec.filled(SILERO_GATES, 0.0f32)
-    silero_matvec(weights.lstm_weight_ih, x, mut ih)
-    silero_matvec(weights.lstm_weight_hh, state.h, mut hh)
-    silero_lstm_step(ih, hh, weights.lstm_bias_ih, weights.lstm_bias_hh, mut state.h, mut state.c)
+    for gate in 0..SILERO_GATES {
+        let input = 0.0f64
+        let recurrent = 0.0f64
+        for j in 0..SILERO_LSTM_HIDDEN {
+            let index = j * SILERO_GATES + gate
+            input += weights.lstm_weight_ih[index].to_f64() * x[j].to_f64()
+            recurrent += weights.lstm_weight_hh[index].to_f64() * state.h[j].to_f64()
+        }
+        ih[gate] = input.to_f32()
+        hh[gate] = recurrent.to_f32()
+    }
+    silero_lstm_step(ih, hh, weights.lstm_bias, mut state.h, mut state.c)
     let score = silero_head_prob(state.h, weights.head_weight, weights.head_bias)
     if !score.is_finite() { state.reset(); return .None }
     .Some(score)
