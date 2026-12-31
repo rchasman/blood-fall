@@ -320,7 +320,22 @@ priv fn usable_brain(overrides: fall.macos.BrainOverrides) -> Result<fall.macos.
     .Ok(move brain)
 }
 
+// Mirror config_values and load_omlx_settings without reading credential contents.
+priv fn brain_dependencies() -> Vec<Option<std.sys.Stat>> needs { std.sys.Env, std.sys.Fs } {
+    let stamps: Vec<Option<std.sys.Stat>> = []
+    let root = fall.macos.data_dir_root() ?? return stamps
+    let paths: Vec<str> = ["$root/env"]
+    if std.sys.Env.var("HOME") is .Some(home) && root == "$home/.config/blood-fall" {
+        paths.push("$home/.zshenv")
+        paths.push("$home/.zshrc")
+        paths.push("$home/.omlx/settings.json")
+    }
+    for path in paths { stamps.push((try std.sys.Fs.stat(path)).ok()) }
+    stamps
+}
+
 priv struct BrainWatcher {
+    priv failed_dependencies: Option<Vec<Option<std.sys.Stat>>> = .None
     priv last_raw: Option<str> = .None
     priv last_check_ms: u64 = 0
     priv was_local: bool = false
@@ -333,18 +348,21 @@ priv fn refresh_brain(mut w: BrainWatcher, mut s: HudSession, mut cfg: Option<fa
     w.last_check_ms = now
     let raw = match fall.macos.brain_raw() {
         .Ok(text) => text,
-        .Err(reason) => { s.cancel_compaction(); w.error = move reason; return },
+        .Err(reason) => { s.cancel_compaction(); w.failed_dependencies = .None; w.error = move reason; return },
     }
     if cfg.is_some() && w.error.is_empty() && raw == w.last_raw { return }
+    let dependencies = brain_dependencies()
+    if !force && raw == w.last_raw && w.failed_dependencies is .Some(previous) && previous == dependencies { return }
     s.cancel_compaction()
     w.last_raw = move raw
     match usable_brain(fall.macos.BrainOverrides {}) {
-        .Err(reason) => { w.error = move reason },
+        .Err(reason) => { w.failed_dependencies = .Some(move dependencies); w.error = move reason },
         .Ok(brain) => {
             fall.macos.HostBridge.set_brain_label(fall.macos.brain_menu_label(brain))
             if w.was_local && !brain.is_local && (!s.thread.exchanges.is_empty() || !s.thread.brief.is_empty() || !s.thread.pins.is_empty() || !s.thread.notes.is_empty() || !s.thread.goal.is_empty()) {
                 fall.core.Ui.status("${fall.macos.BRAIN_HISTORY_NOTICE}${brain.provider_label}")
             }
+            w.failed_dependencies = .None
             w.was_local = brain.is_local
             w.error = ""
             cfg = .Some(move brain.config)
@@ -358,12 +376,13 @@ priv struct BrainTestState {
     priv started_ms: u64
     priv stage_ms: u64 = 0
     priv vision: bool = false
+    priv completed: bool = false
     priv stream: u64 = 0
 }
 
 priv fn cancel_brain_test(mut active: Option<BrainTestState>) needs { fall.core.Model, fall.macos.HostBridge } {
     if std.mem.take(mut active) is .Some(job) {
-        fall.core.Model.cancel_stream(job.stream)
+        if !job.completed { fall.core.Model.cancel_stream(job.stream) }
         fall.macos.HostBridge.brain_test_result(job.serial, false, "Test cancelled")
     }
 }
@@ -384,6 +403,7 @@ priv fn start_brain_stage(move job: BrainTestState) -> Option<BrainTestState> ne
         jpeg = synthetic_jpeg() catch { Malformed { .. } => { brain_test_failure(job, "Invalid test JPEG", 0); return .None } }
     }
     let messages: Vec<fall.core.ModelMessage> = [fall.core.ModelMessage { role: "user", text: "Reply OK", jpeg, crop_jpeg: [], crop_label: "" }]
+    job.completed = false
     job.stage_ms = fall.core.Clock.now_ms()
     job.stream = fall.core.Model.start_stream(job.draft.config, messages, job.vision) catch {
         fall.core.ModelError { code, message } => { brain_test_failure(job, message, code); return .None },
@@ -401,25 +421,36 @@ priv fn poll_brain_test(mut active: Option<BrainTestState>) needs { fall.macos.P
         return
     }
     let .Some(job) = std.mem.take(mut active) else { return }
-    if fall.core.Clock.now_ms() - job.stage_ms >= 20_000 {
-        fall.core.Model.cancel_stream(job.stream)
-        brain_test_failure(job, "Connection timed out", 0)
+    if !job.completed {
+        for _ in 0..8 {
+            match fall.core.Model.try_poll_stream(job.stream) {
+                .Delta(text) => {
+                    if fall.core.Clock.now_ms() - job.stage_ms >= 20_000 {
+                        fall.core.Model.cancel_stream(job.stream)
+                        brain_test_failure(job, "Connection timed out", 0)
+                        return
+                    }
+                    if text.is_empty() { break }
+                },
+                .Failed(detail) => { brain_test_failure(job, detail, 0); return },
+                .Done(result) => {
+                    if !result.normal_stop { brain_test_failure(job, "Stream stopped abnormally", 0); return }
+                    // Yield before starting a vision upload or publishing the result.
+                    job.completed = true
+                    break
+                },
+            }
+        }
+        active = .Some(move job)
         return
     }
-    match fall.core.Model.poll_stream(job.stream) {
-        .Delta(_) => { active = .Some(move job) },
-        .Failed(detail) => brain_test_failure(job, detail, 0),
-        .Done(result) => {
-            if !result.normal_stop { brain_test_failure(job, "Stream stopped abnormally", 0); return }
-            if !job.vision {
-                job.vision = true
-                active = start_brain_stage(move job)
-                return
-            }
-            let ms = fall.core.Clock.now_ms() - job.started_ms
-            fall.macos.HostBridge.brain_test_result(job.serial, true, "${job.draft.provider_label} (${job.draft.config.fast_model}) OK · $ms ms")
-        },
+    if !job.vision {
+        job.vision = true
+        active = start_brain_stage(move job)
+        return
     }
+    let ms = fall.core.Clock.now_ms() - job.started_ms
+    fall.macos.HostBridge.brain_test_result(job.serial, true, "${job.draft.provider_label} (${job.draft.config.fast_model}) OK · $ms ms")
 }
 
 priv bundle HudRuntime = { fall.macos.PrefsSystem, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Stdio, fall.core.Desktop, fall.core.Model, fall.core.Clock, fall.core.Ui, fall.core.Trace, fall.core.Input, fall.core.Confirm, RunHost }
@@ -447,9 +478,9 @@ test "idle tap detects loss and backs off recovery without a Drive prompt" {
     assert !ready && attempts == 3
 }
 
-priv fn hud_tick(mut s: HudSession, mut cfg: Option<fall.core.AgentConfig>, mut watcher: BrainWatcher, mut testing: Option<BrainTestState>, mut tap_ready: bool) needs { HudRuntime } {
+priv fn hud_tick_until(mut s: HudSession, mut cfg: Option<fall.core.AgentConfig>, mut watcher: BrainWatcher, mut testing: Option<BrainTestState>, mut tap_ready: bool, interrupted: () -> bool) needs { HudRuntime } {
     let arrived = fall.macos.HostBridge.poll_hud_prompt(50)
-    if fall.macos.HostBridge.hud_should_quit() { return }
+    if interrupted() || fall.macos.HostBridge.hud_should_quit() { return }
     let asked = arrived.is_some()
     if asked {
         s.cancel_compaction()
@@ -483,7 +514,7 @@ priv fn hud_tick(mut s: HudSession, mut cfg: Option<fall.core.AgentConfig>, mut 
     if s.pending.is_none() && watcher.error.is_empty() && cfg is .Some(current) { hud_idle(mut s, current) }
 }
 
-priv fn hud(blocked: Vec<str>) needs { std.sys.Threads, std.sys.Process, HudRuntime } {
+priv fn hud(blocked: Vec<str>, epoch: u64) needs { std.Unsafe, fall.macos.UiSystem, fall.macos.Lifecycle, std.sys.Threads, std.sys.Process, HudRuntime } {
     let session = hud_session(std.sys.Env.var("BLOODFALL_SIM") == .Some("1"))
     session.blocked = blocked.clone()
     let places = [p.clone() for p in session.thread.timeline.places if !fall.core.is_user_blocked(p.bundle, p.title, blocked)]
@@ -505,9 +536,10 @@ priv fn hud(blocked: Vec<str>) needs { std.sys.Threads, std.sys.Process, HudRunt
         .None => .None,
     }
     defer { if (move warmup) is .Some(worker) { stop_omlx_warmup(move worker) } }
-    while !fall.macos.HostBridge.hud_should_quit() {
-        hud_tick(mut session, mut cfg, mut watcher, mut testing, mut tap_ready)
+    while fall.macos.lifecycle_cancel_epoch() == epoch && !fall.macos.HostBridge.hud_should_quit() {
+        hud_tick_until(mut session, mut cfg, mut watcher, mut testing, mut tap_ready) { => fall.macos.lifecycle_cancel_epoch() != epoch }
     }
+    if !fall.macos.HostBridge.hud_should_quit() { fall.macos.ui_finish_hud() }
     cancel_brain_test(mut testing)
     session.cancel_compaction()
     if session.timeline_dirty { session.save() }
@@ -727,10 +759,15 @@ priv fn cli_task(opts: CliOptions, dsl: bool) -> u8 needs { std.sys.Env, std.sys
     if outcome.ok { 0 } else { 1 }
 }
 
-priv fn task(args: Vec<str>, blocked: Vec<str>, opts: CliOptions) -> u8 needs { fall.macos.Lifecycle, fall.macos.PrefsSystem, std.sys.Threads, std.sys.Process, fall.core.Trace, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, fall.core.Desktop, fall.core.Model, fall.core.Clock, fall.core.Ui, fall.core.Input, fall.core.Confirm, RunHost } {
+priv fn task(args: Vec<str>, blocked: Vec<str>, opts: CliOptions) -> u8 needs { std.Unsafe, fall.macos.UiSystem, fall.macos.LifecycleAbort, fall.macos.Lifecycle, fall.macos.PrefsSystem, std.sys.Threads, std.sys.Process, fall.core.Trace, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, fall.core.Desktop, fall.core.Model, fall.core.Clock, fall.core.Ui, fall.core.Input, fall.core.Confirm, RunHost } {
     if args.is_empty() {
-        hud(blocked)
-        return 0
+        let epoch = fall.macos.lifecycle_cancel_epoch()
+        let .Some(worker) = fall.macos.lifecycle_start(0) else {
+            std.sys.Stdio.eprintln("[error] Cannot start cancellation watcher")
+            return 1
+        }
+        hud(blocked, epoch)
+        return fall.macos.lifecycle_stop(move worker)
     }
     if args[0] == "mcp" {
         provide { Ui.Cli(true, "") } {
@@ -750,7 +787,7 @@ priv fn task(args: Vec<str>, blocked: Vec<str>, opts: CliOptions) -> u8 needs { 
     provide { Ui.Cli(false, opts.runs_dir.clone()) } { cli_task(opts, args[0] == "dsl") }
 }
 
-priv fn logged_task(args: Vec<str>, blocked: Vec<str>, opts: CliOptions) -> u8 needs { fall.macos.Lifecycle, fall.macos.PrefsSystem, std.sys.Threads, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, fall.core.Desktop, fall.core.Model, fall.core.Clock, fall.core.Ui, fall.core.Input, fall.core.Confirm, RunHost } {
+priv fn logged_task(args: Vec<str>, blocked: Vec<str>, opts: CliOptions) -> u8 needs { std.Unsafe, fall.macos.UiSystem, fall.macos.LifecycleAbort, fall.macos.Lifecycle, fall.macos.PrefsSystem, std.sys.Threads, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, fall.core.Desktop, fall.core.Model, fall.core.Clock, fall.core.Ui, fall.core.Input, fall.core.Confirm, RunHost } {
     if fall.macos.data_dir_path("live.log") is .Some(live_log_path) {
         if private_log_ready(live_log_path) {
             provide { std.Log.Null } {
@@ -782,7 +819,7 @@ priv fn replay(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.St
     0
 }
 
-priv fn dispatch(args: Vec<str>, blocked: Vec<str>, opts: CliOptions) -> u8 needs { fall.macos.LifecycleAbort, fall.macos.Lifecycle, fall.macos.PrefsSystem, std.sys.Threads, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, fall.core.Desktop, fall.core.Model, fall.core.Clock, fall.core.Ui, fall.core.Input, fall.core.Confirm, RunHost } fails { std.sys.IoError } {
+priv fn dispatch(args: Vec<str>, blocked: Vec<str>, opts: CliOptions) -> u8 needs { std.Unsafe, fall.macos.UiSystem, fall.macos.LifecycleAbort, fall.macos.Lifecycle, fall.macos.PrefsSystem, std.sys.Threads, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, fall.core.Desktop, fall.core.Model, fall.core.Clock, fall.core.Ui, fall.core.Input, fall.core.Confirm, RunHost } fails { std.sys.IoError } {
     if !args.is_empty() && args[0] == "replay" { return replay(args)? }
     if !args.is_empty() && (args[0] == "--help" || args[0] == "-h") {
         print_line(usage())?
@@ -868,10 +905,10 @@ pub fn main() -> u8 {
                 fall.macos.set_blocked_entries(blocked)
                 defer {
                     fall.macos.transcribe_asr_shutdown()
-                    if code == 0 && fall.macos.ui_should_quit(true) {
+                    if fall.macos.ui_should_quit(true) {
                         // Skip libggml-metal static destructors after the live HUD shuts down.
                         let exit = fall.macos.dl_sym(fall.macos.DL_RTLD_DEFAULT, "_exit")
-                        if exit != 0 { fall.macos.LibDl.call_ptr_void(exit, 0) }
+                        if exit != 0 { fall.macos.LibDl.call_ptr_void(exit, code.to_u64()) }
                     }
                 }
                 code = dispatch(args, blocked, opts) catch {

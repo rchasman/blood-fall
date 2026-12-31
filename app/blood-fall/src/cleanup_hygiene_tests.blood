@@ -1,0 +1,127 @@
+namespace fall.app
+
+priv fn hud_tick(mut s: HudSession, mut cfg: Option<fall.core.AgentConfig>, mut watcher: BrainWatcher, mut testing: Option<BrainTestState>, mut tap_ready: bool) needs { HudRuntime } {
+    hud_tick_until(mut s, mut cfg, mut watcher, mut testing, mut tap_ready) { => false }
+}
+
+test "cleanup_hygiene stalled brain SSE keeps HUD ticks below one millisecond" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.sys.Threads.Live, fall.macos.DataDir(""), fall.macos.Lifecycle.Live, fall.macos.LifecycleInput, fall.macos.UiAudio, fall.macos.Live, fall.macos.PowerApi } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close(move listener) ?? ()
+        let .Ok(brain) = fall.macos.brain_resolve(.None, fall.macos.BrainEnv {}, fall.macos.BrainOverrides {}) else { fail NotFound {} }
+        brain.config = liveness_config(listener)?
+        let active = start_brain_stage(BrainTestState { serial: 1, draft: move brain, started_ms: fall.core.Clock.now_ms() })
+        defer cancel_brain_test(mut active)
+        let peer = liveness_peer(listener)?
+        defer std.sys.Net.close(move peer) ?? ()
+        read_request(peer, "Reply OK")?
+        std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 4096\r\n\r\n"))?
+        let times: Vec<u64> = []
+        for _ in 0..40 {
+            let start = std.sys.Clock.now()
+            poll_brain_test(mut active)
+            times.push(std.sys.Clock.now() - start)
+            assert active.is_some()
+        }
+        times.sort()
+        print_line("cleanup_hygiene stalled tick median ${times[20]}ns p95 ${times[37]}ns")?
+        assert times[37] < 1_000_000
+    } }
+}
+
+test "cleanup_hygiene unchanged missing credentials skip resolution until shell recovery" {
+    provide { std.Unsafe } { provide { std.sys.Host, TestHud, PromptHost(false, "") } {
+        let home = brain_cli_fixture()?
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let vars = std.sys.EnvMap.empty().set("HOME", home)?
+        provide { std.sys.Env.Fixed(move vars) } {
+            assert fall.macos.brain_update(fall.macos.BrainPatch { provider: "openai" }).is_ok()
+            let s = busy_session()
+            let cfg: Option<fall.core.AgentConfig> = .None
+            let watcher = BrainWatcher {}
+            refresh_brain(mut watcher, mut s, mut cfg, true)
+            assert cfg.is_none() && watcher.error.contains("Missing API key")
+            hud_idle(mut s, session_config())
+            assert s.compact.is_some()
+            fall.core.Clock.sleep_ms(1000)
+            refresh_brain(mut watcher, mut s, mut cfg, false)
+            assert s.compact.is_some()
+            refresh_brain(mut watcher, mut s, mut cfg, true)
+            assert s.compact.is_none() && watcher.error.contains("Missing API key")
+            write_private("$home/.zshrc", "export OPENAI_API_KEY=scratch-key\n")?
+            fall.core.Clock.sleep_ms(1000)
+            refresh_brain(mut watcher, mut s, mut cfg, false)
+            assert watcher.error.is_empty() && s.compact.is_none()
+            assert cfg is .Some(current) && current.api_key == "scratch-key"
+        }
+    } }
+}
+
+// Each native test owns its process. Signal only after curl has sent Alpha,
+// then hold the socket open until the HUD has unwound and reaped the child.
+priv fn interrupt_warmup(move listener: std.os.Fd, signal: i32) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Process } {
+    defer std.sys.Net.close(move listener) ?? ()
+    // A failed fixture must also unblock dispatch, never leave an idle HUD.
+    let sent = false
+    defer { if !sent { std.sys.Process.kill(std.sys.Process.pid().to_u64(), signal) ?? () } }
+    let peer = liveness_peer(listener) ?? return false
+    defer std.sys.Net.close(move peer) ?? ()
+    read_request(peer, "Alpha") ?? return false
+    std.sys.Process.kill(std.sys.Process.pid().to_u64(), signal) ?? return false
+    sent = true
+    let end = std.sys.Clock.now() + 2_000_000_000
+    std.sys.Net.set_nonblocking(peer, true) ?? return false
+    let wire = std.bytes.Bytes.new()
+    while std.sys.Clock.now() < end {
+        if (try std.sys.Net.recv_upto(peer, mut wire, 1)) is .Ok(0) { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+priv fn signal_disposition(signal: i32) -> (u64, u32, i32) needs { std.sys.ProcSys } {
+    let action = std.os.DarwinSigaction { handler: 0, mask: 0, flags: 0 }
+    assert (try std.sys.ProcSys.darwin_sigaction(signal, .None, mut action)) is .Ok(0)
+    (action.handler, action.mask, action.flags)
+}
+
+test "cleanup_hygiene HUD signals unwind warmup and release the watcher" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.sys.Threads.Live, std.sys.ProcSys, fall.macos.Lifecycle.Live, fall.macos.LifecycleInput, TestHud, PromptHost(false, "") } {
+        let home = brain_cli_fixture()?
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        for (signal, code) in [(std.os.SIGTERM, 143u8), (std.os.SIGINT, 130u8)] {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            let port = std.sys.Net.local_port(listener) ?? { std.sys.Net.close(move listener)?; fail NotFound {} }
+            let worker = match std.sys.Thread.spawn((move listener, signal), { move args =>
+                let (socket, sig) = move args
+                interrupt_warmup(move socket, sig)
+            }) {
+                .Ok(thread) => move thread,
+                .Err(err) => { let (socket, _) = move err.arg; std.sys.Net.close(move socket)?; fail NotFound {} },
+            }
+            defer { assert std.sys.Thread.join(move worker) }
+            let vars = std.sys.EnvMap.empty().set("HOME", home)?.set("BLOODFALL_SIM", "1")?.set("BLOODFALL_LOCAL_BASE_URL", "http://127.0.0.1:$port/v1")?
+            provide { std.sys.Env.Fixed(move vars) } {
+                let term = signal_disposition(std.os.SIGTERM)
+                let interrupt = signal_disposition(std.os.SIGINT)
+                provide { fall.macos.UiSystem } { assert dispatch(["hud"], [], CliOptions {})? == code }
+                assert signal_disposition(std.os.SIGTERM) == term
+                assert signal_disposition(std.os.SIGINT) == interrupt
+                assert_reaped()
+            }
+        }
+    } }
+}
+
+test "cleanup_hygiene buffered brain completion wins at the timeout boundary" {
+    provide { std.Unsafe } { provide { std.sys.Host, TestHud, PromptHost(false, "") } {
+        let .Ok(brain) = fall.macos.brain_resolve(.None, fall.macos.BrainEnv {}, fall.macos.BrainOverrides {}) else { fail NotFound {} }
+        fall.core.Model.FakeControl.set_script([], true)
+        let active = start_brain_stage(BrainTestState { serial: 1, draft: move brain, started_ms: fall.core.Clock.now_ms(), vision: true })
+        fall.core.Clock.sleep_ms(20_000)
+        poll_brain_test(mut active)
+        poll_brain_test(mut active)
+        assert active.is_none() && fall.core.Model.FakeControl.cancelled_streams() == 0
+        assert fall.core.Ui.FakeControl.errors().is_empty() && fall.core.Ui.FakeControl.statuses().len() == 1
+    } }
+}
