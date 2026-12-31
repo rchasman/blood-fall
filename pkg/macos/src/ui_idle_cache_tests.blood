@@ -1,0 +1,306 @@
+namespace fall.macos
+
+test "ui_idle_cache concurrent open and 10000 runtime lookups" {
+    provide { std.Unsafe } { provide { LibDl, std.tasks.PoolTasks } {
+        let count = std.num.min(8u64, std.tasks.Tasks.width())
+        let gate = std.sync.Barrier.new(count)
+        let tables = std.tasks.for_n_bounded(count, count) { _ =>
+            let _ = gate.wait()
+            ObjcRt.open()
+        }
+        provide { ObjcApi, std.sys.Host } {
+            let reference = resolve_objc_runtime()
+            for rt in tables { assert rt == reference }
+            let start = std.perf.now_ns()
+            for _ in 0..10000 {
+                let rt = resolve_objc_runtime()
+                assert rt == reference
+                assert rt.cls("NSThread") != 0 && rt.cls("NSApplication") != 0
+                assert rt.sel("isMainThread") != 0 && rt.sel("sharedApplication") != 0 && rt.sel("nextEventMatchingMask:untilDate:inMode:dequeue:") != 0
+            }
+            let cold = std.perf.now_ns() - start
+            let warm_start = std.perf.now_ns()
+            for _ in 0..10000 {
+                let rt = ObjcRt.open()
+                assert rt == reference
+                assert pump_symbols(rt).is_some()
+            }
+            let warm = std.perf.now_ns() - warm_start
+            std.sys.Stdio.eprintln("ui_idle_cache $count workers, 10000 open + pump symbols ns: before=$cold after=$warm")
+            assert tables.len() == count
+            let owner = LibDl.class_named(c"NSValue")
+            assert runtime_slot(owner, c"fall.macos.ObjcRt.v1".as_ptr()) != 0
+        }
+    } }
+}
+
+priv fn idle_surface(n: u64) -> HudSurface {
+    HudSurface { width: n.to_f64(), height: n.to_f64(), scale: 1.0, screen: 1, appearance: 1 }
+}
+
+priv fn settled_hud(reduced: bool) -> UiState needs { LibDl, std.Unsafe } {
+    let s = test_hud()
+    s.reduce_motion = reduced
+    s.emblem.drive.reduce_motion = reduced
+    for i in 0..240 { s.step_hud(.Idle, 1 + i*1000/60) }
+    assert s.emblem.settled()
+    move s
+}
+
+test "ui_idle_cache frame equality, failed presentation and exact scene changes" {
+    let drew = false
+    provide { std.Unsafe } { provide { LibDl, ObjcApi, CgDrawApi, RasterImageApi, OverlayBitmap } {
+        with_overlay_bitmap() { _rt, cg, ctx, _pixels =>
+            let r = BloodRaster {}
+            let full = BloodRaster {}
+            let s = settled_hud(true)
+            let scene = s.emblem.to_raster_scene(4000)
+            let bounds = draw_rect(0.0, 0.0, 192.0, 192.0)
+            r.draw_into_ctx(cg, 0, bounds, scene)
+            assert !r.submitted && r.presented.is_none()
+            r.draw_into_ctx(cg, ctx, bounds, scene)
+            assert r.submitted && r.presented.is_some()
+            // A hit must not even rewrite the intermediate software height field.
+            r.height[0] = -999.0
+            r.draw_into_ctx(cg, ctx, bounds, scene)
+            full.render(192, scene)
+            assert r.height[0] == -999.0 && r.rgba == full.rgba
+            let previous = full.rgba.clone()
+            scene.contour_r[0] += 10.0
+            r.draw_into_ctx(cg, 0, bounds, scene)
+            assert !r.submitted && r.rgba == previous
+            r.draw_into_ctx(cg, ctx, bounds, scene)
+            full.render(192, scene)
+            assert r.height[0] != -999.0 && r.rgba == full.rgba && r.rgba != previous
+            scene.albedo_r *= 0.5
+            r.draw_into_ctx(cg, ctx, bounds, scene)
+            full.render(192, scene)
+            assert r.rgba == full.rgba
+            r.render(64, scene)
+            assert r.presented.is_none()
+            r.draw_into_ctx(cg, ctx, bounds, scene)
+            assert r.rgba == full.rgba
+            drew = true
+        }
+    } }
+    assert drew
+}
+
+test "ui_idle_cache next tick wakeups do not wait for ambient cadence" {
+    provide { std.Unsafe } { provide { LibDl, ObjcApi, CoreSysApi } {
+        for n in [192u64, 288u64] {
+            let s = settled_hud(true)
+            let surface = idle_surface(n)
+            let bounds = draw_rect(0.0, 0.0, surface.width, surface.height)
+            assert hud_surface(0, bounds, 1.0, 1, 1).is_none()
+            assert hud_surface(2, bounds, 1.0, 1, 1) == .Some(surface)
+            bounds.w = 0.0
+            assert hud_surface(2, bounds, 1.0, 1, 1).is_none()
+            s.emblem_presented = .Some(hud_emblem_key(s, surface, false))
+            let hover = false
+            for i in 0..3600 {
+                s.tick_count += 1
+                match i {
+                    1 => { s.status_text("Changed") },
+                    2 => { hover = true },
+                    3 => { surface.scale = 2.0 },
+                    4 => { surface.appearance = 2 },
+                    5 => { surface.screen = 2 },
+                    6 => { s.level = 77 },
+                    7 => { surface.width += 1.0 },
+                    8 => { s.emblem_presented = .None },
+                    _ => (),
+                }
+                step_hud_frame(mut s, .Idle, 4001 + i*1000/60, false)
+                let key = hud_emblem_key(s, surface, hover)
+                assert (s.emblem_presented != .Some(key)) == (i >= 1 && i <= 8)
+                s.emblem_presented = .Some(key)
+            }
+        }
+    } }
+}
+
+// Exercise every scheduling decision. Sample 12 evenly spaced groups of
+// three old frames vs one retained frame to keep the unoptimized suite fast.
+// Timings exclude AppKit, scene construction, and the comparison pass.
+priv fn idle_replay(n: u64) needs { LibDl, std.Unsafe, std.sys.Stdio } {
+    let surface = idle_surface(n)
+    let bounds = draw_rect(0.0, 0.0, surface.width, surface.height)
+    let idle = settled_hud(false)
+    let reduced = settled_hud(true)
+    let active = settled_hud(false)
+    active.voice = 1
+    active.hud.capture = .On
+    let baseline = BloodRaster {}
+    let before = 0u64
+    let after = 0u64
+    let quiet = 0u64
+    let listening = 0u64
+    let hidden_frames = 0u64
+    let idle_frames = 0u64
+    let quiet_frames = 0u64
+    let active_frames = 0u64
+    let idle_waves = 0u64
+    let waves = 0u64
+    let different = 0u64
+    let error = 0u64
+    let peak = 0u64
+    for i in 0..3600 {
+        let now = 4001 + i*1000/60
+        if hud_surface(0, bounds, 1.0, 1, 1).is_some() { hidden_frames += 1 }
+        idle.tick_count = i
+        step_hud_frame(mut idle, .Idle, now, false)
+        let steady_wave = hud_wave_key(idle, surface)
+        if idle.wave_presented != .Some(steady_wave.clone()) { idle_waves += 1 }
+        idle.wave_presented = .Some(move steady_wave)
+        let key = hud_emblem_key(idle, surface, false)
+        let due = idle.emblem_presented != .Some(key)
+        if i % 300 < 6 && i % 2 == 0 {
+            let scene = idle.emblem.to_raster_scene(now)
+            let start = std.perf.now_ns()
+            baseline.render(n, scene)
+            before += std.perf.now_ns() - start
+            if due {
+                let t = std.perf.now_ns()
+                idle.raster.render(n, scene)
+                after += std.perf.now_ns() - t
+                assert idle.raster.rgba == baseline.rgba
+            } else {
+                let delta = 0u64
+                for j in 0..baseline.rgba.len() {
+                    let a = baseline.rgba[j].to_u64()
+                    let b = idle.raster.rgba[j].to_u64()
+                    delta += if a > b { a-b } else { b-a }
+                }
+                if delta != 0 { different += 1 }
+                error += delta
+                peak = std.num.max(peak, delta)
+            }
+        }
+        if due {
+            idle.emblem_presented = .Some(key)
+            idle_frames += 1
+        }
+        reduced.tick_count = i
+        step_hud_frame(mut reduced, .Idle, now, false)
+        let still = hud_emblem_key(reduced, surface, false)
+        if reduced.emblem_presented != .Some(still) {
+            let scene = reduced.emblem.to_raster_scene(now)
+            let t = std.perf.now_ns()
+            reduced.raster.render(n, scene)
+            quiet += std.perf.now_ns() - t
+            reduced.emblem_presented = .Some(still)
+            quiet_frames += 1
+        }
+        active.tick_count = i
+        active.level = if i % 2 == 0 { 250 } else { 750 }
+        active.visual.energy = active.level.to_f64()/1000.0
+        active.visual.bars_lo = if i % 2 == 0 { 0 } else { 255 }
+        step_hud_frame(mut active, .Listen, now, false)
+        let live = hud_emblem_key(active, surface, false)
+        if active.emblem_presented != .Some(live) {
+            if i % 300 == 0 {
+                let scene = active.emblem.to_raster_scene(now)
+                let t = std.perf.now_ns()
+                active.raster.render(n, scene)
+                listening += std.perf.now_ns() - t
+            }
+            active.emblem_presented = .Some(live)
+            active_frames += 1
+        }
+        let wave = hud_wave_key(active, surface)
+        if active.wave_presented != .Some(wave.clone()) { waves += 1 }
+        active.wave_presented = .Some(move wave)
+    }
+    baseline.render(n, reduced.emblem.to_raster_scene(64001))
+    assert reduced.raster.rgba == baseline.rgba
+    assert idle_frames == 600 && different > 0 && quiet_frames == 1 && hidden_frames == 0
+    assert active_frames == 1800 && waves == 3600 && idle_waves == 1
+    let mae = error.to_f64() / (24.0 * baseline.rgba.len().to_f64())
+    let worst = peak.to_f64() / baseline.rgba.len().to_f64()
+    std.sys.Stdio.eprintln("ui_idle_cache $n 3600 ticks scheduled: old=1800 hidden=$hidden_frames idle=$idle_frames reduced=$quiet_frames listen=$active_frames waves=$waves steady_waves=$idle_waves raster_ns: old36=$before idle12=$after reduced1=$quiet listen12=$listening held_different=$different/24 held_RGBA_MAE=$mae worst_frame_MAE=$worst")
+}
+
+test "ui_idle_cache minute replay 192" {
+    provide { std.Unsafe } { provide { LibDl, std.sys.Host } { idle_replay(192) } }
+}
+
+test "ui_idle_cache minute replay 288" {
+    provide { std.Unsafe } { provide { LibDl, std.sys.Host } { idle_replay(288) } }
+}
+
+
+test "ui_idle_cache Reduce Motion redraws the marquee once when scrolling stops" {
+    provide { std.Unsafe } { provide { LibDl } {
+        let s = test_hud()
+        s.marquee_state.text_width = 300.0
+        step_hud_marquee(mut s, 100)
+        assert s.marquee_state.offset > 0.0
+        s.marquee_pending = false
+        s.reduce_motion = true
+        step_hud_marquee(mut s, 117)
+        assert s.marquee_pending && s.marquee_state.offset == 0.0
+        s.marquee_pending = false
+        step_hud_marquee(mut s, 134)
+        assert !s.marquee_pending
+    } }
+}
+
+test "ui_idle_cache failed expose retries the same view and unchanged key" {
+    provide { std.Unsafe } { provide { LibDl } {
+        let s = settled_hud(true)
+        s.emblem_view = 1
+        s.wave = 2
+        s.marquee = 3
+        s.marquee_pending = false
+        let surface = idle_surface(192)
+        s.emblem_presented = .Some(hud_emblem_key(s, surface, false))
+        s.raster.submitted = true
+        s.wave_presented = .Some(hud_wave_key(s, surface))
+        begin_hud_draw(mut s, 1)
+        assert !s.raster.submitted && s.emblem_presented != .Some(hud_emblem_key(s, surface, false))
+        assert s.wave_presented.is_some() && !s.marquee_pending
+        begin_hud_draw(mut s, 2)
+        assert s.wave_presented != .Some(hud_wave_key(s, surface))
+        begin_hud_draw(mut s, 3)
+        assert s.marquee_pending
+    } }
+}
+
+test "ui_idle_cache reduced motion honors consumed dirty ticks and pokes" {
+    provide { std.Unsafe } { provide { LibDl } {
+        let s = settled_hud(true)
+        let phase = s.emblem.flow_phase
+        step_hud_frame(mut s, .Idle, 4001, false)
+        assert s.emblem.flow_phase == phase
+        step_hud_frame(mut s, .Idle, 4018, true)
+        assert s.emblem.flow_phase != phase
+        let surface = idle_surface(192)
+        let before = hud_emblem_key(s, surface, false)
+        poke_hud(mut s, draw_point(4.0, 2.0), 4020)
+        assert s.dirty
+        let dirty = std.mem.replace(mut s.dirty, false)
+        step_hud_frame(mut s, .Idle, 4035, dirty)
+        assert hud_emblem_key(s, surface, false) != before && s.emblem.liquid.active
+    } }
+}
+
+
+test "ui_idle_cache occlusion discards impulses and bounds bursts between ticks" {
+    provide { std.Unsafe } { provide { LibDl } {
+        let s = test_hud()
+        s.hud.panel_visible = true
+        let center = draw_point(0.0, 0.0)
+        for i in 0..1000 { s.signal(.Victory, center, i) }
+        assert s.process.impulses.len() == 64
+        suspend_hud(mut s)
+        assert s.process.impulses.is_empty()
+        for i in 0..3600 { s.signal(.Victory, center, i + 1000, false) }
+        assert s.process.impulses.is_empty()
+        s.step_process(4600, false, center)
+        assert !s.dirty && s.emblem.flare == 0.0
+        s.signal(.Victory, center, 4617)
+        s.step_process(4617, false, center)
+        assert s.dirty && s.emblem.flare > 0.0
+    } }
+}
