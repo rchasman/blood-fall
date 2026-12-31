@@ -146,6 +146,9 @@ priv fn dsl_annot_line(args: Vec<str>, move text: str, quoted: bool) -> Option<A
     if n == 2 && args[1] == "clear" && !quoted { return .Some(.AnnotateClear) }
     if n < 3 { return .None }
     if args[1] == "style" && !quoted { return dsl_style(args) }
+    if args[1] == "text" && n == 3 && !text.trim().is_empty() {
+        return .Some(.AnnotateText { at: dsl_target(args[2])?, label: move text })
+    }
     if args[1] == "circle" && n <= 4 {
         let radius = if n == 4 { dsl_number(args[3])? } else { 28.0 }
         return .Some(.AnnotateCircle { target: dsl_target(args[2])?, radius, label: move text })
@@ -293,17 +296,42 @@ priv fn dsl_stale_reference(text: str) -> bool {
     false
 }
 
-priv fn dsl_when(line: str, quote: u64, repeat: bool) -> Result<Action, str> {
+priv fn dsl_string(line: str, quote: u64) -> Option<(str, u64)> {
+    if quote >= line.len() || line.byte(quote) != '"' { return .None }
     let end = quote + 1
     while end < line.len() && line.byte(end) != '"' {
         if line.byte(end) == '\\' { end += 1 }
         end += 1
     }
-    if end >= line.len() { return .Err("invalid when clause") }
+    if end >= line.len() { return .None }
     let decoded = try std.json.decode<str>(line[quote..end + 1])
-    let .Ok(condition) = decoded else { return .Err("invalid when condition") }
-    if condition.trim().is_empty() { return .Err("invalid when clause") }
-    let tail = line[end + 1..line.len()]
+    let text = decoded.ok()?
+    if text.trim().is_empty() { return .None }
+    .Some((text, end + 1))
+}
+
+priv fn dsl_visual_strings(line: str, quote: u64, research: bool) -> Option<Action> {
+    let (title, next) = dsl_string(line, quote)?
+    let steps: Vec<str> = []
+    let pos = next
+    while pos < line.len() {
+        if steps.len() >= 8 || (line.byte(pos) != ' ' && line.byte(pos) != '\t') { return .None }
+        while pos < line.len() && (line.byte(pos) == ' ' || line.byte(pos) == '\t') { pos += 1 }
+        let (item, end) = dsl_string(line, pos)?
+        if research {
+            if end != line.len() { return .None }
+            return .Some(.Research { title, question: item })
+        }
+        steps.push(move item)
+        pos = end
+    }
+    if steps.len() < 2 { return .None }
+    .Some(.GuideStart { title, steps })
+}
+
+priv fn dsl_when(line: str, quote: u64, repeat: bool) -> Result<Action, str> {
+    let .Some((condition, next)) = dsl_string(line, quote) else { return .Err("invalid when condition") }
+    let tail = line[next..line.len()]
     let clause = tail.trim()
     if tail.len() == clause.len() || !(clause.starts_with("then ") || clause.starts_with("then\t")) { return .Err("invalid when clause") }
     let then_action = clause[5..clause.len()].trim()
@@ -313,6 +341,7 @@ priv fn dsl_when(line: str, quote: u64, repeat: bool) -> Result<Action, str> {
     if !words.is_empty() {
         match std.text.lower(words[0]) {
             "goal" => return .Err("when forbids goals"),
+            "app" | "research" | "guide" => return .Err("when forbids apps, research and guides"),
             "on" | "arm" | "policy" => return .Err("when forbids watchers and policies"),
             _ => {},
         }
@@ -327,6 +356,7 @@ priv fn dsl_when(line: str, quote: u64, repeat: bool) -> Result<Action, str> {
 
 priv fn dsl_unquoted(args: Vec<str>) -> Option<Action> {
     match args[0] {
+        "app" => if args.len() == 2 && args[1] == "close" { .Some(.MiniAppClose) } else { .None },
         "combo" => .Some(.Combo(parse_key_combo_args([args[i].clone() for i in 1..args.len()])?)),
         "stroke" => dsl_stroke(args),
         "hover" | "longpress" | "press" => dsl_gesture_line(args),
@@ -363,6 +393,7 @@ pub fn parse_dsl_line(raw: str) -> Option<Action> {
     let text = if quoted {
         if line.byte(quote - 1) != ' ' && line.byte(quote - 1) != '\t' { return .None }
         if args.len() == 1 && (args[0] == "when" || args[0] == "whenever") { return dsl_when(line, quote, args[0] == "whenever").ok() }
+        if args.len() == 1 && (args[0] == "research" || args[0] == "guide") { return dsl_visual_strings(line, quote, args[0] == "research") }
         let decoded = try std.json.decode<str>(line[quote..line.len()])
         decoded.ok()?
     } else { "" }
@@ -372,13 +403,20 @@ pub fn parse_dsl_line(raw: str) -> Option<Action> {
     dsl_unquoted(args)
 }
 
+priv const APP_HTML_LIMIT: u64 = 49_152
+
+@derive(Copy, Eq)
+priv enum DslBlock { None, Policy, App }
+
 pub struct DslStreamParser {
     priv buf: std.bytes.Bytes
-    priv in_policy: bool = false
-    priv policy_buf: str = ""
-    priv policy_lines: u64 = 0
+    priv block: DslBlock = .None
+    priv app_title: str = ""
+    priv skip_line: bool = false
+    priv block_buf: str = ""
+    priv block_lines: u64 = 0
     priv policy_bytes: u64 = 0
-    priv policy_rejected: bool = false
+    priv block_rejected: bool = false
     priv after_cr: bool = false
     priv consec_ws: u64 = 0
     priv consec_blanks: u64 = 0
@@ -395,37 +433,89 @@ pub fn DslStreamParser.runaway(p: DslStreamParser) -> Option<str> {
     p.runaway_reason.clone()
 }
 
-priv fn dsl_reject_policy(mut p: DslStreamParser, mut actions: Vec<Action>) {
-    if p.policy_rejected { return }
-    p.policy_rejected = true
-    p.policy_buf = ""
-    actions.push(.Rejected("policy block exceeds limit"))
+priv fn dsl_reject_block(mut p: DslStreamParser, mut actions: Vec<Action>, move reason: str) {
+    if p.block_rejected { return }
+    p.block_rejected = true
+    p.app_title = ""
+    p.block_buf = ""
+    actions.push(.Rejected(move reason))
+}
+
+priv fn dsl_open_app(mut p: DslStreamParser, mut actions: Vec<Action>, header: str) {
+    p.block = .App
+    p.block_lines = 0
+    p.block_rejected = false
+    let raw = header[3..header.len()].trim()
+    if dsl_string(raw, 0) is .Some((title, end)) && end == raw.len() {
+        p.app_title = move title
+    } else { dsl_reject_block(mut p, mut actions, "app expects a nonempty quoted title") }
+}
+
+priv fn dsl_app_size(p: DslStreamParser, line_bytes: u64) -> u64 {
+    let separator = if p.block_lines > 0 { 1u64 } else { 0u64 }
+    p.block_buf.len() + separator + line_bytes
+}
+
+priv fn dsl_app_line(mut p: DslStreamParser, mut actions: Vec<Action>, line: str) {
+    let marker = line.trim()
+    if marker == "endapp" {
+        p.block = .None
+        if p.block_rejected { return }
+        if p.block_buf.trim().is_empty() {
+            dsl_reject_block(mut p, mut actions, "app expects HTML")
+            return
+        }
+        actions.push(.MiniApp { title: std.mem.take(mut p.app_title), html: std.mem.take(mut p.block_buf) })
+        return
+    }
+    if p.block_rejected || marker.starts_with("```") { return }
+    if dsl_app_size(p, line.len()) > APP_HTML_LIMIT {
+        dsl_reject_block(mut p, mut actions, "app block exceeds limit")
+        return
+    }
+    if p.block_lines > 0 { p.block_buf.push("\n") }
+    p.block_buf.push(line)
+    p.block_lines += 1
 }
 
 priv fn dsl_flush(mut p: DslStreamParser, mut actions: Vec<Action>) {
+    if p.skip_line {
+        p.skip_line = false
+        return
+    }
     let line = p.buf.to_str() ?? ""
     p.buf.clear()
-    if p.in_policy {
+    if p.block == .App {
+        dsl_app_line(mut p, mut actions, line)
+        return
+    }
+    if p.block == .Policy {
         let body = line.trim()
-        p.policy_lines += 1
+        p.block_lines += 1
         p.policy_bytes += 1 + line.len()
-        if p.policy_lines > 64 || p.policy_bytes > 8192 { dsl_reject_policy(mut p, mut actions) }
+        if p.block_lines > 64 || p.policy_bytes > 8192 { dsl_reject_block(mut p, mut actions, "policy block exceeds limit") }
         // Drain through end, so rejected policy lines cannot become ordinary commands.
-        if !p.policy_rejected { p.policy_buf.push("\n$body") }
+        if !p.block_rejected { p.block_buf.push("\n$body") }
         if body == "end" {
-            p.in_policy = false
-            if !p.policy_rejected { actions.push(.Policy(std.mem.take(mut p.policy_buf))) }
+            p.block = .None
+            if !p.block_rejected { actions.push(.Policy(std.mem.take(mut p.block_buf))) }
         }
         return
     }
     let header = dsl_command(line)
+    if header == "app" || header.starts_with("app ") || header.starts_with("app\t") {
+        if header[3..header.len()].trim() != "close" {
+            dsl_open_app(mut p, mut actions, header)
+            return
+        }
+    }
     if header.starts_with("policy ") || header.starts_with("policy\t") {
-        p.in_policy = true
-        p.policy_lines = 1
+        p.block = .Policy
+        p.block_lines = 1
         p.policy_bytes = line.len()
-        p.policy_rejected = false
-        if p.policy_bytes > 8192 { dsl_reject_policy(mut p, mut actions) }
-        else { p.policy_buf = move header }
+        p.block_rejected = false
+        if p.policy_bytes > 8192 { dsl_reject_block(mut p, mut actions, "policy block exceeds limit") }
+        else { p.block_buf = move header }
         return
     }
     let norm = std.text.join(std.text.split_whitespace(line), " ")
@@ -454,11 +544,28 @@ priv fn dsl_flush(mut p: DslStreamParser, mut actions: Vec<Action>) {
 }
 
 priv fn dsl_buffer_byte(mut p: DslStreamParser, mut actions: Vec<Action>, byte: u8) {
-    if p.in_policy {
-        if p.policy_bytes + 1 + p.buf.len() >= 8192 { dsl_reject_policy(mut p, mut actions) }
+    if p.block == .Policy {
+        if p.policy_bytes + 1 + p.buf.len() >= 8192 { dsl_reject_block(mut p, mut actions, "policy block exceeds limit") }
         if p.buf.len() >= 8192 { return }
     }
+    if p.skip_line { return }
     p.buf.push_byte(byte)
+    if p.block != .App || dsl_app_size(p, p.buf.len()) <= APP_HTML_LIMIT { return }
+    // At capacity a possible terminator or fence still belongs to the framing.
+    let bytes = p.buf.view_of()
+    let start = 0u64
+    while start < bytes.len() && (bytes[start] == ' ' || bytes[start] == '\t') { start += 1 }
+    let fence = start + 3 <= bytes.len() && bytes[start] == '`' && bytes[start + 1] == '`' && bytes[start + 2] == '`'
+    if !fence {
+        let decoded = try p.buf.to_str()
+        if p.buf.len() <= APP_HTML_LIMIT && decoded is .Ok(line) {
+            let prefix = line.trim()
+            if "endapp".starts_with(prefix) || "```".starts_with(prefix) { return }
+        }
+        dsl_reject_block(mut p, mut actions, "app block exceeds limit")
+    }
+    p.buf.clear()
+    p.skip_line = true
 }
 
 pub fn DslStreamParser.feed(mut p: DslStreamParser, chunk: [u8]) -> Vec<Action> {
@@ -483,7 +590,7 @@ pub fn DslStreamParser.feed(mut p: DslStreamParser, chunk: [u8]) -> Vec<Action> 
 }
 
 pub fn DslStreamParser.partial_say(p: DslStreamParser) -> Option<str> {
-    if p.in_policy { return .None }
+    if p.block != .None { return .None }
     let bytes = p.buf.view_of()
     let end = bytes.len()
     while end > 0 && bytes[end - 1] >= 128 && bytes[end - 1] < 192 { end -= 1 }
@@ -511,13 +618,22 @@ pub fn DslStreamParser.finish(mut p: DslStreamParser, normal_stop: bool) -> Vec<
     if normal_stop && p.runaway_reason.is_none() && p.buf.len() > 0 {
         dsl_flush(mut p, mut actions)
     } else { p.buf.clear() }
-    if p.in_policy {
-        p.in_policy = false
-        p.policy_buf = ""
-        if !p.policy_rejected { actions.push(.Rejected("unterminated policy block")) }
+    if p.block != .None {
+        let kind = if p.block == .Policy { "policy" } else { "app" }
+        dsl_reject_block(mut p, mut actions, "unterminated $kind block")
+        p.block = .None
     }
+    p.skip_line = false
     p.after_cr = false
     actions
+}
+
+pub fn visual_prompt() -> str {
+    let prompt = "annot text x,y \"s\": label or Unicode formula. 2+ marks stay until cleared.\n"
+    prompt.push("app \"Title\", raw HTML lines, endapp: one offline interactive window; inline CSS/JS/SVG/canvas, under 12 KB. app close\n")
+    prompt.push("research \"Title\" \"question\": background answer card; keep working.\n")
+    prompt.push("guide \"Title\" \"step\" \"step\" ...: 2-8 user steps; mark step 1 in the same batch.")
+    prompt
 }
 
 pub fn system_prompt(mode: Mode) -> str {
