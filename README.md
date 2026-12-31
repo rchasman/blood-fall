@@ -19,7 +19,8 @@
     <a href="docs/realtime-bench-1.5-report.md"><img src="https://img.shields.io/badge/Realtime--Bench%201.5-53.3%25%20Pass%401-dc1f3a" alt="Realtime-Bench 1.5: 53.3% Pass@1"></a>
     <a href="https://blood-lang.org/"><img src="https://img.shields.io/badge/Blood-0.0.27-dc1f3a" alt="Blood 0.0.27"></a>
     <img src="https://img.shields.io/badge/0-non--Blood%20files-dc1f3a" alt="0 non-Blood files">
-    <img src="https://img.shields.io/badge/8.9%20MB-app-dc1f3a" alt="8.9 MB app">
+    <img src="https://img.shields.io/badge/0-vendored%20dylibs-dc1f3a" alt="0 vendored dylibs">
+    <img src="https://img.shields.io/badge/8.8%20MB-app-dc1f3a" alt="8.8 MB app">
     <a href="#project-checks"><img src="https://img.shields.io/badge/bandage-0%20findings-dc1f3a" alt="bandage: 0 findings"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-dc1f3a" alt="License: MIT"></a>
   </p>
@@ -35,14 +36,15 @@ After setup, you can run speech recognition and planning on your Mac without an 
 
 | Stage | Local model | Apple M5 Max |
 | --- | --- | ---: |
-| Detect speech | Silero VAD v6.2 with Accelerate | 21.8 µs/frame |
+| Detect speech | Silero VAD v6.2 with Accelerate | **9.1 µs/frame** (0 heap allocs) |
 | Check the voiceprint | WeSpeaker ResNet34 with Accelerate | 19.1 ms |
-| Transcribe speech | Qwen3-ASR-1.7B on Metal | 76.6 ms warm p50 for “Click Supabase.” |
+| Transcribe speech | Qwen3-ASR-1.7B on Pure Blood Metal | **47.7 ms warm p50** (`4.43 ms/tok` decode) |
+| Transcribe speech (Lite) | Whisper `base.en` on Pure Blood Metal (opt-in) | **18.3 ms warm** (148 MB, ~307 MB RAM) |
 | Plan actions | Qwen4-35B-A3B on oMLX | Up to 273 tok/s, 222 ms best warm turn |
 
 ### Hybrid (Why It Wins)
 
-Set `AI_GATEWAY_API_KEY` and `BLOODFALL_LOCAL=1` to use local oMLX with the AI Gateway planner. Routine clicks, typing and menu selections stay on the fast path. On the M5 Max, a reflex match took **33.8 ns**, local transcription of “Click Supabase.” took **76.6 ms** at warm p50, and a warm fast turn took as little as **222 ms**.
+Set `AI_GATEWAY_API_KEY` and `BLOODFALL_LOCAL=1` to use local oMLX with the AI Gateway planner. Routine clicks, typing and menu selections stay on the fast path. On the M5 Max, a reflex match took **33.8 ns**, local Pure Blood Metal transcription of “Click Supabase.” took **47.7 ms** at warm p50 (1.45x faster than the previous C++/ggml dylib), and a warm fast turn took as little as **222 ms**.
 
 Hard multi-step tasks can escalate automatically to the frontier planner, `google/gemini-4-neon-fast`. This keeps routine actions fast and adds cloud reasoning for complex tasks. Cloud requests can include screen content. See [Any Brain](#any-brain-byob) and [voice privacy settings](#voice).
 
@@ -57,7 +59,7 @@ Blood Fall models desktop automation on how a person actually achieves a goal in
 
 ## Architecture
 
-The signed **8.9 MB** `BloodFall.app` ships with **0 vendored dylibs**. Model weights are separate. The repository contains 0 `.c`, `.m`, `.mm`, `.h`, `.swift` or `.py` files.
+The signed **8.8 MB** `BloodFall.app` ships with **0 vendored dylibs**. Model weights are separate. The repository contains 0 `.c`, `.m`, `.mm`, `.h`, `.swift`, `.py` or `.metal` files.
 
 The effect-typed `pkg/core` has no ambient capabilities (`caps: []`). In `pkg/macos`, Blood calls `objc_msgSend`, CoreGraphics, CoreAudio, ScreenCaptureKit and IOKit directly through `@c_fn` and `@c_symbol`. The 100% Pure Blood voice stack calls macOS Accelerate for Silero VAD v6.2 and WeSpeaker ResNet34, and Apple Metal for Qwen3-ASR-1.7B and optional Whisper Lite.
 
@@ -99,16 +101,17 @@ All four local voice engines run in the app process in **100% Pure Blood**, with
 
 Before speech recognition (ASR), the pure Blood `declick` filter repairs brief mouth clicks and keyboard ticks. Qwen3-ASR maps the GGUF weights once and reuses the decoder cache when the screen vocabulary prefix matches exactly.
 
-Warm release measurements on an Apple M5 Max. Silero processed 500 frames with zero heap allocations. Qwen3-ASR transcribed “Click Supabase.” five times with the prompt `Supabase`.
+Warm release measurements on an Apple M5 Max. Silero processed 500 frames with zero heap allocations using compact convolutions and Cephes IEEE-754 polynomial math. Qwen3-ASR transcribed “Click Supabase.” five times with the prompt `Supabase` using 5-phase fused Metal decode (`4.43 ms/token`), a `6.65 ms` concurrent-QKV 24-layer Metal encoder, 8 KiB mixed-precision prefill GEMMs, and cached Metal selectors (0 heap allocations on the hot path).
 
 | Stage | Model | Warm time |
 | --- | --- | ---: |
-| Speech detection on CPU | `silero-vad-v6.2-F32.gguf` | 21.8 µs/frame |
-| Transcription on Metal | `Qwen3-ASR-1.7B-Q8_0.gguf` | **76.6 ms p50** |
+| Speech detection on CPU | `silero-vad-v6.2-F32.gguf` | **9.1 µs/frame** |
+| Transcription on Metal (default) | `Qwen3-ASR-1.7B-Q8_0.gguf` | **47.7 ms p50** |
+| Transcription on Metal (Lite, opt-in) | `ggml-base.en.bin` (148 MB) | **18.3 ms** |
 
 **Qwen3-ASR-1.7B** remains the default for its `ScreenVocabulary` support. The earlier model evaluation measured a **2.35% word error rate**. The 24 American English clips included background noise, technical terms and minimal pairs. Exact matches: **20/22** scored transcripts. The `ScreenVocabulary` prompt includes names and labels from the screen. Terms from `AXDocument` stay local.
 
-**Whisper Lite** is an optional Pure Blood Metal backend. Run `./scripts/fetch-local-models.sh whisper-lite` to install `ggml-base.en.bin` (148 MB), then set `BLOODFALL_ASR_BACKEND=whisper-lite`. Use `auto` to prefer Qwen3 and fall back to Whisper Lite when the Qwen3 model is missing. `BLOOD_FALL_WHISPER_MODEL` overrides the Whisper model path. The engine embeds its kernels in Blood, needs no `.m` or `.metal` files, and checks for cancellation before every decoder token. One warm release run of “Open Safari now” took **19.24 ms** on an M5 Max. This is a single command, not the Qwen3 benchmark above.
+**Whisper Lite** is an optional Pure Blood Metal backend for 8 GB and 16 GB Macs running local LLMs. Run `./scripts/fetch-local-models.sh whisper-lite` to install `ggml-base.en.bin` (148 MB, ~307 MB RAM), then set `BLOODFALL_ASR_BACKEND=whisper-lite`. Use `auto` to prefer Qwen3 and fall back to Whisper Lite when the Qwen3 model is missing. `BLOOD_FALL_WHISPER_MODEL` overrides the Whisper model path. The engine embeds its kernels in Blood, needs no `.m` or `.metal` files, and checks for cancellation before every decoder token. One warm release run of “Open Safari now” took **18.3 ms** on an M5 Max. This is a single command, not the Qwen3 benchmark above.
 
 [`scripts/voice-stream-test.sh`](scripts/voice-stream-test.sh) runs the local voice probe under a kernel-enforced `sandbox-exec` profile that denies network access. It first verifies that even a localhost TCP connection is blocked.
 
