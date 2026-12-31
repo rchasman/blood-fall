@@ -15,17 +15,25 @@ fn omlx_is_strict_loopback(url: str) -> bool {
     false
 }
 
-fn omlx_post(url: str, auth: str, body: str) -> (u64, str) needs { std.sys.Process } fails { std.sys.IoError } {
+priv fn omlx_spawn(url: str, auth: str, body: str, warm: bool) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command("/usr/bin/curl")
     cmd.args = ["-q", "--silent", "--write-out", "%{http_code}", "--globoff", "--noproxy", "*", "--connect-timeout", "3", "--max-time", "90",
         "--header", "Content-Type: application/json", "--header", "@-", "--data-binary", body.clone(), "--url", url.clone()]
-    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    if warm { cmd.args.push("--output"); cmd.args.push("/dev/null") }
+    let options = std.sys.SpawnOptions.piped()
+    if warm { options.own_group = false }
+    let child = std.sys.spawn_io(cmd, options)?
     if !auth.is_empty() {
-        if (try child.write_all("Authorization: $auth\n")).is_err() {
-            child.abort()
-            return (0, "")
+        child.write_all("Authorization: $auth\n") catch {
+            err => { child.abort(); fail err },
         }
     }
+    child.close_stdin()
+    move child
+}
+
+fn omlx_post(url: str, auth: str, body: str) -> (u64, str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = omlx_spawn(url, auth, body, false)?
     let response = child.close()?
     if response.status != (std.sys.Exit.Code { code: 0 }) { return (0, "") }
     let out = response.stdout
@@ -50,15 +58,69 @@ fn omlx_warm(config: fall.core.AgentConfig, send: (str, str, str) -> u64) -> str
     "ready"
 }
 
-fn start_omlx_warmup(config: fall.core.AgentConfig) -> Option<std.sys.Thread<()>> needs { std.sys.Threads, std.sys.Process } {
-    if config.local_base_url.is_empty() || !omlx_is_strict_loopback(config.local_base_url) { return .None }
-    match std.sys.Thread.spawn(config.clone(), { move local =>
-        let _ = omlx_warm(local, { url, auth, body =>
-            let (status, _) = omlx_post(url, auth, body) ?? (0, "")
-            status
-        })
-    }) {
-        .Ok(thread) => .Some(move thread),
-        .Err(_) => .None,
+priv struct OmlxWarmup {
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>
+    thread: std.sys.Thread<()>
+}
+
+priv fn warm_stopped(cancel: std.sync.Shared<std.sync.Atomic<bool>>, deadline: u64) -> bool needs { std.sys.Clock } {
+    std.sync.Shared.with(cancel, { flag => flag.load(.Acquire) }) || std.sys.Clock.now() >= deadline
+}
+
+priv fn warm_until(config: fall.core.AgentConfig, cancel: std.sync.Shared<std.sync.Atomic<bool>>, deadline: u64, send: (str, str, str) -> u64) -> str needs { std.sys.Clock } {
+    omlx_warm(config, { url, auth, body =>
+        if warm_stopped(cancel, deadline) { 0 } else { send(url, auth, body) }
+    })
+}
+
+priv fn warm_post(url: str, auth: str, body: str, cancel: std.sync.Shared<std.sync.Atomic<bool>>, deadline: u64) -> u64 needs { std.sys.Clock, std.sys.Process } {
+    // Keep the sole stdin write small even if curl has not begun reading yet.
+    if auth.len() > 4096 { return 0 }
+    let child = omlx_spawn(url, auth, body, true) ?? return 0
+    // Only this worker ever signals or reaps curl. Check again after spawn.
+    while !warm_stopped(cancel, deadline) {
+        let exited = child.wait_within(10_000_000) ?? break
+        if exited.is_some() {
+            let response = child.close() ?? return 0
+            if response.status != (std.sys.Exit.Code { code: 0 }) { return 0 }
+            return std.num.parse_u64(response.stdout) ?? 0
+        }
     }
+    stop_warm_child(move child)
+    0
+}
+
+priv fn stop_warm_child(move child: std.sys.IoChild) needs { std.sys.Process } {
+    let pid = child.pid()
+    if pid != 0 {
+        std.sys.Process.kill(pid.to_u64(), std.os.SIGTERM) ?? ()
+        let _ = child.wait_within(100_000_000) ?? .None
+    }
+    // abort sends SIGKILL only to a still-owned child and reaps it.
+    child.abort()
+}
+
+fn start_omlx_warmup(config: fall.core.AgentConfig) -> Option<OmlxWarmup> needs { std.sys.Threads, std.sys.Process, std.sys.Clock } {
+    if !omlx_is_strict_loopback(config.local_base_url) { return .None }
+    let cancel = std.sync.Shared.new_atomic<bool>(false)
+    let input = (config.clone(), cancel.share(), std.sys.Clock.now() + 90_000_000_000)
+    match std.sys.Thread.spawn(move input, { move args =>
+        let (local, stop, deadline) = move args
+        defer std.sync.Shared.release_atomic(move stop)
+        let _ = warm_until(local, stop, deadline, { url, auth, body => warm_post(url, auth, body, stop, deadline) })
+    }) {
+        .Ok(thread) => .Some(OmlxWarmup { cancel, thread }),
+        .Err(err) => {
+            let (_, stop, _) = move err.arg
+            std.sync.Shared.release_atomic(move stop)
+            std.sync.Shared.release_atomic(move cancel)
+            .None
+        },
+    }
+}
+
+fn stop_omlx_warmup(move warmup: OmlxWarmup) {
+    std.sync.Shared.with(warmup.cancel) { flag => flag.store(true, .Release) }
+    std.sys.Thread.join(move warmup.thread)
+    std.sync.Shared.release_atomic(move warmup.cancel)
 }
