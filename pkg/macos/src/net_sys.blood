@@ -28,6 +28,7 @@ priv struct NetRequest {
     headers: Vec<(str, str)>
     body: str
     hedge_ms: u64 = 4000
+    headers_ms: u64 = 15000
 }
 
 priv const NET_BUFFER_BYTES: u64 = 262_144
@@ -61,7 +62,128 @@ priv struct NetSlot {
     thread: std.sys.Thread<()>
 }
 
+// Fixed slots bound both outstanding lookups and worker count. A timed-out
+// waiter drops its interest, never the resolver's hostname or scratch space.
+priv struct DnsFlight {
+    host: str = ""
+    waiters: u64 = 0
+    ready: bool = false
+    addresses: Vec<str> = []
+}
+
+priv struct DnsClient {
+    flights: std.sync.Shared<std.sync.Mutex<Vec<DnsFlight>>>
+    send: std.sync.Sink<(u64, str)>
+}
+
+priv struct DnsPool {
+    client: DnsClient
+    jobs: std.sync.Channel<(u64, str)>
+    workers: Vec<std.sys.Thread<()>>
+}
+
+priv fn share_dns(client: DnsClient) -> DnsClient {
+    DnsClient { flights: client.flights.share(), send: client.send.share() }
+}
+
+priv fn release_dns(move client: DnsClient) {
+    std.sync.Shared.release_mutex(move client.flights)
+    std.sync.Sink.release(move client.send)
+}
+
+priv fn open_dns(limit: u64) -> DnsPool needs { std.sys.Threads, http.HostLookup } {
+    let jobs = std.sync.Channel.new<(u64, str)>(limit)
+    let workers = std.Vec.new_linear<std.sys.Thread<()>>()
+    let flights = std.sync.Shared.new_mutex(Vec.new<DnsFlight>())
+    for _ in 0..limit {
+        let input = (jobs.with_receiver({ rx => rx.share() }), flights.share())
+        match std.sys.Thread.spawn(move input, { move args =>
+            let (rx, state) = move args
+            defer std.sync.Receiver.release(move rx)
+            defer std.sync.Shared.release_mutex(move state)
+            loop {
+                let (index, host) = rx.recv() ?? break
+                let addresses = http.HostLookup.resolve(host) ?? []
+                std.sync.Shared.with_mutex(state) { mut slots =>
+                    if slots[index].waiters == 0 { slots[index] = DnsFlight {} }
+                    else {
+                        slots[index].addresses = move addresses
+                        slots[index].ready = true
+                    }
+                }
+            }
+        }) {
+            .Ok(worker) => {
+                workers.push_linear(move worker)
+                std.sync.Shared.with_mutex(flights) { mut slots => slots.push(DnsFlight {}) }
+            },
+            .Err(err) => {
+                let (rx, state) = move err.arg
+                std.sync.Receiver.release(move rx)
+                std.sync.Shared.release_mutex(move state)
+            },
+        }
+    }
+    DnsPool { client: DnsClient { flights, send: jobs.sink() }, jobs, workers }
+}
+
+priv fn close_dns(move pool: DnsPool) {
+    release_dns(move pool.client)
+    std.sync.Channel.release(move pool.jobs)
+    std.Vec.drain_with(move pool.workers) { move worker => std.sys.Thread.join(move worker) }
+}
+
+priv fn dns_begin(client: DnsClient, host: str) -> Option<u64> {
+    std.sync.Shared.with_mutex(client.flights) { mut slots =>
+        let free: Option<u64> = .None
+        for i in 0..slots.len() {
+            if slots[i].host.is_empty() { free = .Some(i); continue }
+            if slots[i].host == host && !slots[i].ready {
+                slots[i].waiters += 1
+                return .Some(i)
+            }
+        }
+        let i = free ?? return .None
+        if client.send.try_send((i, host.clone())) is .Err(_) { return .None }
+        slots[i] = DnsFlight { host: host.clone(), waiters: 1 }
+        .Some(i)
+    }
+}
+
+priv fn dns_wait(client: DnsClient, host: str, deadline: u64, active: || -> bool) -> Option<Vec<str>> needs { std.sys.Clock } {
+    if !active() || std.sys.Clock.now() >= deadline { return .None }
+    if host.is_empty() { return .Some([]) }
+    // Match http.DnsLookup's literal handling. The reactor still applies the
+    // caller's address policy to these addresses during request preparation.
+    let bare = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+    if http.parse_ip(bare) is .Some(_) { return .Some([bare]) }
+    if (std.sync.Shared.with_mutex(client.flights) { mut slots => slots.is_empty() }) { return .Some([]) }
+    let backoff: u64 = 1_000_000
+    let index = loop {
+        let now = std.sys.Clock.now()
+        if !active() || now >= deadline { return .None }
+        if dns_begin(client, host) is .Some(i) { break i }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(deadline - now, backoff)))
+        backoff = std.num.min(backoff * 2, 5_000_000)
+    }
+    loop {
+        let now = std.sys.Clock.now()
+        let stop = !active() || now >= deadline
+        let result: Option<Vec<str>> = std.sync.Shared.with_mutex(client.flights) { mut slots =>
+            if !stop && !slots[index].ready { return .None }
+            slots[index].waiters -= 1
+            let addresses = slots[index].addresses.clone()
+            if slots[index].ready && slots[index].waiters == 0 { slots[index] = DnsFlight {} }
+            .Some(move addresses)
+        }
+        if stop { return .None }
+        if result is .Some(_) { return result }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(deadline - now, 1_000_000)))
+    }
+}
+
 priv struct NetWorkerInput {
+    dns: DnsClient
     active: std.sync.Shared<std.sync.Mutex<Option<NetStream>>>
     requests: std.sync.Channel<NetJob>
     roots: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<tls.TrustStore>>>>
@@ -145,7 +267,7 @@ priv fn net_close(mut core: http.ClientReactorCore, move body: http.BodyHandle, 
     let _ = core.submit_close(move body, mode, std.sys.Clock.now()) ?? return
 }
 
-priv fn net_run(mut core: http.ClientReactorCore, input: NetWorkerInput, state: std.sync.Shared<std.sync.Mutex<NetStreamState>>, request: NetRequest) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+priv fn net_run(mut core: http.ClientReactorCore, input: NetWorkerInput, state: std.sync.Shared<std.sync.Mutex<NetStreamState>>, request: NetRequest) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     let config = core.config()
     let wake = core.waker(std.sys.Token { raw: 0 }) ?? return net_fail(state, .Prepare, "cannot create network waker")
     let cancelled = std.sync.Shared.with_mutex(state) { mut s =>
@@ -154,8 +276,13 @@ priv fn net_run(mut core: http.ClientReactorCore, input: NetWorkerInput, state: 
         s.cancelled
     }
     if cancelled { return false }
+    let started = std.sys.Clock.now()
+    let deadline = started + request.headers_ms * 1_000_000
     let url = http.parse_url(request.url) ?? return net_fail(state, .Prepare, "invalid request URL")
-    let addresses = http.HostLookup.resolve(url.host) ?? return net_fail(state, .Resolve, "host lookup failed")
+    let resolved = dns_wait(input.dns, url.host, deadline) { =>
+        std.sync.Shared.with_mutex(state) { mut s => !s.cancelled }
+    }
+    let addresses = resolved ?? return net_fail(state, .HeadersTimeout, "host lookup deadline expired")
     if addresses.is_empty() { return net_fail(state, .Resolve, "host lookup returned no addresses") }
     if (std.sync.Shared.with_mutex(state) { mut s => s.cancelled }) { return false }
     let secure = url.scheme is .Https
@@ -165,14 +292,20 @@ priv fn net_run(mut core: http.ClientReactorCore, input: NetWorkerInput, state: 
         .Err(_) => return net_fail(state, .Prepare, "cannot prepare HTTP request"),
     }
     if (std.sync.Shared.with_mutex(state) { mut s => s.cancelled }) { prepared.zeroize(); return false }
-    let started = std.sys.Clock.now()
-    let ticket = match try core.submit_open(move prepared, started) {
+    if std.sys.Clock.now() >= deadline {
+        prepared.zeroize()
+        return net_fail(state, .HeadersTimeout, "request deadline expired before open")
+    }
+    let submitted = std.sys.Clock.now()
+    let ticket = match try core.submit_open(move prepared, submitted) {
         .Ok(opened) => opened,
         .Err(err) => { net_transport_error(state, err, false); return false },
     }
     let hedge: Option<http.ReactorTicket> = .None
     let hedge_pending = request.hedge_ms > 0
     let primary_live = true
+    let held_status: u16 = 0
+    let held_retry = ""
     let winner: Option<http.ReactorTicket> = .None
     let handle: Option<http.BodyHandle> = .None
     let success = false
@@ -183,6 +316,11 @@ priv fn net_run(mut core: http.ClientReactorCore, input: NetWorkerInput, state: 
     loop {
         let (cancelled, room) = std.sync.Shared.with_mutex(state) { mut s => (s.cancelled, NET_BUFFER_BYTES - s.data.len()) }
         if cancelled || done { break }
+        let awaiting = winner.is_none() || !success
+        if awaiting && std.sys.Clock.now() >= deadline {
+            if winner.is_none() && held_status == 0 { net_fail(state, .HeadersTimeout, "response headers deadline expired") }
+            break
+        }
         if room == 0 {
             let space = std.sync.Shared.with_mutex(state) { mut s => s.space.with_receiver({ rx => rx.share() }) }
             let _ = space.recv() ?? false
@@ -198,51 +336,71 @@ priv fn net_run(mut core: http.ClientReactorCore, input: NetWorkerInput, state: 
         }
         if !core.has_events() {
             let wait: Option<u64> = .None
+            let now = std.sys.Clock.now()
+            if awaiting {
+                if now >= deadline { continue }
+                wait = .Some(deadline - now)
+            }
             if hedge_pending {
-                let elapsed = std.sys.Clock.now() - started
+                let elapsed = now - submitted
                 let delay = request.hedge_ms * 1_000_000
                 if elapsed >= delay {
                     hedge_pending = false
                     // Each open gets its own reactor slot. No per-host connection limit queues the twin.
                     if move net_prepare(config, input, request, secure, addresses) is .Ok(twin) {
-                        if (std.sync.Shared.with_mutex(state) { mut s => s.cancelled }) { twin.zeroize(); break }
+                        if std.sys.Clock.now() >= deadline || (std.sync.Shared.with_mutex(state) { mut s => s.cancelled }) { twin.zeroize(); continue }
                         if (try core.submit_open(move twin, std.sys.Clock.now())) is .Ok(other) { hedge = .Some(other) }
                     }
                     continue
                 }
-                wait = .Some(delay - elapsed)
+                wait = .Some(std.num.min(delay - elapsed, deadline - now))
             }
             let .Ok(_) = try core.poll_once(wait) else {
                 net_fail(state, .Disconnected, "network poll failed")
                 break
             }
         }
+        // A poll can return readiness and a deadline in the same wakeup.
+        if awaiting && std.sys.Clock.now() >= deadline { continue }
         let events = core.take_events()
         for event in move events {
             match move event {
                 .Opened { slot, gen, response } => {
                     let (status, headers, body) = response.into_parts()
-                    if winner is .Some(_) {
+                    let opened = http.ReactorTicket { slot, gen }
+                    if winner is .Some(_) || (opened != ticket && hedge != .Some(opened)) {
                         net_close(mut core, move body, .Abort)
                         continue
                     }
-                    let opened = http.ReactorTicket { slot, gen }
-                    winner = .Some(opened)
                     hedge_pending = false
+                    let retryable = status == 429 || (status >= 500 && status < 600)
+                    let retry = headers.get("retry-after") ?? ""
+                    if retryable {
+                        if !retry.is_empty() && (held_retry.is_empty() || (std.num.parse_u64(retry) ?? 0) > (std.num.parse_u64(held_retry) ?? 0)) {
+                            held_retry = retry.clone()
+                        }
+                        // Only wait for an already submitted peer. A 429 must never trigger another upload.
+                        if opened == ticket { primary_live = false } else { hedge = .None }
+                        if primary_live || hedge is .Some(_) {
+                            held_status = status
+                            net_close(mut core, move body, .Abort)
+                            continue
+                        }
+                    }
+                    winner = .Some(opened)
                     if opened != ticket { let _ = core.submit_cancel(ticket, std.sys.Clock.now()) }
                     if hedge is .Some(other) && opened != other { let _ = core.submit_cancel(other, std.sys.Clock.now()) }
                     success = status >= 200 && status < 300
                     std.sync.Shared.with_mutex(state) { mut s =>
                         s.status = status.to_i32()
-                        if status == 429 || status == 503 || status == 529 {
-                            s.retry_after = headers.get("retry-after") ?? ""
-                        }
+                        if retryable { s.retry_after = held_retry.clone() }
                     }
                     let old = std.mem.replace(mut handle, .Some(move body))
                     if move old is .Some(prev) { net_close(mut core, move prev, .Abort) }
                     read = true
                 },
-                .ReadDone { chunk, .. } => {
+                .ReadDone { slot, gen, chunk } => {
+                    if winner != .Some(http.ReactorTicket { slot, gen }) { continue }
                     complete = chunk.done
                     done = complete
                     if success {
@@ -259,16 +417,17 @@ priv fn net_run(mut core: http.ClientReactorCore, input: NetWorkerInput, state: 
                     read = true
                 },
                 .OpenFailed { slot, gen, err, .. } => {
-                    if winner is .Some(_) { continue }
                     let failed = http.ReactorTicket { slot, gen }
+                    if winner is .Some(_) || (failed != ticket && hedge != .Some(failed)) { continue }
                     if failed == ticket { primary_live = false }
                     if hedge == .Some(failed) { hedge = .None }
                     if !primary_live && hedge.is_none() {
-                        net_transport_error(state, err, false)
+                        if held_status == 0 { net_transport_error(state, err, false) }
                         done = true
                     }
                 },
-                .ReadFailed { err, .. } => {
+                .ReadFailed { slot, gen, err } => {
+                    if winner != .Some(http.ReactorTicket { slot, gen }) { continue }
                     net_transport_error(state, err, true)
                     done = true
                 },
@@ -280,6 +439,9 @@ priv fn net_run(mut core: http.ClientReactorCore, input: NetWorkerInput, state: 
                 },
             }
         }
+    }
+    if winner.is_none() && held_status != 0 {
+        std.sync.Shared.with_mutex(state) { mut s => s.status = held_status.to_i32(); s.retry_after = move held_retry }
     }
     if !success && winner is .Some(_) {
         let message = net_diagnostic(diagnostic.into_vec())
@@ -327,16 +489,17 @@ priv fn release_roots(move cache: std.sync.Shared<std.sync.Mutex<Option<std.sync
 }
 
 priv fn release_input(move input: NetWorkerInput) {
+    release_dns(move input.dns)
     release_active(move input.active)
     release_roots(move input.roots)
     std.sync.Channel.close_drain(move input.requests) { move job => release_net_state(move job.state) }
 }
 
-priv fn net_worker(move input: NetWorkerInput) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+priv fn net_worker(move input: NetWorkerInput) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     provide { tls.Unaudited } { net_worker_tls(move input) }
 }
 
-priv fn net_worker_tls(move input: NetWorkerInput) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+priv fn net_worker_tls(move input: NetWorkerInput) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     defer release_input(move input)
     let config = http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_total: 8, max_idle_per_host: 4 }
     let core = loop {
@@ -372,7 +535,7 @@ priv fn net_finish(input: NetWorkerInput, move state: std.sync.Shared<std.sync.M
     release_net_state(move state)
 }
 
-priv fn net_dispatch(mut slots: Vec<NetSlot>, roots: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<tls.TrustStore>>>>, state: std.sync.Shared<std.sync.Mutex<NetStreamState>>) -> Option<std.sync.Sink<NetJob>> needs { std.sys.Threads, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+priv fn net_dispatch(mut slots: Vec<NetSlot>, dns: DnsClient, roots: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<tls.TrustStore>>>>, state: std.sync.Shared<std.sync.Mutex<NetStreamState>>) -> Option<std.sync.Sink<NetJob>> needs { std.sys.Threads, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     for i in 0..slots.len() {
         let reserved = std.sync.Shared.with_mutex(slots[i].active) { mut current =>
             if current is .Some(_) { return false }
@@ -386,7 +549,7 @@ priv fn net_dispatch(mut slots: Vec<NetSlot>, roots: std.sync.Shared<std.sync.Mu
     let active = std.sync.Shared.new_mutex(Option.Some(NetStream { state: state.share() }))
     let requests = std.sync.Channel.new<NetJob>(1)
     let send = requests.sink()
-    let input = NetWorkerInput { active: active.share(), requests, roots: roots.share() }
+    let input = NetWorkerInput { dns: share_dns(dns), active: active.share(), requests, roots: roots.share() }
     match std.sys.Thread.spawn(move input, { move args => net_worker(move args) }) {
         .Ok(thread) => {
             let sender = send.share()
@@ -403,9 +566,9 @@ priv fn net_dispatch(mut slots: Vec<NetSlot>, roots: std.sync.Shared<std.sync.Mu
     }
 }
 
-priv fn net_stream_start(mut slots: Vec<NetSlot>, roots: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<tls.TrustStore>>>>, move request: NetRequest) -> u64 needs { std.sys.Threads, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+priv fn net_stream_start(mut slots: Vec<NetSlot>, dns: DnsClient, roots: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<tls.TrustStore>>>>, move request: NetRequest) -> u64 needs { std.sys.Threads, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let state = net_state()
-    let .Some(sender) = net_dispatch(mut slots, roots, state) else { return net_failed_stream(move state) }
+    let .Some(sender) = net_dispatch(mut slots, dns, roots, state) else { return net_failed_stream(move state) }
     defer std.sync.Sink.release(move sender)
     let job = NetJob { state: state.share(), request }
     if sender.send(move job) is .Err(error) {
@@ -529,6 +692,7 @@ priv struct NetLaunch {
 }
 
 priv struct NetLauncher {
+    dns: DnsPool
     send: std.sync.Sink<NetLaunch>
     thread: Option<std.sys.Thread<()>>
 }
@@ -536,7 +700,11 @@ priv struct NetLauncher {
 priv fn open_launcher() -> NetLauncher needs { std.sys.Threads, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     let jobs = std.sync.Channel.new<NetLaunch>(0)
     let send = jobs.sink()
-    let thread: Option<std.sys.Thread<()>> = match std.sys.Thread.spawn(move jobs, { move requests =>
+    let dns = open_dns(4)
+    let input = (move jobs, share_dns(dns.client))
+    let thread: Option<std.sys.Thread<()>> = match std.sys.Thread.spawn(move input, { move args =>
+        let (requests, resolver) = move args
+        defer release_dns(move resolver)
         let roots = std.sync.Shared.new_mutex(Option.None<std.sync.Shared<tls.TrustStore>>)
         defer release_roots(move roots)
         let slots = std.Vec.new_linear<NetSlot>()
@@ -549,7 +717,7 @@ priv fn open_launcher() -> NetLauncher needs { std.sys.Threads, std.sys.Net, std
         }
         loop {
             let job = requests.recv() ?? break
-            let id = net_stream_start(mut slots, roots, move job.request)
+            let id = net_stream_start(mut slots, resolver, roots, move job.request)
             if job.reply.send(id) is .Err(_) { net_stream_cancel(id) }
             std.sync.Sink.release(move job.reply)
         }
@@ -557,16 +725,19 @@ priv fn open_launcher() -> NetLauncher needs { std.sys.Threads, std.sys.Net, std
     }) {
         .Ok(worker) => .Some(move worker),
         .Err(err) => {
-            std.sync.Channel.close_drain(move err.arg) { move job => std.sync.Sink.release(move job.reply) }
+            let (requests, resolver) = move err.arg
+            release_dns(move resolver)
+            std.sync.Channel.close_drain(move requests) { move job => std.sync.Sink.release(move job.reply) }
             .None
         },
     }
-    NetLauncher { send, thread }
+    NetLauncher { dns, send, thread }
 }
 
 priv fn close_launcher(move launcher: NetLauncher) {
     std.sync.Sink.release(move launcher.send)
     if move launcher.thread is .Some(worker) { std.sys.Thread.join(move worker) }
+    close_dns(move launcher.dns)
 }
 
 pub layer NetWorker.Live: NetWorker needs { std.sys.Threads, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {

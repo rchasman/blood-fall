@@ -135,6 +135,7 @@ pub struct CloudSttJob {
 }
 
 priv struct SttInput {
+    dns: DnsClient
     jobs: std.sync.Channel<CloudSttJob>
     roots: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<tls.TrustStore>>>>
     replies: std.sync.Sink<(u64, CloudSttState)>
@@ -198,11 +199,11 @@ priv fn stt_request(config: CloudSttConfig, vocab: Vec<str>, wav: [u8], boundary
     .Some(move request)
 }
 
-priv fn stt_exchange(job: CloudSttJob, input: SttInput, wav: [u8], vocab: Vec<str>) -> CloudSttState needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+priv fn stt_exchange(job: CloudSttJob, input: SttInput, wav: [u8], vocab: Vec<str>) -> CloudSttState needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     provide { tls.Unaudited } { stt_exchange_tls(job, input, wav, vocab) }
 }
 
-priv fn stt_exchange_tls(job: CloudSttJob, input: SttInput, wav: [u8], vocab: Vec<str>) -> CloudSttState needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+priv fn stt_exchange_tls(job: CloudSttJob, input: SttInput, wav: [u8], vocab: Vec<str>) -> CloudSttState needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     let config = job.config
     let local = url_is_loopback(config.url)
     let url = http.parse_url(config.url) ?? return .Failed(0, "Invalid STT endpoint")
@@ -211,8 +212,10 @@ priv fn stt_exchange_tls(job: CloudSttJob, input: SttInput, wav: [u8], vocab: Ve
     let core = http.ClientReactorCore.open(options) ?? return .Failed(0, "Cloud STT unavailable")
     defer core.shutdown()
     let addresses = if local { stt_loopback_addresses(url.host) } else {
-        http.HostLookup.resolve(url.host) ?? return .Failed(0, "Cloud STT host unavailable")
+        let resolved = dns_wait(input.dns, url.host, job.deadline) { => stt_active(input.active, job.id) }
+        resolved ?? return .Failed(0, "Cloud STT timed out")
     }
+    if addresses.is_empty() { return .Failed(0, "Cloud STT host unavailable") }
     let now = std.sys.Clock.now()
     if !stt_active(input.active, job.id) || now >= job.deadline { return .Failed(0, "Cloud STT timed out") }
     request.timeout = http.ClientTimeout { total_ms: (job.deadline - now + 999_999) / 1_000_000 }
@@ -268,13 +271,14 @@ priv fn stt_exchange_tls(job: CloudSttJob, input: SttInput, wav: [u8], vocab: Ve
 }
 
 priv fn close_stt_input(move input: SttInput) {
+    release_dns(move input.dns)
     release_roots(move input.roots)
     std.sync.Channel.release(move input.jobs)
     std.sync.Sink.release(move input.replies)
     std.sync.Shared.release_atomic(move input.active)
 }
 
-priv fn stt_worker(move input: SttInput) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+priv fn stt_worker(move input: SttInput) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     defer close_stt_input(move input)
     loop {
         let job = input.jobs.recv() ?? break
@@ -297,12 +301,12 @@ priv struct SttWorker {
     thread: Option<std.sys.Thread<()>>
 }
 
-priv fn open_stt(roots: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<tls.TrustStore>>>>) -> SttWorker needs { std.sys.Threads, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+priv fn open_stt(dns: DnsPool, roots: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<tls.TrustStore>>>>) -> SttWorker needs { std.sys.Threads, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let jobs = std.sync.Channel.new<CloudSttJob>(1)
     let send = jobs.sink()
     let replies = std.sync.Channel.new<(u64, CloudSttState)>(2)
     let active = std.sync.Shared.new_atomic<u64>(0)
-    let input = SttInput { roots: roots.share(), jobs, replies: replies.sink(), active: active.share() }
+    let input = SttInput { dns: share_dns(dns.client), roots: roots.share(), jobs, replies: replies.sink(), active: active.share() }
     let thread: Option<std.sys.Thread<()>> = match std.sys.Thread.spawn(move input, { move args => stt_worker(move args) }) {
         .Ok(worker) => .Some(move worker),
         .Err(err) => { close_stt_input(move err.arg); .None },
@@ -382,9 +386,11 @@ priv fn stt_poll(worker: SttWorker, id: u64, now: u64) -> CloudSttState {
 pub layer SttJobs.Live: SttJobs needs { std.sys.Threads, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     let roots: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<tls.TrustStore>>>> = std.sync.Shared.new_mutex(Option.None<std.sync.Shared<tls.TrustStore>>)
     defer release_roots(move roots)
-    let first: SttWorker = open_stt(roots)
+    let dns: DnsPool = open_dns(2)
+    defer close_dns(move dns)
+    let first: SttWorker = open_stt(dns, roots)
     defer close_stt(move first)
-    let second: SttWorker = open_stt(roots)
+    let second: SttWorker = open_stt(dns, roots)
     defer close_stt(move second)
     let sequence: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1)
     let breaker: std.sync.Mutex<LocalSttBreaker> = std.sync.Mutex.new(LocalSttBreaker {})

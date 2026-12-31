@@ -1,0 +1,276 @@
+namespace fall.macos
+
+priv fn read_upload(peer: std.os.Fd, body: str) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let wire = std.bytes.Bytes.new()
+    while !(wire.to_str() ?? "").ends_with("\r\n\r\n$body") {
+        if std.sys.Net.recv_upto(peer, mut wire, 65536)? == 0 { break }
+    }
+    wire.len()
+}
+
+test "net_resilience retryable headers do not discard a successful twin in either order" {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
+        let launcher = open_launcher()
+        defer close_launcher(move launcher)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close(move listener) ?? ()
+        let port = std.sys.Net.local_port(listener)?
+        let body = ""
+        for _ in 0..1024 { body.push("abcdefgh") }
+        for status in [503u16, 429] {
+            for primary in [true, false] {
+                let started = std.sys.Clock.now()
+                let id = net_launch(launcher, NetRequest { url: "http://127.0.0.1:$port/chat", headers: [("Accept", "text/event-stream")], body: body.clone(), hedge_ms: 10 })
+                defer net_stream_cancel(id)
+                let a = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close(move a) ?? ()
+                let b = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close(move b) ?? ()
+                let bytes = read_upload(a, body)?
+                assert read_upload(b, body)? == bytes && bytes > body.len()
+                let busy = std.bytes.of_str("HTTP/1.1 $status Busy\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                if primary { std.sys.Net.send(a, busy)? } else { std.sys.Net.send(b, busy)? }
+                assert net_stream_read(id, 70).code == -2
+                let ok = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                if primary { std.sys.Net.send(b, ok)? } else { std.sys.Net.send(a, ok)? }
+                let result = net_stream_read(id, 500)
+                assert result.status == 200 && result.code == 1 && std.text.from_utf8_slice(result.data)? == "ok"
+                assert net_stream_read(id, 500).code == 0
+                std.sys.Stdio.eprintln("$status primary=$primary elapsed_us=${(std.sys.Clock.now() - started) / 1000} wire_bytes=${2 * bytes}")
+            }
+        }
+    }
+}
+
+priv layer BlackholeLookup: http.HostLookup needs { std.sys.Clock } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        std.sys.Clock.sleep(std.time.millis(500))
+        []
+    }
+}
+
+priv layer ShortLookup: http.HostLookup needs { std.sys.Clock } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        std.sys.Clock.sleep(std.time.millis(30))
+        ["127.0.0.1"]
+    }
+}
+
+priv fn serve_dns_request(listener: std.os.Fd, timeout_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll) ?? ()
+    let events: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), .{ raw: 1 }, .of(.Readable))?
+    if std.sys.Poll.wait(mut poll, mut events, .Some(timeout_ns))? == 0 { return false }
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close(move peer) ?? ()
+    if read_upload(peer, "")? == 0 { return false }
+    std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))?
+    true
+}
+
+test "net_resilience DNS saturation queues six healthy hosts behind four workers" {
+    provide { std.sys.Host, std.sys.Threads.Live, ShortLookup } {
+        let launcher = open_launcher()
+        defer close_launcher(move launcher)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close(move listener) ?? ()
+        let port = std.sys.Net.local_port(listener)?
+        let ids: Vec<u64> = []
+        for n in 0..6 {
+            ids.push(net_launch(launcher, NetRequest { url: "http://healthy$n.test:$port/", headers: [], body: "", headers_ms: 500 }))
+        }
+        for _ in ids { assert serve_dns_request(listener, 250_000_000)? }
+        for id in ids {
+            let result = net_stream_read(id, 200)
+            net_stream_cancel(id)
+            assert result.status == 200 && result.code == 0
+        }
+    }
+}
+
+test "net_resilience DNS saturation does not block IP literals" {
+    provide { std.sys.Host, std.sys.Threads.Live, BlackholeLookup } {
+        let launcher = open_launcher()
+        defer close_launcher(move launcher)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close(move listener) ?? ()
+        let port = std.sys.Net.local_port(listener)?
+        let ids: Vec<u64> = []
+        let deadline = std.sys.Clock.now() + 200_000_000
+        for n in 0..4 {
+            ids.push(net_launch(launcher, NetRequest { url: "http://blocked$n.test/", headers: [], body: "" }))
+        }
+        while dns_usage(launcher.dns) != (4, 4) { assert std.sys.Clock.now() < deadline }
+        let id = net_launch(launcher, NetRequest { url: "http://127.0.0.1:$port/", headers: [], body: "" })
+        defer net_stream_cancel(id)
+        assert serve_dns_request(listener, 100_000_000)?
+        let result = net_stream_read(id, 100)
+        assert result.status == 200 && result.code == 0
+        for host in ["::1", "[::1]"] {
+            let resolved = dns_wait(launcher.dns.client, host, std.sys.Clock.now() + 20_000_000) { => true }
+            assert resolved == .Some(["::1"])
+        }
+        assert dns_usage(launcher.dns) == (4, 4)
+        for blocked in ids { net_stream_cancel(blocked) }
+    }
+}
+
+priv fn dns_usage(pool: DnsPool) -> (u64, u64) {
+    std.sync.Shared.with_mutex(pool.client.flights) { mut slots =>
+        let busy: u64 = 0
+        let waiters: u64 = 0
+        for slot in slots {
+            if !slot.host.is_empty() { busy += 1 }
+            waiters += slot.waiters
+        }
+        (busy, waiters)
+    }
+}
+
+test "net_resilience DNS single flight respects caller deadlines and caps blackholes" {
+    provide { std.sys.Host, std.sys.Threads.Live, BlackholeLookup } {
+        let launcher = open_launcher()
+        defer close_launcher(move launcher)
+        let ids: Vec<u64> = []
+        let started = std.sys.Clock.now()
+        for _ in 0..8 {
+            ids.push(net_launch(launcher, NetRequest { url: "http://slow.test/", headers: [], body: "", headers_ms: 50 }))
+        }
+        while dns_usage(launcher.dns) != (1, 8) { assert std.sys.Clock.now() - started < 100_000_000 }
+        for id in ids {
+            assert net_stream_read(id, 150).code == -1
+            assert net_stream_error(id).starts_with("transport_fault=headers_timeout:")
+            net_stream_cancel(id)
+        }
+        let elapsed = std.sys.Clock.now() - started
+        assert elapsed >= 50_000_000 && elapsed < 150_000_000
+
+        assert dns_usage(launcher.dns) == (1, 0)
+        let id = net_launch(launcher, NetRequest { url: "http://slow.test/", headers: [], body: "" })
+        while dns_usage(launcher.dns) != (1, 1) { assert std.sys.Clock.now() - started < 200_000_000 }
+        let state = std.hot.try_with_box<NetStream, std.sync.Shared<std.sync.Mutex<NetStreamState>>>(id) { stream => stream.state.share() } ?? fail NotFound {}
+        defer release_net_state(move state)
+        let cancel = std.sys.Clock.now()
+        net_stream_cancel(id)
+        while (std.sync.Shared.with_mutex(state) { mut s => s.wake is .Some(_) }) {
+            assert std.sys.Clock.now() - cancel < 20_000_000
+        }
+        assert dns_usage(launcher.dns) == (1, 0)
+        let released = std.sys.Clock.now() - cancel
+        assert net_stream_read(id, 0).code == -1
+        std.sys.Stdio.eprintln("8 DNS callers 1 lookup elapsed_us=${elapsed / 1000} cancel_release_us=${released / 1000}")
+        for n in 0..12 {
+            let id = net_launch(launcher, NetRequest { url: "http://blocked$n.test/", headers: [], body: "", headers_ms: 10 })
+            assert net_stream_read(id, 100).code == -1
+            net_stream_cancel(id)
+        }
+
+        assert dns_usage(launcher.dns) == (4, 0)
+        assert launcher.dns.workers.len() == 4
+    }
+}
+
+test "net_resilience STT cancellation and expiry release both DNS waiters independently" {
+    provide { std.sys.Host, std.sys.Threads.Live, BlackholeLookup } {
+        let dns = open_dns(2)
+        defer close_dns(move dns)
+        let roots = std.sync.Shared.new_mutex(Option.None<std.sync.Shared<tls.TrustStore>>)
+        defer release_roots(move roots)
+        let first = open_stt(dns, roots)
+        defer close_stt(move first)
+        let second = open_stt(dns, roots)
+        defer close_stt(move second)
+        let config = CloudSttConfig { provider: .Gateway, url: GATEWAY_URL, api_key: "test", model: "test", timeout_ms: 50 }
+        let deadline = std.sys.Clock.now() + 50_000_000
+        assert stt_submit(first, 1, config, [0.0], [], deadline)
+        let second_deadline = deadline + 100_000_000
+        assert stt_submit(second, 2, config, [0.0], [], second_deadline)
+        while dns_usage(dns) != (1, 2) { assert std.sys.Clock.now() < deadline }
+        let cancel = std.sys.Clock.now()
+        assert stt_retire(first.active, 1)
+        while dns_usage(dns) != (1, 1) { assert std.sys.Clock.now() - cancel < 20_000_000 }
+        while dns_usage(dns) != (1, 0) { assert std.sys.Clock.now() < second_deadline + 30_000_000 }
+        assert stt_poll(second, 2, std.sys.Clock.now()) is .Failed(0, "Cloud STT timed out")
+    }
+}
+
+test "net_resilience holds failures only until the peer outcome or original deadline" {
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
+        let launcher = open_launcher()
+        defer close_launcher(move launcher)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close(move listener) ?? ()
+        let port = std.sys.Net.local_port(listener)?
+        for scenario in ["long-first", "long-last", "hang", "auth", "reset", "drop", "early-limit"] {
+            let start = std.sys.Clock.now()
+            let early = scenario == "early-limit"
+            let id = net_launch(launcher, NetRequest { url: "http://127.0.0.1:$port/chat", headers: [("Accept", "text/event-stream")], body: "hello", hedge_ms: if early { 80 } else { 5 }, headers_ms: if scenario == "hang" { 75 } else { 500 } })
+            defer net_stream_cancel(id)
+            let a = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close(move a) ?? ()
+            assert read_upload(a, "hello")? > 5
+            if early {
+                std.sys.Net.send(a, std.bytes.of_str("HTTP/1.1 429 Busy\r\nRetry-After: 3\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"))?
+                assert net_stream_read(id, 60).code == -1
+                assert net_stream_error(id).ends_with("retry-after: 3")
+                let poll = std.sys.Poll.open()?
+                defer std.sys.Poll.close(mut poll) ?? ()
+                let events: Vec<std.sys.PollEvent> = []
+                std.sys.Poll.register_fd(mut poll, listener.borrow(), .{ raw: 1 }, .of(.Readable))?
+                assert std.sys.Poll.wait(mut poll, mut events, .Some(90_000_000))? == 0
+                continue
+            }
+            if scenario == "reset" {
+                // Closing with unread request bytes forces a TCP reset, not a clean FIN.
+                {
+                    let reset = std.sys.Net.accept(listener)?
+                    defer std.sys.Net.close(move reset) ?? ()
+                    while std.sys.Net.readable(reset)? == 0 { assert std.sys.Clock.now() - start < 200_000_000 }
+                }
+                assert net_stream_read(id, 10).code == -2
+                std.sys.Net.send(a, std.bytes.of_str("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok"))?
+                assert net_stream_read(id, 200).status == 200
+                assert net_stream_read(id, 200).code == 0
+                continue
+            }
+            let b = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close(move b) ?? ()
+            assert read_upload(b, "hello")? > 5
+            if scenario == "auth" {
+                std.sys.Net.send(a, std.bytes.of_str("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"))?
+                let rejected = net_stream_read(id, 100)
+                assert rejected.code == -1 && rejected.status == 401
+                let wire = std.bytes.Bytes.new()
+                assert std.sys.Net.recv_upto(b, mut wire, 1)? == 0
+                continue
+            }
+            let hint = if scenario == "long-last" { "2" } else { "9" }
+            std.sys.Net.send(a, std.bytes.of_str("HTTP/1.1 503 Busy\r\nRetry-After: $hint\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"))?
+            assert net_stream_read(id, 10).code == -2
+            if scenario == "hang" {
+                let failed = net_stream_read(id, 150)
+                assert failed.code == -1 && failed.status == 503
+                assert net_stream_error(id).ends_with("retry-after: 9")
+                let elapsed = std.sys.Clock.now() - start
+                assert elapsed >= 75_000_000 && elapsed < 150_000_000
+                let wire = std.bytes.Bytes.new()
+                assert std.sys.Net.recv_upto(b, mut wire, 1)? == 0
+            } else if scenario == "drop" {
+                std.sys.Net.send(b, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nok"))?
+                let chunk = net_stream_read(id, 200)
+                assert chunk.status == 200 && chunk.code == 1 && std.text.from_utf8_slice(chunk.data)? == "ok"
+                std.sys.Net.shutdown_write(b)?
+                assert net_stream_read(id, 200).code == -1
+                assert net_stream_error(id).starts_with("transport_fault=disconnected:")
+                assert !net_stream_error(id).contains("retry-after")
+            } else {
+                let later = if scenario == "long-last" { "9" } else { "2" }
+                std.sys.Net.send(b, std.bytes.of_str("HTTP/1.1 429 Busy\r\nRetry-After: $later\r\nConnection: close\r\nContent-Length: 4\r\n\r\nbusy"))?
+                assert net_stream_read(id, 200).status == 429
+                assert net_stream_read(id, 200).code == -1
+                assert net_stream_error(id) == "HTTP 429: busy retry-after: 9"
+            }
+        }
+    }
+}
