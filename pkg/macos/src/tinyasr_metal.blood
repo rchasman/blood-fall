@@ -1,0 +1,572 @@
+namespace fall.macos
+
+// Adapted from mahimairaja/tinyasr.blood and dkaraush/tinyasr (Apache-2.0).
+// Single-piece Zipformer2 and RNN-T. Handles are indices into one persistent buffer pool.
+priv const TINYASR_MAX_T: u64 = 2100
+priv const TINYASR_MAX_TE: u64 = 550
+priv const TINYASR_BEAM: u64 = 4
+// Metal BState: four header words, then head, length, log probability, a two-word
+// hash and eight context IDs per hypothesis. BMAX = 4, BCTX = 8: 56 words.
+priv const TINYASR_STATE_WORDS: u64 = 4 + TINYASR_BEAM * (3 + 2 + 8)
+priv const TINYASR_FW: u64 = 19
+priv const TINYASR_C3: u64 = 128
+
+pub fn tinyasr_model_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("BLOOD_FALL_TINYASR_MODEL") is .Some(custom) { return custom }
+    transcribe_model_file("en-es-it-pt.tzf")
+}
+
+priv struct TinyAsrDev {
+    gpu: MetalGpu
+    abort_id: u64
+    buffers: Vec<MetalBuf>
+    pipes: Map<str, MetalPipe>
+}
+
+priv fn TinyAsrDev.close(d: TinyAsrDev) needs { MetalSystem } {
+    for pipe in d.pipes.values_view() { pipe.release() }
+    for buf in d.buffers { buf.release() }
+    d.gpu.close()
+}
+
+priv fn tinyasr_check_load(id: u64) fails { MetalError } {
+    if transcribe_is_aborted(id) { fail MetalError { message: "TinyASR load cancelled" } }
+}
+
+priv fn TinyAsrDev.compile(mut d: TinyAsrDev, key: str, name: str, constants: [u32], threads: u64) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    tinyasr_check_load(d.abort_id)?
+    let pipe = d.gpu.pipeline(name, constants)?
+    d.pipes.insert(key.clone(), pipe)
+    if pipe.info(0) < threads || pipe.info(1) != 32 { fail MetalError { message: "Unsupported threadgroup for $key" } }
+}
+
+priv fn TinyAsrDev.prepare(mut d: TinyAsrDev) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    d.compile("mm", "mm", [1u32, 0u32, 0u32], 256)?
+    d.compile("mm_pos", "mm", [0u32, 0u32, 0u32], 256)?
+    d.compile("mm_left", "mm", [1u32, 1u32, 0u32], 256)?
+    d.compile("mm_right", "mm", [1u32, 2u32, 0u32], 256)?
+    d.compile("mm_add", "mm", [1u32, 0u32, 1u32], 256)?
+    d.compile("bmm_scores", "bmm", [0u32, 0u32, 0u32, 1u32, 1u32], 256)?
+    d.compile("bmm", "bmm", [0u32, 0u32, 0u32, 0u32, 0u32], 256)?
+    for name in ["bmm16", "conv3", "im2col3", "dw7x4", "biasnorm", "add_row", "copy_cols", "downsample",
+                 "upsample_bypass", "bypass", "softmax_rows", "nl_gate", "nl_mul", "glu", "conv_dw"] {
+        d.compile(name, name, [], 256)?
+    }
+    for name in ["beam1_logits", "beam1_step"] { d.compile(name, name, [], 512)? }
+}
+
+// Sizes and binding offsets are in 32-bit words, except for the int8 weight uploads.
+priv fn TinyAsrDev.alloc(mut d: TinyAsrDev, words: u64) -> u64 needs { MetalSystem } fails { MetalError } {
+    tinyasr_check_load(d.abort_id)?
+    let h = d.buffers.len()
+    d.buffers.push(d.gpu.buffer(std.num.max(16u64, words * 4))?)
+    h
+}
+
+priv fn TinyAsrDev.put_bytes(mut d: TinyAsrDev, bytes: [u8]) -> u64 needs { MetalSystem } fails { MetalError } {
+    let h = d.alloc((bytes.len() + 3) / 4)?
+    d.buffers[h].write(0, bytes)?
+    h
+}
+
+priv fn TinyAsrDev.upload(d: TinyAsrDev, h: u64, data: [f32]) needs { MetalSystem } fails { MetalError } {
+    let bytes: Vec<u8> = Vec.with_capacity(data.len() * 4)
+    for x in data { bytes.push_u32_le(x.to_bits()) }
+    d.buffers[h].write(0, bytes)?
+}
+
+priv fn TinyAsrDev.put(mut d: TinyAsrDev, data: [f32]) -> u64 needs { MetalSystem } fails { MetalError } {
+    let h = d.alloc(data.len())?
+    d.upload(h, data)?
+    h
+}
+
+@derive(Copy)
+priv struct TinyAsrBind { h: u64, off: u64 }
+
+priv fn tiny_at(h: u64) -> TinyAsrBind { TinyAsrBind { h, off: 0 } }
+priv fn tiny_offset(h: u64, off: u64) -> TinyAsrBind { TinyAsrBind { h, off } }
+
+priv fn TinyAsrDev.run3(d: TinyAsrDev, cmd: MetalEnc, key: str, binds: [TinyAsrBind], params: [u32], gx: u64, gy: u64, gz: u64, threads: u32) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let pipe = d.pipes.lookup(key) ?? {
+        cmd.commit()
+        let _ = cmd.wait()?
+        fail MetalError { message: "Missing TinyASR pipeline: $key" }
+    }
+    cmd.pipeline(pipe)
+    for i in 0..binds.len() { cmd.buffer(i.to_u32(), d.buffers[binds[i].h], binds[i].off * 4)? }
+    cmd.u32s(15, params)?
+    cmd.dispatch(gx.to_u32(), gy.to_u32(), gz.to_u32(), threads, 1, 1)?
+}
+
+priv fn TinyAsrDev.run1(d: TinyAsrDev, cmd: MetalEnc, key: str, binds: [TinyAsrBind], params: [u32], count: u64) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    d.run3(cmd, key, binds, params, (count + 255) / 256, 1, 1, 256)?
+}
+
+@derive(Copy)
+priv struct TinyAsrGLin { w: u64, b: u64, n_out: u64, n_in: u64, has_b: bool }
+
+priv struct TinyAsrGConv { inp: TinyAsrGLin, cw: u64, cb: u64, kw: u64, kb: u64, sc: u64, out: TinyAsrGLin, dim: u64, kernel: u64 }
+
+priv struct TinyAsrGLayer {
+    in_proj: TinyAsrGLin
+    pos: TinyAsrGLin
+    heads: u64
+    qd: u64
+    pd: u64
+    ff1: (TinyAsrGLin, TinyAsrGLin)
+    ff2: (TinyAsrGLin, TinyAsrGLin)
+    ff3: (TinyAsrGLin, TinyAsrGLin)
+    nl_in: TinyAsrGLin
+    nl_out: TinyAsrGLin
+    hid: u64
+    sa1: (TinyAsrGLin, TinyAsrGLin)
+    sa2: (TinyAsrGLin, TinyAsrGLin)
+    conv1: TinyAsrGConv
+    conv2: TinyAsrGConv
+    norm_b: u64
+    norm_scale: f32
+    byp: u64
+    byp_mid: u64
+}
+
+priv struct TinyAsrGStack { layers: Vec<TinyAsrGLayer>, dim: u64, ds: u64, down: u64, combine: u64, out: u64, pe: u64 }
+
+priv struct TinyAsrGEnc {
+    // front end
+    c0w: u64
+    c0b: u64
+    c1: TinyAsrGLin
+    c2: TinyAsrGLin
+    dw_w: u64
+    dw_b: u64
+    pw1: TinyAsrGLin
+    pw2: TinyAsrGLin
+    eout: TinyAsrGLin
+    enorm_b: u64
+    enorm_scale: f32
+    lang: u64
+    stacks: Vec<TinyAsrGStack>
+    out_down: u64
+    out_ds: u64
+    pos_dim: u64
+    // scratch
+    feats: u64
+    s_c0: u64
+    s_c1: u64
+    s_x2: u64
+    s_col: u64
+    s_ydw: u64
+    s_hb: u64
+    s_xa: u64
+    s_xb: u64
+    s_e: u64
+    s_d: u64
+    s_orig: u64
+    s_a: u64
+    s_p: u64
+    s_s: u64
+    s_h: u64
+    s_xs: u64
+    s_o: u64
+    s_g: u64
+    s_yo: u64
+    s_full: u64
+    dec_enc: u64
+}
+
+priv fn tiny_glin(mut d: TinyAsrDev, l: TinyAsrLinear) -> TinyAsrGLin needs { MetalSystem } fails { MetalError } {
+    let w = d.put(l.w)?
+    let has_b = !l.b.is_empty()
+    let b = if has_b { d.put(l.b)? } else { w }
+    TinyAsrGLin { w, b, n_out: l.n_out, n_in: l.n_in, has_b }
+}
+
+priv fn tiny_gconv(mut d: TinyAsrDev, c: TinyAsrConvMod) -> TinyAsrGConv needs { MetalSystem } fails { MetalError } {
+    TinyAsrGConv {
+        inp: tiny_glin(mut d, c.inp)?, cw: d.put(c.causal_w)?, cb: d.put(c.causal_b)?, kw: d.put(c.chunk_w)?,
+        kb: d.put(c.chunk_b)?, sc: d.put(c.scale)?, out: tiny_glin(mut d, c.out)?, dim: c.dim, kernel: c.kernel,
+    }
+}
+
+/// Reorder 3x3 weights [cout][cin][3][3] for im2col rows: w[co][(aa*3+bb)*cin+ci].
+priv fn tiny_conv_lin(w: [f32], b: [f32], cout: u64, cin: u64) -> TinyAsrLinear {
+    let r: Vec<f32> = Vec.with_capacity(w.len())
+    for co in 0u64..cout { for ab in 0u64..9 { for ci in 0u64..cin { r.push(w[(co * cin + ci) * 9 + ab]) } } }
+    TinyAsrLinear { w: r, b: b.to_vec(), n_out: cout, n_in: 9 * cin }
+}
+
+priv fn TinyAsrGEnc.upload(mut d: TinyAsrDev, m: TinyAsrEncoderModel) -> TinyAsrGEnc needs { MetalSystem } fails { MetalError } {
+    let max_t = TINYASR_MAX_T
+    let t0 = max_t - 2
+    let t1 = fall.core.tinyasr_conv_out(t0, 2)
+    let tc = t1 - 2
+    let row = TINYASR_FW * TINYASR_C3
+    let maxw: u64 = 0
+    let maxa: u64 = 0
+    let maxh: u64 = 1
+    let maxp: u64 = 0
+    let stacks: Vec<TinyAsrGStack> = []
+    for s in m.stacks {
+        let layers: Vec<TinyAsrGLayer> = []
+        for l in s.layers {
+            for x in [l.ff1.inp.n_out, l.ff2.inp.n_out, l.ff3.inp.n_out, l.nonlin.inp.n_out, l.sa1.inp.n_out, l.conv1.inp.n_out] {
+                if x > maxw { maxw = x }
+            }
+            if l.attn.in_proj.n_out > maxa { maxa = l.attn.in_proj.n_out }
+            if l.attn.heads > maxh { maxh = l.attn.heads }
+            if l.attn.heads * l.attn.pd > maxp { maxp = l.attn.heads * l.attn.pd }
+            layers.push(TinyAsrGLayer {
+                in_proj: tiny_glin(mut d, l.attn.in_proj)?, pos: tiny_glin(mut d, l.attn.pos)?,
+                heads: l.attn.heads, qd: l.attn.qd, pd: l.attn.pd,
+                ff1: (tiny_glin(mut d, l.ff1.inp)?, tiny_glin(mut d, l.ff1.out)?),
+                ff2: (tiny_glin(mut d, l.ff2.inp)?, tiny_glin(mut d, l.ff2.out)?),
+                ff3: (tiny_glin(mut d, l.ff3.inp)?, tiny_glin(mut d, l.ff3.out)?),
+                nl_in: tiny_glin(mut d, l.nonlin.inp)?, nl_out: tiny_glin(mut d, l.nonlin.out)?, hid: l.nonlin.hid,
+                sa1: (tiny_glin(mut d, l.sa1.inp)?, tiny_glin(mut d, l.sa1.out)?),
+                sa2: (tiny_glin(mut d, l.sa2.inp)?, tiny_glin(mut d, l.sa2.out)?),
+                conv1: tiny_gconv(mut d, l.conv1)?, conv2: tiny_gconv(mut d, l.conv2)?,
+                norm_b: d.put(l.norm.bias)?, norm_scale: l.norm.scale, byp: d.put(l.byp)?, byp_mid: d.put(l.byp_mid)?,
+            })
+        }
+        let down = if s.ds == 1 { d.alloc(1)? } else { d.put(s.down)? }
+        let combine = if s.ds == 1 { d.alloc(1)? } else { d.put(s.combine)? }
+        let n = (tc + s.ds - 1) / s.ds
+        let out = d.alloc(tc * s.dim)?
+        let pe = d.alloc((2 * n - 1) * m.pos_dim)?
+        stacks.push(TinyAsrGStack { layers, dim: s.dim, ds: s.ds, down, combine, out, pe })
+    }
+    // the front end's out linear takes (c, f) input order; activations are (f, c)
+    let e = m.embed
+    let pw: Vec<f32> = Vec.with_capacity(e.out.w.len())
+    for j in 0u64..e.out.n_out {
+        for f in 0u64..TINYASR_FW { for c in 0u64..TINYASR_C3 { pw.push(e.out.w[j * row + c * TINYASR_FW + f]) } }
+    }
+    let eout = TinyAsrLinear { w: pw, b: e.out.b.clone(), n_out: e.out.n_out, n_in: e.out.n_in }
+    let d0 = m.stacks[0].dim
+    let maxd: u64 = 0
+    for s in m.stacks { if s.dim > maxd { maxd = s.dim } }
+    TinyAsrGEnc {
+        c0w: d.put(e.c0w)?, c0b: d.put(e.c0b)?, c1: tiny_glin(mut d, tiny_conv_lin(e.c1w, e.c1b, 32, 8))?, c2: tiny_glin(mut d, tiny_conv_lin(e.c2w, e.c2b, TINYASR_C3, 32))?,
+        dw_w: d.put(e.dw_w)?, dw_b: d.put(e.dw_b)?, pw1: tiny_glin(mut d, e.pw1)?, pw2: tiny_glin(mut d, e.pw2)?, eout: tiny_glin(mut d, eout)?,
+        enorm_b: d.put(e.norm.bias)?, enorm_scale: e.norm.scale, lang: d.put(m.lang_vec)?,
+        stacks, out_down: d.put(m.out_down)?, out_ds: m.out_down.len(), pos_dim: m.pos_dim,
+        feats: d.alloc(max_t * 80)?,
+        s_c0: d.alloc(t0 * 80 * 8)?,
+        s_c1: d.alloc(t1 * 39 * 32)?,
+        s_x2: d.alloc(tc * row)?,
+        s_col: d.alloc(std.num.max(t1 * 39 * 72, tc * TINYASR_FW * 288))?,
+        s_ydw: d.alloc(tc * row)?,
+        s_hb: d.alloc(tc * TINYASR_FW * e.pw1.n_out)?,
+        s_xa: d.alloc(tc * maxd)?,
+        s_xb: d.alloc(tc * maxd)?,
+        s_e: d.alloc(tc * d0)?,
+        s_d: d.alloc(tc * maxd)?,
+        s_orig: d.alloc(tc * maxd)?,
+        s_a: d.alloc(tc * maxa)?,
+        s_p: d.alloc((2 * tc - 1) * maxp)?,
+        s_s: d.alloc(maxh * tc * tc)?,
+        s_h: d.alloc(tc * maxw)?,
+        s_xs: d.alloc(tc * maxd)?,
+        s_o: d.alloc(tc * maxw)?,
+        s_g: d.alloc(tc * maxd)?,
+        s_yo: d.alloc(tc * maxd)?,
+        s_full: d.alloc(tc * maxd)?,
+        dec_enc: d.alloc(TINYASR_MAX_TE * maxd)?,
+    }
+}
+
+priv fn tiny_u(x: u64) -> u32 { x.to_u32() }
+
+/// y (=|+=) act(x W^T + b) over rows. The position projection is the only unbiased matrix.
+priv fn tiny_mm(d: TinyAsrDev, cmd: MetalEnc, l: TinyAsrGLin, x: TinyAsrBind, y: TinyAsrBind, rows: u64, act: u32, add: u32) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let key = if !l.has_b { "mm_pos" } else if add != 0 { "mm_add" } else if act == 1 { "mm_left" } else if act == 2 { "mm_right" } else { "mm" }
+    d.run3(cmd, key, [tiny_at(l.w), x, y, tiny_at(l.b)], [tiny_u(l.n_in), tiny_u(l.n_out), tiny_u(rows)], (l.n_out + 63) / 64, (rows + 63) / 64, 1, 256)?
+}
+
+/// Apply the attention scores to each head, or just head zero for the nonlinear gate.
+priv fn tiny_bmm(d: TinyAsrDev, cmd: MetalEnc, g: TinyAsrGEnc, values: u64, n: u64, width: u64, heads: u64) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let vd = width / heads
+    let ps = [tiny_u(n), tiny_u(vd), tiny_u(n), tiny_u(n), tiny_u(width), tiny_u(width), tiny_u(n * n), tiny_u(vd), tiny_u(vd), 0u32, 0u32, 0u32, 0u32, 0u32, tiny_u(heads)]
+    let a = tiny_at(g.s_s)
+    let b = tiny_at(values)
+    let y = tiny_at(g.s_o)
+    if vd <= 16 {
+        d.run3(cmd, "bmm16", [a, b, y], ps, 1, (n + 63) / 64, heads, 256)?
+    } else {
+        d.run3(cmd, "bmm", [a, b, y, a, a], ps, (vd + 63) / 64, (n + 63) / 64, heads, 256)?
+    }
+}
+
+priv fn tiny_copy_cols(d: TinyAsrDev, cmd: MetalEnc, src: u64, sd: u64, a: u64, dst: u64, dd: u64, o0: u64, cn: u64, dn: u64, rows: u64) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    d.run1(cmd, "copy_cols", [tiny_at(src), tiny_at(dst)], [tiny_u(rows), tiny_u(sd), tiny_u(a), tiny_u(dd), tiny_u(o0), tiny_u(cn), tiny_u(dn)], rows * dn)?
+}
+
+priv fn tiny_ff(d: TinyAsrDev, cmd: MetalEnc, g: TinyAsrGEnc, f: (TinyAsrGLin, TinyAsrGLin), x: u64, rows: u64) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let (fi, fo) = f
+    tiny_mm(d, cmd, fi, tiny_at(x), tiny_at(g.s_h), rows, 1u32, 0u32)?
+    tiny_mm(d, cmd, fo, tiny_at(g.s_h), tiny_at(x), rows, 0u32, 1u32)?
+}
+
+priv fn tiny_self_attn(d: TinyAsrDev, cmd: MetalEnc, g: TinyAsrGEnc, l: TinyAsrGLayer, sa: (TinyAsrGLin, TinyAsrGLin), x: u64, n: u64) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let (si, so) = sa
+    tiny_mm(d, cmd, si, tiny_at(x), tiny_at(g.s_h), n, 0u32, 0u32)?
+    tiny_bmm(d, cmd, g, g.s_h, n, si.n_out, l.heads)?
+    tiny_mm(d, cmd, so, tiny_at(g.s_o), tiny_at(x), n, 0u32, 1u32)?
+}
+
+priv fn tiny_conv_mod(d: TinyAsrDev, cmd: MetalEnc, g: TinyAsrGEnc, c: TinyAsrGConv, x: u64, n: u64) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    tiny_mm(d, cmd, c.inp, tiny_at(x), tiny_at(g.s_h), n, 0u32, 0u32)?
+    d.run1(cmd, "glu", [tiny_at(g.s_h), tiny_at(g.s_g)], [tiny_u(n * c.dim), tiny_u(c.dim)], n * c.dim)?
+    d.run1(cmd, "conv_dw", [tiny_at(g.s_g), tiny_at(c.cw), tiny_at(c.cb), tiny_at(c.kw), tiny_at(c.kb), tiny_at(c.sc), tiny_at(g.s_yo)], [tiny_u(n), tiny_u(c.dim), tiny_u(c.kernel)], n * c.dim)?
+    tiny_mm(d, cmd, c.out, tiny_at(g.s_yo), tiny_at(x), n, 0u32, 1u32)?
+}
+
+priv fn tiny_layer(d: TinyAsrDev, cmd: MetalEnc, g: TinyAsrGEnc, l: TinyAsrGLayer, dim: u64, x: u64, n: u64, pe: u64) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let rows = n
+    tiny_copy_cols(d, cmd, x, dim, 0, g.s_orig, dim, 0, dim, dim, rows)?
+    // attention weights, shared by the nonlinear attention and both self-attentions
+    tiny_mm(d, cmd, l.in_proj, tiny_at(x), tiny_at(g.s_a), rows, 0u32, 0u32)?
+    tiny_mm(d, cmd, l.pos, tiny_at(pe), tiny_at(g.s_p), 2 * n - 1, 0u32, 0u32)?
+    let w = l.in_proj.n_out
+    let hq = l.heads * l.qd
+    d.run3(cmd, "bmm_scores", [tiny_at(g.s_a), tiny_offset(g.s_a, hq), tiny_at(g.s_s), tiny_at(g.s_p), tiny_offset(g.s_a, 2 * hq)],
+        [tiny_u(n), tiny_u(n), tiny_u(l.qd), tiny_u(w), tiny_u(w), tiny_u(n), tiny_u(l.qd), tiny_u(l.qd), tiny_u(n * n), tiny_u(l.pd), tiny_u(w), tiny_u(l.pd), tiny_u(l.heads * l.pd), tiny_u(l.pd), tiny_u(l.heads)],
+        (n + 63) / 64, (n + 63) / 64, l.heads, 256)?
+    d.run3(cmd, "softmax_rows", [tiny_at(g.s_s)], [tiny_u(n)], l.heads * n, 1, 1, 256)?
+    tiny_ff(d, cmd, g, l.ff1, x, rows)?
+    // nonlinear attention (head 0's weights)
+    let hid = l.hid
+    tiny_mm(d, cmd, l.nl_in, tiny_at(x), tiny_at(g.s_h), rows, 0u32, 0u32)?
+    d.run1(cmd, "nl_gate", [tiny_at(g.s_h), tiny_at(g.s_xs)], [tiny_u(rows * hid), tiny_u(hid)], rows * hid)?
+    tiny_bmm(d, cmd, g, g.s_xs, n, hid, 1)?
+    d.run1(cmd, "nl_mul", [tiny_at(g.s_h), tiny_at(g.s_o)], [tiny_u(rows * hid), tiny_u(hid)], rows * hid)?
+    tiny_mm(d, cmd, l.nl_out, tiny_at(g.s_o), tiny_at(x), rows, 0u32, 1u32)?
+    tiny_self_attn(d, cmd, g, l, l.sa1, x, n)?
+    tiny_conv_mod(d, cmd, g, l.conv1, x, n)?
+    tiny_ff(d, cmd, g, l.ff2, x, rows)?
+    d.run1(cmd, "bypass", [tiny_at(x), tiny_at(g.s_orig), tiny_at(l.byp_mid)], [tiny_u(rows * dim), tiny_u(dim)], rows * dim)?
+    tiny_self_attn(d, cmd, g, l, l.sa2, x, n)?
+    tiny_conv_mod(d, cmd, g, l.conv2, x, n)?
+    tiny_ff(d, cmd, g, l.ff3, x, rows)?
+    d.run3(cmd, "biasnorm", [tiny_at(x), tiny_at(l.norm_b), tiny_at(g.s_orig), tiny_at(l.byp)], [tiny_u(rows), tiny_u(dim), l.norm_scale.to_bits(), 1u32], rows, 1, 1, 32)?
+}
+
+/// Writes the relative position encodings for `n` frames into buffer `h`.
+priv fn tiny_put_pe(d: TinyAsrDev, h: u64, n: u64, pos_dim: u64) needs { MetalSystem } fails { MetalError } {
+    let np = 2 * n - 1
+    let pe: Vec<f32> = Vec.with_capacity(np * pos_dim)
+    for k in 0u64..np {
+        let v = k.to_f32() - (n - 1).to_f32()
+        for e in fall.core.tinyasr_rel_pe(v, pos_dim) { pe.push(e) }
+    }
+    d.upload(h, pe)?
+}
+
+/// Complete every CPU upload before creating the unretained command buffer.
+priv fn TinyAsrGEnc.encode(g: TinyAsrGEnc, d: TinyAsrDev, feats: [f32], mut last_pe_n: Vec<u64>) -> u64 needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let t = feats.len() / 80
+    if t < 9 || t > TINYASR_MAX_T { fail MetalError { message: "Invalid TinyASR frame count" } }
+    d.upload(g.feats, feats)?
+    let t0 = t - 2
+    let t1 = fall.core.tinyasr_conv_out(t0, 2)
+    let tc = t1 - 2
+    for i in 0..g.stacks.len() {
+        let ds = g.stacks[i].ds
+        let n = (tc + ds - 1) / ds
+        if last_pe_n[i] != n {
+            tiny_put_pe(d, g.stacks[i].pe, n, g.pos_dim)?
+            last_pe_n[i] = n
+        }
+    }
+    let cmd = d.gpu.begin_serial()?
+    d.run1(cmd, "conv3", [tiny_at(g.feats), tiny_at(g.c0w), tiny_at(g.c0b), tiny_at(g.s_c0)], [tiny_u(t0), 80u32, 8u32, 1u32, 80u32, 1u32, 1u32, 1u32], t0 * 80 * 8)?
+    d.run1(cmd, "im2col3", [tiny_at(g.s_c0), tiny_at(g.s_col)], [tiny_u(t1), 39u32, 8u32, 80u32, 2u32, 2u32, 0u32], t1 * 39 * 72)?
+    tiny_mm(d, cmd, g.c1, tiny_at(g.s_col), tiny_at(g.s_c1), t1 * 39, 2u32, 0u32)?
+    d.run1(cmd, "im2col3", [tiny_at(g.s_c1), tiny_at(g.s_col)], [tiny_u(tc), tiny_u(TINYASR_FW), 32u32, 39u32, 1u32, 2u32, 0u32], tc * TINYASR_FW * 288)?
+    tiny_mm(d, cmd, g.c2, tiny_at(g.s_col), tiny_at(g.s_x2), tc * TINYASR_FW, 2u32, 0u32)?
+    let nthr = (tc + 3) / 4 * TINYASR_FW * TINYASR_C3
+    d.run1(cmd, "dw7x4", [tiny_at(g.s_x2), tiny_at(g.dw_w), tiny_at(g.dw_b), tiny_at(g.s_ydw)], [tiny_u(tc), tiny_u(TINYASR_FW), tiny_u(TINYASR_C3)], nthr)?
+    tiny_mm(d, cmd, g.pw1, tiny_at(g.s_ydw), tiny_at(g.s_hb), tc * TINYASR_FW, 1u32, 0u32)?
+    tiny_mm(d, cmd, g.pw2, tiny_at(g.s_hb), tiny_at(g.s_x2), tc * TINYASR_FW, 0u32, 1u32)?
+    tiny_mm(d, cmd, g.eout, tiny_at(g.s_x2), tiny_at(g.s_e), tc, 0u32, 0u32)?
+    let d0 = g.stacks[0].dim
+    d.run3(cmd, "biasnorm", [tiny_at(g.s_e), tiny_at(g.enorm_b), tiny_at(g.s_e), tiny_at(g.enorm_b)], [tiny_u(tc), tiny_u(d0), g.enorm_scale.to_bits(), 0u32], tc, 1, 1, 32)?
+    d.run1(cmd, "add_row", [tiny_at(g.s_e), tiny_at(g.lang)], [tiny_u(tc * d0), tiny_u(d0)], tc * d0)?
+    // ---- stacks
+    let cur = g.s_e
+    let cd = d0
+    let flip = false
+    for s in g.stacks {
+        if s.dim != cd || cur == g.s_e {
+            let nxt = if flip { g.s_xb } else { g.s_xa }
+            flip = !flip
+            tiny_copy_cols(d, cmd, cur, cd, 0, nxt, s.dim, 0, std.num.min(cd, s.dim), s.dim, tc)?
+            cur = nxt
+            cd = s.dim
+        }
+        let n = (tc + s.ds - 1) / s.ds
+        if s.ds == 1 {
+            for l in s.layers { tiny_layer(d, cmd, g, l, s.dim, cur, n, s.pe)? }
+        } else {
+            d.run1(cmd, "downsample", [tiny_at(cur), tiny_at(s.down), tiny_at(g.s_d)], [tiny_u(n * s.dim), tiny_u(s.dim), tiny_u(s.ds), tiny_u(tc)], n * s.dim)?
+            for l in s.layers { tiny_layer(d, cmd, g, l, s.dim, g.s_d, n, s.pe)? }
+            d.run1(cmd, "upsample_bypass", [tiny_at(cur), tiny_at(g.s_d), tiny_at(s.combine)], [tiny_u(tc * s.dim), tiny_u(s.dim), tiny_u(s.ds)], tc * s.dim)?
+        }
+        tiny_copy_cols(d, cmd, cur, s.dim, 0, s.out, s.dim, 0, s.dim, s.dim, tc)?
+    }
+    // For each channel, take the last stack wide enough to supply it.
+    let filled = 0u64
+    for k in 0..g.stacks.len() {
+        let i = g.stacks.len() - 1 - k
+        let width = g.stacks[i].dim
+        if width > filled {
+            let count = width - filled
+            tiny_copy_cols(d, cmd, g.stacks[i].out, width, filled, g.s_full, 512, filled, count, count, tc)?
+            filled = width
+        }
+    }
+    let te = (tc + g.out_ds - 1) / g.out_ds
+    d.run1(cmd, "downsample", [tiny_at(g.s_full), tiny_at(g.out_down), tiny_at(g.dec_enc)], [tiny_u(te * 512), 512u32, tiny_u(g.out_ds), tiny_u(tc)], te * 512)?
+    cmd.commit()
+    let _ = cmd.wait()?
+    te
+}
+
+priv struct TinyAsrGDec {
+    enc_proj: TinyAsrGLin
+    jw: u64
+    js: u64
+    jb: u64
+    ids: u64
+    nv: u64
+    emb: u64
+    conv: u64
+    dw: u64
+    dws: u64
+    db: u64
+    ctxn: u64
+    dec_ep: u64
+    dec_scr: u64
+    dec_nodes: u64
+    dec_res: u64
+    dec_state: u64
+}
+
+priv fn TinyAsrGDec.upload(mut d: TinyAsrDev, r: TinyAsrRnntModel) -> TinyAsrGDec needs { MetalSystem } fails { MetalError } {
+    // Language zero: shared rows (including blank) followed by English rows.
+    let ids: Vec<u8> = Vec.with_capacity(r.nv * 4)
+    for i in 0..r.nv { ids.push_u32_le(i.to_u32()) }
+    TinyAsrGDec {
+        enc_proj: tiny_glin(mut d, r.enc_proj)?,
+        jw: d.put_bytes(r.out_q)?, js: d.put(r.out_s)?, jb: d.put(r.out_b)?,
+        ids: d.put_bytes(ids)?, nv: r.nv, emb: d.put(r.emb)?, conv: d.put(r.conv)?,
+        dw: d.put_bytes(r.dp_q)?, dws: d.put(r.dp_s)?, db: d.put(r.dp_b)?, ctxn: r.context,
+        dec_ep: d.alloc(TINYASR_MAX_TE * 512)?,
+        dec_scr: d.alloc(2 * TINYASR_BEAM * 512 + TINYASR_BEAM * r.nv)?,
+        dec_nodes: d.alloc((TINYASR_MAX_TE * TINYASR_BEAM + 1) * 4)?,
+        dec_res: d.alloc(2)?, dec_state: d.alloc(TINYASR_STATE_WORDS)?,
+    }
+}
+
+// One command buffer for a complete beam search. The initial step resets the decoder state.
+priv fn TinyAsrGDec.search1(g: TinyAsrGDec, d: TinyAsrDev, dec_enc: u64, te: u64) -> Vec<u64> needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    if te == 0 || te > TINYASR_MAX_TE { fail MetalError { message: "Invalid TinyASR decoder length" } }
+    let beam = TINYASR_BEAM
+    let maxnodes = te * beam + 1
+    let scr = 2 * beam * 512 + beam * g.nv
+    let binds = [tiny_at(g.dec_ep), tiny_at(g.jw), tiny_at(g.jb), tiny_at(g.ids), tiny_at(g.emb), tiny_at(g.conv), tiny_at(g.dw),
+                 tiny_at(g.db), tiny_at(g.dec_res), tiny_at(g.dec_scr), tiny_at(g.dec_nodes), tiny_at(g.dec_res), tiny_at(g.js), tiny_at(g.dws), tiny_at(g.dec_state)]
+    let params = [tiny_u(g.nv), tiny_u(beam), tiny_u(g.ctxn), tiny_u(maxnodes), tiny_u(scr), 0u32, tiny_u(te), 0u32]
+    let cmd = d.gpu.begin_serial()?
+    tiny_mm(d, cmd, g.enc_proj, tiny_at(dec_enc), tiny_at(g.dec_ep), te, 0, 0)?
+    d.run3(cmd, "beam1_step", binds, params, 1, 1, 1, 512)?
+    params[7] = 1
+    for i in 0..te {
+        params[5] = tiny_u(i)
+        d.run3(cmd, "beam1_logits", binds, params, (g.nv + 63) / 64, 1, 1, 512)?
+        d.run3(cmd, "beam1_step", binds, params, 1, 1, 1, 512)?
+    }
+    cmd.commit()
+    let _ = cmd.wait()?
+    let result: [u8; 8] = [0; 8]
+    d.buffers[g.dec_res].read(0, mut result)?
+    let head = std.bytes.load_u32_le(result, 0).to_u64()
+    let count = std.bytes.load_u32_le(result, 4).to_u64()
+    if count > te { fail MetalError { message: "Invalid TinyASR token count" } }
+    let nodes = Vec.filled(maxnodes * 16, 0u8)
+    d.buffers[g.dec_nodes].read(0, mut nodes)?
+    let tokens = Vec.filled(count, 0u64)
+    for i in 0..count {
+        if head >= maxnodes { fail MetalError { message: "Invalid TinyASR beam node" } }
+        let id = std.bytes.load_u32_le(nodes, head * 16).to_u64()
+        if id >= g.nv { fail MetalError { message: "Invalid TinyASR token" } }
+        tokens[count - 1 - i] = id
+        head = std.bytes.load_u32_le(nodes, head * 16 + 12).to_u64()
+    }
+    tokens
+}
+
+pub struct TinyAsrMetalEngine {
+    priv dev: TinyAsrDev
+    priv encoder: TinyAsrGEnc
+    priv decoder: TinyAsrGDec
+    priv fbank: fall.core.TinyAsrFbank
+    priv last_pe_n: Vec<u64>
+    priv pieces: Vec<str>
+    priv closed: bool
+}
+
+priv fn tinyasr_open(path: str, abort_id: u64) -> TinyAsrMetalEngine needs { MetalSystem, std.Unsafe, std.sys.Fs } fails { MetalError } {
+    tinyasr_check_load(abort_id)?
+    let gpu = MetalGpu.open_safe_math(tinyasr_msl_source())?
+    let d = TinyAsrDev { gpu, abort_id, buffers: [], pipes: Map.new() }
+    errdefer d.close()
+    tinyasr_check_load(abort_id)?
+    let (model, rnnt, pieces) = tinyasr_load_model(path, abort_id) catch {
+        fall.core.TinyAsrTzfError { message } => fail MetalError { message },
+    }
+    tinyasr_check_load(abort_id)?
+    d.prepare()?
+    let encoder = TinyAsrGEnc.upload(mut d, model)?
+    let decoder = TinyAsrGDec.upload(mut d, rnnt)?
+    tinyasr_check_load(abort_id)?
+    let last_pe_n = Vec.filled(encoder.stacks.len(), 0u64)
+    TinyAsrMetalEngine { dev: move d, encoder: move encoder, decoder: move decoder, fbank: fall.core.TinyAsrFbank.new(), last_pe_n, pieces, closed: false }
+}
+
+pub fn TinyAsrMetalEngine.open(model_path: str, abort_id: u64) -> Option<TinyAsrMetalEngine> needs { MetalSystem, std.Unsafe, std.sys.Fs } {
+    .Some(tinyasr_open(model_path, abort_id) ?? return .None)
+}
+
+pub fn TinyAsrMetalEngine.close(mut e: TinyAsrMetalEngine) needs { MetalSystem } {
+    if e.closed { return }
+    e.closed = true
+    e.dev.close()
+}
+
+pub fn tinyasr_abort_id(e: TinyAsrMetalEngine) -> u64 { e.dev.abort_id }
+
+pub fn TinyAsrMetalEngine.run(mut e: TinyAsrMetalEngine, pcm: [f32]) -> Result<str, i32> needs { MetalSystem, std.Unsafe } {
+    if e.closed { return .Err(1) }
+    let id = tinyasr_abort_id(e)
+    if transcribe_is_aborted(id) { return .Err(TRANSCRIBE_ERR_ABORTED) }
+    if pcm.len() < 160 || fall.core.tinyasr_is_silence(pcm) { return .Ok("") }
+    let chunks: Vec<Vec<u64>> = []
+    for (start, end) in fall.core.tinyasr_plan_chunks(pcm, 320_000) {
+        if transcribe_is_aborted(id) { return .Err(TRANSCRIBE_ERR_ABORTED) }
+        if fall.core.tinyasr_is_silence(pcm[start..end]) { continue }
+        let padded = Vec.filled(end - start + 12_800, 0.0f32)
+        for i in start..end {
+            if pcm[i].is_finite() { padded[i - start] = pcm[i] }
+        }
+        let feats = e.fbank.all(padded)
+        if transcribe_is_aborted(id) { return .Err(TRANSCRIBE_ERR_ABORTED) }
+        let te = e.encoder.encode(e.dev, feats, mut e.last_pe_n) ?? return .Err(1)
+        if transcribe_is_aborted(id) { return .Err(TRANSCRIBE_ERR_ABORTED) }
+        let tokens = e.decoder.search1(e.dev, e.encoder.dec_enc, te) ?? return .Err(1)
+        if transcribe_is_aborted(id) { return .Err(TRANSCRIBE_ERR_ABORTED) }
+        chunks.push(move tokens)
+    }
+    .Ok(fall.core.tinyasr_format_piece_words(e.pieces, chunks))
+}

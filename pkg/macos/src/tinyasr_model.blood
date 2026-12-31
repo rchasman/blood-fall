@@ -1,0 +1,249 @@
+namespace fall.macos
+
+// Adapted from mahimairaja/tinyasr.blood and dkaraush/tinyasr (Apache-2.0).
+priv struct TinyAsrLinear { w: Vec<f32>, b: Vec<f32>, n_out: u64, n_in: u64 }
+
+priv struct TinyAsrBiasNorm { bias: Vec<f32>, scale: f32 }
+
+priv struct TinyAsrFeedForward { inp: TinyAsrLinear, out: TinyAsrLinear }
+
+priv struct TinyAsrAttnWeights { in_proj: TinyAsrLinear, pos: TinyAsrLinear, heads: u64, qd: u64, pd: u64 }
+
+priv struct TinyAsrNonlinAttn { inp: TinyAsrLinear, out: TinyAsrLinear, hid: u64 }
+
+priv struct TinyAsrConvMod {
+    inp: TinyAsrLinear
+    causal_w: Vec<f32>
+    causal_b: Vec<f32>
+    chunk_w: Vec<f32>
+    chunk_b: Vec<f32>
+    scale: Vec<f32>
+    out: TinyAsrLinear
+    dim: u64
+    kernel: u64
+}
+
+priv struct TinyAsrLayer {
+    attn: TinyAsrAttnWeights
+    ff1: TinyAsrFeedForward
+    ff2: TinyAsrFeedForward
+    ff3: TinyAsrFeedForward
+    nonlin: TinyAsrNonlinAttn
+    sa1: TinyAsrFeedForward
+    sa2: TinyAsrFeedForward
+    conv1: TinyAsrConvMod
+    conv2: TinyAsrConvMod
+    norm: TinyAsrBiasNorm
+    byp: Vec<f32>
+    byp_mid: Vec<f32>
+}
+
+priv struct TinyAsrStack { layers: Vec<TinyAsrLayer>, dim: u64, ds: u64, down: Vec<f32>, combine: Vec<f32> }
+
+priv struct TinyAsrEmbed {
+    c0w: Vec<f32>
+    c0b: Vec<f32>
+    c1w: Vec<f32>
+    c1b: Vec<f32>
+    c2w: Vec<f32>
+    c2b: Vec<f32>
+    dw_w: Vec<f32>
+    dw_b: Vec<f32>
+    pw1: TinyAsrLinear
+    pw2: TinyAsrLinear
+    out: TinyAsrLinear
+    norm: TinyAsrBiasNorm
+}
+
+priv struct TinyAsrEncoderModel { embed: TinyAsrEmbed, stacks: Vec<TinyAsrStack>, out_down: Vec<f32>, lang_vec: Vec<f32>, pos_dim: u64 }
+
+priv fn tinyasr_softmax(b: [f32]) -> Vec<f32> {
+    let m: f32 = std.f32.NEG_INFINITY
+    for v in b { if v > m { m = v } }
+    let s: f32 = 0.0
+    let e: Vec<f32> = []
+    for v in b {
+        let x = std.f32.exp(v - m)
+        e.push(x)
+        s += x
+    }
+    for i in 0u64..e.len() { e[i] = e[i] / s }
+    e
+}
+
+priv struct TinyAsrRnntModel {
+    enc_proj: TinyAsrLinear
+    emb: Vec<f32>
+    conv: Vec<f32>
+    out_q: Vec<u8>
+    out_s: Vec<f32>
+    out_b: Vec<f32>
+    dp_q: Vec<u8>
+    dp_s: Vec<f32>
+    dp_b: Vec<f32>
+    context: u64
+    nv: u64
+}
+
+priv fn tinyasr_setting(t: fall.core.TinyAsrTzf, key: str, limit: i64) -> u64 fails { fall.core.TinyAsrTzfError } {
+    let value = t.setting(key, 0)
+    if value < 1 || value > limit { fail fall.core.TinyAsrTzfError { message: "Invalid TinyASR setting: $key" } }
+    value.to_u64()
+}
+
+// The parser checks the storage length. Check the logical axes before slicing or dispatching.
+priv fn tinyasr_tensor(mut t: fall.core.TinyAsrTzf, name: str, shape: [u64]) -> Vec<f32> fails { fall.core.TinyAsrTzfError } {
+    let tensor = t.take(name)?
+    if tensor.dims.len() != shape.len() { fail fall.core.TinyAsrTzfError { message: "Invalid rank: $name" } }
+    for i in 0..shape.len() {
+        if tensor.dims[i] != shape[i] { fail fall.core.TinyAsrTzfError { message: "Invalid dimensions: $name" } }
+    }
+    tensor.data
+}
+
+priv fn tinyasr_linear(mut t: fall.core.TinyAsrTzf, key: str, n_in: u64, n_out: u64, bias: bool) -> TinyAsrLinear fails { fall.core.TinyAsrTzfError } {
+    let w = t.take("$key.weight")?
+    let pointwise = key.starts_with("encoder_embed.convnext.pointwise_conv")
+    let shape: Vec<u64> = if pointwise { [n_out, n_in, 1, 1] } else { [n_out, n_in] }
+    if w.dims != shape || n_in % 8 != 0 { fail fall.core.TinyAsrTzfError { message: "Unsupported matrix: $key" } }
+    let b: Vec<f32> = if bias { tinyasr_tensor(mut t, "$key.bias", [n_out])? } else { [] }
+    TinyAsrLinear { w: w.data, b, n_out, n_in }
+}
+
+priv fn tinyasr_norm(mut t: fall.core.TinyAsrTzf, key: str, dim: u64) -> TinyAsrBiasNorm fails { fall.core.TinyAsrTzfError } {
+    let log_scale = tinyasr_tensor(mut t, "$key.log_scale", [])?
+    let scale = std.f32.exp(log_scale[0])
+    if !scale.is_finite() { fail fall.core.TinyAsrTzfError { message: "Nonfinite BiasNorm scale: $key" } }
+    TinyAsrBiasNorm { bias: tinyasr_tensor(mut t, "$key.bias", [dim])?, scale }
+}
+
+priv fn tinyasr_pair(mut t: fall.core.TinyAsrTzf, p: str, dim: u64, hidden: u64) -> TinyAsrFeedForward fails { fall.core.TinyAsrTzfError } {
+    TinyAsrFeedForward {
+        inp: tinyasr_linear(mut t, "$p.in_proj", dim, hidden, true)?,
+        out: tinyasr_linear(mut t, "$p.out_proj", hidden, dim, true)?,
+    }
+}
+
+priv fn tinyasr_conv(mut t: fall.core.TinyAsrTzf, p: str, dim: u64, kernel: u64) -> TinyAsrConvMod fails { fall.core.TinyAsrTzfError } {
+    TinyAsrConvMod {
+        inp: tinyasr_linear(mut t, "$p.in_proj", dim, 2 * dim, true)?,
+        causal_w: tinyasr_tensor(mut t, "$p.depthwise_conv.causal_conv.weight", [dim, 1, kernel / 2 + 1])?,
+        causal_b: tinyasr_tensor(mut t, "$p.depthwise_conv.causal_conv.bias", [dim])?,
+        chunk_w: tinyasr_tensor(mut t, "$p.depthwise_conv.chunkwise_conv.weight", [dim, 1, kernel])?,
+        chunk_b: tinyasr_tensor(mut t, "$p.depthwise_conv.chunkwise_conv.bias", [dim])?,
+        scale: tinyasr_tensor(mut t, "$p.depthwise_conv.chunkwise_conv_scale", [2, dim, kernel])?,
+        out: tinyasr_linear(mut t, "$p.out_proj", dim, dim, true)?,
+        dim, kernel,
+    }
+}
+
+priv fn TinyAsrEncoderModel.load(mut t: fall.core.TinyAsrTzf) -> TinyAsrEncoderModel fails { fall.core.TinyAsrTzfError } {
+    let ns = tinyasr_setting(t, "n_stacks", 16)?
+    let pos_dim = tinyasr_setting(t, "pos_dim", 512)?
+    let stacks: Vec<TinyAsrStack> = []
+    let widest = 0u64
+    for s in 0u64..ns {
+        let dim = tinyasr_setting(t, "encoder_dim.$s", 512)?
+        widest = std.num.max(widest, dim)
+        let nl = tinyasr_setting(t, "num_encoder_layers.$s", 64)?
+        let ds = tinyasr_setting(t, "downsampling_factor.$s", 32)?
+        let heads = tinyasr_setting(t, "num_heads.$s", 16)?
+        let qd = tinyasr_setting(t, "query_head_dim.$s", 128)?
+        let pd = tinyasr_setting(t, "pos_head_dim.$s", 128)?
+        let vd = tinyasr_setting(t, "value_head_dim.$s", 128)?
+        let ff = tinyasr_setting(t, "feedforward_dim.$s", 4096)?
+        let kernel = tinyasr_setting(t, "cnn_module_kernel.$s", 127)?
+        if kernel % 2 == 0 || ff % 4 != 0 { fail fall.core.TinyAsrTzfError { message: "Invalid stack $s" } }
+        let base = if ds == 1 { "encoder.encoders.$s" } else { "encoder.encoders.$s.encoder" }
+        let layers: Vec<TinyAsrLayer> = []
+        for l in 0u64..nl {
+            let p = "$base.layers.$l"
+            let hid = 3 * dim / 4
+            layers.push(TinyAsrLayer {
+                attn: TinyAsrAttnWeights {
+                    in_proj: tinyasr_linear(mut t, "$p.self_attn_weights.in_proj", dim, heads * (2 * qd + pd), true)?,
+                    pos: tinyasr_linear(mut t, "$p.self_attn_weights.linear_pos", pos_dim, heads * pd, false)?,
+                    heads, qd, pd,
+                },
+                ff1: tinyasr_pair(mut t, "$p.feed_forward1", dim, 3 * ff / 4)?,
+                ff2: tinyasr_pair(mut t, "$p.feed_forward2", dim, ff)?,
+                ff3: tinyasr_pair(mut t, "$p.feed_forward3", dim, 5 * ff / 4)?,
+                nonlin: TinyAsrNonlinAttn {
+                    inp: tinyasr_linear(mut t, "$p.nonlin_attention.in_proj", dim, 3 * hid, true)?,
+                    out: tinyasr_linear(mut t, "$p.nonlin_attention.out_proj", hid, dim, true)?, hid,
+                },
+                sa1: tinyasr_pair(mut t, "$p.self_attn1", dim, heads * vd)?,
+                sa2: tinyasr_pair(mut t, "$p.self_attn2", dim, heads * vd)?,
+                conv1: tinyasr_conv(mut t, "$p.conv_module1", dim, kernel)?,
+                conv2: tinyasr_conv(mut t, "$p.conv_module2", dim, kernel)?,
+                norm: tinyasr_norm(mut t, "$p.norm", dim)?,
+                byp: tinyasr_tensor(mut t, "$p.bypass.bypass_scale", [dim])?,
+                byp_mid: tinyasr_tensor(mut t, "$p.bypass_mid.bypass_scale", [dim])?,
+            })
+        }
+        let down: Vec<f32> = if ds == 1 { [] } else { tinyasr_softmax(tinyasr_tensor(mut t, "encoder.encoders.$s.downsample.bias", [ds])?) }
+        let combine: Vec<f32> = if ds == 1 { [] } else { tinyasr_tensor(mut t, "encoder.encoders.$s.out_combiner.bypass_scale", [dim])? }
+        stacks.push(TinyAsrStack { layers, dim, ds, down, combine })
+    }
+    if widest != 512 { fail fall.core.TinyAsrTzfError { message: "Expected 512 encoder channels" } }
+    let d0 = stacks[0].dim
+    let embed = TinyAsrEmbed {
+        c0w: tinyasr_tensor(mut t, "encoder_embed.conv.0.weight", [8, 1, 3, 3])?,
+        c0b: tinyasr_tensor(mut t, "encoder_embed.conv.0.bias", [8])?,
+        c1w: tinyasr_tensor(mut t, "encoder_embed.conv.4.weight", [32, 8, 3, 3])?,
+        c1b: tinyasr_tensor(mut t, "encoder_embed.conv.4.bias", [32])?,
+        c2w: tinyasr_tensor(mut t, "encoder_embed.conv.7.weight", [128, 32, 3, 3])?,
+        c2b: tinyasr_tensor(mut t, "encoder_embed.conv.7.bias", [128])?,
+        dw_w: tinyasr_tensor(mut t, "encoder_embed.convnext.depthwise_conv.weight", [128, 1, 7, 7])?,
+        dw_b: tinyasr_tensor(mut t, "encoder_embed.convnext.depthwise_conv.bias", [128])?,
+        pw1: tinyasr_linear(mut t, "encoder_embed.convnext.pointwise_conv1", 128, 384, true)?,
+        pw2: tinyasr_linear(mut t, "encoder_embed.convnext.pointwise_conv2", 384, 128, true)?,
+        out: tinyasr_linear(mut t, "encoder_embed.out", 19 * 128, d0, true)?,
+        norm: tinyasr_norm(mut t, "encoder_embed.out_norm", d0)?,
+    }
+    let le = t.take("lang_embed.weight")?
+    if le.dims.len() != 2 || le.dims[1] != d0 { fail fall.core.TinyAsrTzfError { message: "Invalid language embedding" } }
+    TinyAsrEncoderModel {
+        embed, stacks, pos_dim, lang_vec: le.data[0..d0].to_vec(),
+        out_down: tinyasr_softmax(tinyasr_tensor(mut t, "encoder.downsample_output.bias", [2])?),
+    }
+}
+
+priv fn tinyasr_int8(mut t: fall.core.TinyAsrTzf, key: str, rows: u64) -> (Vec<u8>, Vec<f32>) fails { fall.core.TinyAsrTzfError } {
+    let w = t.take(key)?
+    if w.dims.len() != 2 || w.dims[0] != rows || w.dims[1] != 512 || w.codes.len() != rows * 512 || w.scales.len() != rows {
+        fail fall.core.TinyAsrTzfError { message: "Expected row-quantized int8 weights: $key" }
+    }
+    (w.codes, w.scales)
+}
+
+priv fn TinyAsrRnntModel.load(mut t: fall.core.TinyAsrTzf) -> TinyAsrRnntModel fails { fall.core.TinyAsrTzfError } {
+    let vocab = tinyasr_setting(t, "vocab", 65536)?
+    let context = tinyasr_setting(t, "context", 8)?
+    let nv = tinyasr_setting(t, "shared", 1088)? + tinyasr_setting(t, "lang_size", 1088)?
+    if nv > 1088 || nv > vocab || t.pieces.len() != vocab || t.setting("blank", 0) != 0 {
+        fail fall.core.TinyAsrTzfError { message: "Unsupported TinyASR vocabulary" }
+    }
+    let (out_q, out_s) = tinyasr_int8(mut t, "joiner.output_linear.weight", vocab)?
+    let (dp_q, dp_s) = tinyasr_int8(mut t, "joiner.decoder_proj.weight", 512)?
+    TinyAsrRnntModel {
+        emb: tinyasr_tensor(mut t, "decoder.embedding.weight", [vocab, 512])?,
+        conv: tinyasr_tensor(mut t, "decoder.conv.weight", [512, 4, context])?,
+        enc_proj: tinyasr_linear(mut t, "joiner.encoder_proj", 512, 512, true)?,
+        out_b: tinyasr_tensor(mut t, "joiner.output_linear.bias", [vocab])?,
+        dp_b: tinyasr_tensor(mut t, "joiner.decoder_proj.bias", [512])?,
+        out_q, out_s, dp_q, dp_s, context, nv,
+    }
+}
+
+priv fn tinyasr_load_model(path: str, abort_id: u64) -> (TinyAsrEncoderModel, TinyAsrRnntModel, Vec<str>) needs { std.sys.Fs } fails { fall.core.TinyAsrTzfError } {
+    if transcribe_is_aborted(abort_id) { fail fall.core.TinyAsrTzfError { message: "TinyASR load cancelled" } }
+    let data = std.sys.Fs.read(path) ?? fail fall.core.TinyAsrTzfError { message: "Cannot read TinyASR model" }
+    let t = fall.core.TinyAsrTzf.parse(data, { key =>
+        key.starts_with("encoder") || key.starts_with("lang_embed") || key.starts_with("decoder") || key.starts_with("joiner")
+    })?
+    if transcribe_is_aborted(abort_id) { fail fall.core.TinyAsrTzfError { message: "TinyASR load cancelled" } }
+    let encoder = TinyAsrEncoderModel.load(mut t)?
+    let decoder = TinyAsrRnntModel.load(mut t)?
+    (move encoder, move decoder, t.pieces)
+}
