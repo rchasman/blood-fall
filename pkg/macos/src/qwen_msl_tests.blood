@@ -44,9 +44,13 @@ priv fn qm_at(raw: [u8], i: u64) -> f64 {
 // Build both representations from the same signed values. The scalar reference never
 // reads the packed buffer, so a 34-byte stride or signedness error changes the result.
 priv fn qm_q8(gpu: MetalGpu, n: u64, k: u64) -> (MetalBuf, Vec<f32>) needs { MetalSystem } fails { MetalError } {
+    qm_q8_seed(gpu, n, k, 0)?
+}
+
+priv fn qm_q8_seed(gpu: MetalGpu, n: u64, k: u64, seed: u64) -> (MetalBuf, Vec<f32>) needs { MetalSystem } fails { MetalError } {
     let packed = std.bytes.Bytes.new()
     let weights: Vec<f32> = []
-    for block in 0..(n * k / 32) {
+    for block in seed..(seed + n * k / 32) {
         let scale = (1 + block % 7).to_f32() / 512.0f32
         packed.push_u16_le(scale.to_f16().to_bits())
         for j in 0u64..32u64 {
@@ -56,6 +60,56 @@ priv fn qm_q8(gpu: MetalGpu, n: u64, k: u64) -> (MetalBuf, Vec<f32>) needs { Met
         }
     }
     (qm_upload(gpu, packed)?, move weights)
+}
+
+priv fn qm_gemv_time(gpu: MetalGpu, name: str, buffers: [MetalBuf], n: u32, k: u32, rows: u32, threads: u32) -> f64 needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let pipe = gpu.pipeline(name, [0u32])?
+    defer pipe.release()
+    let samples: Vec<u64> = []
+    let dispatches = 32u64
+    // Discard the first batch, then take the median GPU time, not CPU encode time.
+    for batch in 0..6 {
+        let cmd = gpu.begin()?
+        cmd.pipeline(pipe)
+        for i in 0..buffers.len() { cmd.buffer(i.to_u32(), buffers[i], 0)? }
+        cmd.u32s(4, [n, k])?
+        for i in 0..dispatches {
+            if i > 0 { cmd.barrier() }
+            cmd.dispatch((n + rows - 1) / rows, 1, 1, threads, 1, 1)?
+        }
+        cmd.commit()
+        let span = cmd.wait()?
+        if batch > 0 { samples.push(span.end_ns - span.start_ns) }
+    }
+    samples.sort()
+    samples[samples.len() / 2].to_f64() / (dispatches.to_f64() * 1000.0)
+}
+
+test "qwen_msl quick benchmark warm GEMV GPU microseconds per dispatch" {
+    provide { std.Unsafe } { provide { MetalSystem, std.sys.Host } {
+        let gpu = MetalGpu.open(qwen_msl_source())?
+        defer gpu.close()
+        let k = 2048u64
+        let x = qm_floats(gpu, qm_values(k, 6))?
+        defer x.release()
+        // Tile packed rows on upload, without expanding the benchmark matrix to F32.
+        let (tile, _) = qm_q8(gpu, 32, k)?
+        defer tile.release()
+        let packed = qm_read(tile)?
+        let n = 6144u64
+        let w = gpu.buffer(n / 32 * packed.len())?
+        defer w.release()
+        for i in 0..(n / 32) { w.write(i * packed.len(), packed)? }
+        let out = gpu.buffer(n * 4)?
+        defer out.release()
+        let base = qm_gemv_time(gpu, "gemv_q8", [x, w, out, x], n.to_u32(), k.to_u32(), 4, 128)?
+        std.sys.Stdio.eprintln("qwen_msl N=$n K=$k gemv_q8 median_us=$base")
+        let reference = qm_read(out)?
+        out.write(0, Vec.filled(out.length, 0xffu8))?
+        let r8 = qm_gemv_time(gpu, "gemv_q8_r8", [x, w, out, x], n.to_u32(), k.to_u32(), 8, 32)?
+        std.sys.Stdio.eprintln("qwen_msl N=$n K=$k gemv_q8_r8 median_us=$r8 speedup=${base / r8}")
+        assert qm_read(out)? == reference
+    } }
 }
 
 priv fn qm_dot(x: [f32], w: [f32], row: u64, col: u64, k: u64) -> f64 {
@@ -82,6 +136,11 @@ priv fn qm_projection(gpu: MetalGpu, m: u64, n: u64, k: u64) needs { MetalSystem
             qm_run(gpu, "gemm_q8", [use_bias], [a, w, out, b], [m.to_u32(), n.to_u32(), k.to_u32()], ((n + 15) / 16).to_u32(), ((m + 15) / 16).to_u32(), 128)?
         }
         let actual = qm_read(out)?
+        if m == 1 {
+            out.write(0, Vec.filled(out.length, 0xffu8))?
+            qm_run(gpu, "gemv_q8_r8", [use_bias], [a, w, out, b], [n.to_u32(), k.to_u32()], ((n + 7) / 8).to_u32(), 1, 32)?
+            assert qm_read(out)? == actual
+        }
         for i in 0..(m * n) {
             let expected = qm_dot(x, weights, i / n, i % n, k)
             if use_bias == 1 { expected += bias[i % n].to_f64() }
@@ -90,13 +149,59 @@ priv fn qm_projection(gpu: MetalGpu, m: u64, n: u64, k: u64) needs { MetalSystem
     }
 }
 
-test "qwen_msl gemm_q8 and gemv_q8 handle signed blocks, bias and partial tiles" {
+test "qwen_msl gemm_q8, gemv_q8 and gemv_q8_r8 handle signed blocks, bias and partial tiles" {
     provide { std.Unsafe } { provide { MetalSystem } {
         let gpu = MetalGpu.open(qwen_msl_source())?
         defer gpu.close()
         qm_projection(gpu, 7, 37, 64)?
         qm_projection(gpu, 1, 41, 96)?
         qm_projection(gpu, 1, 5, 2048)?
+        qm_projection(gpu, 1, 19, 2080)?
+    } }
+}
+
+priv fn qm_tile32(gpu: MetalGpu, name: str, w: MetalBuf, weights: [f32], k: u64) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let n = weights.len() / k
+    let x = qm_values(512 * k, 3)
+    let bias = qm_values(n, 9)
+    let a = qm_floats(gpu, x)?
+    defer a.release()
+    let b = qm_floats(gpu, bias)?
+    defer b.release()
+    let reference = [qm_dot(x, weights, i / n, i % n, k) for i in 0..(512 * n)]
+    for m in [1u64, 2, 4, 7, 8, 15, 16, 17, 31, 32, 33, 37, 63, 64, 65, 128, 256, 512] {
+        let out = gpu.buffer(4 * m * n)?
+        defer out.release()
+        for flags in 0u32..4u32 {
+            let fc = [flags & 1, flags >> 1]
+            out.write(0, Vec.filled(out.length, 0xffu8))?
+            qm_run(gpu, name, fc, [a, w, out, b], [m.to_u32(), n.to_u32(), k.to_u32()], ((n + 31) / 32).to_u32(), ((m + 31) / 32).to_u32(), 128)?
+            let actual = qm_read(out)?
+            for i in 0..(m * n) {
+                let expected = reference[i]
+                if fc[0] == 1 { expected += bias[i % n].to_f64() }
+                if fc[1] == 1 { expected = qm_gelu(expected) }
+                assert (qm_at(actual, i) - expected).abs() < 1e-5
+            }
+        }
+    }
+}
+
+test "qwen_msl gemm_q8_32 and gemm_f32_32 match scalar projections for all bias and GELU flags" {
+    provide { std.Unsafe } { provide { MetalSystem } {
+        let gpu = MetalGpu.open(qwen_msl_source())?
+        defer gpu.close()
+        for k in [64u64, 96u64] {
+            let (w, weights) = qm_q8(gpu, 37, k)?
+            defer w.release()
+            qm_tile32(gpu, "gemm_q8_32", w, weights, k)?
+        }
+        for k in [27u64, 35u64, 96u64, 67u64] {
+            let filters = qm_values(37 * k, 11)
+            let f = qm_floats(gpu, filters)?
+            defer f.release()
+            qm_tile32(gpu, "gemm_f32_32", f, filters, k)?
+        }
     } }
 }
 
@@ -495,5 +600,193 @@ test "qwen_msl layernorm and rmsnorm handle odd widths, low variance and nondefa
                 assert (qm_at(rms, start + j) - v * uncentered * factor).abs() < 1e-5
             }
         }
+    } }
+}
+
+test "qwen_msl copy_f32 respects unaligned scalar offsets and guards" {
+    provide { std.Unsafe } { provide { MetalSystem } {
+        let gpu = MetalGpu.open(qwen_msl_source())?
+        defer gpu.close()
+        let values = qm_values(400, 13)
+        let src = qm_floats(gpu, values)?
+        defer src.release()
+        let dst = qm_floats(gpu, Vec.filled(400, -9.0f32))?
+        defer dst.release()
+        qm_run(gpu, "copy_f32", [], [src, dst], [269u32, 11u32, 7u32], 3, 1, 128)?
+        let actual = qm_read(dst)?
+        for i in 0..values.len() {
+            let expected = if i >= 7 && i < 276 { values[i + 4] } else { -9.0f32 }
+            assert qm_at(actual, i) == expected.to_f64()
+        }
+    } }
+}
+
+test "qwen_msl embed_q8_chained gathers one position and leaves invalid token sentinels intact" {
+    provide { std.Unsafe } { provide { MetalSystem } {
+        let gpu = MetalGpu.open(qwen_msl_source())?
+        defer gpu.close()
+        let ids = [3u32, 6u32, 0xffffffffu32, 7u32, 2u32]
+        let raw = std.bytes.Bytes.new()
+        for id in ids { raw.push_u32_le(id) }
+        let tokens = qm_upload(gpu, raw)?
+        defer tokens.release()
+        let (w, weights) = qm_q8(gpu, 7, 544)?
+        defer w.release()
+        let guard = Vec.filled(1024 * 4, 0xffu8)
+        let out = gpu.buffer(guard.len())?
+        defer out.release()
+        for pos in 1u32..5u32 {
+            out.write(0, guard)?
+            qm_run(gpu, "embed_q8_chained", [], [tokens, w, out], [pos, 7u32, 544u32], 2, 1, 128)?
+            let actual = qm_read(out)?
+            let id = ids[pos.to_u64()]
+            let row = if id >= 7 { 0u64 } else { id.to_u64() }
+            for i in 0u64..544u64 { assert qm_at(actual, i) == weights[row * 544 + i].to_f64() }
+            for i in (544u64 * 4)..guard.len() { assert actual[i] == guard[i] }
+        }
+        assert qm_read(tokens)? == raw
+    } }
+}
+
+test "qwen_msl add_layernorm and add_rmsnorm update residuals and normalize each odd-width row" {
+    provide { std.Unsafe } { provide { MetalSystem } {
+        let gpu = MetalGpu.open(qwen_msl_source())?
+        defer gpu.close()
+        let eps = 0.00037f32
+        let d = 73u64
+        // Dispatch an extra group over a guard row beyond M.
+        let x = qm_values(4 * d, 8)
+        let delta = qm_values(x.len(), 11)
+        for i in d..(2 * d) { delta[i] = -x[i] + delta[i] / 128.0f32 }
+        // Balanced deviations keep the mean exactly 1024 but E[x²] - E[x]² loses the variance.
+        for j in 0..d {
+            let offset = if j == 0 { 0.0f32 } else { ((j - 1) % 3).to_f32() - 1.0f32 }
+            delta[2 * d + j] = 1024.0f32 + offset / 64.0f32 - x[2 * d + j]
+        }
+        let sum = [x[i] + delta[i] for i in 0..x.len()]
+        let weight = qm_values(d, 2)
+        let bias = qm_values(d, 4)
+        let change = qm_floats(gpu, delta)?
+        defer change.release()
+        let w = qm_floats(gpu, weight)?
+        defer w.release()
+        let b = qm_floats(gpu, bias)?
+        defer b.release()
+        let params = [3u32, d.to_u32(), eps.to_bits()]
+        for layer in [false, true] {
+            let residual = qm_floats(gpu, x)?
+            defer residual.release()
+            let out = qm_floats(gpu, x)?
+            defer out.release()
+            if layer {
+                qm_run(gpu, "add_layernorm", [], [residual, change, w, b, out], params, 4, 1, 32)?
+            } else {
+                qm_run(gpu, "add_rmsnorm", [], [residual, change, w, out], params, 4, 1, 32)?
+            }
+            let updated = qm_read(residual)?
+            let actual = qm_read(out)?
+            for i in (3 * d)..x.len() {
+                assert qm_at(updated, i) == x[i].to_f64()
+                assert qm_at(actual, i) == x[i].to_f64()
+            }
+            for row in 0u64..3u64 {
+                let start = row * d
+                let mean = 0.0
+                if layer {
+                    for j in 0..d { mean += sum[start + j].to_f64() }
+                    mean /= d.to_f64()
+                }
+                let scale = qm_scale(sum[start..start + d], mean, eps)
+                for j in 0..d {
+                    let value = sum[start + j].to_f64()
+                    assert qm_at(updated, start + j) == value
+                    let expected = (value - mean) * scale * weight[j].to_f64()
+                    if layer { expected += bias[j].to_f64() }
+                    assert (qm_at(actual, start + j) - expected).abs() < 1e-5
+                }
+            }
+        }
+    } }
+}
+
+test "qwen_msl gemv_q8_gate_up_swiglu uses independent projections across K and row tails" {
+    provide { std.Unsafe } { provide { MetalSystem } {
+        let gpu = MetalGpu.open(qwen_msl_source())?
+        defer gpu.close()
+        let n = 19u64
+        let k = 2080u64
+        let x = qm_values(k, 7)
+        for i in 0..k { x[i] /= 8.0f32 }
+        let a = qm_floats(gpu, x)?
+        defer a.release()
+        let (g, gate) = qm_q8(gpu, n, k)?
+        defer g.release()
+        let (u, up) = qm_q8_seed(gpu, n, k, 23)?
+        defer u.release()
+        let out = gpu.buffer(n * 4)?
+        defer out.release()
+        qm_run(gpu, "gemv_q8_gate_up_swiglu", [], [a, g, u, out], [n.to_u32(), k.to_u32()], 3, 1, 32)?
+        let actual = qm_read(out)?
+        for i in 0..n {
+            let v = qm_dot(x, gate, 0, i, k)
+            let expected = v * qm_dot(x, up, 0, i, k) / (1.0 + (-v).exp())
+            assert (qm_at(actual, i) - expected).abs() < 1e-5
+        }
+    } }
+}
+
+test "qwen_msl lm_head_q8_argmax_r32 emits valid partials across NaNs, ties and an incomplete group" {
+    provide { std.Unsafe } { provide { MetalSystem } {
+        let gpu = MetalGpu.open(qwen_msl_source())?
+        defer gpu.close()
+        let n = 99u64
+        let k = 288u64
+        let x = qm_values(k, 12)
+        let input = qm_floats(gpu, x)?
+        defer input.release()
+        let (w, weights) = qm_q8(gpu, n, k)?
+        defer w.release()
+        let partials = gpu.buffer(4 * 8)?
+        defer partials.release()
+        let token = gpu.buffer(4)?
+        defer token.release()
+        let params = [n.to_u32(), k.to_u32()]
+        // Tie rows within and across SIMD groups and threadgroups. Poison an entire
+        // partial and selected neighbors via NaN half scales, not the shared input.
+        let best = 0u64
+        for i in 1..n {
+            if qm_dot(x, weights, 0, i, k) > qm_dot(x, weights, 0, best, k) { best = i }
+        }
+        let packed = qm_read(w)?
+        let stride = k / 32 * 34
+        let winner = packed[best * stride..(best + 1) * stride]
+        let invalid = [0u8, 0x7eu8]
+        for i in 0..n {
+            if i == 5 || i == 6 || i == 29 || i == 98 {
+                w.write(i * stride, winner)?
+            } else if (i >= 32 && i < 64) || i % 7 == 0 || i == best {
+                w.write(i * stride, invalid)?
+            }
+        }
+        qm_run(gpu, "lm_head_q8_argmax_r32", [], [input, w, partials], params, 4, 1, 128)?
+        let pairs = qm_read(partials)?
+        for group in 0u64..4u64 {
+            let id = 0xffffffffu32
+            let score = -1e30f64
+            for i in (group * 32)..std.num.min(n, group * 32 + 32) {
+                let tied = i == 5 || i == 6 || i == 29 || i == 98
+                if !tied && (group == 1 || i % 7 == 0 || i == best) { continue }
+                let v = qm_dot(x, weights, 0, if tied { best } else { i }, k)
+                if v > score { score = v; id = i.to_u32() }
+            }
+            assert std.bytes.load_u32_le(pairs, 8 * group + 4) == id
+            if id != 0xffffffffu32 { assert (qm_at(pairs, group * 2) - score).abs() < 1e-5 }
+        }
+        assert qm_reduce(gpu, partials, token)? == 5
+        input.write(0, [0u8, 0u8, 0xc0u8, 0x7fu8])?
+        qm_run(gpu, "lm_head_q8_argmax_r32", [], [input, w, partials], params, 4, 1, 128)?
+        let empty = qm_read(partials)?
+        for group in 0u64..4u64 { assert std.bytes.load_u32_le(empty, 8 * group + 4) == 0xffffffffu32 }
+        assert qm_reduce(gpu, partials, token)? == 73
     } }
 }

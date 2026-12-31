@@ -1,12 +1,14 @@
 namespace fall.macos
 
-// MetalGpu.pipeline takes consecutive UInt constants: [bias, gelu] for gemm_f32,
-// [bias] for gemm_q8, gemv_q8 and bias_gelu, [0, 0, causal, kv_f16] for sdpa.
+// MetalGpu.pipeline takes consecutive UInt constants: [bias, gelu] for gemm_f32
+// and both gemm_*_32 kernels, [bias] for gemm_q8, gemv_q8, gemv_q8_r8 and
+// bias_gelu, [0, 0, causal, kv_f16] for sdpa.
 // im2col defaults to CHW; [0, 0, 0, 0, 1] consumes the previous GEMM's HWC output.
 // Parameter structs are MetalEnc.u32s in declaration order. Grids below count
 // threadgroups, not threads. Insert a buffer barrier between dependent dispatches.
 // Bind a placeholder for disabled bias. The caller validates token IDs against
 // the vocabulary, head counts and buffer sizes before encoding a dispatch.
+// Q8_0 weights always use whole blocks: K (or hidden) must be divisible by 32.
 priv const QWEN_MSL_COMMON: str = r#"
 #include <metal_stdlib>
 using namespace metal;
@@ -19,6 +21,13 @@ constant bool INPUT_HWC = is_function_constant_defined(HWC) ? HWC != 0 : false;
 
 struct Q8Block { half d; packed_char4 q[8]; };
 static_assert(sizeof(Q8Block) == 34, "Q8_0 block must be 34 bytes");
+static_assert(alignof(Q8Block) == 2, "Q8_0 block must be half-aligned");
+
+// The 34-byte stride alternates the alignment of q between 2 and 4 bytes.
+// Load two packed halfwords, then reinterpret the register, not the pointer.
+static inline float4 q8_load_u16(device const Q8Block *b, uint j) {
+    return float4(as_type<char4>(ushort2(*(device const packed_ushort2 *)&b->q[j])));
+}
 
 // Chebyshev-node interpolants (8 nodes each). Near zero fit erf(z)/z - 1
 // on z^2 in [0,1] so the final FMA rounds only once. For 1..4 fit scaled
@@ -161,7 +170,179 @@ kernel void embed_q8(device const uint *ids [[buffer(0)]], device const Q8Block 
 }
 "#
 
+priv const QWEN_MSL_ROWS8: str = r#"
+// Keep the lane assignment and K order of q8_dot. Dual specializes away
+// the second projection for plain GEMV and the vocabulary head.
+struct Dots8 { float s[8], u[8]; };
+static inline float q8_term(device const Q8Block *b, uint j, float4 xi) {
+    return float(b->d) * dot(xi, q8_load_u16(b, j));
+}
+template<bool Dual, bool Full>
+static inline Dots8 q8_accumulate(device const float4 *x, device const Q8Block *w,
+                                  device const Q8Block *up, uint K, uint nr, uint lane) {
+    Dots8 sums = {};
+    uint stride = K / 32;
+    for (uint i = lane; i < K / 4; i += 32) {
+        float4 xi = x[i];
+        #pragma clang loop unroll(full)
+        for (uint r = 0; r < 8; ++r) {
+            if (Full || r < nr) {
+                uint b = r * stride + i / 8;
+                sums.s[r] += q8_term(w + b, i % 8, xi);
+                if (Dual) sums.u[r] += q8_term(up + b, i % 8, xi);
+            }
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint r = 0; r < 8; ++r) {
+        sums.s[r] = simd_sum(sums.s[r]);
+        if (Dual) sums.u[r] = simd_sum(sums.u[r]);
+    }
+    return sums;
+}
+template<bool Dual>
+static inline Dots8 q8_rows8(device const float4 *x, device const Q8Block *w, device const Q8Block *up,
+                             uint K, uint n, uint nr, uint lane) {
+    ulong base = ulong(n) * (K / 32);
+    w += base;
+    if (Dual) up += base;
+    if (nr == 8) return q8_accumulate<Dual, true>(x, w, up, K, nr, lane);
+    return q8_accumulate<Dual, false>(x, w, up, K, nr, lane);
+}
+// Select from registers before doing bias, activation and contiguous stores
+// in parallel across lanes 0..7. Avoid a dynamic subscript on a thread array.
+static inline float row_for_lane(thread const float (&v)[8], uint lane) {
+    float result = v[0];
+    #pragma clang loop unroll(full)
+    for (uint r = 1; r < 8; ++r) result = lane == r ? v[r] : result;
+    return result;
+}
+// Both grids: ceil(N/8), 32 threads. One SIMD group handles up to eight rows.
+kernel void gemv_q8_r8(device const float4 *x [[buffer(0)]], device const Q8Block *w [[buffer(1)]],
+                       device float *out [[buffer(2)]], device const float *bias [[buffer(3)]],
+                       constant Rows &p [[buffer(4)]], uint tg [[threadgroup_position_in_grid]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+    uint n = tg * 8;
+    if (n >= p.N) return;
+    uint nr = min(8u, p.N - n);
+    Dots8 dots = q8_rows8<false>(x, w, nullptr, p.K, n, nr, lane);
+    if (lane < nr) {
+        float v = row_for_lane(dots.s, lane);
+        out[n+lane] = BIAS ? v + bias[n+lane] : v;
+    }
+}
+kernel void gemv_q8_gate_up_swiglu(device const float4 *x [[buffer(0)]], device const Q8Block *gate [[buffer(1)]],
+                                   device const Q8Block *up [[buffer(2)]], device float *out [[buffer(3)]],
+                                   constant Rows &p [[buffer(4)]], uint tg [[threadgroup_position_in_grid]],
+                                   uint lane [[thread_index_in_simdgroup]]) {
+    uint n = tg * 8;
+    if (n >= p.N) return;
+    uint nr = min(8u, p.N - n);
+    Dots8 dots = q8_rows8<true>(x, gate, up, p.K, n, nr, lane);
+    if (lane < nr) {
+        float g = row_for_lane(dots.s, lane), u = row_for_lane(dots.u, lane);
+        out[n+lane] = (g / (1.0f + exp(-g))) * u;
+    }
+}
+"#
+
+priv const QWEN_MSL_GEMM32: str = r#"
+// Grid (ceil(N/32), ceil(M/32)), 128 threads. Four SIMD groups each own
+// 16x16. Alternating banks let one group start loading while another is
+// still reading the previous tile, removing the end-of-step barrier.
+struct Tile32 { float a[2][32][32], b[2][32][32]; };
+static inline float4 stage4(device const float *w, uint n, uint k, uint K) {
+    return load4(w, n, k, K);
+}
+static inline float4 stage4(device const Q8Block *w, uint n, uint k, uint K) {
+    device const Q8Block *block = w + ulong(n) * (K / 32) + k / 32;
+    return float(block->d) * q8_load_u16(block, k / 4 % 8);
+}
+template<typename Weight>
+static inline void matmul32(device const float *a, device const Weight *w, device float *out,
+                            device const float *bias, constant Matrix &p, threadgroup Tile32 &tile,
+                            uint2 tg, uint tid, uint sg) {
+    uint m = tg.y * 32, n = tg.x * 32, c = (tid % 8) * 4;
+    uint y = (sg / 2) * 16, x = (sg % 2) * 16, z = 0;
+    simdgroup_float8x8 acc[2][2];
+    for (uint i = 0; i < 2; ++i)
+        for (uint j = 0; j < 2; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint k = 0; k < p.K; k += 32) {
+        #pragma clang loop unroll(full)
+        for (uint h = 0; h < 2; ++h) {
+            uint r = tid / 8 + h * 16;
+            float4 av = m+r < p.M ? load4(a, m+r, k+c, p.K) : float4(0);
+            float4 bv = n+r < p.N ? stage4(w, n+r, k+c, p.K) : float4(0);
+            for (uint j = 0; j < 4; ++j) {
+                tile.a[z][r][c+j] = av[j];
+                tile.b[z][c+j][r] = bv[j];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < 32; j += 8) {
+            simdgroup_float8x8 a0, a1, b0, b1;
+            simdgroup_load(a0, &tile.a[z][y][j], 32);
+            simdgroup_load(a1, &tile.a[z][y+8][j], 32);
+            simdgroup_load(b0, &tile.b[z][j][x], 32);
+            simdgroup_load(b1, &tile.b[z][j][x+8], 32);
+            simdgroup_multiply_accumulate(acc[0][0], a0, b0, acc[0][0]);
+            simdgroup_multiply_accumulate(acc[0][1], a0, b1, acc[0][1]);
+            simdgroup_multiply_accumulate(acc[1][0], a1, b0, acc[1][0]);
+            simdgroup_multiply_accumulate(acc[1][1], a1, b1, acc[1][1]);
+        }
+        z ^= 1;
+    }
+    // Store into the idle bank: other SIMD groups can still be reading z^1.
+    for (uint i = 0; i < 2; ++i)
+        for (uint j = 0; j < 2; ++j)
+            simdgroup_store(acc[i][j], &tile.a[z][y+i*8][x+j*8], 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint col = n + tid % 32;
+    if (col >= p.N) return;
+    float offset = BIAS ? bias[col] : 0.0f;
+    for (uint r = tid / 32; r < 32 && m+r < p.M; r += 4) {
+        float v = tile.a[z][r][tid % 32] + offset;
+        out[ulong(m+r) * p.N + col] = GELU ? gelu(v) : v;
+    }
+}
+kernel void gemm_q8_32(device const float *a [[buffer(0)]], device const Q8Block *w [[buffer(1)]],
+                       device float *out [[buffer(2)]], device const float *bias [[buffer(3)]],
+                       constant Matrix &p [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                       uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup Tile32 tile;
+    matmul32(a, w, out, bias, p, tile, tg, tid, sg);
+}
+kernel void gemm_f32_32(device const float *a [[buffer(0)]], device const float *w [[buffer(1)]],
+                        device float *out [[buffer(2)]], device const float *bias [[buffer(3)]],
+                        constant Matrix &p [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                        uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup Tile32 tile;
+    matmul32(a, w, out, bias, p, tile, tg, tid, sg);
+}
+"#
+
 priv const QWEN_MSL_OPS: str = r#"
+// A single hidden row, one thread per float4. The fallback is for memory
+// safety only: leave the original token untouched so the CPU can reject it.
+struct Chained { uint pos, vocab, hidden; };
+kernel void embed_q8_chained(device const uint *tokens [[buffer(0)]], device const Q8Block *w [[buffer(1)]],
+                             device float4 *out [[buffer(2)]], constant Chained &p [[buffer(3)]],
+                             uint i [[thread_position_in_grid]]) {
+    if (i >= p.hidden / 4 || !p.vocab) return;
+    uint id = tokens[p.pos];
+    id = id < p.vocab ? id : 0;
+    out[i] = stage4(w, id, i * 4, p.hidden);
+}
+
+// Non-overlapping ranges. Count and both offsets are in floats, not bytes.
+struct CopyF32 { uint count, src_off, dst_off; };
+kernel void copy_f32(device const float *src [[buffer(0)]], device float *dst [[buffer(1)]],
+                     constant CopyF32 &p [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i < p.count) dst[ulong(p.dst_off) + i] = src[ulong(p.src_off) + i];
+}
+
 // Flat grids, one thread per scalar. For add_vec use width = count for a
 // plain residual or the period in scalars for a repeating position table.
 struct Vector { uint count, width; };
@@ -210,6 +391,44 @@ kernel void rmsnorm(device const float *x [[buffer(0)]], device const float *wei
     ulong base = ulong(row) * p.D;
     float scale = inv_norm(x + base, p.D, p.eps_bits, 0.0f, lane);
     for (uint i = lane; i < p.D; i += 32) out[base+i] = x[base+i] * scale * weight[i];
+}
+
+// Grid M, 32 threads. Each lane rereads only its own updated residual.
+// Fold the first statistic into the add. LayerNorm still centers before squaring.
+struct AddNorm { uint M, D, eps_bits; };
+kernel void add_rmsnorm(device float *x [[buffer(0)]], device const float *delta [[buffer(1)]],
+                        device const float *weight [[buffer(2)]], device float *out [[buffer(3)]],
+                        constant AddNorm &p [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+    if (row >= p.M) return;
+    ulong base = ulong(row) * p.D;
+    float ss = 0.0f;
+    for (uint i = lane; i < p.D; i += 32) {
+        float v = x[base+i] + delta[base+i];
+        x[base+i] = v;
+        ss += v * v;
+    }
+    float scale = rsqrt(simd_sum(ss) / float(p.D) + as_type<float>(p.eps_bits));
+    for (uint i = lane; i < p.D; i += 32) out[base+i] = x[base+i] * scale * weight[i];
+}
+kernel void add_layernorm(device float *x [[buffer(0)]], device const float *delta [[buffer(1)]],
+                          device const float *weight [[buffer(2)]], device const float *bias [[buffer(3)]],
+                          device float *out [[buffer(4)]], constant AddNorm &p [[buffer(5)]],
+                          uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    if (row >= p.M) return;
+    ulong base = ulong(row) * p.D;
+    float sum = 0.0f;
+    for (uint i = lane; i < p.D; i += 32) {
+        float v = x[base+i] + delta[base+i];
+        x[base+i] = v;
+        sum += v;
+    }
+    // Fast division can contract x - sum * rcp(D) into an FMA, exposing
+    // reciprocal error even when the rounded mean is exactly representable.
+    float mean = precise::divide(simd_sum(sum), float(p.D));
+    float scale = inv_norm(x + base, p.D, p.eps_bits, mean, lane);
+    for (uint i = lane; i < p.D; i += 32)
+        out[base+i] = (x[base+i] - mean) * scale * weight[i] + bias[i];
 }
 "#
 
@@ -328,6 +547,26 @@ kernel void lm_head_q8_argmax(device const float4 *x [[buffer(0)]], device const
         partial[tg] = winner;
     }
 }
+// Grid ceil(vocab/32), 128 threads. Even empty SIMD groups publish a
+// sentinel and reach the barrier. Never let an invalid row beat -infinity.
+kernel void lm_head_q8_argmax_r32(device const float4 *x [[buffer(0)]], device const Q8Block *w [[buffer(1)]],
+                                  device Best *partial [[buffer(2)]], constant Rows &p [[buffer(3)]],
+                                  uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup Best rows[4];
+    uint n = tg * 32 + sg * 8;
+    Best winner = {0.0f, NO_ID};
+    if (n < p.N) {
+        uint nr = min(8u, p.N - n);
+        Dots8 dots = q8_rows8<false>(x, w, nullptr, p.K, n, nr, lane);
+        #pragma clang loop unroll(full)
+        for (uint r = 0; r < 8; ++r)
+            if (r < nr) winner = better(winner, Best{dots.s[r], n+r});
+    }
+    if (!lane) rows[sg] = winner;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!sg && !lane) partial[tg] = better(better(rows[0], rows[1]), better(rows[2], rows[3]));
+}
 // One group of 32 threads, params = [number of partial pairs, fallback token].
 struct Reduce { uint count, eos_id; };
 kernel void argmax_reduce(device const Best *partial [[buffer(0)]], device uint *token [[buffer(1)]],
@@ -344,6 +583,8 @@ pub fn qwen_msl_source() -> str {
     let source: str = ""
     source.push(QWEN_MSL_COMMON)
     source.push(QWEN_MSL_MATRIX)
+    source.push(QWEN_MSL_ROWS8)
+    source.push(QWEN_MSL_GEMM32)
     source.push(QWEN_MSL_OPS)
     source.push(QWEN_MSL_ATTENTION)
     source.push(QWEN_MSL_PICK)

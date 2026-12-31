@@ -8,6 +8,8 @@ priv extern service MetalPosix {
     @indirect fn getpagesize(f: u64) -> i32
     @indirect fn mmap(f: u64, addr: u64, len: u64, prot: i32, flags: i32, fd: i32, offset: i64) -> u64
     @indirect fn munmap(f: u64, addr: u64, len: u64) -> i32
+    @indirect fn store_commands(f: u64, dst: u64, src: MetalCommands, n: u64) -> u64
+    @indirect fn load_commands(f: u64, mut dst: MetalCommands, src: u64, n: u64) -> u64
     @indirect fn memcpy(f: u64, dst: u64, src: u64, n: u64) -> u64
     @indirect fn memmove(f: u64, dst: u64, src: u64, n: u64) -> u64
 }
@@ -32,17 +34,59 @@ pub struct MetalError { pub message: str }
 @derive(Copy)
 pub struct MetalSpan { pub start_ns: u64, pub end_ns: u64 }
 
+// Keep the copyable GPU handle within 64 bytes. Its immutable command table is
+// copied once per encoder, never looked up or locked during binding or dispatch.
 @derive(Copy)
-pub struct MetalBuf { pub raw: u64, pub length: u64, priv map_ptr: u64, priv map_len: u64 }
+priv struct MetalSel {
+    msg_send: u64
+    memcpy_fn: u64
+    memmove_fn: u64
+    sel_contents: u64
+    commands: u64
+}
+
+@repr(C) @derive(Default)
+priv struct MetalCommands {
+    msg_send: u64
+    release: u64
+    retain: u64
+    pool_push: u64
+    pool_pop: u64
+    sel_cmd_buf: u64
+    sel_compute_enc: u64
+    sel_set_pipe: u64
+    sel_set_buf: u64
+    sel_set_bytes: u64
+    sel_set_tg: u64
+    sel_dispatch: u64
+    sel_barrier: u64
+    sel_end: u64
+    sel_commit: u64
+    sel_wait: u64
+    sel_status: u64
+    sel_error: u64
+    sel_gpu_start: u64
+    sel_gpu_end: u64
+}
+
+@derive(Copy)
+pub struct MetalBuf {
+    pub raw: u64
+    pub length: u64
+    priv map_ptr: u64
+    priv map_len: u64
+    priv contents: u64
+    priv memcpy_fn: u64
+    priv memmove_fn: u64
+}
 
 @derive(Copy)
 pub struct MetalPipe { pub raw: u64 }
 
 @derive(Copy)
-pub struct MetalGpu { pub dev: u64, pub queue: u64, pub lib: u64 }
+pub struct MetalGpu { pub dev: u64, pub queue: u64, pub lib: u64, priv sel: MetalSel }
 
-@derive(Copy)
-pub struct MetalEnc { pub cb: u64, pub enc: u64 }
+pub struct MetalEnc { pub cb: u64, pub enc: u64, priv sel: MetalCommands }
 
 priv fn metal_error(rt: ObjcRt, err: u64, fallback: str) -> MetalError needs { ObjcApi, std.Unsafe } {
     if err != 0 {
@@ -77,11 +121,48 @@ pub fn MetalGpu.open(msl_source: str) -> MetalGpu needs { MetalSystem, std.Unsaf
     let sel = rt.sel("newLibraryWithSource:options:error:")
     let lib = MetalObjcApi.new_with_options(rt.msg_send, dev, sel, rt.ns_string(msl_source), options, mut err)
     if lib == 0 { fail metal_error(rt, err[0], "Metal shader compilation failed") }
-    MetalGpu { dev, queue, lib }
+    errdefer LibDl.call_ptr_void(rt.release, lib)
+    MetalGpu { dev, queue, lib, sel: MetalSel.resolve(rt)? }
 }
 
+priv fn MetalSel.resolve(rt: ObjcRt) -> MetalSel needs { MetalSystem } fails { MetalError } {
+    let table = MetalCommands {
+        msg_send: rt.msg_send,
+        release: rt.release,
+        retain: rt.retain,
+        pool_push: rt.pool_push,
+        pool_pop: rt.pool_pop,
+        sel_cmd_buf: rt.sel("commandBufferWithUnretainedReferences"),
+        sel_compute_enc: rt.sel("computeCommandEncoderWithDispatchType:"),
+        sel_set_pipe: rt.sel("setComputePipelineState:"),
+        sel_set_buf: rt.sel("setBuffer:offset:atIndex:"),
+        sel_set_bytes: rt.sel("setBytes:length:atIndex:"),
+        sel_set_tg: rt.sel("setThreadgroupMemoryLength:atIndex:"),
+        sel_dispatch: rt.sel("dispatchThreadgroups:threadsPerThreadgroup:"),
+        sel_barrier: rt.sel("memoryBarrierWithScope:"),
+        sel_end: rt.sel("endEncoding"),
+        sel_commit: rt.sel("commit"),
+        sel_wait: rt.sel("waitUntilCompleted"),
+        sel_status: rt.sel("status"),
+        sel_error: rt.sel("error"),
+        sel_gpu_start: rt.sel("GPUStartTime"),
+        sel_gpu_end: rt.sel("GPUEndTime")
+    }
+    let size = std.mem.size_of<MetalCommands>()
+    let commands = LibDl.call_ptr_ptr(rt.malloc_fn, size)
+    if commands == 0 { fail MetalError { message: "Cannot allocate Metal command table" } }
+    let memcpy_fn = sys_sym("memcpy")
+    let _ = MetalPosix.store_commands(memcpy_fn, commands, table, size)
+    MetalSel {
+        msg_send: rt.msg_send, memcpy_fn, memmove_fn: sys_sym("memmove"),
+        sel_contents: rt.sel("contents"), commands
+    }
+}
+
+/// Close once. All copies of this GPU share its queue, library, and command table.
 pub fn MetalGpu.close(g: MetalGpu) needs { MetalSystem } {
     let rt = ObjcRt.open()
+    LibDl.call_ptr_void(rt.free_fn, g.sel.commands)
     LibDl.call_ptr_void(rt.release, g.lib)
     LibDl.call_ptr_void(rt.release, g.queue)
     LibDl.call_ptr_void(rt.release, g.dev)
@@ -97,6 +178,12 @@ pub fn MetalGpu.info(g: MetalGpu, what: u32) -> u64 needs { MetalSystem } {
         5 => MetalPosix.getpagesize(sys_sym("getpagesize")).to_u64()
         _ => 0
     }
+}
+
+// Resolve contents inside the creation pool: the message can autorelease a buffer reference.
+priv fn MetalBuf.from_raw(sel: MetalSel, raw: u64, length: u64, map_ptr: u64, map_len: u64) -> MetalBuf needs { ObjcApi } {
+    let contents = ObjcApi.msg0(sel.msg_send, raw, sel.sel_contents)
+    MetalBuf { raw, length, map_ptr, map_len, contents, memcpy_fn: sel.memcpy_fn, memmove_fn: sel.memmove_fn }
 }
 
 /// The Metal allocation spans whole pages. Only the file's actual bytes are readable.
@@ -120,20 +207,24 @@ pub fn MetalGpu.map_file(g: MetalGpu, path: str) -> (MetalBuf, u64) needs { Meta
     if map_ptr == 18446744073709551615u64 { fail MetalError { message: "Metal buffer mmap failed" } }
     errdefer { let _ = MetalPosix.munmap(sys_sym("munmap"), map_ptr, map_len) }
     let rt = ObjcRt.open()
-    let raw = rt.with_pool() {
+    let buf = rt.with_pool() {
         let sel = rt.sel("newBufferWithBytesNoCopy:length:options:deallocator:")
-        MetalObjcApi.no_copy(rt.msg_send, g.dev, sel, map_ptr, map_len, 0, 0)
+        let raw = MetalObjcApi.no_copy(rt.msg_send, g.dev, sel, map_ptr, map_len, 0, 0)
+        MetalBuf.from_raw(g.sel, raw, length, map_ptr, map_len)
     }
-    if raw == 0 { fail MetalError { message: "Metal newBufferWithBytesNoCopy failed" } }
-    (MetalBuf { raw, length, map_ptr, map_len }, length)
+    if buf.raw == 0 { fail MetalError { message: "Metal newBufferWithBytesNoCopy failed" } }
+    (buf, length)
 }
 
 pub fn MetalGpu.buffer(g: MetalGpu, len: u64) -> MetalBuf needs { MetalSystem } fails { MetalError } {
     if len == 0 || len > g.info(0) { fail MetalError { message: "Invalid Metal buffer length" } }
     let rt = ObjcRt.open()
-    let raw = rt.with_pool() { rt.msg2(g.dev, rt.sel("newBufferWithLength:options:"), len, 0) }
-    if raw == 0 { fail MetalError { message: "Metal newBufferWithLength failed" } }
-    MetalBuf { raw, length: len, map_ptr: 0, map_len: 0 }
+    let buf = rt.with_pool() {
+        let raw = rt.msg2(g.dev, rt.sel("newBufferWithLength:options:"), len, 0)
+        MetalBuf.from_raw(g.sel, raw, len, 0, 0)
+    }
+    if buf.raw == 0 { fail MetalError { message: "Metal newBufferWithLength failed" } }
+    buf
 }
 
 priv fn MetalBuf.check_range(b: MetalBuf, off: u64, len: u64, writing: bool) fails { MetalError } {
@@ -141,38 +232,23 @@ priv fn MetalBuf.check_range(b: MetalBuf, off: u64, len: u64, writing: bool) fai
     if writing && b.map_ptr != 0 { fail MetalError { message: "Mapped Metal buffer is read-only" } }
 }
 
-// Even `contents` can leave an autoreleased reference to the buffer on this thread.
 pub fn MetalBuf.write(b: MetalBuf, off: u64, src: [u8]) needs { MetalSystem } fails { MetalError } {
     b.check_range(off, src.len(), true)?
     if src.is_empty() { return }
-    let rt = ObjcRt.open()
-    rt.with_pool() {
-        let dst = rt.msg0(b.raw, rt.sel("contents")) + off
-        let _ = MetalPosix.memcpy(sys_sym("memcpy"), dst, bytes_addr(src), src.len())
-    }
+    let _ = MetalPosix.memcpy(b.memcpy_fn, b.contents + off, bytes_addr(src), src.len())
 }
 
 pub fn MetalBuf.read(b: MetalBuf, off: u64, mut dst: [u8]) needs { MetalSystem } fails { MetalError } {
     b.check_range(off, dst.len(), false)?
     if dst.is_empty() { return }
-    let rt = ObjcRt.open()
-    rt.with_pool() {
-        let src = rt.msg0(b.raw, rt.sel("contents")) + off
-        let _ = MetalPosix.memcpy(sys_sym("memcpy"), bytes_addr(dst), src, dst.len())
-    }
+    let _ = MetalPosix.memcpy(b.memcpy_fn, bytes_addr(dst), b.contents + off, dst.len())
 }
 
 pub fn MetalBuf.copy_to(src: MetalBuf, src_off: u64, dst: MetalBuf, dst_off: u64, len: u64) needs { MetalSystem } fails { MetalError } {
     src.check_range(src_off, len, false)?
     dst.check_range(dst_off, len, true)?
     if len == 0 { return }
-    let rt = ObjcRt.open()
-    rt.with_pool() {
-        let contents = rt.sel("contents")
-        let from = rt.msg0(src.raw, contents) + src_off
-        let to = rt.msg0(dst.raw, contents) + dst_off
-        let _ = MetalPosix.memmove(sys_sym("memmove"), to, from, len)
-    }
+    let _ = MetalPosix.memmove(src.memmove_fn, dst.contents + dst_off, src.contents + src_off, len)
 }
 
 /// Release once, after all commands and residency sets using this buffer have finished.
@@ -258,39 +334,37 @@ priv const MTL_LAST_BUFFER_INDEX: u32 = 30
 /// Commands do not retain their resources. Keep buffers and pipelines alive through wait.
 /// A binding or dispatch failure discards the entire command buffer. Do not reuse its handles.
 pub fn MetalGpu.begin(g: MetalGpu) -> MetalEnc needs { MetalSystem } fails { MetalError } {
-    let rt = ObjcRt.open()
-    let pool = LibDl.call_void_ptr(rt.pool_push)
-    defer LibDl.call_ptr_void(rt.pool_pop, pool)
-    let cb = rt.msg0(g.queue, rt.sel("commandBufferWithUnretainedReferences"))
-    let enc = rt.msg1(cb, rt.sel("computeCommandEncoderWithDispatchType:"), MTL_DISPATCH_CONCURRENT)
+    let sel = MetalCommands.default()
+    let _ = MetalPosix.load_commands(g.sel.memcpy_fn, mut sel, g.sel.commands, std.mem.size_of<MetalCommands>())
+    let pool = LibDl.call_void_ptr(sel.pool_push)
+    let pop = sel.pool_pop
+    defer LibDl.call_ptr_void(pop, pool)
+    let cb = ObjcApi.msg0(sel.msg_send, g.queue, sel.sel_cmd_buf)
+    let enc = ObjcApi.msg1(sel.msg_send, cb, sel.sel_compute_enc, MTL_DISPATCH_CONCURRENT)
     if enc == 0 { fail MetalError { message: "Cannot create Metal compute encoder" } }
-    MetalEnc { cb: LibDl.call_ptr_ptr(rt.retain, cb), enc: LibDl.call_ptr_ptr(rt.retain, enc) }
+    MetalEnc { cb: LibDl.call_ptr_ptr(sel.retain, cb), enc: LibDl.call_ptr_ptr(sel.retain, enc), sel }
 }
 
 pub fn MetalEnc.pipeline(e: MetalEnc, p: MetalPipe) needs { MetalSystem } {
-    let rt = ObjcRt.open()
-    rt.msg1_void(e.enc, rt.sel("setComputePipelineState:"), p.raw)
+    ObjcApi.msg1_void(e.sel.msg_send, e.enc, e.sel.sel_set_pipe, p.raw)
 }
 
 pub fn MetalEnc.buffer(e: MetalEnc, index: u32, b: MetalBuf, off: u64) needs { MetalSystem } fails { MetalError } {
     errdefer e.finish(false)
     if index > MTL_LAST_BUFFER_INDEX || b.raw == 0 || off >= b.length { fail MetalError { message: "Invalid Metal buffer binding" } }
-    let rt = ObjcRt.open()
-    MetalObjcApi.set_buffer(rt.msg_send, e.enc, rt.sel("setBuffer:offset:atIndex:"), b.raw, off, index.to_u64())
+    MetalObjcApi.set_buffer(e.sel.msg_send, e.enc, e.sel.sel_set_buf, b.raw, off, index.to_u64())
 }
 
 pub fn MetalEnc.u32s(e: MetalEnc, index: u32, src: [u32]) needs { MetalSystem } fails { MetalError } {
     errdefer e.finish(false)
     if index > MTL_LAST_BUFFER_INDEX || src.is_empty() || src.len() > 1024 { fail MetalError { message: "Invalid Metal parameter binding" } }
-    let rt = ObjcRt.open()
-    MetalObjcApi.set_words(rt.msg_send, e.enc, rt.sel("setBytes:length:atIndex:"), src, src.len() * 4, index.to_u64())
+    MetalObjcApi.set_words(e.sel.msg_send, e.enc, e.sel.sel_set_bytes, src, src.len() * 4, index.to_u64())
 }
 
 pub fn MetalEnc.threadgroup_mem(e: MetalEnc, index: u32, bytes: u64) needs { MetalSystem } fails { MetalError } {
     errdefer e.finish(false)
     if index > MTL_LAST_BUFFER_INDEX || bytes % 16 != 0 { fail MetalError { message: "Invalid Metal threadgroup index or memory alignment" } }
-    let rt = ObjcRt.open()
-    rt.msg2_void(e.enc, rt.sel("setThreadgroupMemoryLength:atIndex:"), bytes, index.to_u64())
+    ObjcApi.msg2_void(e.sel.msg_send, e.enc, e.sel.sel_set_tg, bytes, index.to_u64())
 }
 
 pub fn MetalEnc.dispatch(e: MetalEnc, gx: u32, gy: u32, gz: u32, tx: u32, ty: u32, tz: u32) needs { MetalSystem } fails { MetalError } {
@@ -300,25 +374,22 @@ pub fn MetalEnc.dispatch(e: MetalEnc, gx: u32, gy: u32, gz: u32, tx: u32, ty: u3
     }
     let grid = MtlSize { width: gx.to_u64(), height: gy.to_u64(), depth: gz.to_u64() }
     let tg = MtlSize { width: tx.to_u64(), height: ty.to_u64(), depth: tz.to_u64() }
-    let rt = ObjcRt.open()
-    MetalObjcApi.dispatch(rt.msg_send, e.enc, rt.sel("dispatchThreadgroups:threadsPerThreadgroup:"), move grid, move tg)
+    MetalObjcApi.dispatch(e.sel.msg_send, e.enc, e.sel.sel_dispatch, move grid, move tg)
 }
 
 pub fn MetalEnc.barrier(e: MetalEnc) needs { MetalSystem } {
-    let rt = ObjcRt.open()
-    rt.msg1_void(e.enc, rt.sel("memoryBarrierWithScope:"), MTL_BARRIER_BUFFERS)
+    ObjcApi.msg1_void(e.sel.msg_send, e.enc, e.sel.sel_barrier, MTL_BARRIER_BUFFERS)
 }
 
 priv fn MetalEnc.finish(e: MetalEnc, submit: bool) needs { MetalSystem } {
-    let rt = ObjcRt.open()
-    rt.with_pool() {
-        rt.msg0_void(e.enc, rt.sel("endEncoding"))
-        LibDl.call_ptr_void(rt.release, e.enc)
-        if submit {
-            rt.msg0_void(e.cb, rt.sel("commit"))
-        } else {
-            LibDl.call_ptr_void(rt.release, e.cb)
-        }
+    let pool = LibDl.call_void_ptr(e.sel.pool_push)
+    defer LibDl.call_ptr_void(e.sel.pool_pop, pool)
+    ObjcApi.msg0_void(e.sel.msg_send, e.enc, e.sel.sel_end)
+    LibDl.call_ptr_void(e.sel.release, e.enc)
+    if submit {
+        ObjcApi.msg0_void(e.sel.msg_send, e.cb, e.sel.sel_commit)
+    } else {
+        LibDl.call_ptr_void(e.sel.release, e.cb)
     }
 }
 
@@ -328,15 +399,14 @@ pub fn MetalEnc.commit(e: MetalEnc) needs { MetalSystem } {
 }
 
 pub fn MetalEnc.wait(e: MetalEnc) -> MetalSpan needs { MetalSystem, std.Unsafe } fails { MetalError } {
-    let rt = ObjcRt.open()
-    let pool = LibDl.call_void_ptr(rt.pool_push)
-    defer LibDl.call_ptr_void(rt.pool_pop, pool)
-    defer LibDl.call_ptr_void(rt.release, e.cb)
-    rt.msg0_void(e.cb, rt.sel("waitUntilCompleted"))
-    if rt.msg0(e.cb, rt.sel("status")) != MTL_COMMAND_COMPLETED {
-        fail metal_error(rt, rt.msg0(e.cb, rt.sel("error")), "Metal command buffer failed")
+    let pool = LibDl.call_void_ptr(e.sel.pool_push)
+    defer LibDl.call_ptr_void(e.sel.pool_pop, pool)
+    defer LibDl.call_ptr_void(e.sel.release, e.cb)
+    ObjcApi.msg0_void(e.sel.msg_send, e.cb, e.sel.sel_wait)
+    if ObjcApi.msg0(e.sel.msg_send, e.cb, e.sel.sel_status) != MTL_COMMAND_COMPLETED {
+        fail metal_error(ObjcRt.open(), ObjcApi.msg0(e.sel.msg_send, e.cb, e.sel.sel_error), "Metal command buffer failed")
     }
-    let start = ObjcApi.msg0_f64(rt.msg_send, e.cb, rt.sel("GPUStartTime"))
-    let end = ObjcApi.msg0_f64(rt.msg_send, e.cb, rt.sel("GPUEndTime"))
+    let start = ObjcApi.msg0_f64(e.sel.msg_send, e.cb, e.sel.sel_gpu_start)
+    let end = ObjcApi.msg0_f64(e.sel.msg_send, e.cb, e.sel.sel_gpu_end)
     MetalSpan { start_ns: (start * 1000000000.0).to_u64(), end_ns: (end * 1000000000.0).to_u64() }
 }
