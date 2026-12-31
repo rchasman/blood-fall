@@ -1,0 +1,259 @@
+namespace fall.macos
+
+// One synthetic metadata batch per node. The last field changes on every event;
+// earlier rows include a focused field and a password that must stay redacted.
+priv fn ax_fixture_attrs(index: u64, size: u64, step: u64, mut calls: u64) -> fall.core.Element {
+    calls += 1
+    let version = if index == size { step } else { 0u64 }
+    let secret = index == 2
+    fall.core.Element {
+        id: index, handle: (7u64 << 20) | index, role: if secret || (index == 1 && size > 1) { "AXTextField" } else { "AXStaticText" },
+        subrole: if secret { "AXSecureTextField" } else { "" },
+        title: if version % 2 == 1 { "" } else { "Field $index:$version" },
+        value: if secret || version % 2 == 0 { "" } else { "v$version" },
+        placeholder: "Type", focused: index == 1, enabled: true, has_press: false,
+        frame: fall.core.Rect { x: 1.0, y: 2.0, width: 100.0, height: 20.0 },
+    }
+}
+
+priv fn ax_fixture_walk(size: u64, step: u64, mut calls: u64) -> fall.core.Snapshot {
+    let snap = fall.core.Snapshot.empty()
+    snap.id = 7
+    snap.window_id = 15
+    snap.window_title = "Editor"
+    snap.bundle_id = "com.example.Editor"
+    snap.app_name = "Editor"
+    snap.pid = 123
+    snap.has_web_area = true
+    for i in 0..size { ax_push_element(mut snap, true, ax_fixture_attrs(i + 1, size, step, mut calls)) }
+    move snap
+}
+
+priv fn ax_fixture_events(rt: ObjcRt, s: AxSyms) -> u64 needs { AxSystem } {
+    let events = AxEvents {}
+    ax_start_events(rt, s, mut events, 42)
+    std.hot.box_new_shared(move events)
+}
+
+priv fn ax_fixture_stop(id: u64) needs { LibDl } {
+    ax_events(id) { mut events => ax_stop_events(mut events) }
+    std.hot.box_drop<AxEvents>(id)
+}
+
+test "ax_incremental 100 leaf changes match fresh 500 and 5000 node walks" {
+    provide { std.Unsafe } { provide { std.sys.Host, AxSystem } {
+        let rt = ObjcRt.open()
+        let s = ax_test_syms()
+        let events = ax_fixture_events(rt, s)
+        defer ax_fixture_stop(events)
+        let value = rt.cf_string("AXValueChanged")
+        defer rt.cf_release_safe(value)
+        let title = rt.cf_string("AXTitleChanged")
+        defer rt.cf_release_safe(title)
+        for size in [500u64, 5000u64] {
+            let handles = rt.msg0(s.array_class, s.new_object)
+            defer LibDl.call_ptr_void(rt.release, handles)
+            for i in 0..size {
+                let proxy = rt.cf_string("Synthetic AX element number $i")
+                defer rt.cf_release_safe(proxy)
+                rt.msg1_void(handles, s.add, proxy)
+            }
+            let leaf = rt.cf_string("Synthetic AX element number ${size - 1}")
+            defer rt.cf_release_safe(leaf)
+            let leaves = AxLeafMap {}
+            for i in 0..size { leaves.eligible.push(i > 1 && ax_local_leaf(rt, s, s.walk_keys, "AXStaticText", "")) }
+            let calls = 0u64
+            let full_calls = 0u64
+            let start = std.perf.now_ns()
+            let snap = ax_fixture_walk(size, 0, mut calls)
+            let patch_ns = std.perf.now_ns() - start
+            let initial = std.perf.now_ns()
+            let oracle = ax_fixture_walk(size, 0, mut full_calls)
+            let walk_ns = std.perf.now_ns() - initial
+            let live = snap.clone()
+            live.elements = []
+            for step in 1..101 {
+                let before = std.perf.now_ns()
+                bf_ax_observer_cb(42, leaf, if step % 2 == 0 { title } else { value }, events)
+                let (_, batch) = ax_drain_events(events)
+                let ok = ax_patch(mut snap, live, [], leaves, batch, |el| ax_handle_index(rt, s, handles, el),
+                    |_el, index| .Some(ax_fixture_attrs(index, size, step, mut calls)))
+                ax_release_events(rt.cf_release, batch)
+                patch_ns += std.perf.now_ns() - before
+                assert ok
+                let fresh = std.perf.now_ns()
+                oracle = ax_fixture_walk(size, step, mut full_calls)
+                walk_ns += std.perf.now_ns() - fresh
+                assert snap.elements == oracle.elements
+                assert snap.id == oracle.id && snap.page_elements == oracle.page_elements && snap.has_web_area == oracle.has_web_area
+                assert snap.pid == oracle.pid && snap.window_id == oracle.window_id && snap.modal_id == oracle.modal_id
+                assert snap.truncated == oracle.truncated && snap.elements[1].value.is_empty()
+            }
+            std.sys.Stdio.eprintln("ax_incremental size=$size full=$full_calls ms=${walk_ns.to_f64() / 1000000.0} patched=$calls ms=${patch_ns.to_f64() / 1000000.0}")
+            assert calls == size + 100 && full_calls == size * 101 && full_calls >= 50 * calls
+        }
+    } }
+}
+
+test "ax_incremental journal owns exactly one reference per event until drain invalidation or teardown" {
+    provide { std.Unsafe } { provide { AxSystem } {
+        let rt = ObjcRt.open()
+        let id = ax_fixture_events(rt, ax_test_syms())
+        defer std.hot.box_drop<AxEvents>(id)
+        let leaf = rt.cf_string("A heap allocated AX element stand-in for exact retain counts")
+        defer rt.cf_release_safe(leaf)
+        let count = sys_sym("CFGetRetainCount")
+        let initial = LibDl.call_ptr_ptr(count, leaf)
+        let value = rt.cf_string("AXValueChanged")
+        defer rt.cf_release_safe(value)
+        for name in ["AXValueChanged", "AXTitleChanged", "AXSelectedTextChanged"] {
+            let note = rt.cf_string(name)
+            defer rt.cf_release_safe(note)
+            bf_ax_observer_cb(42, leaf, note, id)
+        }
+        let (revision, batch) = ax_drain_events(id)
+        assert revision == 3 && !batch.structural && batch.localized.len() == 3
+        assert LibDl.call_ptr_ptr(count, leaf) == initial + 3
+        let calls = 0u64
+        let snap = ax_fixture_walk(1, 0, mut calls)
+        let live = snap.clone()
+        let ok = ax_patch(mut snap, live, [], AxLeafMap { eligible: [true] }, batch, |_el| 1,
+            |_el, index| .Some(ax_fixture_attrs(index, 1, 1, mut calls)))
+        ax_release_events(rt.cf_release, batch)
+        assert ok && calls == 2 && LibDl.call_ptr_ptr(count, leaf) == initial
+        for name in ["AXCreated", "AXUIElementDestroyed", "AXLayoutChanged", "AXSelectedChildrenChanged", "AXFocusedUIElementChanged", "AXFocusedWindowChanged", "Unknown"] {
+            let note = rt.cf_string(name)
+            defer rt.cf_release_safe(note)
+            bf_ax_observer_cb(42, leaf, value, id)
+            assert LibDl.call_ptr_ptr(count, leaf) == initial + 1
+            bf_ax_observer_cb(42, leaf, note, id)
+            bf_ax_observer_cb(42, leaf, value, id)
+            assert LibDl.call_ptr_ptr(count, leaf) == initial
+            let (_, invalid) = ax_drain_events(id)
+            assert invalid.structural && invalid.localized.is_empty()
+        }
+        for _ in 0..32 { bf_ax_observer_cb(42, leaf, value, id) }
+        assert LibDl.call_ptr_ptr(count, leaf) == initial + 32
+        bf_ax_observer_cb(42, leaf, value, id)
+        assert LibDl.call_ptr_ptr(count, leaf) == initial
+        let (_, overflow) = ax_drain_events(id)
+        assert overflow.structural && overflow.localized.is_empty()
+        bf_ax_observer_cb(42, 0, value, id)
+        let (_, missing) = ax_drain_events(id)
+        assert missing.structural && missing.localized.is_empty()
+        bf_ax_observer_cb(42, leaf, value, id)
+        assert LibDl.call_ptr_ptr(count, leaf) == initial + 1
+        ax_events(id) { mut events => ax_stop_events(mut events) }
+        bf_ax_observer_cb(42, leaf, value, id)
+        assert LibDl.call_ptr_ptr(count, leaf) == initial
+    } }
+}
+
+test "ax_incremental uncertain refreshes require a fresh walk" {
+    for risk in ["control", "structural", "empty", "unknown", "container", "linked", "secure", "role", "invisible", "error", "focus", "modal", "window", "pid", "private", "blocked", "truncated"] {
+        let calls = 0u64
+        let snap = ax_fixture_walk(3, 0, mut calls)
+        let live = snap.clone()
+        let journal = AxJournal { localized: [123], structural: risk == "structural" }
+        if risk == "empty" { journal.localized = [] }
+        if risk == "modal" { live.modal_id = 19 }
+        if risk == "window" { live.window_id += 1 }
+        if risk == "pid" { live.pid += 1 }
+        if risk == "private" { snap.window_title = "Private Window"; live.window_title = "Private Window" }
+        if risk == "truncated" { snap.truncated = true }
+        let blocked: Vec<str> = if risk == "blocked" { ["com.example.editor"] } else { [] }
+        let leaves = AxLeafMap { eligible: [true, false, risk != "container"], linked_labels: risk == "linked" }
+        let ok = ax_patch(mut snap, live, blocked, leaves, journal,
+            |_el| if risk == "unknown" { 0u64 } else { 3u64 },
+            |_el, index| {
+                if risk == "error" { return .None }
+                let next = ax_fixture_attrs(index, 3, 1, mut calls)
+                if risk == "linked" { next.title = "New label" }
+                if risk == "secure" { next.subrole = "AXSecureTextField" }
+                if risk == "role" { next.role = "AXButton" }
+                if risk == "invisible" { next.frame.width = 0.0 }
+                if risk == "focus" { next.focused = true }
+                .Some(move next)
+            })
+        assert ok == (risk == "control")
+        if !ok { snap = ax_fixture_walk(3, 1, mut calls); assert calls >= 6 }
+        assert snap.elements[2].value == "v1"
+    }
+}
+
+test "ax_incremental only static text can be a local leaf" {
+    provide { std.Unsafe } { provide { AxSystem } {
+        let rt = ObjcRt.open()
+        let s = ax_test_syms()
+        // The keys array supplies ordinary CFStrings in the label and child slots.
+        assert ax_local_leaf(rt, s, s.walk_keys, "AXStaticText", "")
+        for role in ["AXScrollBar", "AXTextField", "AXCheckBox", "AXRadioButton", "AXTab", "AXPopUpButton", "AXSlider"] {
+            assert !ax_local_leaf(rt, s, s.walk_keys, role, "")
+        }
+    } }
+}
+
+test "ax_incremental capture walks unnotified siblings for control events and uncertain queues" {
+    provide { std.Unsafe } { provide { AxSystem } {
+        let rt = ObjcRt.open()
+        let s = ax_test_syms()
+        let note = rt.cf_string("AXValueChanged")
+        defer rt.cf_release_safe(note)
+        let el = rt.cf_string("Synthetic changed element")
+        defer rt.cf_release_safe(el)
+        for risk in ["control", "partial subscriptions", "busy queue", "eligible"] {
+            let events = ax_fixture_events(rt, s)
+            defer ax_fixture_stop(events)
+            let calls = 0u64
+            let cached = ax_fixture_walk(3, 0, mut calls)
+            cached.captured_ms = sys_now_ms()
+            let live = cached.clone()
+            let role = if risk == "control" { "AXCheckBox" } else { "AXStaticText" }
+            cached.elements[2].role = role.clone()
+            let leaves = AxLeafMap { eligible: [false, false, ax_local_leaf(rt, s, s.walk_keys, role, "")] }
+            let state = AxState { syms: s.clone(), events, observer: 42, pid: 123, generation: 7, limit: 3,
+                cache: .Some(move cached), leaves, patchable: risk != "partial subscriptions" }
+            bf_ax_observer_cb(42, el, note, events)
+            let walked = 0u64
+            let result = ax_capture_cycle(rt, mut state, risk != "busy queue", 3, sys_now_ms(),
+                |tracked, journal, changed, mut hit| {
+                    if !changed { return true }
+                    ax_patch(mut hit, live, [], tracked.leaves, journal, |_proxy| 3, |_proxy, index| {
+                        let refreshed = ax_fixture_attrs(index, 3, 1, mut calls)
+                        refreshed.role = role.clone()
+                        .Some(move refreshed)
+                    })
+                },
+                |mut _tracked, _count| {
+                    let fresh = ax_fixture_walk(3, 1, mut walked)
+                    fresh.elements[2].role = role.clone()
+                    // Only a walk sees the sibling disabled by the checkbox.
+                    fresh.elements[0].enabled = false
+                    .Some(move fresh)
+                })
+            let .Some(snap) = result else { assert false; return }
+            assert snap.elements[0].enabled == (risk == "eligible")
+            assert calls + walked == (if risk == "eligible" { 4u64 } else { 6u64 })
+            assert state.revision == (if risk == "eligible" { 1u64 } else { 0u64 })
+        }
+    } }
+}
+
+test "ax_incremental drains handled sources only until idle or a cap" {
+    provide { std.Unsafe } { provide { AxSystem } {
+        let passes = 0u64
+        let idle = ax_drain_sources(sys_now_ms() + 1000) { =>
+            passes += 1
+            if passes == 3 { 3i32 } else { 4i32 }
+        }
+        assert idle && passes == 3
+        passes = 0
+        let busy = ax_drain_sources(sys_now_ms() + 1000) { => passes += 1; 4i32 }
+        assert !busy && passes == 16
+        assert !ax_drain_sources(sys_now_ms(), || 3i32)
+        for name in ["AXCreated", "AXUIElementDestroyed", "AXLayoutChanged", "AXFocusedUIElementChanged", "AXFocusedWindowChanged", "AXWindowCreated", "AXSheetCreated"] {
+            assert ax_required_subscription(name)
+        }
+        assert !ax_required_subscription("AXValueChanged")
+    } }
+}

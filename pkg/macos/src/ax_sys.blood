@@ -46,6 +46,8 @@ pub extern service AxApi {
     @indirect fn parameterized(f: u64, el: u64, key: u64, parameter: u64, mut out: u64) -> i32
     @indirect fn equal(f: u64, a: u64, b: u64) -> u8
     @indirect fn process(f: u64) -> i32
+    @indirect fn main_display(f: u64) -> u32
+    @indirect fn display_asleep(f: u64, display: u32) -> u32
     @indirect fn signal(f: u64, pid: i32, sig: i32) -> i32
     @indirect fn application(f: u64, pid: i32) -> u64
     @indirect fn window_number(f: u64, el: u64, mut out: u32) -> i32
@@ -69,11 +71,66 @@ priv extern service AxCallbacks {
 
 pub bundle AxSystem = { LibDl, ObjcApi, InputCgApi, InputHooks, CoreSysApi, AxApi, AxCallbacks }
 
-@derive(Copy)
+// Only localized events own references. Structural events (including overflow)
+// collapse the whole batch into one sticky invalidation until the next capture.
+priv struct AxJournal {
+    localized: Vec<u64> = []
+    structural: bool = false
+}
+
 priv struct AxEvents {
     observer: u64 = 0
     count: u64 = 0
     last: u64 = 0
+    names: Vec<u64> = []
+    equal: u64 = 0
+    retain: u64 = 0
+    release: u64 = 0
+    journal: AxJournal = AxJournal {}
+}
+
+priv fn ax_start_events(rt: ObjcRt, s: AxSyms, mut events: AxEvents, observer: u64) needs { LibDl, ObjcApi } {
+    events.observer = observer
+    events.equal = s.equal
+    events.retain = s.retain
+    events.release = rt.cf_release
+    for name in ["AXValueChanged", "AXTitleChanged", "AXSelectedTextChanged"] {
+        events.names.push(rt.cf_string(name))
+    }
+}
+
+priv fn ax_release_events(release: u64, journal: AxJournal) needs { LibDl } {
+    for el in journal.localized { LibDl.call_ptr_void(release, el) }
+}
+
+priv fn ax_stop_events(mut events: AxEvents) needs { LibDl } {
+    events.observer = 0
+    ax_release_events(events.release, events.journal)
+    events.journal = AxJournal {}
+    for name in events.names { if name != 0 { LibDl.call_ptr_void(events.release, name) } }
+    events.names = []
+}
+
+priv fn ax_drain_events(id: u64) -> (u64, AxJournal) {
+    ax_events(id) { mut events =>
+        let batch = events.journal.clone()
+        events.journal = AxJournal {}
+        (events.count, move batch)
+    }
+}
+
+priv fn ax_record_event(mut events: AxEvents, el: u64, note: u64) needs { LibDl, AxApi } {
+    if events.journal.structural { return }
+    if el != 0 && note != 0 && events.journal.localized.len() < 32 {
+        for name in events.names {
+            if name != 0 && AxApi.equal(events.equal, note, name) != 0 {
+                events.journal.localized.push(LibDl.call_ptr_ptr(events.retain, el))
+                return
+            }
+        }
+    }
+    ax_release_events(events.release, events.journal)
+    events.journal = AxJournal { structural: true }
 }
 
 // The registry owns the retained keys and CF strings for the process lifetime.
@@ -217,6 +274,11 @@ priv fn ax_syms(rt: ObjcRt) -> AxSyms needs { LibDl, ObjcApi } {
 @derive(Copy)
 priv struct AxQuarantine { pid: i32, expires_ms: u64 }
 
+priv struct AxLeafMap {
+    eligible: Vec<bool> = []
+    linked_labels: bool = false
+}
+
 priv struct AxState {
     syms: AxSyms
     secret_miss: str = ""
@@ -228,9 +290,11 @@ priv struct AxState {
     retry_pid: i32 = 0
     retry_at_ms: u64 = 0
     observer: u64 = 0
+    patchable: bool = false
     generation: u64 = 0
     handles: u64 = 0
     cache: Option<fall.core.Snapshot> = .None
+    leaves: AxLeafMap = AxLeafMap {}
     revision: u64 = 0
     limit: u64 = 0
     setup_expires: u64 = 0
@@ -309,12 +373,13 @@ priv fn ax_events<R>(id: u64, work: (mut AxEvents) -> R) -> R {
 }
 
 @c_fn("bf_ax_observer_cb")
-pub fn bf_ax_observer_cb(observer: u64, _el: u64, _note: u64, context: u64) {
+pub fn bf_ax_observer_cb(observer: u64, el: u64, note: u64, context: u64) {
     provide { std.Unsafe } {
-        provide { LibDl, CoreSysApi } {
+        provide { LibDl, CoreSysApi, AxApi } {
             let now = sys_now_ms()
             ax_events(context) { mut events =>
-                if observer == events.observer {
+                if observer != 0 && observer == events.observer {
+                    ax_record_event(mut events, el, note)
                     events.count += 1
                     events.last = now
                 }
@@ -474,13 +539,22 @@ pub fn ax_observer_should_skip(retry_pid: i32, retry_at_ms: u64, pid: i32, now: 
     retry_pid == pid && now < retry_at_ms
 }
 
+priv fn ax_required_subscription(name: str) -> bool {
+    match name {
+        "AXCreated" | "AXUIElementDestroyed" | "AXLayoutChanged" | "AXFocusedUIElementChanged" |
+        "AXFocusedWindowChanged" | "AXWindowCreated" | "AXSheetCreated" => true,
+        _ => false,
+    }
+}
+
 priv fn ax_track(rt: ObjcRt, mut state: AxState, front: u64) needs { AxSystem, std.Unsafe } {
     let s = state.syms
     let pid = if ax_allowed(rt, front) && s.trusted { rt.msg0_i32(front, s.pid) } else { 0i32 }
     if state.pid == pid && (pid == 0 || state.observer != 0) { return }
     state.cache = .None
+    state.patchable = false
     if state.observer != 0 {
-        ax_events(state.events) { mut events => events.observer = 0 }
+        ax_events(state.events) { mut events => ax_stop_events(mut events) }
         ax_source(s, state.observer, s.remove_source)
         rt.cf_release_safe(state.observer)
         state.observer = 0
@@ -493,10 +567,11 @@ priv fn ax_track(rt: ObjcRt, mut state: AxState, front: u64) needs { AxSystem, s
     let observer = 0u64
     if AxApi.observe(s.observe, pid, std.ffi.CFn.raw(AxCallbacks.observer()), mut observer) != 0 || observer == 0 { return }
     let active = false
+    let patchable = true
     for name in [
         "AXApplicationActivated", "AXApplicationDeactivated", "AXFocusedUIElementChanged", "AXFocusedWindowChanged",
         "AXMainWindowChanged", "AXWindowCreated", "AXWindowMoved", "AXWindowResized", "AXSheetCreated",
-        "AXMenuOpened", "AXMenuClosed", "AXValueChanged", "AXTitleChanged", "AXLayoutChanged",
+        "AXCreated", "AXSelectedTextChanged", "AXMenuOpened", "AXMenuClosed", "AXValueChanged", "AXTitleChanged", "AXLayoutChanged",
         "AXRowCountChanged", "AXSelectedRowsChanged", "AXSelectedChildrenChanged", "AXLoadComplete", "AXUIElementDestroyed",
     ] {
         let key = rt.cf_string(name)
@@ -509,10 +584,12 @@ priv fn ax_track(rt: ObjcRt, mut state: AxState, front: u64) needs { AxSystem, s
             return
         }
         if status == 0 { active = true }
+        else if ax_required_subscription(name) { patchable = false }
     }
     if !active { rt.cf_release_safe(observer); return }
     state.observer = observer
-    ax_events(state.events) { mut events => events.observer = observer }
+    state.patchable = patchable
+    ax_events(state.events) { mut events => ax_start_events(rt, s, mut events, observer) }
     ax_source(s, observer, s.add_source)
 }
 
@@ -523,6 +600,17 @@ priv fn ax_pump(ms: u64) needs { AxSystem, std.Unsafe } {
 priv fn ax_pump_mode(mode: u64, ms: u64) needs { AxSystem } {
     let result = ObjcApi.cf_run_loop_pump(sys_sym("CFRunLoopRunInMode"), mode, ms.to_f64() / 1000.0, 0)
     if result == 1 && ms > 0 { sys_sleep_ms(ms) }
+}
+
+// Never pump while the shared AX state is claimed. Return false on a stopped
+// run loop or a busy queue so even a same-revision hit must take a fresh walk.
+priv fn ax_drain_sources(deadline: u64, pump: () -> i32) -> bool needs { LibDl, CoreSysApi } {
+    for _ in 0..16 {
+        let result = pump()
+        if sys_now_ms() >= deadline { return false }
+        if result != 4 { return result == 1 || result == 3 }
+    }
+    false
 }
 
 priv fn ax_revision(state: AxState) -> (u64, u64) {
@@ -663,13 +751,14 @@ priv fn ax_key_array(rt: ObjcRt, names: Vec<str>) -> u64 needs { ObjcApi, LibDl 
     keys
 }
 
-priv fn ax_has_press(rt: ObjcRt, s: AxSyms, el: u64) -> bool needs { AxSystem } fails { AxTimeout } {
+priv fn ax_has_press(rt: ObjcRt, s: AxSyms, el: u64, strict: bool) -> bool needs { AxSystem } fails { AxTimeout } {
     let names = 0u64
     let status = AxApi.actions(s.actions, el, mut names)
     ax_check_timeout(status)?
+    if strict && status != 0 { fail AxTimeout {} }
     if status != 0 { return false }
     defer rt.cf_release_safe(names)
-    if !ax_is(s, names, s.cf_array_type) { return false }
+    if !ax_is(s, names, s.cf_array_type) { if strict { fail AxTimeout {} }; return false }
     rt.msg1_u8(names, s.contains, s.press) != 0
 }
 
@@ -861,13 +950,13 @@ pub fn ax_normalize_control_state(role: str, subrole: str, raw: str) -> str {
     raw.clone()
 }
 
-priv fn ax_describe(rt: ObjcRt, s: AxSyms, el: u64, generation: u64, index: u64, values: u64, move role: str, walking: bool, viewport: fall.core.Rect) -> Option<fall.core.Element> needs { AxSystem, std.Unsafe } fails { AxTimeout } {
+priv fn ax_describe(rt: ObjcRt, s: AxSyms, el: u64, generation: u64, index: u64, values: u64, move role: str, walking: bool, viewport: fall.core.Rect, strict: bool = false) -> Option<fall.core.Element> needs { AxSystem, std.Unsafe } fails { AxTimeout } {
     let frame = ax_frame(s, rt.msg1(values, s.at, 4), rt.msg1(values, s.at, 5))
     if role.is_empty() || (walking && !ax_visible(frame, viewport)) { return .None }
     let enabled = rt.msg1(values, s.at, 6)
     let focus = rt.msg1(values, s.at, 7)
     let focused = ax_is(s, focus, s.cf_bool_type) && rt.msg0_u8(focus, s.boolean) != 0
-    let press = ax_has_press(rt, s, el)?
+    let press = ax_has_press(rt, s, el, strict)?
     let groups = match role {
         "AXGroup" | "AXSplitGroup" | "AXScrollArea" | "AXLayoutArea" | "AXToolbar" | "AXSplitter" | "AXWebArea" | "AXList" | "AXOutline" => true,
         _ => false,
@@ -904,7 +993,8 @@ priv fn ax_describe(rt: ObjcRt, s: AxSyms, el: u64, generation: u64, index: u64,
         }
     }
     if role == "AXStaticText" && title.is_empty() && !ax_label_is_secret(role, subrole, "") {
-        let (_, raw) = ax_read(s, el, s.value)?
+        let (err, raw) = ax_read(s, el, s.value)?
+        if strict && (err != 0 || !ax_is(s, raw, s.cf_string_type)) { return .None }
         value = ax_clip(ax_string(rt, s, raw), 160)
     }
     .Some(fall.core.Element {
@@ -1453,7 +1543,7 @@ priv fn ax_push_element(mut snap: fall.core.Snapshot, inside: bool, move item: f
     snap.elements.push(move item)
 }
 
-priv fn ax_walk(rt: ObjcRt, s: AxSyms, window: u64, dialog: u64, app: u64, handles: u64, limit: u64, budget: u64, mut snap: fall.core.Snapshot) needs { AxSystem, std.Unsafe } fails { AxTimeout } {
+priv fn ax_walk(rt: ObjcRt, s: AxSyms, window: u64, dialog: u64, app: u64, handles: u64, limit: u64, budget: u64, mut leaves: AxLeafMap, mut snap: fall.core.Snapshot) needs { AxSystem, std.Unsafe } fails { AxTimeout } {
     let deadline = snap.captured_ms + budget
     let seen = rt.msg0(s.set_class, s.set)
     let allowed = Map.new<i32, bool>()
@@ -1493,6 +1583,10 @@ priv fn ax_walk(rt: ObjcRt, s: AxSyms, window: u64, dialog: u64, app: u64, handl
             if ax_describe(rt, s, el, snap.id, index, values, move role, true, viewport)? is .Some(item) {
                 if index > limit || index > AX_MASK { snap.truncated = true; return }
                 rt.msg1_void(handles, s.add, el)
+                if snap.id != 0 {
+                    if ax_is(s, rt.msg1(values, s.at, AX_KEY_TITLE_UI), s.ax_element_type) { leaves.linked_labels = true }
+                    leaves.eligible.push(count == 0 && ax_local_leaf(rt, s, values, item.role, item.subrole))
+                }
                 ax_push_element(mut snap, page[position], move item)
             }
         }
@@ -1846,6 +1940,62 @@ priv fn ax_secret_rects_in(windows: u64, display_bounds: fall.core.Rect, deadlin
     }
 }
 
+// Linked labels can change another field's redaction. Never patch a linked
+// control, or assume a container notification only describes its own value.
+priv fn ax_local_leaf(rt: ObjcRt, s: AxSyms, values: u64, role: str, subrole: str) -> bool needs { AxSystem, std.Unsafe } {
+    // Other control values can change siblings without their own notification.
+    if role != "AXStaticText" { return false }
+    if ax_is(s, rt.msg1(values, s.at, AX_KEY_TITLE_UI), s.ax_element_type) { return false }
+    let children = rt.msg1(values, s.at, AX_KEY_CHILDREN)
+    if ax_is(s, children, s.cf_array_type) {
+        if rt.msg0(children, s.count) != 0 { return false }
+    } else if !ax_benign_status(ax_value_error(s, children)) { return false }
+    !ax_secret_batch(rt, s, values, role, subrole, "")
+}
+
+priv fn ax_refresh_leaf(rt: ObjcRt, s: AxSyms, el: u64, generation: u64, index: u64, viewport: fall.core.Rect, deadline: u64) -> Option<fall.core.Element> needs { AxSystem, std.Unsafe } fails { AxTimeout } {
+    let now = sys_now_ms()
+    if now >= deadline || AxApi.timeout(s.timeout, el, (deadline - now).to_f32() / 1000.0f32) != 0 { return .None }
+    defer ax_restore_timeout(s.timeout, el)
+    let .Some(values) = ax_metadata_raw(rt, s, el, s.walk_keys)? else { return .None }
+    for i in 0..rt.msg0(values, s.count) {
+        if !ax_benign_status(ax_value_error(s, rt.msg1(values, s.at, i))) { return .None }
+    }
+    let role = ax_string(rt, s, rt.msg1(values, s.at, 0))
+    let subrole = ax_string(rt, s, rt.msg1(values, s.at, 1))
+    if !ax_local_leaf(rt, s, values, role, subrole) { return .None }
+    ax_describe(rt, s, el, generation, index, values, move role, true, viewport, true)?
+}
+
+priv fn ax_handle_index(rt: ObjcRt, s: AxSyms, handles: u64, el: u64) -> u64 needs { ObjcApi, AxApi } {
+    // NSArray does the search natively; confirm the match with CFEqual rather
+    // than relying on pointer identity across distinct AX proxy instances.
+    let position = rt.msg1(handles, rt.sel("indexOfObject:"), el)
+    if position >= rt.msg0(handles, s.count) || AxApi.equal(s.equal, rt.msg1(handles, s.at, position), el) == 0 { return 0 }
+    position + 1
+}
+
+// Work on the candidate, not the published cache. A failed second refresh must
+// discard even the first replacement. Each retained event still owns one ref.
+priv fn ax_patch(mut snap: fall.core.Snapshot, live: fall.core.Snapshot, blocked: Vec<str>, leaves: AxLeafMap, journal: AxJournal, resolve: (u64) -> u64, refresh: (u64, u64) -> Option<fall.core.Element>) -> bool {
+    // A static label may control another field’s redaction through AXTitleUIElement.
+    if leaves.linked_labels || journal.structural || journal.localized.is_empty() || snap.truncated || snap.window_id == 0 ||
+        !ax_cache_matches(snap, live, blocked) || fall.core.context_place_with_blocked(live.bundle_id, live.app_name, live.window_title, blocked).is_none() { return false }
+    let seen: Vec<u64> = []
+    for el in journal.localized {
+        let index = resolve(el)
+        if index == 0 || index > snap.elements.len() || index > leaves.eligible.len() || !leaves.eligible[index - 1] { return false }
+        if seen.contains(index) { continue }
+        seen.push(index)
+        let .Some(next) = refresh(el, index) else { return false }
+        let old = snap.elements[index - 1]
+        if next.id != old.id || next.handle != old.handle || next.role != old.role || next.subrole != old.subrole ||
+            next.frame.is_empty() || next.frame != old.frame || next.focused != old.focused { return false }
+        snap.elements[index - 1] = move next
+    }
+    true
+}
+
 priv fn ax_cached(state: AxState, count: u64, limit: u64) -> Option<fall.core.Snapshot> needs { LibDl, CoreSysApi } {
     if state.observer == 0 || state.revision != count || limit > state.limit { return .None }
     let .Some(cached) = state.cache else { return .None }
@@ -1887,32 +2037,87 @@ priv fn ax_record_setup(mut pids: Vec<i32>, pid: i32, status: i32) {
     pids.push(pid)
 }
 
+priv fn ax_patch_allowed(rt: ObjcRt) -> bool needs { AxSystem, std.Unsafe } {
+    let display = AxApi.main_display(sys_sym("CGMainDisplayID"))
+    display != 0 && AxApi.display_asleep(sys_sym("CGDisplayIsAsleep"), display) == 0 &&
+        InputCgApi.secure(sys_sym("IsSecureEventInputEnabled")) == 0 && !stream_locked(rt)
+}
+
+priv fn ax_patch_live(rt: ObjcRt, state: AxState, app: u64, window: u64, live: fall.core.Snapshot, journal: AxJournal, deadline: u64, mut hit: fall.core.Snapshot) -> bool needs { AxSystem, std.Unsafe } fails { AxTimeout } {
+    let s = state.syms
+    if hit.id != state.generation || hit.modal_id != 0 || hit.truncated || !ax_patch_allowed(rt) { return false }
+    let viewport = ax_frame(s, ax_deadline_attr(rt, s, window, "AXPosition", deadline)?, ax_deadline_attr(rt, s, window, "AXSize", deadline)?)
+    if viewport.is_empty() { return false }
+    let generation = hit.id
+    let handles = state.handles
+    let patched = ax_patch(mut hit, live, state.blocked, state.leaves, journal,
+        |el| ax_handle_index(rt, s, handles, el),
+        |el, index| ax_refresh_leaf(rt, s, el, generation, index, viewport, deadline) ?? .None)
+    if !patched { return false }
+    let focus = ax_deadline_attr(rt, s, app, "AXFocusedUIElement", deadline)?
+    if !ax_is(s, focus, s.ax_element_type) { return false }
+    let focused = ax_handle_index(rt, s, handles, focus)
+    if focused == 0 || focused > hit.elements.len() { return false }
+    for item in hit.elements { if item.focused != (item.id == focused) { return false } }
+    let current = ax_context(rt, ax_front(rt))
+    if current.pid != hit.pid || current.captured_ms >= deadline { return false }
+    let (active, _) = ax_identity_window(rt, s, app, deadline - current.captured_ms, mut current)?
+    active != 0 && ax_cache_matches(hit, current, state.blocked) && ax_patch_allowed(rt) && sys_now_ms() < deadline
+}
+
+// Own the observer batch through validation and any fallback. The live AX
+// adapter and synthetic captures share the same cache and walk decision.
+priv fn ax_capture_cycle(rt: ObjcRt, mut state: AxState, drained: bool, limit: u64, hit_start: u64,
+    validate: (AxState, AxJournal, bool, mut fall.core.Snapshot) -> bool,
+    walk: (mut AxState, u64) -> Option<fall.core.Snapshot>) -> Option<fall.core.Snapshot> needs { AxSystem } {
+    let (count, journal) = ax_drain_events(state.events)
+    defer ax_release_events(rt.cf_release, journal)
+    let changed = state.patchable && count > state.revision && !journal.structural && limit == state.limit &&
+        count - state.revision == journal.localized.len()
+    let candidate = if changed { state.revision } else { count }
+    if drained && ax_cached(state, candidate, limit) is .Some(hit) {
+        let valid = validate(state, journal, changed, mut hit)
+        let (current, _) = ax_revision(state)
+        if valid && current == count {
+            if changed {
+                // Patches cannot extend the full-walk TTL.
+                state.cache = .Some(hit.clone())
+                state.revision = count
+            }
+            return .Some(ax_cache_hit(move hit, hit_start))
+        }
+    }
+    walk(mut state, count)
+}
+
 pub fn ax_capture_snapshot(max_elements: u64, time_budget_ms: u64) -> Option<fall.core.Snapshot> needs { AxSystem, std.Unsafe, std.sys.Fs } {
     let hit_start = sys_now_ms()
-    ax_pump(0)
+    let mode = core_constant("kCFRunLoopDefaultMode")
+    let run = sys_sym("CFRunLoopRunInMode")
+    let drained = ax_drain_sources(hit_start + 2) { => ObjcApi.cf_run_loop_pump(run, mode, 0.0, 1) }
     ax_with() { rt, mut state =>
         let s = state.syms
         let front = ax_front(rt)
         ax_track(rt, mut state, front)
-        let (count, _) = ax_revision(state)
-        if ax_cached(state, count, max_elements) is .Some(hit) {
-            let live = ax_context(rt, front)
-            let app = ax_app(rt, s, front, 0.08)
-            if app != 0 {
+        ax_capture_cycle(rt, mut state, drained, max_elements, hit_start,
+            |tracked, journal, changed, mut hit| {
+                let live = ax_context(rt, front)
+                let app = ax_app(rt, s, front, 0.08)
+                if app == 0 { return false }
                 defer rt.cf_release_safe(app)
-                let (window, _) = ax_identity_window(rt, s, app, time_budget_ms, mut live) catch {
-                    AxTimeout { .. } => {
-                        ax_new_table(rt, mut state)
-                        return .None
-                    },
-                }
-                if window != 0 && ax_cache_matches(hit, live, state.blocked) { return .Some(ax_cache_hit(move hit, hit_start)) }
-            }
-        }
-        ax_new_table(rt, mut state)
-        let handles = state.handles
-        let generation = state.generation
-        ax_fresh_snapshot(rt, mut state, front, handles, generation, count, max_elements, time_budget_ms)
+                let (window, _) = ax_identity_window(rt, s, app, time_budget_ms, mut live) ?? return false
+                if window == 0 || !ax_cache_matches(hit, live, tracked.blocked) { return false }
+                let valid = !changed || (ax_patch_live(rt, tracked, app, window, live, journal, hit_start + time_budget_ms, mut hit) ?? false)
+                valid && rt.msg0_i32(ax_front(rt), s.pid) == hit.pid
+            },
+            |mut tracked, count| {
+                let current_front = ax_front(rt)
+                if rt.msg0_i32(current_front, s.pid) != tracked.pid { ax_track(rt, mut tracked, current_front) }
+                ax_new_table(rt, mut tracked)
+                let handles = tracked.handles
+                let generation = tracked.generation
+                ax_fresh_snapshot(rt, mut tracked, current_front, handles, generation, count, max_elements, time_budget_ms)
+            })
     }
 }
 
@@ -1956,7 +2161,8 @@ priv fn ax_fresh_snapshot(rt: ObjcRt, mut state: AxState, front: u64, handles: u
         },
     }
     if fall.core.is_user_blocked(snap.bundle_id, snap.window_title, state.blocked) { return .None }
-    ax_walk(rt, s, window, dialog, app, handles, max_elements, time_budget_ms, mut snap) catch {
+    let leaves = AxLeafMap {}
+    ax_walk(rt, s, window, dialog, app, handles, max_elements, time_budget_ms, mut leaves, mut snap) catch {
         AxTimeout { .. } => {
             snap.truncated = true
             snap.capture_ms = (sys_now_ms() - snap.captured_ms).to_f64()
@@ -1970,6 +2176,8 @@ priv fn ax_fresh_snapshot(rt: ObjcRt, mut state: AxState, front: u64, handles: u
         let status = ax_set(rt, s, app, "AXEnhancedUserInterface", core_constant("kCFBooleanTrue"))
         ax_record_setup(mut state.enhanced, snap.pid, status)
     } else if (!chromium || state.manual.contains(snap.pid)) && state.observer != 0 && count == current && snap.pid == rt.msg0_i32(ax_front(rt), s.pid) {
+        if !ax_patch_allowed(rt) { leaves = AxLeafMap {} }
+        state.leaves = move leaves
         state.cache = .Some(snap.clone())
         state.revision = current
         state.limit = max_elements
