@@ -1,0 +1,130 @@
+namespace fall.app
+
+priv fn window_id(text: str) -> Option<u32> {
+    let n = std.num.parse_u64(text) ?? return .None
+    if n == 0 || n > std.u32.MAX.to_u64() { return .None }
+    .Some(n.to_u32())
+}
+
+priv fn parse_squad_job_arg(spec: str) -> Result<fall.core.SquadJobSpec, str> {
+    let at = spec.find(":") ?? return .Err("Expected APP:PROMPT or #NUMBER:PROMPT")
+    let app = spec[0..at].trim()
+    let prompt = spec[at + 1..spec.len()].trim()
+    if app.is_empty() || prompt.is_empty() { return .Err("Expected a target and a prompt") }
+    if app.starts_with("#") {
+        let number = window_id(app[1..app.len()]) ?? return .Err("Invalid window number")
+        return .Ok(fall.core.SquadJobSpec { window_number: number, prompt: prompt.clone() })
+    }
+    .Ok(fall.core.SquadJobSpec { app: app.clone(), prompt: prompt.clone() })
+}
+
+priv fn format_window_table(windows: Vec<fall.core.WindowInfo>) -> str {
+    let lines: Vec<str> = ["WINDOW\tAPP\tTITLE"]
+    for w in windows {
+        if w.number == 0 || w.pid <= 0 || fall.core.context_place(w.bundle, w.app, w.title).is_none() { continue }
+        lines.push("${w.number}\t${w.app}\t${w.title}")
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn format_squad_summary(rows: Vec<fall.core.SquadJobOutcome>) -> str {
+    let lines: Vec<str> = []
+    for row in rows {
+        let status = if row.ok { "OK" } else { "FAIL" }
+        let detail = if row.error.is_empty() || row.error == row.reply { "" } else { " ${row.error}" }
+        lines.push("$status ${row.name} (#${row.window_number}, ${row.elapsed_ms}ms): ${row.reply}$detail")
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn squad_failed(rows: Vec<fall.core.SquadJobOutcome>) -> bool {
+    for row in rows { if !row.ok { return true } }
+    false
+}
+
+priv bundle SquadHost = { std.sys.Threads, fall.macos.SquadEntry, fall.macos.InputCgApi, fall.macos.InputHooks, std.Unsafe }
+
+priv fn run_squad_live(specs: Vec<fall.core.SquadJobSpec>, base_config: fall.core.AgentConfig, max_seconds: u32) -> Result<Vec<fall.core.SquadJobOutcome>, str> needs { SquadHost, fall.core.Desktop, fall.core.Input, RunHost } {
+    let jobs = fall.core.squad_admit_jobs(specs, fall.core.Desktop.window_list(), fall.core.SQUAD_MAX_CONCURRENT)?
+    let mailbox = fall.macos.ui_agent_mailbox_id()
+    if !fall.macos.input_tap_acquire() { return .Err("Cannot start the safety event tap") }
+    defer fall.macos.input_tap_release()
+    let cfg = base_config.clone()
+    if max_seconds > 0 { cfg.max_seconds = max_seconds.to_u64() }
+    .Ok(fall.macos.squad_run_parallel(jobs, cfg, mailbox, fall.core.Input.stop_epoch()))
+}
+
+priv fn pinned_badge(target: fall.core.TargetWindow) -> fall.core.AgentBadge {
+    fall.core.AgentBadge { agent_id: 1, name: target.app.clone(), color_rgb: fall.core.squad_palette_color(0) }
+}
+
+priv fn run_pinned_live(prompt: str, target: fall.core.TargetWindow, badge: fall.core.AgentBadge, config: fall.core.AgentConfig, mailbox_slot: u64, allow_confirm: bool) -> fall.core.RunResult needs { fall.macos.SquadEntry, fall.core.Input } {
+    let request = fall.macos.PinnedRequest.Live { prompt: prompt.clone(), config: config.clone(), allow_confirm }
+    let reason = match fall.macos.run_pinned(target, badge, move request, mailbox_slot, fall.core.Input.stop_epoch()) {
+        .Live(run) => return move run,
+        .Error(msg) => msg,
+        _ => "Unexpected pinned task result",
+    }
+    fall.core.RunResult { completed: false, summary: reason, reply: "", place: "", steered: [], turns: [], executed: [], labels: [], notes: [], total_ms: 0.0 }
+}
+
+priv struct PinnedDslError { message: str }
+
+priv fn run_pinned_dsl(lines: str, target: fall.core.TargetWindow, badge: fall.core.AgentBadge, mailbox_slot: u64, origin: fall.core.Origin) -> Vec<fall.core.ExecOutcome> needs { fall.macos.SquadEntry, fall.core.Input } fails { PinnedDslError } {
+    let request = fall.macos.PinnedRequest.Dsl { lines: lines.clone(), origin }
+    let message = match fall.macos.run_pinned(target, badge, move request, mailbox_slot, fall.core.Input.stop_epoch()) {
+        .Dsl(batch) => return move batch,
+        .Error(msg) => msg,
+        _ => "Unexpected pinned DSL result",
+    }
+    fail PinnedDslError { message }
+}
+
+priv fn execute_pinned(text: str, target: fall.core.TargetWindow, cfg: fall.core.AgentConfig, dsl: bool, origin: fall.core.Origin, allow_confirm: bool) -> Outcome needs { SquadHost, RunHost, fall.core.Input, fall.core.Trace } {
+    let badge = pinned_badge(target)
+    let mailbox = fall.macos.ui_agent_mailbox_id()
+    if !fall.macos.input_tap_acquire() { return Outcome { ok: false, text: "Cannot start the safety event tap" } }
+    defer fall.macos.input_tap_release()
+    if dsl {
+        let batch = run_pinned_dsl(text, target, badge, mailbox, origin) catch {
+            PinnedDslError { message } => return Outcome { ok: false, text: message },
+        }
+        return dsl_result(batch)
+    }
+    let result = run_pinned_live(text, target, badge, cfg, mailbox, allow_confirm)
+    trace_turns(result)
+    Outcome { ok: result.completed, text: result.summary.clone(), result: .Some(move result) }
+}
+
+priv fn squad_cli_jobs(opts: CliOptions) -> Result<Vec<fall.core.SquadJobSpec>, str> needs { std.sys.Fs, std.sys.Stdio } {
+    if !opts.jobs.is_empty() { return .Ok(opts.jobs.clone()) }
+    if !opts.stdin {
+        let text = read_prompt(opts.jobs_file) ?? return .Err("Cannot read UTF-8 jobs file (maximum 65536 bytes)")
+        return fall.core.squad_parse_jobs_json(text)
+    }
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in(mut buf) ?? return .Err("Cannot read jobs from stdin")
+        if n == 0 { break }
+        if buf.len() > 65_536 { return .Err("Jobs exceed 65536 bytes") }
+    }
+    fall.core.squad_parse_jobs_json(buf.to_str() ?? return .Err("Expected UTF-8 jobs on stdin"))
+}
+
+priv fn squad_cli(opts: CliOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, fall.macos.PrefsSystem, SquadHost, RunHost, fall.core.Input, fall.core.Desktop } {
+    let specs = match squad_cli_jobs(opts) {
+        .Err(reason) => { std.sys.Stdio.eprintln("[error] $reason"); return 1 },
+        .Ok(jobs) => jobs,
+    }
+    let brain = match usable_brain(opts.overrides) {
+        .Err(reason) => { std.sys.Stdio.eprintln("[error] $reason"); return 1 },
+        .Ok(value) => value,
+    }
+    brain.config.max_turns = opts.max_turns
+    let rows = match run_squad_live(specs, brain.config, opts.max_seconds.to_u32()) {
+        .Err(reason) => { std.sys.Stdio.eprintln("[error] $reason"); return 1 },
+        .Ok(outcomes) => outcomes,
+    }
+    print_line(if opts.json { fall.core.squad_format_report_json(rows) } else { format_squad_summary(rows) }) ?? return 1
+    if squad_failed(rows) { 1 } else { 0 }
+}
