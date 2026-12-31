@@ -10,6 +10,7 @@ priv struct TurnState {
     priv done_verifies: u64 = 0
     priv switch_hint: bool = false
     priv stall: StallTracker = StallTracker {}
+    priv retry: RetryTracker = RetryTracker {}
     priv last_countdown_secs: u64 = 0
     priv last_countdown_at_ms: u64 = 0
     priv misses: u64 = 0
@@ -194,7 +195,7 @@ priv fn agent_loop_action(snap: Snapshot, action: Action) -> str {
         .Drag { from, to } => "drag:${agent_loop_target(snap, from)} -> ${agent_loop_target(snap, to)}",
         .Stroke { points, .. } => "stroke:${std.text.join(["${p.x},${p.y}" for p in points], ";")}",
         .Scroll { at: .Some(t), .. } => "${action.describe()}:${agent_loop_target(snap, t)}",
-        .Set { element_id, text } => "set:${agent_loop_target(snap, .Element(element_id))} (${text.len()} chars)",
+        .Set { element_id, text } => "set:${agent_loop_target(snap, .Element(element_id))}:${fnv1a_bytes(14695981039346656037u64, text)}",
         _ => action.describe(),
     }
 }
@@ -203,7 +204,7 @@ priv fn step_counts_progress(step: Step) -> bool needs {} {
     !route_is_motion(step.route) || step.motion_ended
 }
 
-priv fn agent_check_loop(mut run: RunState, step: Step) -> StepOutcome {
+priv fn agent_loop_key(run: RunState, step: Step) -> str {
     let parts: Vec<str> = []
     for action in step.actions {
         // Single repeated navigation inputs are intentional. Keep checking longer cycles and failed expectations.
@@ -211,8 +212,13 @@ priv fn agent_check_loop(mut run: RunState, step: Step) -> StepOutcome {
             (action is .Key(_) || action is .HoldKey { .. } || action is .Combo(_) || action is .Scroll { .. }) { continue }
         if action.causes_ui_change() { parts.push(agent_loop_action(step.snap, action)) }
     }
-    if parts.is_empty() { return .Continue }
-    let key = "${step.snap.bundle_id}\n${step.snap.window_id}\n${std.text.join(parts, "\n")}"
+    if parts.is_empty() { return "" }
+    "${step.snap.bundle_id}\n${step.snap.window_id}\n${std.text.join(parts, "\n")}"
+}
+
+priv fn agent_check_loop(mut run: RunState, step: Step) -> StepOutcome {
+    let key = agent_loop_key(run, step)
+    if key.is_empty() { return .Continue }
     match run.turn.loops.observe(key, run.scene.last_tiles, fnv1a_bytes(14695981039346656037u64, step.ui)) {
         .Clear => {
             if run.policy.unattended && step_counts_progress(step) {
@@ -308,8 +314,33 @@ priv fn turn_finish(mut run: RunState, move outcome: StepOutcome, at_ms: u64) ->
 priv fn turn_review(mut run: RunState, step: Step, move outcome: StepOutcome, at_ms: u64, async_sup: bool = false, loop_breaker: bool = false) -> StepOutcome needs {} {
     run.turn.switch_hint = false
     let dud_click = loop_dud_click(run, step)
+    let changed = false
+    let has_set = false
+    for action in step.actions {
+        if action.causes_ui_change() { changed = true }
+        if action is .Set { .. } { has_set = true }
+    }
+    let repeated_set = false
+    if step.route == .Planner || (changed && !has_set) {
+        retry_reset(mut run.turn.retry)
+    } else if has_set && run.policy.unattended && !route_is_motion(step.route) &&
+        (outcome is .Continue || outcome is .Look || outcome is .Missed(_)) {
+        // Ignore only the timer: a changed total or count is progress.
+        let batch = fnv1a_bytes(14695981039346656037u64, agent_loop_key(run, step))
+        let key = if step.countdown.is_empty() { fnv1a_bytes(batch, step.ui) }
+            else { fnv1a_bytes(batch, step.ui.replace(step.countdown, "")) }
+        let tries = retry_observe(mut run.turn.retry, key)
+        repeated_set = tries > 1
+        if tries == 3 {
+            agent_ledger_entry(mut run, "Repeated set+action batch had no effect; check filters, dates, or another control instead of retyping.")
+        } else if tries >= 5 {
+            retry_reset(mut run.turn.retry)
+            agent_recover_loop(mut run, "Repeated set+action batch still had no effect. Try a different approach.")
+        }
+    }
+    // Let the retry thresholds own consecutive repeats, not the two-turn loop warning.
     let warned = false
-    if outcome is .Continue || outcome is .Missed(_) {
+    if !repeated_set && (outcome is .Continue || outcome is .Missed(_)) {
         let verdict = agent_check_loop(mut run, step)
         warned = verdict is .Retry(_)
         if outcome is .Missed(reason) && verdict is .Retry(warning) {
@@ -359,9 +390,6 @@ priv fn turn_review(mut run: RunState, step: Step, move outcome: StepOutcome, at
     if step.route == .Planner && step.event.ttft_ms > 0.0 {
         stall_after_plan(mut run.turn.stall)
     } else if run.policy.unattended && step_counts_progress(step) && (outcome is .Continue || outcome is .Look) {
-        let changed = for action in step.actions {
-            if action.causes_ui_change() { break true }
-        } else { false }
         // Goal-only replies and stale value checks consume turns without advancing the task.
         if changed || step.value_already_matched || (step.actions.is_empty() && !step.goal_lines.is_empty()) {
             let key = match step.frame {
@@ -388,6 +416,7 @@ priv fn turn_review(mut run: RunState, step: Step, move outcome: StepOutcome, at
 
 priv fn agent_advance(mut run: RunState, outcome: StepOutcome) -> bool needs {} {
     if outcome is .Yielded || outcome is .Steered || outcome is .HumanActed {
+        retry_reset(mut run.turn.retry)
         clear(mut run.turn.attempts)
         run.turn.pending_review = ""
         run.turn.commit_holds = []
