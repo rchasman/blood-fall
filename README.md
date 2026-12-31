@@ -68,6 +68,7 @@ Ask “Where is Export?” Then ask “What does it do?” Both turns appear in 
 - **Point and ask:** Point at a control and ask “What does this do?” The request includes a close-up around the pointer. A persistent ScreenCaptureKit `SCStream` records 10 fps to a RAM-only ring buffer. A six-frame storyboard shows recent changes. Warm reuse took **11 ms or less** on the M5 Max.
 - **Take turns:** Use `await human` to pause for your input or `await screen` to wait for a screen change. Use `combo` for timed key sequences. Drag paths avoid gaps between displays.
 - **Local vision:** For non-private requests, the model context includes a screenshot and macOS Accessibility (AX) controls. Use screenshot coordinates for `zoom` on Retina displays. With oMLX, two startup requests cache the static prompt before the first turn.
+- **Walkthrough capture:** Show the problem and describe it aloud. Review the brief with screenshots and voice notes, choose a Git workspace, then send it to `fx`, `claude`, `codex`, `opencode` or `bloodcode` to work in the background.
 - **HUD:** Drag the two-tier HUD to reposition it. It stays below the display notch.
 - **Callouts:** Each line has 18 pt text on a translucent background. `ReadingTime` sets the display time from 4.5 s to 45 s. Hover over a callout to pause the timer.
 - **Windows:** Use `arrange left`, `arrange right`, `arrange full` or `arrange top_left` with any app that supports window positioning through macOS Accessibility (AX). `WindowArranger` uses AX for placement. `DialogReader` adds modal sheets and alerts to the context.
