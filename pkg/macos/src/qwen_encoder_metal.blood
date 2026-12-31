@@ -1,0 +1,260 @@
+namespace fall.macos
+
+// Final convolution emits HWC. Feed only the real rows, in [time, channel,
+// frequency] order, to the Q8 projection. Each invocation handles one chunk.
+priv fn qwen_encoder_msl_source() -> str {
+    let source = qwen_msl_source()
+    source.push(r#"
+kernel void qwen_flatten(device const float *hwc [[buffer(0)]], device float *flat [[buffer(1)]],
+                         constant uint &rows [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i >= rows * 7680) return;
+    uint t = i / 7680, c = i / 16 % 480, f = i % 16;
+    flat[i] = hwc[(f * 13 + t) * 480 + c];
+}
+"#)
+    move source
+}
+
+@derive(Copy)
+pub struct QwenEncodedAudio { pub t_enc: u64, pub embeddings: MetalBuf }
+
+// Row-major C = A @ B.T. The GGUF bank and both DFT matrices have
+// contiguous inner rows; no transpose or packing of the coefficients.
+priv fn qe_sgemm(gemm: u64, a: [f32], b: [f32], m: u64, n: u64, k: u64) -> Vec<f32> needs { SpeakerApi } {
+    let result = Vec.filled(m * n, 0.0f32)
+    SpeakerApi.gemm(gemm, 101, 111, 112, m.to_i32(), n.to_i32(), k.to_i32(), 1.0f32, a, k.to_i32(), b, k.to_i32(), 0.0f32, mut result, n.to_i32())
+    move result
+}
+
+priv fn qe_mel(pcm: [f32], window: [f32], bank: [f32], basis: fall.core.QwenDftBasis) -> Vec<f32> needs { LibDl, SpeakerApi } fails { MetalError } {
+    let frames = fall.core.qwen_mel_frame_count(pcm.len())
+    let handle = dl_open("/System/Library/Frameworks/Accelerate.framework/Accelerate", false)
+    if handle == 0 { fail MetalError { message: "Cannot load Accelerate" } }
+    defer { let _ = LibDl.call_ptr_i32(sys_sym("dlclose"), handle) }
+    let gemm = dl_sym(handle, "cblas_sgemm")
+    if gemm == 0 { fail MetalError { message: "Missing cblas_sgemm" } }
+    let padded = fall.core.qwen_reflect_pad(pcm)
+    let signal = Vec.with_capacity<f32>(frames * 400)
+    for t in 0..frames {
+        for i in 0u64..400 { signal.push(padded[t * 160 + i] * window[i]) }
+    }
+    let power = qe_sgemm(gemm, signal, basis.cosine, frames, 201, 400)
+    let imag = qe_sgemm(gemm, signal, basis.sine, frames, 201, 400)
+    for i in 0..power.len() { power[i] = power[i] * power[i] + imag[i] * imag[i] }
+    let mel = qe_sgemm(gemm, bank, power, 128, frames, 201)
+    let peak = -10.0f32
+    for i in 0..mel.len() {
+        let energy = mel[i].max(1e-10f32).log10()
+        peak = peak.max(energy)
+        mel[i] = energy
+    }
+    for i in 0..mel.len() { mel[i] = (mel[i].max(peak - 8.0f32) + 4.0f32) * 0.25f32 }
+    move mel
+}
+
+priv struct QeResources { gpu: MetalGpu, pipes: Vec<MetalPipe>, buffers: Vec<MetalBuf> }
+
+priv fn QeResources.close(r: QeResources) needs { MetalSystem } {
+    for p in r.pipes { p.release() }
+    for b in r.buffers { b.release() }
+}
+
+priv fn QeResources.pipe(mut r: QeResources, name: str, constants: [u32], threads: u64) -> MetalPipe needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let p = r.gpu.pipeline(name, constants)?
+    r.pipes.push(p)
+    if p.info(0) < threads || p.info(1) != 32 { fail MetalError { message: "Unsupported Qwen threadgroup: $name" } }
+    p
+}
+
+priv fn QeResources.floats(mut r: QeResources, n: u64) -> MetalBuf needs { MetalSystem } fails { MetalError } {
+    let b = r.gpu.buffer(n * 4)?
+    r.buffers.push(b)
+    b
+}
+
+priv fn qe_upload(b: MetalBuf, values: [f32]) needs { MetalSystem } fails { MetalError } {
+    let bytes = std.bytes.Bytes.with_capacity(values.len() * 4)
+    for x in values { bytes.push_u32_le(x.to_bits()) }
+    b.write(0, bytes)?
+}
+
+pub struct QwenEncoderMetal {
+    priv resources: QeResources, priv weights: MetalBuf, priv enc: QwenEncoderWeights
+    priv window: Vec<f32>, priv bank: Vec<f32>, priv basis: fall.core.QwenDftBasis
+    priv im2col: MetalPipe, priv conv: MetalPipe, priv flatten: MetalPipe, priv project: MetalPipe
+    priv linear: MetalPipe, priv norm: MetalPipe, priv attention: MetalPipe, priv add: MetalPipe, priv gelu: MetalPipe
+    priv cols: MetalBuf, priv hwc: MetalBuf, priv positions: MetalBuf
+}
+
+// The model owns the shared GPU and mapped weights. The encoder owns only
+// pipelines and scratch, reused serially across utterances and chunks.
+pub fn QwenEncoderMetal.new(model: QwenModel) -> QwenEncoderMetal needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let r = QeResources { gpu: model.gpu, buffers: [], pipes: [] }
+    errdefer r.close()
+    let positions = r.floats(13 * 1024)?
+    qe_upload(positions, fall.core.qwen_sinusoidal_pos_emb(13, 1024, 13, 10000.0))?
+    QwenEncoderMetal {
+        weights: model.weights, enc: model.encoder.clone(), window: model.window.clone(), bank: model.mel_filterbank.clone(),
+        basis: fall.core.QwenDftBasis.new(), positions,
+        im2col: r.pipe("im2col_3x3_s2", [0, 0, 0, 0, 1], 256)?, conv: r.pipe("gemm_f32", [1, 1], 128)?,
+        flatten: r.pipe("qwen_flatten", [], 256)?, project: r.pipe("gemm_q8", [0], 128)?,
+        linear: r.pipe("gemm_q8", [1], 128)?, norm: r.pipe("layernorm", [], 32)?,
+        attention: r.pipe("sdpa", [0, 0, 0, 0], 32)?, add: r.pipe("add_vec", [], 256)?, gelu: r.pipe("bias_gelu", [0], 256)?,
+        cols: r.floats(32 * 25 * 9 * 480)?, hwc: r.floats(64 * 50 * 480)?, resources: move r,
+    }
+}
+
+pub fn QwenEncoderMetal.close(e: QwenEncoderMetal) needs { MetalSystem } { e.resources.close() }
+
+priv fn qe_dispatch(cmd: MetalEnc, x: u32, y: u32, threads: u32) needs { MetalSystem } fails { MetalError } {
+    cmd.dispatch(x, y, 1, threads, 1, 1)?
+    cmd.barrier()
+}
+
+priv fn QwenEncoderMetal.matmul(e: QwenEncoderMetal, cmd: MetalEnc, pipe: MetalPipe, src: MetalBuf, weight: u64, bias: u64,
+    dst: MetalBuf, off: u64, m: u32, n: u32, k: u32) needs { MetalSystem } fails { MetalError } {
+    cmd.pipeline(pipe)
+    cmd.buffer(0, src, 0)?
+    cmd.buffer(1, e.weights, weight)?
+    cmd.buffer(2, dst, off)?
+    cmd.buffer(3, e.weights, bias)?
+    cmd.u32s(4, [m, n, k])?
+    qe_dispatch(cmd, (n + 15) / 16, (m + 15) / 16, 128)?
+}
+
+priv fn QwenEncoderMetal.dense(e: QwenEncoderMetal, cmd: MetalEnc, src: MetalBuf, a: QwenAffine, dst: MetalBuf, rows: u32) needs { MetalSystem } fails { MetalError } {
+    e.matmul(cmd, e.linear, src, a.weight.offset, a.bias.offset, dst, 0, rows, a.weight.d1.to_u32(), a.weight.d0.to_u32())?
+}
+
+priv fn QwenEncoderMetal.chunk(e: QwenEncoderMetal, cmd: MetalEnc, mel: MetalBuf, dst: MetalBuf, chunk: u64, rows: u32) needs { MetalSystem } fails { MetalError } {
+    let height = 128u32
+    let width = 100u32
+    let channels = 1u32
+    for layer in e.enc.conv {
+        let m = ((height + 1) / 2) * ((width + 1) / 2)
+        let k = 9 * channels
+        cmd.pipeline(e.im2col)
+        // For the first layer HWC and CHW coincide (one channel).
+        if channels == 1 { cmd.buffer(0, mel, chunk * 128 * 100 * 4)? } else { cmd.buffer(0, e.hwc, 0)? }
+        cmd.buffer(1, e.cols, 0)?
+        cmd.u32s(2, [channels, height, width])?
+        qe_dispatch(cmd, (m * k + 255) / 256, 1, 256)?
+        e.matmul(cmd, e.conv, e.cols, layer.weight.offset, layer.bias.offset, e.hwc, 0, m, 480, k)?
+        channels = 480
+        height = (height + 1) / 2
+        width = (width + 1) / 2
+    }
+    cmd.pipeline(e.flatten)
+    cmd.buffer(0, e.hwc, 0)?
+    cmd.buffer(1, e.cols, 0)?
+    cmd.u32s(2, [rows])?
+    qe_dispatch(cmd, rows * 30, 1, 256)?
+    e.matmul(cmd, e.project, e.cols, e.enc.conv_out.offset, 0, dst, chunk * 13 * 1024 * 4, rows, 1024, 7680)?
+}
+
+priv fn qe_vector(cmd: MetalEnc, pipe: MetalPipe, x: MetalBuf, b: MetalBuf, dst: MetalBuf, count: u32, period: u32) needs { MetalSystem } fails { MetalError } {
+    cmd.pipeline(pipe)
+    cmd.buffer(0, x, 0)?
+    cmd.buffer(1, b, 0)?
+    cmd.buffer(2, dst, 0)?
+    cmd.u32s(3, [count, period])?
+    qe_dispatch(cmd, (count + 255) / 256, 1, 256)?
+}
+
+priv fn QwenEncoderMetal.layernorm(e: QwenEncoderMetal, cmd: MetalEnc, x: MetalBuf, a: QwenAffine, dst: MetalBuf, rows: u32) needs { MetalSystem } fails { MetalError } {
+    cmd.pipeline(e.norm)
+    cmd.buffer(0, x, 0)?
+    cmd.buffer(1, e.weights, a.weight.offset)?
+    cmd.buffer(2, e.weights, a.bias.offset)?
+    cmd.buffer(3, dst, 0)?
+    cmd.u32s(4, [1024, 1e-5f32.to_bits()])?
+    qe_dispatch(cmd, rows, 1, 32)?
+}
+
+priv struct QeState {
+    rows: u32, x: MetalBuf, normed: MetalBuf, q: MetalBuf, k: MetalBuf, v: MetalBuf, hidden: MetalBuf
+}
+
+priv fn QwenEncoderMetal.block(e: QwenEncoderMetal, cmd: MetalEnc, s: QeState, layer: QwenEncBlockWeights) needs { MetalSystem } fails { MetalError } {
+    let n = s.rows
+    let count = n * 1024
+    e.layernorm(cmd, s.x, layer.norm_attn, s.normed, n)?
+    e.dense(cmd, s.normed, layer.q, s.q, n)?
+    e.dense(cmd, s.normed, layer.k, s.k, n)?
+    e.dense(cmd, s.normed, layer.v, s.v, n)?
+    cmd.pipeline(e.attention)
+    cmd.buffer(0, s.q, 0)?
+    cmd.buffer(1, s.k, 0)?
+    cmd.buffer(2, s.v, 0)?
+    cmd.buffer(3, s.normed, 0)?
+    cmd.u32s(4, [16, 16, 64, n, 0, 0])?
+    qe_dispatch(cmd, 16, n, 32)?
+    e.dense(cmd, s.normed, layer.out, s.q, n)?
+    qe_vector(cmd, e.add, s.x, s.q, s.x, count, count)?
+    e.layernorm(cmd, s.x, layer.norm_ffn, s.normed, n)?
+    e.dense(cmd, s.normed, layer.fc1, s.hidden, n)?
+    qe_vector(cmd, e.gelu, s.hidden, s.hidden, s.hidden, n * 4096, 4096)?
+    e.dense(cmd, s.hidden, layer.fc2, s.q, n)?
+    qe_vector(cmd, e.add, s.x, s.q, s.x, count, count)?
+}
+
+priv fn qe_finish(cmd: MetalEnc) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    cmd.commit()
+    let _ = cmd.wait()?
+}
+
+priv fn QwenEncoderMetal.run(e: QwenEncoderMetal, pcm: [f32], timing: fall.core.QwenEncoderTiming, abort_id: u64) -> Result<QwenEncodedAudio, i32> needs { MetalSystem, SpeakerApi, std.Unsafe } fails { MetalError } {
+    let gpu = e.resources.gpu
+    let scratch = QeResources { gpu, pipes: [], buffers: [] }
+    defer scratch.close()
+    let mel = qe_mel(pcm, e.window, e.bank, e.basis)?
+    if transcribe_is_aborted(abort_id) { return .Err(TRANSCRIBE_ERR_ABORTED) }
+    let packed = fall.core.qwen_pack_mel_chunks(mel, 128, timing.n_mel_frames, timing.chunk_frames)
+    let input = scratch.floats(packed.len())?
+    qe_upload(input, packed)?
+    let size = timing.t_enc * 1024
+    let n = timing.t_enc.to_u32()
+    let s = QeState {
+        rows: n, x: scratch.floats(size)?, normed: scratch.floats(size)?, q: scratch.floats(size)?,
+        k: scratch.floats(size)?, v: scratch.floats(size)?, hidden: scratch.floats(4 * size)?,
+    }
+    for i in 0..timing.n_chunks {
+        if transcribe_is_aborted(abort_id) { return .Err(TRANSCRIBE_ERR_ABORTED) }
+        let cmd = gpu.begin()?
+        let rows = std.num.min(13u64, timing.t_enc - 13 * i)
+        e.chunk(cmd, input, s.x, i, rows.to_u32())?
+        qe_finish(cmd)?
+    }
+    let base = 0u64
+    while base < e.enc.blocks.len() {
+        if transcribe_is_aborted(abort_id) { return .Err(TRANSCRIBE_ERR_ABORTED) }
+        let cmd = gpu.begin()?
+        if base == 0 { qe_vector(cmd, e.add, s.x, e.positions, s.x, n * 1024, 13 * 1024)? }
+        let end = std.num.min(base + 4, e.enc.blocks.len())
+        for i in base..end { e.block(cmd, s, e.enc.blocks[i])? }
+        qe_finish(cmd)?
+        base = end
+    }
+    if transcribe_is_aborted(abort_id) { return .Err(TRANSCRIBE_ERR_ABORTED) }
+    let embeddings = gpu.buffer(timing.t_enc * 2048 * 4)?
+    errdefer embeddings.release()
+    let cmd = gpu.begin()?
+    e.layernorm(cmd, s.x, e.enc.ln_post, s.normed, n)?
+    e.dense(cmd, s.normed, e.enc.proj1, s.q, n)?
+    qe_vector(cmd, e.gelu, s.q, s.q, s.q, n * 1024, 1024)?
+    e.dense(cmd, s.q, e.enc.proj2, embeddings, n)?
+    qe_finish(cmd)?
+    if transcribe_is_aborted(abort_id) {
+        embeddings.release()
+        return .Err(TRANSCRIBE_ERR_ABORTED)
+    }
+    .Ok(QwenEncodedAudio { t_enc: timing.t_enc, embeddings })
+}
+
+// The caller owns the returned [t_enc, 2048] buffer; release after decoding.
+pub fn QwenEncoderMetal.encode(mut e: QwenEncoderMetal, pcm: [f32], abort_id: u64) -> Result<QwenEncodedAudio, i32> needs { MetalSystem, SpeakerApi, std.Unsafe } {
+    if transcribe_is_aborted(abort_id) { return .Err(TRANSCRIBE_ERR_ABORTED) }
+    let timing = fall.core.qwen_encoder_timing(fall.core.qwen_mel_frame_count(pcm.len()), 50)
+    if timing.t_enc == 0 || timing.t_enc > 65536 { return .Err(1) }
+    e.run(pcm, timing, abort_id) ?? .Err(8)
+}

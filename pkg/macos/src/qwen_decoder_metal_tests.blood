@@ -1,0 +1,247 @@
+namespace fall.macos
+
+// Sparse cyclic projections exercise both halves of the heads and both FFN halves.
+// Their scalar equivalents are permutations and a multiply, not Q8 unpacking.
+priv fn qd_matrix(mut bytes: Vec<u8>, n: u64, k: u64, shift: u64) -> u64 {
+    let off = bytes.len()
+    for row in 0..n {
+        for block in 0..(k / 32) {
+            bytes.push_u16_le(0.125f32.to_f16().to_bits())
+            for j in 0u64..32u64 {
+                bytes.push(if block * 32 + j == (row + shift) % k { 2u8 } else { 0u8 })
+            }
+        }
+    }
+    off
+}
+
+priv fn qd_embedding(id: u64, i: u64) -> u64 { (id * 73 + i * 19 + id * i * 11 + i / 7) % 127 }
+
+priv fn qd_small(gpu: MetalGpu) -> (QwenDecoderMetal, MetalBuf) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let bytes: Vec<u8> = []
+    for id in 0u64..64u64 {
+        for block in 0u64..4u64 {
+            bytes.push_u16_le(0.015625f32.to_f16().to_bits())
+            for j in 0u64..32u64 { bytes.push(((qd_embedding(id, block * 32 + j) + 193) % 256).to_u8()) }
+        }
+    }
+    let norm = bytes.len()
+    for _i in 0u64..128u64 { bytes.push_u32_le(1.0f32.to_bits()) }
+    let layers: Vec<QwenDecLayerOffsets> = []
+    for l in 0u64..2u64 {
+        layers.push(QwenDecLayerOffsets {
+            norm_attn: norm, norm_ffn: norm, q_norm: norm, k_norm: norm,
+            q: qd_matrix(mut bytes, 128, 128, 1 + l), k: qd_matrix(mut bytes, 64, 128, 13 + l),
+            v: qd_matrix(mut bytes, 64, 128, 29 + l), o: qd_matrix(mut bytes, 128, 128, 5 + l),
+            gate: qd_matrix(mut bytes, 256, 128, 7 + l), up: qd_matrix(mut bytes, 256, 128, 17 + l),
+            down: qd_matrix(mut bytes, 128, 256, 93 + l)
+        })
+    }
+    let weights = gpu.buffer(bytes.len())?
+    errdefer weights.release()
+    weights.write(0, bytes)?
+    let config = QwenDecoderConfig { n_layers: 2, hidden: 128, inter: 256, n_heads: 4, n_kv_heads: 2, head_dim: 32, vocab: 64, max_seq: 16 }
+    let offsets = QwenDecoderOffsets { token_embd: 0, output_norm: norm, layers: move layers }
+    let decoder = QwenDecoderMetal.new(gpu, weights, config, move offsets)?
+    (move decoder, weights)
+}
+
+priv fn qd_hidden(d: QwenDecoderMetal) -> Vec<f64> needs { MetalSystem } fails { MetalError } {
+    let bytes = Vec.filled(512, 0u8)
+    d.normed.read(0, mut bytes)?
+    let result: Vec<f64> = []
+    for i in 0u64..128u64 { result.push(std.f32.from_bits(std.bytes.load_u32_le(bytes, 4 * i)).to_f64()) }
+    result
+}
+
+test "qwen_decoder_metal_prefill_matches_step_parity" {
+    provide { std.Unsafe } { provide { MetalSystem } {
+        let gpu = MetalGpu.open(qwen_decoder_msl_source(32))?
+        defer gpu.close()
+        let (d, weights) = qd_small(gpu)?
+        defer weights.release()
+        defer d.close()
+        let ids = [3u32, 21u32, 10u32, 6u32, 52u32]
+        let first = d.prefill_and_first_token(ids, 0, weights, 0, 0, 0)?
+        let full = qd_hidden(d)?
+        let next = 0u32
+        for i in 0..ids.len() { next = d.step(ids[i], i, 0)? }
+        let stepped = qd_hidden(d)?
+        let (expected, reference) = qd_reference(ids)
+        assert first == next && next == expected
+        for i in 0..full.len() {
+            assert (full[i] - stepped[i]).abs() < 1e-3
+            assert (full[i] - reference[i]).abs() < 1e-3
+            assert (stepped[i] - reference[i]).abs() < 1e-3
+        }
+    } }
+}
+
+test "qwen_decoder_metal_prefix_cache_matches_full_prefill" {
+    provide { std.Unsafe } { provide { MetalSystem } {
+        let gpu = MetalGpu.open(qwen_decoder_msl_source(32))?
+        defer gpu.close()
+        let (d, weights) = qd_small(gpu)?
+        defer weights.release()
+        defer d.close()
+        let original = [3u32, 21u32, 10u32, 6u32, 52u32]
+        let ids = [3u32, 21u32, 10u32, 0u32, 47u32]
+        let audio = gpu.buffer(512)?
+        defer audio.release()
+        let frame: Vec<u8> = []
+        for i in 0u64..128u64 { frame.push_u32_le(((qd_embedding(18, i).to_f32() - 63.0f32) / 64.0f32).to_bits()) }
+        audio.write(0, frame)?
+        let _ = d.prefill_and_first_token(original, 0, audio, 0, 3, 0)?
+        let warm = d.prefill_and_first_token(ids, 3, audio, 1, 3, 0)?
+        let cached = qd_hidden(d)?
+        // The first two scratch rows now hold positions 3 and 4, not 0 and 1.
+        let suffix = Vec.filled(8, 0u8)
+        d.token_buf.read(0, mut suffix)?
+        assert std.bytes.load_u32_le(suffix, 4) == 47
+        let cold = d.prefill_and_first_token([3u32, 21u32, 10u32, 18u32, 47u32], 0, audio, 0, 0, 0)?
+        assert warm == cold && cached == qd_hidden(d)?
+        let _ = d.prefill_and_first_token(original, 0, audio, 0, 3, 0)?
+        let changed = [3u32, 22u32, 10u32, 0u32, 47u32]
+        let _ = d.prefill_and_first_token(changed, 3, audio, 1, 3, 0)?
+        let miss = qd_hidden(d)?
+        let _ = d.prefill_and_first_token(changed, 3, audio, 1, 0, 0)?
+        assert miss == qd_hidden(d)? && miss != cached
+    } }
+}
+
+priv fn qd_tensor(file: fall.core.GgufFile, key: str) -> u64 fails { MetalError } {
+    let .Some(t) = file.find_tensor("$key.weight") else { fail MetalError { message: "Missing tensor $key" } }
+    t.offset
+}
+
+priv fn qd_real_offsets(weights: MetalBuf) -> QwenDecoderOffsets needs { MetalSystem } fails { MetalError } {
+    let header = Vec.filled(16 * 1024 * 1024, 0u8)
+    weights.read(0, mut header)?
+    let .Ok(file) = fall.core.gguf_parse_prefix(header, weights.length) else { fail MetalError { message: "Invalid Qwen GGUF header" } }
+    let layers: Vec<QwenDecLayerOffsets> = []
+    for i in 0u64..28u64 {
+        let root = "dec.blocks.$i"
+        layers.push(QwenDecLayerOffsets {
+            norm_attn: qd_tensor(file, "$root.norm_attn")?, norm_ffn: qd_tensor(file, "$root.norm_ffn")?,
+            q_norm: qd_tensor(file, "$root.attn.q_norm")?, k_norm: qd_tensor(file, "$root.attn.k_norm")?,
+            q: qd_tensor(file, "$root.attn.q")?, k: qd_tensor(file, "$root.attn.k")?,
+            v: qd_tensor(file, "$root.attn.v")?, o: qd_tensor(file, "$root.attn.o")?,
+            gate: qd_tensor(file, "$root.ffn.gate")?, up: qd_tensor(file, "$root.ffn.up")?, down: qd_tensor(file, "$root.ffn.down")?
+        })
+    }
+    QwenDecoderOffsets { token_embd: qd_tensor(file, "dec.token_embd")?, output_norm: qd_tensor(file, "dec.output_norm")?, layers: move layers }
+}
+
+test "qwen_decoder_metal_real_gguf_decode_speed" {
+    provide { std.Unsafe, std.sys.Host } { provide { MetalSystem } {
+        let gpu = MetalGpu.open(qwen_msl_source())?
+        defer gpu.close()
+        let (weights, _length) = gpu.map_file(transcribe_model_file("Qwen3-ASR-1.7B-Q8_0.gguf"))?
+        defer weights.release()
+        let config = QwenDecoderConfig { n_layers: 28, hidden: 2048, inter: 6144, n_heads: 16, n_kv_heads: 8, head_dim: 128, vocab: 151936, max_seq: 2048 }
+        let offsets = qd_real_offsets(weights)?
+        let d = QwenDecoderMetal.new(gpu, weights, config, move offsets)?
+        defer d.close()
+        let abort_id = std.hot.box_new_shared(false)
+        defer transcribe_retire_abort_box(abort_id)
+        // <|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n
+        let ids = [151644u32, 872u32, 198u32, 9707u32, 151645u32, 198u32, 151644u32, 77091u32, 198u32]
+        let first = d.prefill_and_first_token(ids, 0, weights, 0, 3, abort_id)?
+        assert first < config.vocab
+        let token = first
+        let started = std.perf.now_ns()
+        for i in 0u64..8u64 {
+            token = d.step(token, ids.len() + i, abort_id)?
+            assert token < config.vocab
+        }
+        let ms = (std.perf.now_ns() - started).to_f64() / 8000000.0
+        std.sys.Stdio.eprintln("Qwen3-ASR Q8_0 greedy decode: $ms ms/token (8 steps)")
+        transcribe_set_abort(abort_id, true)
+        assert d.decode_greedy(ids, 0, weights, 0, 3, 2, 151645, abort_id) == .Err(TRANSCRIBE_ERR_ABORTED)
+        transcribe_set_abort(abort_id, false)
+        assert d.decode_greedy(ids, 0, weights, 0, 3, 1, config.vocab, abort_id) == .Ok([first])
+        assert d.decode_greedy(ids, 0, weights, 0, 3, 2, first, abort_id) == .Ok([])
+    } }
+}
+
+priv fn qd_rms(x: [f64]) -> Vec<f64> {
+    let ss = 0.0
+    for a in x { ss += a * a }
+    let scale = 1.0 / (ss / x.len().to_f64() + 1e-6).sqrt()
+    let y: Vec<f64> = []
+    for a in x { y.push(a * scale) }
+    y
+}
+
+priv fn qd_rotate(x: [f64], shift: u64, pos: u64) -> Vec<f64> {
+    let projected: Vec<f64> = []
+    for j in 0u64..32u64 { projected.push(x[(shift + j) % 128] * 0.25) }
+    let head = qd_rms(projected)
+    for j in 0u64..16u64 {
+        let theta = pos.to_f64() / std.f64.pow(1e6, j.to_f64() / 16.0)
+        let a = head[j]
+        let b = head[j + 16]
+        head[j] = a * theta.cos() - b * theta.sin()
+        head[j + 16] = b * theta.cos() + a * theta.sin()
+    }
+    head
+}
+
+priv fn qd_half(x: f64) -> f64 { x.to_f32().to_f16().to_f32().to_f64() }
+
+// Independent token-major scalar evaluation. Use a full score vector and
+// conventional softmax, rather than the GPU's online normalization.
+priv fn qd_reference(ids: [u32]) -> (u32, Vec<f64>) {
+    let x: Vec<f64> = []
+    for id in ids {
+        for i in 0u64..128u64 { x.push((qd_embedding(id.to_u64(), i).to_f64() - 63.0) / 64.0) }
+    }
+    for l in 0u64..2u64 {
+        let keys: Vec<f64> = []
+        let values: Vec<f64> = []
+        for pos in 0..ids.len() {
+            let row = pos * 128
+            let z = qd_rms(x[row..row + 128])
+            for kh in 0u64..2u64 {
+                let k = qd_rotate(z, kh * 32 + 13 + l, pos)
+                for j in 0u64..32u64 {
+                    keys.push(qd_half(k[j]))
+                    values.push(qd_half(z[(kh * 32 + j + 29 + l) % 128] * 0.25))
+                }
+            }
+            let attn = Vec.filled(128, 0.0f64)
+            for h in 0u64..4u64 {
+                let query = qd_rotate(z, h * 32 + 1 + l, pos)
+                let scores: Vec<f64> = []
+                let denom = 0.0
+                for t in 0u64..=pos {
+                    let dot = 0.0
+                    for j in 0u64..32u64 { dot += query[j] * keys[t * 64 + h / 2 * 32 + j] }
+                    let score = (dot / 32.0f64.sqrt()).exp()
+                    denom += score
+                    scores.push(score)
+                }
+                for t in 0u64..=pos {
+                    for j in 0u64..32u64 { attn[h * 32 + j] += scores[t] / denom * values[t * 64 + h / 2 * 32 + j] }
+                }
+            }
+            for j in 0u64..128u64 { x[row + j] += attn[(j + 5 + l) % 128] * 0.25 }
+            let f = qd_rms(x[row..row + 128])
+            for j in 0u64..128u64 {
+                let column = (j + 93 + l) % 256
+                let gate = f[(column + 7 + l) % 128] * 0.25
+                let up = f[(column + 17 + l) % 128] * 0.25
+                x[row + j] += 0.25 * up * gate / (1.0 + (-gate).exp())
+            }
+        }
+    }
+    let last = qd_rms(x[x.len() - 128..x.len()])
+    let best = -1e30
+    let token = 0u32
+    for id in 0u64..64u64 {
+        let logit = 0.0
+        for j in 0u64..128u64 { logit += last[j] * (qd_embedding(id, j).to_f64() - 63.0) / 64.0 }
+        if logit > best { best = logit; token = id.to_u32() }
+    }
+    (token, move last)
+}

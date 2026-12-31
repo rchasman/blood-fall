@@ -1,0 +1,108 @@
+namespace fall.macos
+
+// The model owns the shared library, queue and mapped GGUF. Both compute
+// stages borrow them. The caller owns the abort box and may reuse it on retry.
+pub struct QwenMetalEngine {
+    priv model: QwenModel
+    priv encoder: QwenEncoderMetal
+    priv decoder: QwenDecoderMetal
+    priv capacity: u64
+    priv abort_id: u64
+    priv closed: bool
+}
+
+priv fn qwen_metal_decoder(model: QwenModel, capacity: u64) -> QwenDecoderMetal needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let c: view QwenConfig = model.config
+    let config = QwenDecoderConfig {
+        n_layers: c.dec_layers, hidden: c.dec_hidden, inter: c.dec_intermediate, n_heads: c.dec_heads,
+        n_kv_heads: c.dec_kv_heads, head_dim: c.dec_head_dim, vocab: c.vocab_size, max_seq: capacity.to_u32()
+    }
+    let layers: Vec<QwenDecLayerOffsets> = []
+    for b in model.decoder.blocks {
+        layers.push(QwenDecLayerOffsets {
+            norm_attn: b.norm_attn.offset, norm_ffn: b.norm_ffn.offset, q_norm: b.q_norm.offset, k_norm: b.k_norm.offset,
+            q: b.q.offset, k: b.k.offset, v: b.v.offset, o: b.o.offset,
+            gate: b.gate.offset, up: b.up.offset, down: b.down.offset
+        })
+    }
+    let offsets = QwenDecoderOffsets {
+        token_embd: model.decoder.token_embd.offset, output_norm: model.decoder.output_norm.offset, layers: move layers
+    }
+    QwenDecoderMetal.new(model.gpu, model.weights, config, move offsets)?
+}
+
+priv fn qwen_metal_load(path: str, abort_id: u64) -> QwenMetalEngine needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    // QwenModel.open checks cancellation around shader compilation, mapping,
+    // metadata validation and BPE construction.
+    let model = QwenModel.open(path, abort_id)?
+    errdefer model.close()
+    let encoder = QwenEncoderMetal.new(model)?
+    errdefer encoder.close()
+    qwen_check_abort(abort_id)?
+    let capacity = std.num.min(1024u64, model.config.dec_max_positions.to_u64())
+    let decoder = qwen_metal_decoder(model, capacity)?
+    errdefer decoder.close()
+    qwen_check_abort(abort_id)?
+    QwenMetalEngine { model: move model, encoder: move encoder, decoder: move decoder, capacity, abort_id, closed: false }
+}
+
+pub fn QwenMetalEngine.open(model_path: str, abort_id: u64) -> Option<QwenMetalEngine> needs { MetalSystem, SpeakerApi, std.Unsafe } {
+    let engine = qwen_metal_load(model_path, abort_id) ?? return .None
+    if engine.run(Vec.filled(1600, 0.0f32), "en", "") is .Err(_) {
+        engine.close()
+        return .None
+    }
+    .Some(move engine)
+}
+
+pub fn QwenMetalEngine.close(mut e: QwenMetalEngine) needs { MetalSystem } {
+    if e.closed { return }
+    e.closed = true
+    e.decoder.close()
+    e.encoder.close()
+    e.model.close()
+}
+
+// Keep the most recent plain system tokens when the prompt overflows. Leave
+// the three-token system header, six-token role transition and audio intact.
+priv fn qwen_metal_fit(mut p: fall.core.QwenPromptTokens, ceiling: u64) -> bool {
+    let reserved = p.ids.len() + 256
+    if reserved <= ceiling { return true }
+    let excess = reserved - ceiling
+    if excess + 9 > p.audio_offset { return false }
+    let n = p.ids.len() - excess
+    for i in 3u64..n { p.ids[i] = p.ids[i + excess] }
+    p.ids.truncate(n)
+    p.audio_offset -= excess
+    p.prefix_len = p.audio_offset
+    true
+}
+
+pub fn QwenMetalEngine.run(mut e: QwenMetalEngine, pcm: [f32], language: str, prompt: str) -> Result<str, i32> needs { MetalSystem, SpeakerApi, std.Unsafe } {
+    if e.closed || pcm.is_empty() || pcm.len() > 2147483647 { return .Err(1) }
+    if transcribe_is_aborted(e.abort_id) { return .Err(TRANSCRIBE_ERR_ABORTED) }
+    let c: view QwenConfig = e.model.config
+    let ceiling = c.dec_max_positions.to_u64()
+    let timing = fall.core.qwen_encoder_timing(fall.core.qwen_mel_frame_count(pcm.len()), c.n_window.to_u64())
+    if timing.t_enc == 0 { return .Err(1) }
+    if timing.t_enc + 15 + 256 > ceiling { return .Err(17) }
+    let .Ok(p) = e.model.bpe.build_asr_prompt(language, prompt, timing.t_enc, c.audio_start_id, c.audio_token_id, c.audio_end_id) else { return .Err(10) }
+    if !qwen_metal_fit(mut p, ceiling) { return .Err(17) }
+    let audio = e.encoder.encode(pcm, e.abort_id)?
+    defer audio.embeddings.release()
+    if audio.t_enc != p.audio_len { return .Err(8) }
+    let budget = std.num.min(fall.core.qwen_decode_budget(audio.t_enc), ceiling - p.ids.len())
+    // Grow only when needed, retaining the working decoder on allocation failure.
+    if p.ids.len() + budget > e.capacity {
+        let capacity = e.capacity
+        while capacity < p.ids.len() + budget { capacity = std.num.min(ceiling, capacity * 2) }
+        let decoder = qwen_metal_decoder(e.model, capacity) ?? return .Err(8)
+        e.decoder.close()
+        e.decoder = move decoder
+        e.capacity = capacity
+    }
+    // Greedy decode handles EOS, repetition stops and trimming at the budget.
+    let ids = e.decoder.decode_greedy(p.ids, p.audio_offset, audio.embeddings, audio.t_enc, p.prefix_len, budget, c.eos_id, e.abort_id)?
+    let text = e.model.bpe.decode_tokens(ids)
+    .Ok(fall.core.qwen_extract_asr_text(text).clone())
+}

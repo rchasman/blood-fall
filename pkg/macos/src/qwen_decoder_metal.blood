@@ -1,0 +1,371 @@
+namespace fall.macos
+
+@derive(Copy)
+pub struct QwenDecoderConfig {
+    pub n_layers: u32, pub hidden: u32, pub inter: u32, pub n_heads: u32,
+    pub n_kv_heads: u32, pub head_dim: u32, pub vocab: u32, pub max_seq: u32
+}
+
+// All offsets are absolute bytes in the borrowed GGUF Metal buffer.
+pub struct QwenDecLayerOffsets {
+    pub norm_attn: u64, pub norm_ffn: u64, pub q_norm: u64, pub k_norm: u64,
+    pub q: u64, pub k: u64, pub v: u64, pub o: u64,
+    pub gate: u64, pub up: u64, pub down: u64
+}
+
+pub struct QwenDecoderOffsets { pub token_embd: u64, pub output_norm: u64, pub layers: Vec<QwenDecLayerOffsets> }
+
+// Small heads use one scalar per SIMD lane. The shared MSL specializes the
+// production decoder for four values per lane and the encoder for two.
+priv const QD_SMALL_HEAD: str = r#"
+kernel void rope32(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],
+                   device const float *qw [[buffer(2)]], device const float *kw [[buffer(3)]],
+                   device float *out [[buffer(4)]], device half *cache [[buffer(5)]],
+                   constant Rope &p [[buffer(6)]], uint2 tg [[threadgroup_position_in_grid]],
+                   uint lane [[thread_index_in_simdgroup]]) {
+    bool query = tg.x < p.q_heads;
+    uint head = query ? tg.x : tg.x - p.q_heads, pos = p.pos_offset + tg.y;
+    uint src = (tg.y * (query ? p.q_heads : p.kv_heads) + head) * 32;
+    device const float *x = (query ? q : k) + src;
+    float a = x[lane] * inv_norm(x, 32, p.eps_bits, 0.0f, lane) * (query ? qw : kw)[lane];
+    float angle = float(pos) * precise::pow(1.0e6f, -float(lane % 16) / 16.0f);
+    float b = simd_shuffle_xor(a, 16);
+    float y = a * precise::cos(angle) + (lane < 16 ? -b : b) * precise::sin(angle);
+    if (query) out[src+lane] = y;
+    else cache[((p.layer_offset+pos)*p.kv_heads+head)*32+lane] = half(y);
+}
+kernel void store32(device const float *v [[buffer(0)]], device half *cache [[buffer(1)]],
+                    constant Store &p [[buffer(2)]], uint2 tg [[threadgroup_position_in_grid]],
+                    uint lane [[thread_index_in_simdgroup]]) {
+    uint i = (tg.y * p.kv_heads + tg.x) * 32 + lane;
+    cache[(p.layer_offset+p.pos_offset)*p.kv_heads*32+i] = half(v[i]);
+}
+kernel void sdpa32(device const float *q [[buffer(0)]], device const half *k [[buffer(1)]],
+                   device const half *v [[buffer(2)]], device float *out [[buffer(3)]],
+                   constant Attention &p [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                   uint lane [[thread_index_in_simdgroup]]) {
+    uint i = (tg.y*p.q_heads+tg.x)*32+lane;
+    uint j = (p.layer_offset*p.kv_heads+tg.x/(p.q_heads/p.kv_heads))*32+lane;
+    float peak = -INFINITY, mass = 0, sum = 0;
+    for (uint t = 0; t <= p.pos_offset+tg.y; ++t, j += p.kv_heads*32) {
+        float score = simd_sum(q[i]*float(k[j])) * rsqrt(32.0f);
+        float next = max(peak, score), old = exp(peak-next), weight = exp(score-next);
+        sum = sum*old + weight*float(v[j]);
+        mass = mass*old + weight;
+        peak = next;
+    }
+    out[i] = sum/mass;
+}
+"#
+
+pub fn qwen_decoder_msl_source(head_dim: u32) -> str {
+    let source = qwen_msl_source()
+    if head_dim == 32 { source.push(QD_SMALL_HEAD) }
+    source
+}
+
+priv struct QdPool { gpu: MetalGpu, buffers: Vec<MetalBuf>, pipes: Vec<MetalPipe> }
+
+priv fn QdPool.buffer(mut p: QdPool, bytes: u64) -> MetalBuf needs { MetalSystem } fails { MetalError } {
+    let b = p.gpu.buffer(bytes)?
+    p.buffers.push(b)
+    b
+}
+
+priv fn QdPool.pipe(mut p: QdPool, name: str, constants: [u32], threads: u64) -> MetalPipe needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let kernel = p.gpu.pipeline(name, constants)?
+    p.pipes.push(kernel)
+    if kernel.info(0) < threads || kernel.info(1) != 32 { fail MetalError { message: "Unsupported SIMD width or group size for $name" } }
+    kernel
+}
+
+priv fn QdPool.close(p: QdPool) needs { MetalSystem } {
+    for b in p.buffers { b.release() }
+    for kernel in p.pipes { kernel.release() }
+}
+
+pub struct QwenDecoderMetal {
+    priv pool: QdPool, priv weights: MetalBuf, priv config: QwenDecoderConfig, priv offsets: QwenDecoderOffsets,
+    priv embed: MetalPipe, priv gemm: MetalPipe, priv gemv: MetalPipe, priv rms: MetalPipe,
+    priv rope: MetalPipe, priv store: MetalPipe, priv sdpa: MetalPipe, priv add: MetalPipe,
+    priv swiglu: MetalPipe, priv head: MetalPipe, priv reduce: MetalPipe,
+    priv cache_k: MetalBuf, priv cache_v: MetalBuf, priv hidden: MetalBuf, priv normed: MetalBuf,
+    priv q: MetalBuf, priv k: MetalBuf, priv v: MetalBuf, priv attn_out: MetalBuf,
+    priv gate: MetalBuf, priv up: MetalBuf, priv argmax_partial: MetalBuf, priv token_buf: MetalBuf,
+    priv cached_prefix_ids: Vec<u32>, priv valid_len: u64
+}
+
+priv fn qd_check_range(weights: MetalBuf, off: u64, bytes: u64) fails { MetalError } {
+    if off % 4 != 0 || off > weights.length || bytes > weights.length - off { fail MetalError { message: "Invalid Qwen decoder tensor extent" } }
+}
+
+priv fn qd_validate(c: QwenDecoderConfig, w: MetalBuf, offsets: QwenDecoderOffsets) fails { MetalError } {
+    let h = c.hidden.to_u64()
+    let f = c.inter.to_u64()
+    let d = c.head_dim.to_u64()
+    let seq = c.max_seq.to_u64()
+    if c.n_layers == 0 || c.n_layers.to_u64() != offsets.layers.len() || seq == 0 || c.vocab == 0 || c.vocab > 0x7fffffff ||
+        (d != 32 && d != 128) || h == 0 || h != c.n_heads.to_u64() * d || c.n_kv_heads == 0 || c.n_heads % c.n_kv_heads != 0 ||
+        f == 0 || f % 32 != 0 || std.num.max(h, f) * seq > 0x7fffffff || seq * c.n_layers.to_u64() > 0xffffffff {
+        fail MetalError { message: "Invalid Qwen decoder dimensions" }
+    }
+    let kv = c.n_kv_heads.to_u64() * d
+    let row = h / 32 * 34
+    qd_check_range(w, offsets.token_embd, row * c.vocab.to_u64())?
+    qd_check_range(w, offsets.output_norm, h * 4)?
+    for l in offsets.layers {
+        for off in [l.norm_attn, l.norm_ffn] { qd_check_range(w, off, h * 4)? }
+        for off in [l.q_norm, l.k_norm] { qd_check_range(w, off, d * 4)? }
+        for off in [l.q, l.o] { qd_check_range(w, off, row * h)? }
+        for off in [l.k, l.v] { qd_check_range(w, off, row * kv)? }
+        for off in [l.gate, l.up, l.down] { qd_check_range(w, off, row * f)? }
+    }
+}
+
+/// Borrow the GPU and weight allocation until close. Compile the GPU with
+/// qwen_msl_source() for Qwen3, or qwen_decoder_msl_source(32) for small heads.
+pub fn QwenDecoderMetal.new(gpu: MetalGpu, weights: MetalBuf, config: QwenDecoderConfig, move offsets: QwenDecoderOffsets) -> QwenDecoderMetal needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    qd_validate(config, weights, offsets)?
+    let pool = QdPool { gpu, buffers: [], pipes: [] }
+    errdefer pool.close()
+    let small = config.head_dim == 32
+    let rows = config.max_seq.to_u64()
+    let hidden_bytes = rows * config.hidden.to_u64() * 4
+    let kv_bytes = rows * config.n_kv_heads.to_u64() * config.head_dim.to_u64() * 4
+    let cache_bytes = kv_bytes / 2 * config.n_layers.to_u64()
+    let ffn_bytes = rows * config.inter.to_u64() * 4
+    QwenDecoderMetal {
+        weights, config, offsets: move offsets,
+        embed: pool.pipe("embed_q8", [], 128)?, gemm: pool.pipe("gemm_q8", [0u32], 128)?,
+        gemv: pool.pipe("gemv_q8", [0u32], 128)?, rms: pool.pipe("rmsnorm", [], 32)?,
+        rope: pool.pipe(if small { "rope32" } else { "qk_norm_rope" }, [], 32)?,
+        store: pool.pipe(if small { "store32" } else { "kv_store_v" }, [], 32)?,
+        sdpa: pool.pipe(if small { "sdpa32" } else { "sdpa" }, [0u32, 0u32, 1u32, 1u32], 32)?,
+        add: pool.pipe("add_vec", [], 128)?, swiglu: pool.pipe("swiglu_mul", [], 128)?,
+        head: pool.pipe("lm_head_q8_argmax", [], 128)?, reduce: pool.pipe("argmax_reduce", [], 32)?,
+        cache_k: pool.buffer(cache_bytes)?, cache_v: pool.buffer(cache_bytes)?,
+        hidden: pool.buffer(hidden_bytes)?, normed: pool.buffer(hidden_bytes)?, q: pool.buffer(hidden_bytes)?,
+        k: pool.buffer(kv_bytes)?, v: pool.buffer(kv_bytes)?, attn_out: pool.buffer(hidden_bytes)?,
+        gate: pool.buffer(ffn_bytes)?, up: pool.buffer(ffn_bytes)?,
+        argmax_partial: pool.buffer((config.vocab.to_u64() + 3) / 4 * 8)?, token_buf: pool.buffer(rows * 4)?,
+        cached_prefix_ids: [], valid_len: 0, pool: move pool
+    }
+}
+
+pub fn QwenDecoderMetal.close(d: QwenDecoderMetal) needs { MetalSystem } { d.pool.close() }
+
+priv fn QwenDecoderMetal.project(d: QwenDecoderMetal, e: MetalEnc, x: MetalBuf, w: u64, out: MetalBuf, m: u32, n: u32, k: u32) needs { MetalSystem } fails { MetalError } {
+    e.pipeline(if m == 1 { d.gemv } else { d.gemm })
+    e.buffer(0, x, 0)?
+    e.buffer(1, d.weights, w)?
+    e.buffer(2, out, 0)?
+    e.buffer(3, x, 0)?
+    if m == 1 {
+        e.u32s(4, [n, k])?
+        e.dispatch((n + 3) / 4, 1, 1, 128, 1, 1)?
+    } else {
+        e.u32s(4, [m, n, k])?
+        e.dispatch((n + 15) / 16, (m + 15) / 16, 1, 128, 1, 1)?
+    }
+}
+
+priv fn QwenDecoderMetal.normalize(d: QwenDecoderMetal, e: MetalEnc, off: u64, w: u64, rows: u32) needs { MetalSystem } fails { MetalError } {
+    e.pipeline(d.rms)
+    e.buffer(0, d.hidden, off)?
+    e.buffer(1, d.weights, w)?
+    e.buffer(2, d.normed, 0)?
+    e.u32s(3, [d.config.hidden, 1e-6f32.to_bits()])?
+    e.dispatch(rows, 1, 1, 32, 1, 1)?
+    e.barrier()
+}
+
+priv fn QwenDecoderMetal.residual(d: QwenDecoderMetal, e: MetalEnc, off: u64, rows: u32) needs { MetalSystem } fails { MetalError } {
+    let count = rows * d.config.hidden
+    e.pipeline(d.add)
+    e.buffer(0, d.hidden, off)?
+    e.buffer(1, d.q, 0)?
+    e.buffer(2, d.hidden, off)?
+    e.u32s(3, [count, count])?
+    e.dispatch((count + 127) / 128, 1, 1, 128, 1, 1)?
+    e.barrier()
+}
+
+priv fn QwenDecoderMetal.block(d: QwenDecoderMetal, e: MetalEnc, layer: u32, pos: u32, rows: u32) needs { MetalSystem } fails { MetalError } {
+    let c = d.config
+    let l: view QwenDecLayerOffsets = d.offsets.layers[layer.to_u64()]
+    let h = c.hidden
+    let kv = c.n_kv_heads * c.head_dim
+    let base = layer * c.max_seq
+    d.normalize(e, 0, l.norm_attn, rows)?
+    d.project(e, d.normed, l.q, d.q, rows, h, h)?
+    d.project(e, d.normed, l.k, d.k, rows, kv, h)?
+    d.project(e, d.normed, l.v, d.v, rows, kv, h)?
+    e.barrier()
+    // QKV no longer need normed. Reuse it for rotated queries, leaving q
+    // available for both output projections without aliasing either input.
+    e.pipeline(d.rope)
+    e.buffer(0, d.q, 0)?
+    e.buffer(1, d.k, 0)?
+    e.buffer(2, d.weights, l.q_norm)?
+    e.buffer(3, d.weights, l.k_norm)?
+    e.buffer(4, d.normed, 0)?
+    e.buffer(5, d.cache_k, 0)?
+    e.u32s(6, [c.n_heads, c.n_kv_heads, pos, base, 1e-6f32.to_bits()])?
+    e.dispatch(c.n_heads + c.n_kv_heads, rows, 1, 32, 1, 1)?
+    e.pipeline(d.store)
+    e.buffer(0, d.v, 0)?
+    e.buffer(1, d.cache_v, 0)?
+    e.u32s(2, [c.n_kv_heads, pos, base])?
+    e.dispatch(c.n_kv_heads, rows, 1, 32, 1, 1)?
+    e.barrier()
+    e.pipeline(d.sdpa)
+    e.buffer(0, d.normed, 0)?
+    e.buffer(1, d.cache_k, 0)?
+    e.buffer(2, d.cache_v, 0)?
+    e.buffer(3, d.attn_out, 0)?
+    e.u32s(4, [c.n_heads, c.n_kv_heads, c.head_dim, pos + rows, pos, base])?
+    e.dispatch(c.n_heads, rows, 1, 32, 1, 1)?
+    e.barrier()
+    d.project(e, d.attn_out, l.o, d.q, rows, h, h)?
+    e.barrier()
+    d.residual(e, 0, rows)?
+    let m = if layer + 1 == c.n_layers { 1u32 } else { rows }
+    let off = (rows - m).to_u64() * h.to_u64() * 4
+    d.normalize(e, off, l.norm_ffn, m)?
+    d.project(e, d.normed, l.gate, d.gate, m, c.inter, h)?
+    d.project(e, d.normed, l.up, d.up, m, c.inter, h)?
+    e.barrier()
+    e.pipeline(d.swiglu)
+    e.buffer(0, d.gate, 0)?
+    e.buffer(1, d.up, 0)?
+    e.buffer(2, d.gate, 0)?
+    e.u32s(3, [m * c.inter])?
+    e.dispatch((m * c.inter + 127) / 128, 1, 1, 128, 1, 1)?
+    e.barrier()
+    d.project(e, d.gate, l.down, d.q, m, h, c.inter)?
+    e.barrier()
+    d.residual(e, off, m)?
+}
+
+priv fn QwenDecoderMetal.pick(d: QwenDecoderMetal, e: MetalEnc, rows: u32) needs { MetalSystem } fails { MetalError } {
+    let c = d.config
+    let groups = (c.vocab + 3) / 4
+    d.normalize(e, (rows - 1).to_u64() * c.hidden.to_u64() * 4, d.offsets.output_norm, 1)?
+    e.pipeline(d.head)
+    e.buffer(0, d.normed, 0)?
+    e.buffer(1, d.weights, d.offsets.token_embd)?
+    e.buffer(2, d.argmax_partial, 0)?
+    e.u32s(3, [c.vocab, c.hidden])?
+    e.dispatch(groups, 1, 1, 128, 1, 1)?
+    e.barrier()
+    e.pipeline(d.reduce)
+    e.buffer(0, d.argmax_partial, 0)?
+    e.buffer(1, d.token_buf, 0)?
+    // Use an out-of-vocabulary fallback so an all-NaN head fails closed.
+    e.u32s(2, [groups, c.vocab])?
+    e.dispatch(1, 1, 1, 32, 1, 1)?
+}
+
+@derive(Copy)
+pub struct QwenDecodeAborted {}
+
+priv fn qd_cancel(abort_id: u64) fails { QwenDecodeAborted } {
+    if abort_id != 0 && transcribe_abort_requested(abort_id) != 0 { fail QwenDecodeAborted {} }
+}
+
+priv fn qd_submit(e: MetalEnc, abort_id: u64) needs { MetalSystem, std.Unsafe } fails { MetalError, QwenDecodeAborted } {
+    e.commit()
+    let _ = e.wait()?
+    qd_cancel(abort_id)?
+}
+
+priv fn QwenDecoderMetal.forward(mut d: QwenDecoderMetal, ids: [u32], start: u64, audio_offset: u64, audio_buf: MetalBuf, audio_len: u64, chunk: u32, abort_id: u64) -> u32 needs { MetalSystem, std.Unsafe } fails { MetalError, QwenDecodeAborted } {
+    qd_cancel(abort_id)?
+    let c = d.config
+    let rows = ids.len().to_u32()
+    let bytes = std.bytes.Bytes.new()
+    for id in ids {
+        if id >= c.vocab { fail MetalError { message: "Qwen token outside vocabulary" } }
+        bytes.push_u32_le(id)
+    }
+    d.token_buf.write(0, bytes)?
+    // Invalidate before the first possible KV write, including partial failures.
+    d.valid_len = start
+    if start < d.cached_prefix_ids.len() { d.cached_prefix_ids.truncate(0) }
+    let e = d.pool.gpu.begin()?
+    e.pipeline(d.embed)
+    e.buffer(0, d.token_buf, 0)?
+    e.buffer(1, d.weights, d.offsets.token_embd)?
+    e.buffer(2, d.hidden, 0)?
+    e.u32s(3, [rows, c.hidden])?
+    e.dispatch((rows * c.hidden / 4 + 127) / 128, 1, 1, 128, 1, 1)?
+    if audio_len != 0 {
+        qd_submit(e, abort_id)?
+        let stride = c.hidden.to_u64() * 4
+        audio_buf.copy_to(0, d.hidden, (audio_offset - start) * stride, audio_len * stride)?
+        e = d.pool.gpu.begin()?
+    } else { e.barrier() }
+    for layer in 0u32..c.n_layers {
+        if layer > 0 && layer % chunk == 0 {
+            qd_submit(e, abort_id)?
+            e = d.pool.gpu.begin()?
+        }
+        d.block(e, layer, start.to_u32(), rows)?
+    }
+    d.pick(e, rows)?
+    qd_submit(e, abort_id)?
+    let raw = [0u8, 0u8, 0u8, 0u8]
+    d.token_buf.read(0, mut raw)?
+    let token = std.bytes.load_u32_le(raw, 0)
+    if token >= c.vocab { fail MetalError { message: "Invalid Qwen output logits" } }
+    d.valid_len = start + ids.len()
+    token
+}
+
+pub fn QwenDecoderMetal.prefill_and_first_token(mut d: QwenDecoderMetal, prompt_ids: [u32], audio_offset: u64, audio_buf: MetalBuf, audio_len: u64, prefix_len: u64, abort_id: u64) -> u32 needs { MetalSystem, std.Unsafe } fails { MetalError, QwenDecodeAborted } {
+    let n = prompt_ids.len()
+    if n == 0 || n > d.config.max_seq.to_u64() || prefix_len > n || audio_offset > n || audio_len > n - audio_offset || (audio_len != 0 && prefix_len > audio_offset) {
+        fail MetalError { message: "Invalid Qwen prompt or audio range" }
+    }
+    let start = 0u64
+    if prefix_len > 0 && prefix_len == d.cached_prefix_ids.len() {
+        start = prefix_len
+        for i in 0..prefix_len { if d.cached_prefix_ids[i] != prompt_ids[i] { start = 0; break } }
+        // A wholly cached prompt still needs its final hidden row for the head.
+        if start == n { start -= 1 }
+    }
+    let token = d.forward(prompt_ids[start..n], start, audio_offset, audio_buf, audio_len, 7, abort_id)?
+    if start != prefix_len {
+        d.cached_prefix_ids.truncate(0)
+        for i in 0..prefix_len { d.cached_prefix_ids.push(prompt_ids[i]) }
+    }
+    token
+}
+
+pub fn QwenDecoderMetal.step(mut d: QwenDecoderMetal, token_id: u32, pos: u64, abort_id: u64) -> u32 needs { MetalSystem, std.Unsafe } fails { MetalError, QwenDecodeAborted } {
+    if pos > d.valid_len || pos >= d.config.max_seq.to_u64() { fail MetalError { message: "Invalid Qwen KV position" } }
+    let placeholder = d.weights
+    let chunk = d.config.n_layers
+    d.forward([token_id], pos, 0, placeholder, 0, chunk, abort_id)?
+}
+
+pub fn QwenDecoderMetal.decode_greedy(mut d: QwenDecoderMetal, prompt_ids: [u32], audio_offset: u64, audio_buf: MetalBuf, audio_len: u64, prefix_len: u64, max_new_tokens: u64, eos_id: u32, abort_id: u64) -> Result<Vec<u32>, i32> needs { MetalSystem, std.Unsafe } {
+    if max_new_tokens == 0 { return .Ok([]) }
+    let guard = fall.core.QwenRepetitionGuard.new()
+    let token = d.prefill_and_first_token(prompt_ids, audio_offset, audio_buf, audio_len, prefix_len, abort_id) catch {
+        QwenDecodeAborted {} => return .Err(TRANSCRIBE_ERR_ABORTED), MetalError { .. } => return .Err(1)
+    }
+    let pos = prompt_ids.len()
+    while token != eos_id {
+        if guard.push(token) { break }
+        if guard.ids.len() >= max_new_tokens || pos == d.config.max_seq.to_u64() {
+            guard.trim_at_budget_stop()
+            break
+        }
+        token = d.step(token, pos, abort_id) catch {
+            QwenDecodeAborted {} => return .Err(TRANSCRIBE_ERR_ABORTED), MetalError { .. } => return .Err(1)
+        }
+        pos += 1
+    }
+    .Ok(move guard.ids)
+}
