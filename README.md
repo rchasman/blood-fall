@@ -40,6 +40,7 @@ After setup, you can run speech recognition and planning on your Mac without an 
 | Check the voiceprint | WeSpeaker ResNet34 with Accelerate | 19.1 ms |
 | Transcribe speech | Qwen3-ASR-1.7B on Pure Blood Metal | **41.6 ms warm p50** (`4.21 ms/tok` decode) |
 | Transcribe speech (Lite) | Whisper `base.en` on Pure Blood Metal (opt-in) | **18.3 ms warm** (148 MB, ~307 MB RAM) |
+| Transcribe speech (TinyASR) | Telegram TinyASR `en-es-it-pt.tzf` on Pure Blood Metal (opt-in) | **10.3 ms warm** (35.2 MB on disk, multilingual) |
 | Plan actions | Qwen4-35B-A3B on oMLX | Up to 273 tok/s, 222 ms best warm turn |
 
 ### Hybrid (Why It Wins)
@@ -61,7 +62,7 @@ Blood Fall models desktop automation on how a person actually achieves a goal in
 
 The signed **8.8 MB** `BloodFall.app` ships with **0 vendored dylibs**. Model weights are separate. The repository contains 0 `.c`, `.m`, `.mm`, `.h`, `.swift`, `.py` or `.metal` files.
 
-The effect-typed `pkg/core` has no ambient capabilities (`caps: []`). In `pkg/macos`, Blood calls `objc_msgSend`, CoreGraphics, CoreAudio, ScreenCaptureKit and IOKit directly through `@c_fn` and `@c_symbol`. The 100% Pure Blood voice stack calls macOS Accelerate for Silero VAD v6.2 and WeSpeaker ResNet34, and Apple Metal for Qwen3-ASR-1.7B and optional Whisper Lite.
+The effect-typed `pkg/core` has no ambient capabilities (`caps: []`). In `pkg/macos`, Blood calls `objc_msgSend`, CoreGraphics, CoreAudio, ScreenCaptureKit and IOKit directly through `@c_fn` and `@c_symbol`. The 100% Pure Blood voice stack calls macOS Accelerate for Silero VAD v6.2 and WeSpeaker ResNet34, and Apple Metal for Qwen3-ASR-1.7B, optional Whisper Lite and optional TinyASR.
 
 ### How a request runs
 
@@ -97,7 +98,7 @@ Click the menu bar icon for **Show / Hide HUD**, **Brain**, **Shortcut**, **Voic
 
 ## Voice
 
-All four local voice engines run in the app process in **100% Pure Blood**, with **0 vendored dylibs**. Silero VAD v6.2 and WeSpeaker ResNet34 use Accelerate. Qwen3-ASR-1.7B and optional Whisper Lite use Apple Metal. After setup, local voice works offline. It uses no sidecar process or loopback HTTP server. The [setup script](scripts/fetch-local-models.sh) installs the model files separately from the app.
+All five local voice engines run in the app process in **100% Pure Blood**, with **0 vendored dylibs**. Silero VAD v6.2 and WeSpeaker ResNet34 use Accelerate. Qwen3-ASR-1.7B, optional Whisper Lite and optional TinyASR use Apple Metal. After setup, local voice works offline. It uses no sidecar process or loopback HTTP server. The [setup script](scripts/fetch-local-models.sh) installs the model files separately from the app.
 
 Before speech recognition (ASR), the pure Blood `declick` filter repairs brief mouth clicks and keyboard ticks. Qwen3-ASR maps the GGUF weights once and reuses the decoder cache when the screen vocabulary prefix matches exactly.
 
@@ -108,10 +109,13 @@ Warm release measurements on an Apple M5 Max. Silero processed 500 frames with z
 | Speech detection on CPU | `silero-vad-v6.2-F32.gguf` | **9.1 µs/frame** |
 | Transcription on Metal (default) | `Qwen3-ASR-1.7B-Q8_0.gguf` | **41.6 ms p50** |
 | Transcription on Metal (Lite, opt-in) | `ggml-base.en.bin` (148 MB) | **18.3 ms** |
+| Transcription on Metal (TinyASR, opt-in) | `en-es-it-pt.tzf` (35.2 MB) | **10.3 ms** |
 
 **Qwen3-ASR-1.7B** remains the default for its `ScreenVocabulary` support. The earlier model evaluation measured a **2.35% word error rate**. The 24 American English clips included background noise, technical terms and minimal pairs. Exact matches: **20/22** scored transcripts. The `ScreenVocabulary` prompt includes names and labels from the screen. Terms from `AXDocument` stay local.
 
-**Whisper Lite** is an optional Pure Blood Metal backend for 8 GB and 16 GB Macs running local LLMs. Run `./scripts/fetch-local-models.sh whisper-lite` to install `ggml-base.en.bin` (148 MB, ~307 MB RAM), then set `BLOODFALL_ASR_BACKEND=whisper-lite`. Use `auto` to prefer Qwen3 and fall back to Whisper Lite when the Qwen3 model is missing. `BLOOD_FALL_WHISPER_MODEL` overrides the Whisper model path. The engine embeds its kernels in Blood, needs no `.m` or `.metal` files, and checks for cancellation before every decoder token. One warm release run of “Open Safari now” took **18.3 ms** on an M5 Max. This is a single command, not the Qwen3 benchmark above.
+**Whisper Lite** is an optional Pure Blood Metal backend for 8 GB and 16 GB Macs running local LLMs. Run `./scripts/fetch-local-models.sh whisper-lite` to install `ggml-base.en.bin` (148 MB, ~307 MB RAM), then set `BLOODFALL_ASR_BACKEND=whisper-lite`. Use `auto` to prefer Qwen3 and fall back to Whisper Lite, then TinyASR, when earlier models are missing. `BLOOD_FALL_WHISPER_MODEL` overrides the Whisper model path. The engine embeds its kernels in Blood, needs no `.m` or `.metal` files, and checks for cancellation before every decoder token. One warm release run of “Open Safari now” took **18.3 ms** on an M5 Max. This is a single command, not the Qwen3 benchmark above.
+
+**TinyASR** is an optional multilingual Pure Blood Metal backend based on Telegram's INT4 Zipformer RNN-T model. Run `./scripts/fetch-local-models.sh tinyasr` to download and unpack `en-es-it-pt.tzf` (30.7 MiB download, 35.2 MB on disk; English, Spanish, Italian and Portuguese), then set `BLOODFALL_ASR_BACKEND=tinyasr`. `BLOOD_FALL_TINYASR_MODEL` overrides the `.tzf` model path for any other TinyASR language pack. Like Whisper Lite, it embeds all Metal kernels directly in Blood with zero `.m` or `.metal` files. One warm release run of “Open Safari now.” took **10.3 ms** on Apple Silicon (4-beam GPU RNN-T). Tradeoffs versus Qwen3-ASR: Zipformer RNN-T does not accept `ScreenVocabulary` prompt biasing and outputs spoken number words without inverse text normalization (for example, `two thousand forty eight` instead of `2048`).
 
 [`scripts/voice-stream-test.sh`](scripts/voice-stream-test.sh) runs the local voice probe under a kernel-enforced `sandbox-exec` profile that denies network access. It first verifies that even a localhost TCP connection is blocked.
 

@@ -121,7 +121,8 @@ pref=${pref#"${pref%%[![:space:]]*}"}
 pref=${pref%"${pref##*[![:space:]]}"}
 case $pref in
     whisper-lite|whisper_lite|whisper|lite) stt=whisper-lite ;;
-    auto) stt='(qwen3-asr|whisper-lite)' ;;
+    tinyasr|tiny-asr|tiny_asr|tiny) stt=tinyasr ;;
+    auto) stt='(qwen3-asr|whisper-lite|tinyasr)' ;;
     *) stt=qwen3-asr ;;
 esac
 for backend in vad=silero "stt=$stt"; do

@@ -16,6 +16,12 @@ Alibaba's Qwen team developed [Qwen3-ASR-1.7B](https://huggingface.co/Qwen/Qwen3
 
 The `whisper-lite` group downloads `ggml-base.en.bin` from [ggerganov/whisper.cpp](https://huggingface.co/ggerganov/whisper.cpp/blob/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.en.bin), commit `5359861c739e955e79d9a303bcbc70fb988958b1`. [MIT License](https://github.com/ggml-org/whisper.cpp/blob/master/LICENSE). Copyright (c) 2023-2026 The ggml authors.
 
+### Telegram TinyASR (optional multilingual ultra-light ASR)
+
+[TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR) ([dkaraush/tinyasr](https://github.com/dkaraush/tinyasr)) provides the INT4 Zipformer RNN-T speech model. License: [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0).
+
+The `tinyasr` group downloads `models/en-es-it-pt.tzf.gz` from [TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR/blob/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/en-es-it-pt.tzf.gz), commit `0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239`, and decompresses it unchanged to `en-es-it-pt.tzf`. The models were trained primarily on [YODAS v3](https://huggingface.co/datasets/espnet/yodas3) (CC BY 3.0).
+
 ### Silero VAD v6.2
 
 The Silero Team developed [snakers4/silero-vad](https://github.com/snakers4/silero-vad/blob/v6.2/LICENSE) for voice activity detection. BloodFall uses `silero-vad-v6.2-F32.gguf` from [handy-computer/silero-vad-v6.2-gguf](https://huggingface.co/handy-computer/silero-vad-v6.2-gguf/tree/a9b2d61c20ae4ddf3644edb34969e8185a485448). MIT License. Copyright (c) 2020-present Silero Team.
@@ -38,6 +44,7 @@ Each package has version `0.1.0`: `audio`, `audio.sfx`, `color`, `html`, `http`,
 
 - [handy-computer/transcribe.cpp](https://github.com/handy-computer/transcribe.cpp): GGUF model conversions and algorithm reference for the Pure Blood Qwen3-ASR and Silero VAD implementations. [MIT License](https://github.com/handy-computer/transcribe.cpp/blob/v0.6.0/LICENSE). Copyright (c) 2026 The transcribe.cpp authors.
 - [Heman10x-NGU/whisper.blood](https://github.com/Heman10x-NGU/whisper.blood): Whisper Apple Metal kernels, GGML layout, silence-cut chunking, short-context trimming, and the `sandbox-exec` offline verification pattern. [MIT License](https://github.com/Heman10x-NGU/whisper.blood/blob/HEAD/LICENSE). Copyright (c) 2026 Hemant.
+- [mahimairaja/tinyasr.blood](https://github.com/mahimairaja/tinyasr.blood) and [dkaraush/tinyasr](https://github.com/dkaraush/tinyasr): TinyASR `.tzf` model format, Kaldi log-mel filterbank, Zipformer2 Metal encoder kernels, and GPU RNN-T beam search ported to BloodFall's Pure Blood Metal layer. [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0).
 - [anomalyco/hex](https://github.com/anomalyco/hex): `declick`, screen vocabulary, AirPods Stereo and Hands-Free Profile (HFP) handling, the watchdog for digital silence and lid changes, and CoreAudio media process detection. [MIT License](https://github.com/anomalyco/hex/blob/main/LICENSE). Copyright (c) 2026 Christopher Langton.
 - [skydivelight/SkydiveLight](https://github.com/skydivelight/SkydiveLight): causal feedback, delivery receipts, drag routing across multiple monitors and timed key combinations. [Apache-2.0](https://github.com/skydivelight/SkydiveLight/blob/main/LICENSE).
 - [razoBeckett/bloodilizer](https://github.com/razoBeckett/bloodilizer): design reference for blood rheology and optical effects.
