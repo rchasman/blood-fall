@@ -92,6 +92,7 @@ pub extern service InputCgApi {
     @indirect fn chars(f: u64, text: u64, move range: NsRange, @ptr mut buf: [u16])
     @indirect fn mouse(f: u64, source: u64, kind: u32, move pt: CgPoint, button: u32) -> u64
     @indirect fn scroll(f: u64, source: u64, units: u32, wheels: u32, dy: i32, dx: i32, dz: i32) -> u64
+    @indirect fn window_at(f: u64, obj: u64, sel: u64, move pt: CgPoint, below: i64) -> i64
     @indirect fn window_info(f: u64, options: u32, window: u32) -> u64
     @indirect fn window_bounds(f: u64, dict: u64, mut out: CgRect) -> u8
     @indirect fn location(f: u64, ev: u64) -> CgPoint
@@ -112,12 +113,13 @@ priv const NO_KEY: u64 = 258
 
 @repr(C) @derive(Copy)
 priv struct InputFns {
-    lock: u64, unlock: u64, clock: u64, sleep: u64, get_field: u64, set_field: u64,
+    lock: u64, unlock: u64, clock: u64, sleep: u64, get_field: u64, set_field: u64, key_state: u64,
 }
 
 @repr(C) @derive(Copy)
 priv struct InputEvents {
-    flags: u64, post: u64, release: u64, enable: u64, enabled: u64, set_location: u64, key_state: u64,
+    private_source: u64, set_flags: u64,
+    flags: u64, post: u64, release: u64, enable: u64, enabled: u64, set_location: u64,
 }
 
 @repr(C) @derive(Copy)
@@ -205,15 +207,19 @@ priv fn input_functions() -> InputFns needs { LibDl } {
     InputFns {
         lock: sys_sym("os_unfair_lock_lock"), unlock: sys_sym("os_unfair_lock_unlock"),
         clock: sys_sym("clock_gettime_nsec_np"), sleep: sys_sym("usleep"),
+        key_state: sys_sym("CGEventSourceKeyState"),
         get_field: sys_sym("CGEventGetIntegerValueField"), set_field: sys_sym("CGEventSetIntegerValueField"),
     }
 }
 
-priv fn input_events() -> InputEvents needs { LibDl } {
+priv fn input_events() -> InputEvents needs { LibDl, InputCgApi } {
+    let source = InputCgApi.private_source(sys_sym("CGEventSourceCreate"), -1)
+    if source != 0 { InputCgApi.suppression(sys_sym("CGEventSourceSetLocalEventsSuppressionInterval"), source, 0.0) }
     InputEvents {
+        private_source: source, set_flags: sys_sym("CGEventSetFlags"),
         flags: sys_sym("CGEventGetFlags"), post: sys_sym("CGEventPost"), release: sys_sym("CFRelease"),
         enable: sys_sym("CGEventTapEnable"), enabled: sys_sym("CGEventTapIsEnabled"),
-        set_location: sys_sym("CGEventSetLocation"), key_state: sys_sym("CGEventSourceKeyState"),
+        set_location: sys_sym("CGEventSetLocation"),
     }
 }
 
@@ -526,7 +532,7 @@ fn InputContext.watchdog(ctx: InputContext) needs { LibDl, InputCgApi, std.Unsaf
     let state = ctx.lock()
     let sc = std.ffi.MutPtr.read(ctx.shortcut)
     if sc.held != 0 {
-        let down = InputCgApi.key_state(ctx.events.key_state, 1, sc.code) != 0
+        let down = InputCgApi.key_state(ctx.api.key_state, 1, sc.code) != 0
         shortcut_watchdog_step(mut sc, ctx.now(), down)
         std.ffi.MutPtr.write(ctx.shortcut, sc)
     }
@@ -753,36 +759,82 @@ fn InputContext.finish(ctx: InputContext, key: u64, epoch: u64) -> i32 needs { I
     0
 }
 
+priv fn input_clean_mouse_flags(raw: u64) -> u64 { raw & 0x100 }
+
+priv fn InputContext.clean_pointer_event(ctx: InputContext, ev: u64) -> u64 needs { LibDl } {
+    if ev != 0 {
+        let raw = LibDl.call_ptr_ptr(ctx.events.flags, ev)
+        LibDl.call_2ptr_void(ctx.events.set_flags, ev, input_clean_mouse_flags(raw))
+    }
+    ev
+}
+
+priv fn input_same_window_match(top_pid: i32, top_wid: u32, expected_pid: i32, expected_wid: u32) -> bool {
+    top_pid == expected_pid && (expected_wid == 0 || top_wid == 0 || top_wid == expected_wid)
+}
+
 priv const INPUT_COVERED: i32 = -10
 
-priv fn input_covered(x: f64, y: f64) -> bool needs { InputSystem, std.Unsafe } {
+priv fn input_window_covered(x: f64, y: f64, expected_pid: i32, expected_wid: u32) -> bool needs { InputSystem, std.Unsafe } {
+    let rt = ObjcRt.open()
+    rt.with_pool() {
+        if rt.msg0_i32(ax_front(rt), rt.sel("processIdentifier")) != expected_pid { return true }
+        // AppKit hit testing skips click-through overlays. Convert Quartz to AppKit screen coordinates.
+        let screens = rt.msg0(rt.cls("NSScreen"), rt.sel("screens"))
+        let primary = rt.msg0(screens, rt.sel("firstObject"))
+        if primary == 0 { return true }
+        let pt = CgPoint { x, y: rt.msg0_rect(primary, rt.sel("frame")).h - y }
+        let hit = InputCgApi.window_at(rt.msg_send, rt.cls("NSWindow"), rt.sel("windowNumberAtPoint:belowWindowWithWindowNumber:"), move pt, 0)
+        if hit <= 0 { return true }
+        if hit.to_u32() == expected_wid { return false }
+        let list = InputCgApi.window_info(sys_sym("CGWindowListCopyWindowInfo"), 8, hit.to_u32())
+        if list == 0 { return true }
+        defer rt.cf_release_safe(list)
+        let info = rt.msg0(list, rt.sel("firstObject"))
+        if info == 0 { return true }
+        let pid = rt.msg0_i32(window_value(rt, info, "kCGWindowOwnerPID"), rt.sel("intValue"))
+        if pid == capture_pid(rt) || rt.msg0_i32(window_value(rt, info, "kCGWindowLayer"), rt.sel("intValue")) != 0 { return false }
+        let alpha = window_value(rt, info, "kCGWindowAlpha")
+        if alpha != 0 && ObjcApi.msg0_f64(rt.msg_send, alpha, rt.sel("doubleValue")) <= 0.05 { return false }
+        let title = window_value(rt, info, "kCGWindowName")
+        let wid = if rt.msg0(title, rt.sel("length")) == 0 { 0u32 } else { hit.to_u32() }
+        !input_same_window_match(pid, wid, expected_pid, expected_wid)
+    }
+}
+
+priv fn input_covered(x: f64, y: f64, expected: (i32, u32)) -> bool needs { InputSystem, std.Unsafe } {
+    let (expected_pid, expected_wid) = expected
     let pid = stream_capture_scope_pid()
-    if pid == 0 || !stream_point_covered_by_other(fall.core.Point { x, y }, pid) { return false }
-    stream_set_capture_scope(0)
-    true
+    let covered = if expected_wid != 0 {
+        (pid != 0 && pid != expected_pid) || input_window_covered(x, y, expected_pid, expected_wid)
+    } else {
+        pid != 0 && stream_point_covered_by_other(fall.core.Point { x, y }, pid)
+    }
+    if covered && pid != 0 { stream_set_capture_scope(0) }
+    covered
 }
 
-priv fn input_path_covered(points: Vec<fall.core.Point>) -> bool needs { InputSystem, std.Unsafe } {
+priv fn input_path_covered(points: Vec<fall.core.Point>, expected: (i32, u32)) -> bool needs { InputSystem, std.Unsafe } {
     let last = points[points.len() - 1]
-    input_covered(points[0].x, points[0].y) || input_covered(last.x, last.y)
+    input_covered(points[0].x, points[0].y, expected) || input_covered(last.x, last.y, expected)
 }
 
-pub fn input_move(x: f64, y: f64, expected_epoch: u64) -> i32 needs { InputSystem, InputFeedback, std.Unsafe } {
+pub fn input_move(x: f64, y: f64, expected_epoch: u64, expected: (i32, u32)) -> i32 needs { InputSystem, InputFeedback, std.Unsafe } {
     if input_epoch() != expected_epoch { return -3 }
-    if input_covered(x, y) { return INPUT_COVERED }
+    if input_covered(x, y, expected) { return INPUT_COVERED }
     InputFeedback.cursor(x, y)
     0
 }
 
 priv fn InputContext.move_mouse(ctx: InputContext, x: f64, y: f64, epoch: u64) -> i32 needs { InputSystem, std.Unsafe } {
-    let ev = InputCgApi.mouse(sys_sym("CGEventCreateMouseEvent"), 0, 5, CgPoint { x, y }, 0)
+    let ev = ctx.clean_pointer_event(InputCgApi.mouse(sys_sym("CGEventCreateMouseEvent"), ctx.events.private_source, 5, CgPoint { x, y }, 0))
     ctx.post(ev, NO_KEY, 0, epoch, 0)
 }
 
-pub fn input_hover_report(x: f64, y: f64, expected_epoch: u64) -> InputReport needs { InputSystem, InputFeedback, std.Unsafe } {
+pub fn input_hover_report(x: f64, y: f64, expected_epoch: u64, expected: (i32, u32)) -> InputReport needs { InputSystem, InputFeedback, std.Unsafe } {
     let ctx = input_shared()
     if ctx.snapshot().epoch != expected_epoch { return input_result(-3, false) }
-    if input_covered(x, y) || input_covered(x - 1.0, y) { return input_result(INPUT_COVERED, false) }
+    if input_covered(x, y, expected) || input_covered(x - 1.0, y, expected) { return input_result(INPUT_COVERED, false) }
     let _ = InputCgApi.warp(sys_sym("CGWarpMouseCursorPosition"), CgPoint { x, y })
     let _ = InputCgApi.connect(sys_sym("CGAssociateMouseAndMouseCursorPosition"), 1)
     let first = ctx.move_mouse(x - 1.0, y, expected_epoch)
@@ -835,10 +887,10 @@ pub fn prepare_stroke_points(points: Vec<fall.core.Point>) -> Vec<fall.core.Poin
 
 priv fn long_press_ms(ms: u64) -> u64 { std.num.clamp(ms, 100, 5000) }
 
-pub fn input_long_press_report(x: f64, y: f64, ms: u64, expected_epoch: u64) -> InputReport needs { InputSystem, InputFeedback, std.Unsafe } {
+pub fn input_long_press_report(x: f64, y: f64, ms: u64, expected_epoch: u64, expected: (i32, u32)) -> InputReport needs { InputSystem, InputFeedback, std.Unsafe } {
     let ctx = input_shared()
     if ctx.snapshot().epoch != expected_epoch { return input_result(-3, false) }
-    if input_covered(x, y) { return input_result(INPUT_COVERED, false) }
+    if input_covered(x, y, expected) { return input_result(INPUT_COVERED, false) }
     let saved = cg_cursor(ctx.events.release)
     defer ctx.restore_input_cursor(saved, expected_epoch)
     let moved = ctx.move_mouse(x, y, expected_epoch)
@@ -871,8 +923,10 @@ priv fn InputContext.restore_input_cursor(ctx: InputContext, saved: Option<CgPoi
 
 priv fn InputContext.press(ctx: InputContext, pt: CgPoint, button: u32, count: i64, epoch: u64, hold_ms: u64) -> i32 needs { InputSystem, std.Unsafe } {
     let mouse = sys_sym("CGEventCreateMouseEvent")
-    let down = InputCgApi.mouse(mouse, 0, 1 + button * 2, move pt, button)
-    let up = InputCgApi.mouse(mouse, 0, 2 + button * 2, move pt, button)
+    // A zero click count starts a drag or stroke, even with no hold deadline.
+    let source = if hold_ms == 0 && count != 0 { ctx.events.private_source } else { 0u64 }
+    let down = ctx.clean_pointer_event(InputCgApi.mouse(mouse, source, 1 + button * 2, move pt, button))
+    let up = ctx.clean_pointer_event(InputCgApi.mouse(mouse, source, 2 + button * 2, move pt, button))
     if count != 0 && down != 0 && up != 0 {
         InputCgApi.set_field(ctx.api.set_field, down, 1, count)
         InputCgApi.set_field(ctx.api.set_field, up, 1, count)
@@ -882,18 +936,18 @@ priv fn InputContext.press(ctx: InputContext, pt: CgPoint, button: u32, count: i
 
 priv const MOUSE_CLICK_DWELL_MS: u64 = 20
 
-pub fn input_click_report(x: f64, y: f64, button: i32, clicks: i32, expected_epoch: u64) -> InputReport needs { InputSystem, InputFeedback, std.Unsafe } {
+pub fn input_click_report(x: f64, y: f64, button: i32, clicks: i32, expected_epoch: u64, expected: (i32, u32)) -> InputReport needs { InputSystem, InputFeedback, std.Unsafe } {
     if button < 0 || button > 1 || clicks < 1 || clicks > 3 { return input_result(-1, false) }
     let ctx = input_shared()
     if ctx.snapshot().epoch != expected_epoch { return input_result(-3, false) }
-    if input_covered(x, y) { return input_result(INPUT_COVERED, false) }
+    if input_covered(x, y, expected) { return input_result(INPUT_COVERED, false) }
     let saved = cg_cursor(ctx.events.release)
     defer ctx.restore_input_cursor(saved, expected_epoch)
     InputFeedback.cursor(x, y)
     let moved = ctx.move_mouse(x, y, expected_epoch)
     if moved != 0 { return input_result(moved, false) }
     for i in 0..clicks.to_u64() {
-        if input_covered(x, y) { return input_result(INPUT_COVERED, i != 0) }
+        if input_covered(x, y, expected) { return input_result(INPUT_COVERED, i != 0) }
         let down = ctx.press(CgPoint { x, y }, button.to_u32(), i.to_i64() + 1, expected_epoch, 0)
         if down != 0 { return input_result(down, i != 0) }
         let deadline = InputCgApi.clock(ctx.api.clock, 8) + MOUSE_CLICK_DWELL_MS * 1_000_000
@@ -909,19 +963,19 @@ pub fn input_click_report(x: f64, y: f64, button: i32, clicks: i32, expected_epo
     input_result(0, true)
 }
 
-pub fn input_drag_path_report(points: Vec<fall.core.Point>, expected_epoch: u64) -> InputReport needs { InputSystem, InputFeedback, std.Unsafe } {
+pub fn input_drag_path_report(points: Vec<fall.core.Point>, expected_epoch: u64, expected: (i32, u32)) -> InputReport needs { InputSystem, InputFeedback, std.Unsafe } {
     if points.len() < 2 { return input_result(-1, false) }
     for pt in points {
         if !pt.x.is_finite() || !pt.y.is_finite() { return input_result(-1, false) }
     }
     let ctx = input_shared()
     if ctx.snapshot().epoch != expected_epoch { return input_result(-3, false) }
-    if input_path_covered(points) { return input_result(INPUT_COVERED, false) }
+    if input_path_covered(points, expected) { return input_result(INPUT_COVERED, false) }
     let saved = cg_cursor(ctx.events.release)
     defer ctx.restore_input_cursor(saved, expected_epoch)
     let mouse = sys_sym("CGEventCreateMouseEvent")
     let first = CgPoint { x: points[0].x, y: points[0].y }
-    let back = InputCgApi.mouse(mouse, 0, 6, move first, 0)
+    let back = ctx.clean_pointer_event(InputCgApi.mouse(mouse, 0, 6, move first, 0))
     if back == 0 { return input_result(-1, false) }
     defer ctx.release(back)
     InputFeedback.cursor(first.x, first.y)
@@ -929,7 +983,7 @@ pub fn input_drag_path_report(points: Vec<fall.core.Point>, expected_epoch: u64)
     if down != 0 { return input_result(down, false) }
     let path = drag_steps(points) { pt, reserve_back =>
         ctx.sleep(12)
-        let ev = InputCgApi.mouse(mouse, 0, 6, move pt, 0)
+        let ev = ctx.clean_pointer_event(InputCgApi.mouse(mouse, 0, 6, move pt, 0))
         let state = ctx.lock()
         if state.epoch != expected_epoch { ctx.unlock(state); ctx.release(ev); return -3 }
         let up = std.ffi.MutPtr.read_at(ctx.held_keys, 256)
@@ -994,12 +1048,12 @@ fn InputContext.stroke_step(ctx: InputContext, ev: u64, pt: CgPoint, epoch: u64)
     0
 }
 
-pub fn input_stroke_path_report(points: Vec<fall.core.Point>, duration_ms: u64, expected_epoch: u64) -> InputReport needs { InputSystem, InputFeedback, std.Unsafe } {
+pub fn input_stroke_path_report(points: Vec<fall.core.Point>, duration_ms: u64, expected_epoch: u64, expected: (i32, u32)) -> InputReport needs { InputSystem, InputFeedback, std.Unsafe } {
     let ctx = input_shared()
     if ctx.snapshot().epoch != expected_epoch { return input_result(-7, false) }
     let pts = prepare_stroke_points(points)
     if pts.is_empty() { return input_result(-1, false) }
-    if input_path_covered(pts) { return input_result(INPUT_COVERED, false) }
+    if input_path_covered(pts, expected) { return input_result(INPUT_COVERED, false) }
     let pace = stroke_pace_ms(duration_ms)
     let create = sys_sym("CGEventCreateMouseEvent")
     let first = pts[0]
@@ -1010,7 +1064,7 @@ pub fn input_stroke_path_report(points: Vec<fall.core.Point>, duration_ms: u64, 
     for i in 1..pts.len() {
         if !ctx.wait_until(ctx.now() + pace, expected_epoch, true) { return input_progress(-7, i, pts.len()) }
         let pt = CgPoint { x: pts[i].x, y: pts[i].y }
-        let ev = InputCgApi.mouse(create, 0, 6, move pt, 0)
+        let ev = ctx.clean_pointer_event(InputCgApi.mouse(create, 0, 6, move pt, 0))
         let status = ctx.stroke_step(ev, pt, expected_epoch)
         if status != 0 { return input_progress(status, i, pts.len()) }
         InputFeedback.cursor(pt.x, pt.y)
@@ -1024,15 +1078,16 @@ pub fn input_stroke_path_report(points: Vec<fall.core.Point>, duration_ms: u64, 
 @derive(Copy)
 enum ScrollEvent { Move, Wheel { ev: u64 } }
 
-pub fn input_scroll_report(dx: i32, dy: i32, x: f64, y: f64, move_first: bool, expected_epoch: u64) -> InputReport needs { InputSystem, std.Unsafe } {
+pub fn input_scroll_report(dx: i32, dy: i32, x: f64, y: f64, move_first: bool, expected_epoch: u64, expected: (i32, u32)) -> InputReport needs { InputSystem, std.Unsafe } {
     let ctx = input_shared()
     if ctx.snapshot().epoch != expected_epoch { return input_result(-3, false) }
-    if move_first && input_covered(x, y) { return input_result(INPUT_COVERED, false) }
+    if move_first && input_covered(x, y, expected) { return input_result(INPUT_COVERED, false) }
     ctx.scroll_report(dx, dy, x, y, move_first) { event =>
         match event {
             .Move => ctx.move_mouse(x, y, expected_epoch),
             .Wheel { ev } => {
-                if move_first && input_covered(x, y) { ctx.release(ev); return INPUT_COVERED }
+                let pt = if move_first { CgPoint { x, y } } else { InputCgApi.location(sys_sym("CGEventGetLocation"), ev) }
+                if input_covered(pt.x, pt.y, expected) { ctx.release(ev); return INPUT_COVERED }
                 ctx.post(ev, NO_KEY, 0, expected_epoch, 0)
             },
         }
@@ -1056,7 +1111,7 @@ fn InputContext.scroll_report(ctx: InputContext, dx: i32, dy: i32, x: f64, y: f6
         let j = i.to_i32()
         let a = w1 * (j + 1) / steps - w1 * j / steps
         let b = w2 * (j + 1) / steps - w2 * j / steps
-        let ev = InputCgApi.scroll(create, 0, 0, 2, a, b, 0)
+        let ev = ctx.clean_pointer_event(InputCgApi.scroll(create, ctx.events.private_source, 0, 2, a, b, 0))
         if ev == 0 { return input_progress(-1, i, steps.to_u64()) }
         if move_first { InputCgApi.set_location(ctx.events.set_location, ev, CgPoint { x, y }) }
         let status = send(.Wheel { ev })
@@ -1065,14 +1120,14 @@ fn InputContext.scroll_report(ctx: InputContext, dx: i32, dy: i32, x: f64, y: f6
     input_result(0, true)
 }
 
-priv fn InputContext.key_down(ctx: InputContext, code: u16, flags: u64, chars: [u16], epoch: u64) -> i32 needs { InputSystem, std.Unsafe } {
+priv fn InputContext.key_down(ctx: InputContext, source: u64, code: u16, flags: u64, chars: [u16], epoch: u64) -> i32 needs { InputSystem, std.Unsafe } {
     if ctx.snapshot().epoch != epoch { return -3 }
     if InputCgApi.secure(sys_sym("IsSecureEventInputEnabled")) != 0 { return -4 }
     let create = sys_sym("CGEventCreateKeyboardEvent")
-    let down = InputCgApi.key(create, 0, code, 1)
-    let up = InputCgApi.key(create, 0, code, 0)
+    let down = InputCgApi.key(create, source, code, 1)
+    let up = InputCgApi.key(create, source, code, 0)
     if down != 0 && up != 0 {
-        let set_flags = sys_sym("CGEventSetFlags")
+        let set_flags = ctx.events.set_flags
         LibDl.call_2ptr_void(set_flags, down, flags)
         LibDl.call_2ptr_void(set_flags, up, flags)
         if !chars.is_empty() {
@@ -1107,11 +1162,28 @@ priv fn input_scalars(chars: [u16]) -> u64 {
     count
 }
 
-pub fn input_type_report(text: str, expected_epoch: u64) -> InputReport needs { InputSystem, std.Unsafe } {
+priv fn input_focus() -> (i32, u32) needs { AxSystem, std.Unsafe } {
+    let pid = ax_front_pid()
+    (pid, ax_focused_window_number(pid) ?? 0)
+}
+
+priv fn input_focus_current(expected: (i32, u32)) -> bool needs { AxSystem, std.Unsafe } {
+    let (pid, wid) = expected
+    pid > 0 && ax_front_pid() == pid && (wid == 0 || ax_focused_window_number(pid) == .Some(wid))
+}
+
+pub fn input_type_report(text: str, expected_epoch: u64, expected: (i32, u32)) -> InputReport needs { AxSystem, std.Unsafe } {
     let ctx = input_shared()
     if ctx.snapshot().epoch != expected_epoch { return input_result(-3, false) }
+    let start = input_focus()
+    if expected != (0, 0) && start != expected { return input_result(-3, false) }
+    let (pid, _) = start
+    let first = true
     deliver_text(text) { chars, up =>
-        if up { ctx.finish(0, expected_epoch) } else { ctx.key_down(0, 0, chars, expected_epoch) }
+        if up { return ctx.finish(0, expected_epoch) }
+        if !first && pid > 0 && !input_focus_current(start) { return -3 }
+        first = false
+        ctx.key_down(ctx.events.private_source, 0, 0, chars, expected_epoch)
     }
 }
 
@@ -1146,7 +1218,7 @@ pub fn input_key_report(spec: str, expected_epoch: u64) -> InputReport needs { I
     let ctx = input_shared()
     let empty: Vec<u16> = []
     deliver_key(ctx, expected_epoch, { ms => ctx.sleep(ms) }) { up =>
-        if up { ctx.finish(code.to_u64(), expected_epoch) } else { ctx.key_down(code, flags, empty, expected_epoch) }
+        if up { ctx.finish(code.to_u64(), expected_epoch) } else { ctx.key_down(ctx.events.private_source, code, flags, empty, expected_epoch) }
     }
 }
 
@@ -1201,7 +1273,7 @@ pub fn input_combo_report(spans: Vec<fall.core.KeySpan>, expected_epoch: u64) ->
     let empty: Vec<u16> = []
     deliver_combo(ctx, spans, expected_epoch) { edge =>
         if edge.up { ctx.finish(edge.code.to_u64(), expected_epoch) }
-        else { ctx.key_down(edge.code, 0, empty, expected_epoch) }
+        else { ctx.key_down(0, edge.code, 0, empty, expected_epoch) }
     }
 }
 
