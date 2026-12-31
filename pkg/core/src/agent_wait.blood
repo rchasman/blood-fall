@@ -33,7 +33,8 @@ priv struct WatchProbe {
     priv chroma: Vec<u8> = []
     priv checked_frame: Option<(u64, u64)> = .None
     priv privacy_skips: u64 = 0
-    priv sleep_before: bool = false
+    priv next_ms: u64 = 0
+    priv backoff_ms: u64 = 4
 }
 
 priv enum WaitProbe {
@@ -41,7 +42,7 @@ priv enum WaitProbe {
     Screen { luma: Vec<u8>, chroma: Vec<u8> }
     Text { focus: Snapshot, needle: str, max_elements: u64 }
     Value { focus: Snapshot, element_id: u64, op: ValueOp, value: f64 }
-    Expect { needle: str, prior: u64, max_elements: u64 }
+    Expect { focus: Snapshot, needle: str, prior: u64, max_elements: u64 }
     Race { focus: Snapshot, cases: Vec<WatchCase>, max_elements: u64 }
     Watch(WatchProbe)
 }
@@ -53,6 +54,8 @@ priv enum Wake {
     Barge(str)
     RaceMatch(u64, u64)
     Matched(u64)
+    Expected(u64, u64, u64, bool)
+    Unknown
     Value(f64, u64)
     FocusChanged
     Disappeared
@@ -79,7 +82,7 @@ priv fn wait_watch_frame(mut watch: WatchProbe, epochs: RunEpochs) -> Wake needs
 
 priv fn wait_focus(focus: Snapshot, live: Snapshot) -> Wake {
     if context_place(live.bundle_id, live.app_name, live.window_title).is_none() { return .Fatal(.Private) }
-    if agent_focus_changed(focus, live) { return .FocusChanged }
+    if agent_focus_changed(focus, live) || (focus.pid != 0 && live.pid == 0) { return .FocusChanged }
     .Pending
 }
 
@@ -96,18 +99,23 @@ priv fn wait_peek(focus: Snapshot, epochs: RunEpochs, max_elements: u64, budget:
 priv fn poll_until(scope: WaitScope, mut probe: WaitProbe, start: u64, limit: u64) -> Wake needs { AgentExecutor, Desktop, Ui, Clock } {
     let watching = probe is .Watch(_)
     let guarding = probe is .Expect { .. }
+    let backoff = 4u64
+    let unknown = false
+    let saw_transition = false
+    let unbound_match: Option<u64> = .None
+    // Include the initial expectation baseline scan in the first probe's duty cycle.
+    let cycle = if guarding { scope.started_ms } else { Clock.now_ms() }
     loop {
         if watching {
-            if probe is .Watch(watch) && watch.sleep_before {
-                let elapsed = Clock.now_ms() - start
+            if probe is .Watch(watch) {
+                let now = cycle
+                let elapsed = now - start
                 if elapsed >= limit { return .Timeout }
-                let delay = WATCH_SLICE_MS
+                let next = watch.next_ms
                 if watch.trigger.phase == .Confirming {
-                    let spent = Clock.now_ms() - watch.trigger.last_check_ms
-                    delay = watch.trigger.spec.min_interval_ms - std.num.min(spent, watch.trigger.spec.min_interval_ms)
-                    if delay == 0 { delay = 25 }
+                    next = std.num.max(next, watch.trigger.last_check_ms + watch.trigger.spec.min_interval_ms)
                 }
-                Clock.sleep_ms(wait_remaining(scope, std.num.min(delay, limit - elapsed)))
+                if next > now { Clock.sleep_ms(wait_remaining(scope, std.num.min(next - now, limit - elapsed))) }
             }
             if Clock.now_ms() - start >= limit { return .Timeout }
             if wait_remaining(scope, 1) == 0 { return .Fatal(.Expired) }
@@ -118,9 +126,9 @@ priv fn poll_until(scope: WaitScope, mut probe: WaitProbe, start: u64, limit: u6
             if wait_remaining(scope, 1) == 0 { return .Fatal(.Expired) }
             if Ui.poll_barge_in() is .Some(text) { return .Barge(text.clone()) }
         }
-        let before = Clock.now_ms()
+        let before = if guarding { std.num.max(start, cycle) } else { Clock.now_ms() }
         let elapsed = before - start
-        if elapsed >= limit { return .Timeout }
+        if elapsed >= limit { return if unknown { .Unknown } else { .Timeout } }
         let remaining = limit - elapsed
         let cadence = if guarding { 50u64 } else { 60u64 }
         match probe {
@@ -128,9 +136,12 @@ priv fn poll_until(scope: WaitScope, mut probe: WaitProbe, start: u64, limit: u6
             .Watch(_) => {
                 let .Watch(watch) = std.mem.replace(mut probe, .Idle) else { return .Timeout }
                 let wake = wait_watch_frame(mut watch, scope.epochs)
-                watch.sleep_before = true
+                let now = Clock.now_ms()
+                if wake is .Check(_) { watch.backoff_ms = 4 }
+                watch.next_ms = now + std.num.max(watch.backoff_ms, 4 * (now - before))
+                watch.backoff_ms = std.num.min(2 * watch.backoff_ms, WATCH_SLICE_MS)
                 probe = .Watch(move watch)
-                if wake is .Pending { continue }
+                if wake is .Pending { cycle = now; continue }
                 return wake
             },
             .Screen { luma, chroma } => {
@@ -138,15 +149,24 @@ priv fn poll_until(scope: WaitScope, mut probe: WaitProbe, start: u64, limit: u6
                 if Desktop.wait_change_chroma(luma, chroma, cadence, 0).is_some() { return .Matched(0) }
                 if agent_cancelled(scope.epochs) { return .Fatal(.Stopped) }
             },
-            .Expect { needle, prior, max_elements } => {
-                // Expectations follow focus and include a match exactly at the deadline.
-                let snap: Option<Snapshot> = try Desktop.peek_snapshot(max_elements, std.num.min(80, remaining))
-                if agent_cancelled(scope.epochs) { return .Fatal(.Stopped) }
+            .Expect { focus, needle, prior, max_elements } => {
+                // A read started within the budget may finish exactly at the deadline.
+                let revision = Desktop.ax_change_count()
+                let observation = Clock.now_ms()
+                let available = limit - std.num.min(limit, observation - start)
+                if available == 0 { return if unknown { .Unknown } else { .Timeout } }
+                let snap = match move wait_peek(focus, scope.epochs, max_elements, std.num.min(80, available)) {
+                    .Err(wake) => return wake,
+                    .Ok(snapshot) => snapshot,
+                }
                 let spent = Clock.now_ms() - start
-                if spent > limit { return .Timeout }
+                unknown = snap.is_none()
+                if spent > limit { return if unknown { .Unknown } else { .Timeout } }
                 if snap is .Some(live) {
-                    if context_place(live.bundle_id, live.app_name, live.window_title).is_none() { return .Fatal(.Private) }
-                    if agent_match_count(live, needle) > prior { return .Matched(spent) }
+                    if agent_match_count(live, needle) > prior { return .Expected(observation, spent, revision, saw_transition) }
+                    // The turn snapshot may predate delivery. Only a successful negative
+                    // probe followed by a positive one establishes a transition.
+                    saw_transition = true
                 }
             },
             .Race { focus, cases, max_elements } => {
@@ -154,6 +174,7 @@ priv fn poll_until(scope: WaitScope, mut probe: WaitProbe, start: u64, limit: u6
                     .Err(wake) => return wake,
                     .Ok(snapshot) => snapshot,
                 }
+                unknown = snap.is_none()
                 if snap is .Some(live) && watch_cases_first_match(cases, live) is .Some(idx) {
                     let matched = Clock.now_ms() - start
                     if matched >= limit { return .Timeout }
@@ -165,6 +186,7 @@ priv fn poll_until(scope: WaitScope, mut probe: WaitProbe, start: u64, limit: u6
                     .Err(wake) => return wake,
                     .Ok(snapshot) => snapshot,
                 }
+                unknown = snap.is_none()
                 if snap is .Some(live) && await_text_count(live, needle) > 0 {
                     let matched = Clock.now_ms() - start
                     if matched >= limit { continue }
@@ -185,13 +207,33 @@ priv fn poll_until(scope: WaitScope, mut probe: WaitProbe, start: u64, limit: u6
                 if wait_matching_value(el, op, value) is .Some(actual) {
                     let matched = Clock.now_ms() - start
                     if matched >= limit { continue }
-                    return .Value(actual, matched)
-                }
+                    // A value with no app/window identity needs corroboration before
+                    // releasing a follow-up click. A reversal restarts the quiet window.
+                    if agent_has_identity(focus) || !focus.bundle_id.is_empty() { return .Value(actual, matched) }
+                    if unbound_match is .Some(first) {
+                        if matched - first >= 45 { return .Value(actual, matched) }
+                    } else { unbound_match = .Some(matched) }
+                } else { unbound_match = .None }
             },
         }
-        let spent = Clock.now_ms() - before
-        let slice = std.num.min(cadence, remaining)
-        if spent < slice { Clock.sleep_ms(wait_remaining(scope, slice - spent)) }
+        let finished = Clock.now_ms()
+        let spent = finished - before
+        if spent >= remaining { return if unknown { .Unknown } else { .Timeout } }
+        if probe is .Screen { .. } {
+            // The screen service already blocks for its own slice.
+            if spent < cadence { Clock.sleep_ms(wait_remaining(scope, cadence - spent)) }
+        } else {
+            // Cap the exponential term, not the cost guard: a 50 ms tree needs 200 ms off.
+            let delay = std.num.max(backoff, 4 * (finished - cycle))
+            let room = remaining - spent
+            // Leave a final expectation read plus 25% jitter margin before timeout.
+            let reserve = spent + spent / 4
+            if guarding && delay + reserve > room && room > reserve { delay = room - reserve }
+            let sleep = wait_remaining(scope, std.num.min(delay, room))
+            if agent_backoff(scope.epochs, sleep, true) is .Some(text) { return .Barge(text.clone()) }
+            backoff = std.num.min(cadence, 2 * backoff)
+        }
+        cycle = Clock.now_ms()
     }
 }
 
@@ -301,21 +343,27 @@ priv fn agent_matches(snap: Snapshot, needle: str) -> bool {
     agent_match_count(snap, needle) > 0
 }
 
-@derive(Copy, Eq)
-priv enum GuardOutcome { Passed, Missed, Unclear, Private }
+@derive(Eq)
+priv enum GuardOutcome { Passed, Verified(u64, u64), Barge(str), Missed, Unclear, Private }
 
 priv fn agent_guard(mut out: ExecOutcome, action: Action, before: Snapshot, limit: u64, epochs: RunEpochs, budget: u64 = 600) -> GuardOutcome needs { Desktop, Clock, AgentExecutor, Ui } {
     let .Expect(expected) = action else { return .Passed }
     if !out.ok { return .Passed }
+    let scope = WaitScope { epochs, started_ms: Clock.now_ms(), budget_ms: 0, monitor_required: false }
     let needle = std.text.lower(expected)
     let prior = if expect_was_already_present(before, expected) { agent_match_count(before, needle) } else { 0 }
+    // A standalone expectation may start in a newly focused public app. Once bound,
+    // every probe must stay in that context, even if the new window has matching text.
+    let focus = if !agent_has_identity(before) && before.bundle_id.is_empty() {
+        Desktop.focused_context() ?? before.clone()
+    } else { before.clone() }
+    let probe = WaitProbe.Expect { focus: move focus, needle, prior, max_elements: limit }
     let start = Clock.now_ms()
-    let scope = WaitScope { epochs, started_ms: start, budget_ms: 0, monitor_required: false }
-    let probe = WaitProbe.Expect { needle, prior, max_elements: limit }
-    let wake = poll_until(scope, mut probe, start, budget)
-    if wake is .Matched(spent) {
+    let setup = std.num.min(budget, start - scope.started_ms)
+    let wake = poll_until(scope, mut probe, start, budget - setup)
+    if wake is .Expected(started, spent, revision, saw_transition) {
         out.duration_ms += spent.to_f64()
-        return .Passed
+        return if saw_transition { .Verified(started, revision) } else { .Passed }
     }
     out.ok = false
     out.duration_ms += (Clock.now_ms() - start).to_f64()
@@ -325,6 +373,18 @@ priv fn agent_guard(mut out: ExecOutcome, action: Action, before: Snapshot, limi
     }
     if agent_cancelled(epochs) {
         out.message = "Stopped (interrupted)"
+        return .Unclear
+    }
+    if wake is .Barge(text) {
+        out.message = "Interrupted by user"
+        return .Barge(text.clone())
+    }
+    if wake is .Unknown {
+        out.message = "Cannot verify expectation: AX unavailable"
+        return .Unclear
+    }
+    if wake is .FocusChanged {
+        out.message = "Focus changed while waiting"
         return .Unclear
     }
     if prior > 0 {
@@ -445,9 +505,25 @@ priv fn agent_settle(mut run: RunState, mut step: Step) -> StepOutcome needs { A
         if !(polled is .Continue) { return polled }
         let cur = Clock.now_ms()
         let elapsed = cur - std.num.min(cur, act)
+        if elapsed >= SETTLE_MS { break }
+        // An event during delivery can satisfy the conservative floor, never the fast path.
+        let revision = if cur > act { Desktop.ax_change_count() } else { step.receipt_ax }
+        if cur > act && step.verified_ax == .Some(revision) {
+            let .Some(live) = Desktop.focused_context() else { return agent_look_receipt(mut run, "Lost focus after verification") }
+            let locked = wait_focus(step.snap, live)
+            if !(locked is .Pending) { return wait_interruption(mut run, mut step, locked) }
+            if Desktop.ax_change_count() == revision { return agent_poll(mut run, mut step) }
+        }
         if elapsed >= floor_ms { break }
-        let slice = agent_remaining(run, std.num.min(25u64, floor_ms - elapsed))
+        let now = Clock.now_ms()
+        let spent = now - std.num.min(now, act)
+        if spent >= floor_ms { break }
+        let slice = agent_remaining(run, std.num.min(25u64, floor_ms - spent))
         if slice == 0 { break }
+        if revision > step.receipt_ax {
+            if Desktop.wait_ax_quiet(step.receipt_ax, 45, slice) { return agent_poll(mut run, mut step) }
+            if Clock.now_ms() > now { continue }
+        }
         Clock.sleep_ms(slice)
     }
     for _ in 0..3 {
@@ -596,6 +672,7 @@ priv fn agent_trigger_wait(mut run: RunState, config: AgentConfig) -> StepOutcom
     }
     let start = Clock.now_ms()
     let watch = WatchProbe { config: config.clone(), trigger: move trigger }
+    let focus = Desktop.focused_context()
     let valid_checks = 0u64
     let decider_errors = 0u64
     let limit: u64 = if watch.trigger.spec.agent_armed { 30_000 } else { WATCH_IDLE_MS }
@@ -621,7 +698,14 @@ priv fn agent_trigger_wait(mut run: RunState, config: AgentConfig) -> StepOutcom
         if agent_expired(run) || Clock.now_ms() - start >= limit { break }
         let epoch = AgentExecutor.epoch()
         let human = AgentExecutor.human_state()
-        if AgentExecutor.epoch() != epoch { watch.sleep_before = false; continue }
+        if AgentExecutor.epoch() != epoch { watch.next_ms = 0; continue }
+        if watch.trigger.phase == .WaitIdle {
+            let .Some(initial) = focus else { return agent_look_receipt(mut run, "No initial focus while watching") }
+            let .Some(live) = Desktop.focused_context() else { return agent_look_receipt(mut run, "Lost focus while watching") }
+            let locked = wait_focus(initial, live)
+            if locked is .Fatal(fault) { return turn_fatal(mut run, fault) }
+            if locked is .FocusChanged { return agent_look_receipt(mut run, "Focus changed while watching") }
+        }
         match watch.trigger.on_human_state(human, Clock.now_ms()) {
             .ShowMatch(condition) => {
                 Ui.say("Condition matched: $condition")
@@ -659,6 +743,7 @@ priv fn wait_interruption(mut run: RunState, mut step: Step, wake: Wake) -> Step
     match wake {
         .Barge(text) => agent_steer(mut run, mut step, text),
         .Fatal(fault) => turn_fatal(mut run, fault),
+        .Unknown => agent_look_receipt(mut run, "AX unavailable while waiting"),
         .FocusChanged => { run.transcript.receipt = "Focus changed while waiting"; .Look },
         _ => .Failed("Invalid wait condition"),
     }
@@ -723,13 +808,15 @@ priv fn agent_await_condition(mut run: RunState, mut step: Step, action: Action,
     waited
 }
 
-priv fn agent_backoff(epochs: RunEpochs, delay: u64) needs { AgentExecutor, Clock, Ui } {
+priv fn agent_backoff(epochs: RunEpochs, delay: u64, listen: bool = false) -> Option<str> needs { AgentExecutor, Clock, Ui } {
     let remaining = delay
     while remaining > 0 && !agent_cancelled(epochs) {
         let slice = std.num.min(remaining, 25)
         Clock.sleep_ms(slice)
         remaining -= slice
+        if listen && !agent_cancelled(epochs) && Ui.poll_barge_in() is .Some(text) { return .Some(text.clone()) }
     }
+    .None
 }
 
 priv fn agent_pace(mut run: RunState, mut step: Step, move outcome: StepOutcome) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
