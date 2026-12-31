@@ -170,6 +170,36 @@ Measured on Apple M5 Max (128 GB, macOS 27.3) with zero desktop input posted:
 | **Qwen4-35B-A3B (oMLX)** | Coding decode + cold 10.8K prefill (`DFlash2` + `a8_prefill`) | **252 to 273 tok/s** decode, **6,583 to 6,614 tok/s** prefill, $0.00 API cost |
 | **Qwen4-35B-A3B (oMLX)** | 4-step prefix reuse (`cold -> fork -> warm1 -> warm2`) | **1,857 / 1,869 (99.4%)** and **1,857 / 1,874 (99.1%)** server-reported cached tokens; latency drops from 513 ms cold to **222 to 225 ms** warm (`5.3 ms` restore) |
 
+## Parallel background squads
+
+Run up to four agents at the same time. Give each agent a different open window. Each agent has its own background cursor, keyboard and private `CGEventSource`. BloodFall uses `CGEventPostToPid` and SkyLight to target input. ScreenCaptureKit captures each window separately. The HUD shows a colored, labeled virtual cursor for each agent. You can continue to use your mouse and keyboard.
+
+```sh
+blood-fall windows
+blood-fall windows --json
+blood-fall run --window 123 "Check the price"
+blood-fall run --app Safari --background "Read the page title"
+blood-fall dsl --app Notes --window-title Work 'done'
+blood-fall squad --job 'Safari:Check pricing' --job '#456:Draft a summary'
+blood-fall squad --file jobs.json
+blood-fall squad --stdin --json < jobs.json
+```
+
+Replace `123` and `456` with window numbers from `blood-fall windows`. If an app has several windows, add `--window-title` with part of the title or use `--window` instead. BloodFall rejects private, missing or ambiguous targets. It does not switch to the front window. A squad worker denies actions that need confirmation.
+
+Use this format for `jobs.json`. Use `--stdin` to keep prompts out of process listings.
+
+```json
+[
+  {"app": "Safari", "prompt": "Check pricing"},
+  {"app": "Notes", "window_title": "Work", "prompt": "Draft a summary"}
+]
+```
+
+In the HUD, say or type **"in Safari check pricing; in Notes draft a summary"**. Say **"stop"** to stop all agents.
+
+For MCP, use `list_windows` to find window numbers. Pass a `jobs` array to `run_squad`. To target one window, set `window_number` on `run_task`, `run_dsl`, `get_ax` or `take_screenshot`.
+
 ## Safety
 
 - **Sandboxed CodeMode:** Fixed OS probes run without a shell. Non-destructive `jxa` and `sh` scripts run automatically under macOS `/usr/bin/sandbox-exec`. Scripts inherit no API keys and have no access to the network, credentials, Keychains or LaunchAgents. After 5 s, BloodFall kills the entire process group. The `GrantStore.tainted` check prevents data leaks through `OpenUrl`.
