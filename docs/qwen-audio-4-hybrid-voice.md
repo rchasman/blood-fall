@@ -1,0 +1,61 @@
+# Qwen-Audio-4 Hybrid Voice and TTS Design
+
+## Goal
+
+Evaluate and specify an optional cloud Hybrid voice layer for BloodFall using Alibaba Cloud Model Studio's **Qwen-Audio-4** family (`qwen-audio-4-live`, `qwen-audio-4-tts`, `qwen-audio-4-asr-streaming`), while preserving BloodFall's offline-first local voice stack, fail-closed privacy boundaries, and single-use linear `Approval` execution invariants.
+
+This document is a design specification. BloodFall's default voice path remains 100% local Pure Blood (`Silero VAD v6.2` + `WeSpeaker ResNet34` + `Qwen3-ASR-1.7B` / `WhisperLite` / `TinyASR`).
+
+## Model Studio / QwenCloud Protocol Summary (Dec 31, 2026)
+
+Sources:
+- [Qwen-Audio-Live docs](https://www.alibabacloud.com/help/en/model-studio/qwen-audio-live)
+- [Qwen-Audio-TTS WebSocket API](https://www.alibabacloud.com/help/en/model-studio/qwen-audio-tts-websocket-api)
+- [Qwen-Audio-ASR-Streaming WebSocket API](https://www.alibabacloud.com/help/en/model-studio/qwen-audio-asr-streaming-websocket-api)
+- [QwenCloud Live guide](https://docs.qwencloud.com/developer-guides/speech/qwen-audio-live)
+
+| Model | Endpoint | Auth | Audio Format | Pricing (Dec 2026) |
+| --- | --- | --- | --- | --- |
+| `qwen-audio-4-live` | `wss://ap-southeast-1.maas.qwencloudapi.com/api-ws/v1/live?model=qwen-audio-4-live` (or workspace-scoped `wss://{WorkspaceId}.ap-southeast-1.maas.aliyuncs.com/api-ws/v1/live?model=qwen-audio-4-live`) | `Authorization: Bearer $DASHSCOPE_API_KEY` | In: 16 kHz, 16-bit LE mono PCM (base64 640-byte / 20 ms frames). Out: 24 kHz, 16-bit LE mono PCM + transcript deltas. | ~0.18 RMB/min (~$0.027/min; Singapore: 0.004740 CNY/active s, 0.002370 CNY/standby s) |
+| `qwen-audio-4-tts` | `wss://{WorkspaceId}.ap-southeast-1.maas.aliyuncs.com/api-ws/v1/inference` | `Authorization: Bearer $DASHSCOPE_API_KEY` | Streaming text (`run-task` -> `continue-task` -> `finish-task`) to binary audio chunks. | ~1.46 CNY / 10,000 chars |
+| `qwen-audio-4-asr-streaming` | `wss://{WorkspaceId}.ap-southeast-1.maas.aliyuncs.com/api-ws/v1/inference` | `Authorization: Bearer $DASHSCOPE_API_KEY` | Binary 16 kHz, 16-bit LE mono PCM -> `result-generated` events. | $1.68 / 1,000 min (non-streaming AA-WER #1 at 1.58%) |
+
+## Why Two Distinct Integration Tiers Make Sense
+
+### Tier 1 (Lowest Risk, Highest Near-Term Value): Opt-In Streaming TTS (`qwen-audio-4-tts`)
+
+BloodFall today communicates responses through HUD callouts and desktop annotations with zero spoken output. Adding an opt-in streaming TTS client lets BloodFall speak short confirmations, clarifying questions (`await human`), and walkthrough summaries without changing the local-first ASR or planner loop.
+
+- **Activation:** Opt-in only (`BLOODFALL_TTS_BACKEND=qwen4` + `DASHSCOPE_API_KEY` + `DASHSCOPE_WORKSPACE` / `BLOODFALL_QWEN_AUDIO_URL`). Never runs when `BLOODFALL_CLOUD_STT=0` or in All-Local mode.
+- **Transport:** Pure Blood RFC 6455 WebSocket client built directly on Blood's standard `tls.io` package (zero external dylibs, zero non-Blood files). Reuse one persistent WebSocket per session across tasks, with a fresh UUID `task_id` per utterance.
+- **Audio playback & echo safety:**
+  - Play decoded 24 kHz PCM via CoreAudio (`AudioUnit` / `AudioQueue` in `pkg/macos/src/audio_sys.blood`).
+  - Gate mic input through BloodFall's existing own-cue masking and VPIO echo cancellation, and immediately abort playback (`finish-task` + flush audio queue) on local Silero VAD barge-in or Push-to-Talk press.
+- **Privacy invariant:** Never send text from blocked/private apps, Secure Input fields, lock/sleep states, or raw `AXDocument` buffers to TTS. Only speak sanitized agent callout text after privacy filtering.
+
+### Tier 2 (Full-Duplex Conversational Agent): `qwen-audio-4-live` in Client Delegation Mode
+
+`qwen-audio-4-live` natively supports full-duplex dialogue (`turn_detection.type = "duplex"`) with **Client delegation mode** (`session.delegation.type = "client"`). This aligns directly with BloodFall's real-time agent invariants:
+
+1. **Voice front-end (`qwen-audio-4-live`):** Handles continuous listening, natural pauses, spoken acknowledgements, barge-in, and mid-task updates while the desktop task executes in the background.
+2. **Authoritative execution back-end (BloodFall `pkg/core` + `pkg/macos`):**
+   - `qwen-audio-4-live` NEVER receives raw desktop control authority. Every delegated tool request enters BloodFall's existing planner/policy gate and requires a fresh single-use linear `Approval` token checked against live `(bundle, PID, window_id, modal_id)`.
+   - Deterministic reflex commands (`stop`, `cancel`, `left`, `down`, `undo`) stay local: local Silero VAD + reflex/barge-in cancels active desktop actions in milliseconds without waiting for a cloud round-trip.
+   - Mid-turn desktop shifts (focus change, modal open, AX invalidation) notify the live session as structured progress/cancellation updates so the voice layer tells the user what changed instead of narrating an obsolete plan.
+3. **Standby & cost control:** Transition the WebSocket to standby mode after 10 s of silence (halving per-second billing) and close cleanly on HUD hide, screen lock, sleep, Secure Input, or blocked app focus (fail-closed privacy).
+
+## Proposed Pure Blood Module Boundaries
+
+| Module | Layer | Responsibility |
+| --- | --- | --- |
+| `pkg/core/src/qwen_audio_proto.blood` | `pkg/core` (`caps: []`) | Pure JSON event framing/parsing for `session.update`, `session.input_audio.append`, `session.output_audio.delta`, `run-task`/`continue-task`/`finish-task`, delegation state machine, standby timer policy, and fail-closed privacy gate. |
+| `pkg/core/src/qwen_audio_proto_tests.blood` | `pkg/core` (`caps: []`) | Deterministic protocol round-trips, barge-in preemption, privacy-exclusion fail-closed checks, and malformed-event rejection. |
+| `pkg/macos/src/ws_sys.blood` | `pkg/macos` | Minimal Pure Blood RFC 6455 WebSocket framing over `tls.io` (client masking, text/binary frames, ping/pong, clean close). |
+| `pkg/macos/src/qwen_audio_tts.blood` | `pkg/macos` | Tier 1 persistent `qwen-audio-4-tts` streaming client + CoreAudio playback queue with instant barge-in flush. |
+| `pkg/macos/src/qwen_audio_live.blood` | `pkg/macos` | Tier 2 `qwen-audio-4-live` full-duplex session bridged to `ui_voice.blood` and the local `Approval`-gated action loop. |
+
+## Verification Plan Before Shipping Either Tier
+
+1. **Core protocol & privacy proofs (`pkg/core`, `caps: []`):** Unit tests proving zero audio/text leaves the state machine when Secure Input, screen lock, or a blocked app is active, and proving delegated requests cannot bypass linear `Approval` tokens.
+2. **Offline guarantee:** `scripts/voice-stream-test.sh` continues to pass under `sandbox-exec (deny network*)` with default local voice settings.
+3. **Live latency & barge-in benchmark (when `DASHSCOPE_API_KEY` is present):** Measure time-to-first-audio-byte (TTFAB) for `qwen-audio-4-tts` and barge-in stop latency (target < 100 ms local CoreAudio flush).
