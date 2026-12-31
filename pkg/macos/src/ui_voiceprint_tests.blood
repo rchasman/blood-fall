@@ -1,6 +1,6 @@
 namespace fall.macos
 
-test "only a completed owner approval resolves the current confirmation once" {
+test "owner approval resolves the current confirmation once before walkthrough dispatch" {
     provide { std.Unsafe } { provide { UiSystem } {
         let ctx = input_shared()
         let state = ctx.lock()
@@ -22,6 +22,7 @@ test "only a completed owner approval resolves the current confirmation once" {
         defer { let _ = std.hot.try_box_into_inner<VoiceMailbox>(id) }
         let v = VoiceSession { mail: id, epoch: input_stop_epoch(), enrolled: true, confirm_token: .Some(prompt.armed - 1) }
         let slice = voice_cloud_slice()
+        voice_mailbox(id) { mut m => m.walk_mode = .Review(72); m.walk_session = 8 }
         v.route_text("approve", slice, false, .Some(0.85))
         assert input_confirm_is_waiting()
         v.confirm_token = input_confirm_token()
@@ -53,7 +54,19 @@ test "only a completed owner approval resolves the current confirmation once" {
         assert denied.choice() == .Deny
         voice_mailbox(id) { mut m =>
             assert m.commands.is_empty()
+            assert m.walk_commands.is_empty()
             assert m.receipts.contains("Approved by voice") && m.receipts.contains("Denied by voice")
+        }
+        v.confirm_token = .None
+        v.ptt = true
+        v.route_text("approve", slice, true, .Some(0.85))
+        v.route_text("approve", slice, false, .Some(0.47))
+        v.route_text("approve", slice, false)
+        voice_mailbox(id) { mut m => assert m.walk_commands.is_empty() }
+        v.route_text("approve", slice, false, .Some(0.85))
+        voice_mailbox(id) { mut m =>
+            let .Some(.Voice(event)) = m.walk_commands.pop_front() else { assert false; return }
+            assert event.action == .Dispatch(72) && event.session == 8 && m.walk_commands.is_empty() && m.commands.is_empty()
         }
     } }
 }
@@ -302,5 +315,116 @@ test "PTT decodes an unaddressed request without speaker scoring or ambient revi
         v.decode_scored(slice, .None, false) { assert false; .None }
         assert test_voice_command(id) == "The next one"
         voice_mailbox(id) { mut m => assert m.ambient.is_none() }
+    } }
+}
+
+test "recording onset survives an idle transition before queued PTT decode" {
+    provide { std.Unsafe } { provide { UiSystem, SpeakerApi, std.sys.Host, VoiceSttTest([.Ready("open mail")], 1, 0), VoiceDecisions("", 0), FakeMediaHal(99, false, .None) } {
+        let mail = voice_test_mail()
+        mail.ptt = true
+        mail.walk_mode = .Recording
+        mail.walk_session = 17
+        let slice = voice_cloud_slice()
+        let onset = mail.capture_onset(slice.gen, 1234, .None)
+        mail.walk_mode = .Idle
+        mail.walk_session = 18
+        let id = std.hot.box_new_shared(move mail)
+        defer { let _ = std.hot.try_box_into_inner<VoiceMailbox>(id) }
+        let jobs = std.sync.Channel.new<(u64, VoiceDecode)>(1)
+        let send = jobs.sink()
+        let done = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move done)
+        assert send.send((input_stop_epoch(), VoiceDecode.Route(move slice, .None, false, .Some(onset)))) is .Ok(_)
+        std.sync.Sink.release(move send)
+        VoiceDecoder.run(VoiceDecoder { mail: id, jobs, done: done.sink() })
+        voice_mailbox(id) { mut m => assert m.commands.is_empty() && m.ambient.is_none() }
+        let hud = test_hud()
+        hud.voice = id
+        hud.poll_voice(2000)
+        let .Some(.Voice(event)) = hud.panels.walk.take_command() else { assert false; return }
+        assert event.action == .Note && event.text == "open mail" && event.session == 17 && event.onset_ms == 1234
+        assert hud.panels.walk.take_command().is_none()
+    } }
+}
+
+priv fn walk_test_session() -> VoiceSession needs { UiSystem, std.Unsafe } {
+    let mail = voice_test_mail()
+    mail.walk_mode = .Recording
+    mail.walk_session = 6
+    mail.speaking_gen = 3
+    mail.gateway = .Some(voice_gateway())
+    let onset = mail.capture_onset(3, 1500, .None)
+    VoiceSession { mail: std.hot.box_new_shared(move mail), epoch: input_stop_epoch(), enrolled: true, onset }
+}
+
+test "partial cancel leaves the recording open for a complete note" {
+    provide { std.Unsafe } { provide { UiSystem } {
+        let v = walk_test_session()
+        defer { let _ = std.hot.try_box_into_inner<VoiceMailbox>(v.mail) }
+        let slice = voice_cloud_slice()
+        slice.speech_ms = 1200
+        let epoch = input_stop_epoch()
+        v.partial_text("cancel", slice.gen)
+        v.route_text("cancel", slice, true)
+        assert input_stop_epoch() == epoch && !v.stopped
+        voice_mailbox(v.mail) { mut m => assert m.walk_commands.is_empty() }
+        v.route_text("Cancel is too close to Save", slice, false, .Some(0.85))
+        voice_mailbox(v.mail) { mut m =>
+            let .Some(.Voice(event)) = m.walk_commands.pop_front() else { assert false; return }
+            assert event.action == .Note && event.text == "Cancel is too close to Save"
+            assert m.walk_commands.is_empty() && m.commands.is_empty() && m.ambient.is_none()
+        }
+    } }
+}
+
+test "final stop issues only a walkthrough hard stop without a foreground task" {
+    provide { std.Unsafe } { provide { UiSystem } {
+        let v = walk_test_session()
+        defer { let _ = std.hot.try_box_into_inner<VoiceMailbox>(v.mail) }
+        let epoch = input_stop_epoch()
+        v.route_text("stop", voice_cloud_slice(), false)
+        assert input_stop_epoch() == epoch
+        voice_mailbox(v.mail) { mut m =>
+            assert m.walk_commands.pop_front() is .Some(.HardStop)
+            assert m.walk_commands.is_empty() && m.commands.is_empty() && m.ambient.is_none()
+        }
+    } }
+}
+
+test "walkthrough notes and controls require a verified owner or push to talk" {
+    provide { std.Unsafe } { provide { UiSystem } {
+        let v = walk_test_session()
+        let slice = voice_cloud_slice()
+        slice.speech_ms = 1200
+        for text in ["this button is small", "finish walkthrough", "discard walkthrough"] {
+            v.route_text(text, slice, false, .Some(0.10))
+            v.route_text(text, slice, false)
+            v.route_text(text, slice, true, .Some(0.85))
+        }
+        v.enrolled = false
+        v.route_text("an unknown speaker", slice, false)
+        voice_mailbox(v.mail) { mut m =>
+            assert m.walk_commands.is_empty() && m.commands.is_empty() && m.ambient.is_none()
+            assert m.receipts.contains("Ignored (other voice, 0.10)")
+        }
+        v.ptt = true
+        v.route_text("finish walkthrough", slice, false)
+        let m = std.hot.box_into_inner<VoiceMailbox>(v.mail)
+        let assert .Some(.Voice(event)) = m.walk_commands.pop_front()
+        assert event.action == .Finish && m.walk_commands.is_empty()
+    } }
+}
+
+test "idle owner can start a walkthrough without ambient review" {
+    provide { std.Unsafe } { provide { UiSystem } {
+        let id = std.hot.box_new_shared(voice_test_mail())
+        let v = VoiceSession { mail: id, epoch: input_stop_epoch(), enrolled: true }
+        let slice = voice_cloud_slice()
+        v.route_text("start walkthrough", slice, false, .Some(0.10))
+        v.route_text("take notes", slice, false, .Some(0.85))
+        let m = std.hot.box_into_inner<VoiceMailbox>(id)
+        let assert .Some(.Voice(event)) = m.walk_commands.pop_front()
+        assert event.action == .Start && event.text == "take notes"
+        assert m.walk_commands.is_empty() && m.commands.is_empty() && m.ambient.is_none()
     } }
 }
