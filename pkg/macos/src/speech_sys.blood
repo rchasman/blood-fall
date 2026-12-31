@@ -44,6 +44,9 @@ pub const SPEECH_START_TIMEOUT_MS: u64 = 1500
 pub enum SpeechPhase { Idle, Starting, Playing }
 
 pub struct SpeechStage {
+    playing_since_ms: u64 = 0, min_play_ms: u64 = 0,
+    turn: fall.core.VoiceTurnState = .{}, bound_token: Option<u64> = .None,
+    bound_prompt_id: u64 = 0, bound_utterance_id: u64 = 0, bound_failed: bool = false,
     pub enabled: bool = false, pub epoch: u64 = 0, pub next_id: u64 = 1,
     pub active_id: u64 = 0, pub phase: SpeechPhase = .Idle, pub started_at_ms: u64 = 0, pub speaking_end_ms: u64 = 0,
     pub last_spoken_text: str = "", pub active_spoken_text: str = "",
@@ -73,6 +76,70 @@ priv fn speech_clean(text: str) -> str {
     clean.trim().clone()
 }
 
+fn SpeechStage.update_privacy(mut st: SpeechStage, privacy: SpeechPrivacyGate, now_ms: u64) {
+    let _ = fall.core.voice_turn_step(mut st.turn, .PrivacyChanged { at_ms: now_ms, privacy: .{
+        locked: privacy.locked, asleep: privacy.asleep, secure_input: privacy.secure_input, blocked_app: privacy.excluded_app } })
+    if !privacy.allows_speech() { let _ = st.cancel(now_ms) }
+}
+
+// The token stays as a tombstone after retirement. A late decode must not
+// mistake a failed or consumed spoken prompt for an unspoken confirmation.
+fn SpeechStage.bind_confirm(mut st: SpeechStage, token: u64, text: str, epoch: u64, privacy: SpeechPrivacyGate, now_ms: u64) -> Option<str> {
+    if !st.enabled { return .None }
+    let _ = st.cancel(now_ms)
+    st.bound_token = .Some(token)
+    st.bound_failed = true
+    st.bound_prompt_id += 1
+    st.bound_utterance_id = 0
+    st.update_privacy(privacy, now_ms)
+    // Unlike a status message, key details must never be clipped.
+    if !privacy.allows_speech() || epoch != st.epoch { return .None }
+    let count = 0u64
+    for _ in text.chars() { count += 1; if count > 240 { return .None } }
+    st.last_spoken_text = ""
+    let .Some((_, clean)) = st.commit_final(text, epoch, privacy, now_ms) else { return .None }
+    st.min_play_ms = std.num.min(2000u64, std.num.max(250u64, clean.len() * 25))
+    // AVSpeech has no partial audio clock. Reserve one bounded ledger chunk
+    // and credit it only on a backend Playing -> Idle transition.
+    let effects = fall.core.voice_turn_step(mut st.turn, .QueueApprovalPrompt {
+        prompt_id: st.bound_prompt_id, required_key_chunks: 1, text: clean.clone(),
+        duration_ms: fall.core.VOICE_PLAYBACK_LOOKAHEAD_CAP_MS, has_key_details: true, at_ms: now_ms })
+    for effect in effects {
+        if effect is .SpeakPrompt { utterance_id, .. } {
+            st.bound_utterance_id = utterance_id
+            st.bound_failed = false
+            return .Some(move clean)
+        }
+    }
+    let _ = st.cancel(now_ms)
+    .None
+}
+
+priv fn speech_check_confirm_approval(mut st: SpeechStage, token: u64, onset_ms: u64, at_ms: u64, physical_input: bool, speech_echo: bool) -> bool {
+    if st.bound_token.is_none() { return true }
+    if st.bound_token != .Some(token) || st.bound_failed || st.turn.playback.prompt_id != st.bound_prompt_id { return false }
+    let heard = fall.core.voice_prompt_key_details_heard(st.turn)
+    let effects = fall.core.voice_turn_step(mut st.turn, .UserSpeech { text: "approve", onset_ms, at_ms, physical_input, speech_echo })
+    for effect in effects {
+        if heard && effect is .AcceptApproval { .. } {
+            st.bound_failed = true
+            return true
+        }
+    }
+    false
+}
+
+fn SpeechStage.retire_confirm(mut st: SpeechStage, token: u64, now_ms: u64) -> bool {
+    if st.bound_token != .Some(token) || st.bound_failed { return false }
+    st.cancel(now_ms)
+}
+
+fn SpeechStage.deny_confirm(mut st: SpeechStage, token: u64, onset_ms: u64, at_ms: u64, physical_input: bool) -> bool {
+    if st.bound_token != .Some(token) || st.bound_failed { return false }
+    let _ = fall.core.voice_turn_step(mut st.turn, .UserSpeech { text: "no", onset_ms, at_ms, physical_input, speech_echo: false })
+    st.retire_confirm(token, at_ms)
+}
+
 pub fn SpeechStage.task_begin(mut st: SpeechStage) {
     st.last_spoken_text = ""
     st.pending_text = ""
@@ -95,6 +162,7 @@ pub fn SpeechStage.commit_final(mut st: SpeechStage, text: str, epoch: u64, priv
     let clean = speech_clean(text)
     st.pending_text = ""
     if clean.is_empty() || clean == st.last_spoken_text { return .None }
+    if st.bound_token.is_some() && !st.bound_failed { let _ = st.cancel(now_ms) }
     // A replacement can start before the previous utterance's echo has faded.
     st.previous_text = std.mem.take(mut st.active_spoken_text)
     st.previous_end_ms = if st.speaking() { now_ms } else { st.speaking_end_ms }
@@ -113,11 +181,23 @@ pub fn SpeechStage.speaking(st: SpeechStage) -> bool { st.phase != .Idle }
 // Return true only when a queued utterance needs a defensive backend stop.
 pub fn SpeechStage.poll_status(mut st: SpeechStage, is_speaking: bool, now_ms: u64) -> bool {
     if !st.speaking() { return false }
-    if is_speaking { st.phase = .Playing; return false }
+    if is_speaking {
+        if st.phase == .Starting { st.playing_since_ms = now_ms; st.phase = .Playing }
+        return false
+    }
     let timed_out = st.phase == .Starting
     if timed_out && draw_age(now_ms, st.started_at_ms) < SPEECH_START_TIMEOUT_MS { return false }
+    if timed_out { return st.cancel(now_ms) }
+    if st.bound_token.is_some() && !st.bound_failed {
+        if draw_age(now_ms, st.playing_since_ms) < st.min_play_ms {
+            let _ = st.cancel(now_ms)
+            return false
+        }
+        let _ = fall.core.voice_turn_step(mut st.turn, .PlaybackProgress { utterance_id: st.bound_utterance_id,
+            played_ms: fall.core.VOICE_PLAYBACK_LOOKAHEAD_CAP_MS, finished: true, at_ms: now_ms })
+    }
     st.note_finished(now_ms)
-    timed_out
+    false
 }
 
 priv fn SpeechStage.note_finished(mut st: SpeechStage, now_ms: u64) {
@@ -128,10 +208,19 @@ priv fn SpeechStage.note_finished(mut st: SpeechStage, now_ms: u64) {
 }
 
 pub fn SpeechStage.cancel(mut st: SpeechStage, now_ms: u64) -> bool {
+    if st.bound_token.is_some() && !st.bound_failed {
+        st.bound_failed = true
+        let _ = fall.core.voice_turn_step(mut st.turn, .BargeIn { at_ms: now_ms, physical_input: true })
+    }
     if !st.speaking() && st.pending_text.is_empty() { return false }
     st.pending_text = ""
     st.note_finished(now_ms)
     true
+}
+
+fn SpeechStage.interrupt_playback(mut st: SpeechStage, now_ms: u64) -> bool {
+    if !st.speaking() { st.pending_text = ""; return false }
+    st.cancel(now_ms)
 }
 
 pub fn SpeechStage.sync_epoch(mut st: SpeechStage, new_epoch: u64, now_ms: u64) -> bool {
@@ -146,7 +235,10 @@ pub fn SpeechStage.is_playback_or_echo_tail(st: SpeechStage, now_ms: u64) -> boo
 }
 
 priv fn speech_overlaps(spoken: str, words: str) -> bool {
-    !spoken.is_empty() && (spoken.contains(words) || words.contains(spoken))
+    if spoken.is_empty() { return false }
+    let prompt = " ${spoken} "
+    let reply = " ${words} "
+    prompt.contains(reply) || reply.contains(prompt)
 }
 
 pub fn SpeechStage.matches_recent_tts(st: SpeechStage, text: str, now_ms: u64) -> bool {
@@ -230,15 +322,19 @@ pub fn speech_flush_live(now_ms: u64) needs { LibDl, ObjcApi } {
     }
 }
 
+priv fn SpeechLive.release_synth(mut live: SpeechLive) needs { LibDl, ObjcApi } {
+    if live.synth == 0 { return }
+    speech_stop(live.synth)
+    let rt = ObjcRt.open()
+    let synth = live.synth
+    rt.with_pool() { LibDl.call_ptr_void(rt.release, synth) }
+    live.synth = 0
+}
+
 pub fn speech_teardown_live(now_ms: u64) needs { LibDl, ObjcApi } {
     speech_with() { mut live =>
         let _ = live.stage.cancel(now_ms)
-        if live.synth == 0 { return }
-        speech_stop(live.synth)
-        let rt = ObjcRt.open()
-        let synth = live.synth
-        rt.with_pool() { LibDl.call_ptr_void(rt.release, synth) }
-        live.synth = 0
+        live.release_synth()
     }
 }
 
@@ -246,7 +342,7 @@ priv fn speech_stage_live(text: str, epoch: u64, privacy: SpeechPrivacyGate, now
     speech_with() { mut live =>
         live.stage.stage_candidate(text, epoch, privacy)
         if !privacy.allows_speech() {
-            let _ = live.stage.cancel(now_ms)
+            live.stage.update_privacy(privacy, now_ms)
             speech_stop(live.synth)
         }
     }
@@ -258,6 +354,57 @@ priv fn speech_pending_live() -> str needs { LibDl } {
     text
 }
 
+priv fn SpeechLive.dispatch(mut live: SpeechLive, rt: ObjcRt, clean: str, epoch: u64) needs { UiSystem, std.Unsafe } {
+    if !live.prepare(rt) { let _ = live.stage.cancel(sys_now_ms()); return }
+    let value = rt.ns_string(clean)
+    let utterance = if value == 0 { 0u64 } else { rt.msg1(live.utterance, rt.sel("speechUtteranceWithString:"), value) }
+    if utterance == 0 || epoch != input_stop_epoch() || input_shortcut_edges().held || !speech_privacy_flags(rt).allows_speech() {
+        let _ = live.stage.cancel(sys_now_ms())
+        return
+    }
+    rt.msg1_void(live.synth, rt.sel("speakUtterance:"), utterance)
+}
+
+fn speech_bind_confirm_prompt_live(token: u64, text: str, epoch: u64, privacy: SpeechPrivacyGate, now_ms: u64) -> bool needs { UiSystem, std.Unsafe } {
+    let bound = false
+    speech_with() { mut live =>
+        // An asynchronous stop on an older synth must not count as this prompt starting.
+        live.release_synth()
+        let clean = live.stage.bind_confirm(token, text, epoch, privacy, now_ms)
+        bound = live.stage.bound_token == .Some(token)
+        if clean is .Some(words) {
+            let rt = ObjcRt.open()
+            rt.with_pool() { live.dispatch(rt, words, epoch) }
+        }
+    }
+    bound
+}
+
+priv fn speech_check_confirm_approval_live(token: u64, onset_ms: u64, at_ms: u64, physical_input: bool, speech_echo: bool) -> bool needs { LibDl } {
+    let accepted = true
+    let ok = speech_access() { mut live => accepted = speech_check_confirm_approval(mut live.stage, token, onset_ms, at_ms, physical_input, speech_echo) }
+    ok && accepted
+}
+
+fn speech_deny_confirm_live(token: u64, onset_ms: u64, at_ms: u64, physical_input: bool) needs { LibDl, ObjcApi } {
+    speech_with() { mut live =>
+        if live.stage.deny_confirm(token, onset_ms, at_ms, physical_input) { speech_stop(live.synth) }
+    }
+}
+
+fn speech_retire_confirm_prompt_live(token: u64, now_ms: u64) needs { LibDl, ObjcApi } {
+    speech_with() { mut live =>
+        if live.stage.retire_confirm(token, now_ms) { speech_stop(live.synth) }
+    }
+}
+
+// PTT interrupts audio, but a press after completion may answer inside the tail.
+fn speech_interrupt_live(now_ms: u64) needs { LibDl, ObjcApi } {
+    speech_with() { mut live =>
+        if live.stage.interrupt_playback(now_ms) { speech_stop(live.synth) }
+    }
+}
+
 // Only consume the candidate still owned by this epoch. PTT can cancel it
 // between the HUD's privacy check and acquisition of the speech lock.
 priv fn speech_speak_live(text: str, epoch: u64, privacy: SpeechPrivacyGate, now_ms: u64) needs { UiSystem, std.Unsafe } {
@@ -267,20 +414,10 @@ priv fn speech_speak_live(text: str, epoch: u64, privacy: SpeechPrivacyGate, now
     rt.with_pool() {
         speech_with() { mut live =>
             if live.stage.pending_text != text || live.stage.pending_epoch != epoch { return }
-            if !live.prepare(rt) {
-                let _ = live.stage.cancel(now_ms)
-                return
-            }
             let replace = live.stage.speaking()
             let .Some((_, clean)) = live.stage.commit_final(text, epoch, privacy, now_ms) else { return }
             if replace { speech_stop(live.synth) }
-            let value = rt.ns_string(clean)
-            let utterance = if value == 0 { 0u64 } else { rt.msg1(live.utterance, rt.sel("speechUtteranceWithString:"), value) }
-            if utterance == 0 || epoch != input_stop_epoch() || input_shortcut_edges().held || !speech_privacy_flags(rt).allows_speech() {
-                let _ = live.stage.cancel(sys_now_ms())
-                return
-            }
-            rt.msg1_void(live.synth, rt.sel("speakUtterance:"), utterance)
+            live.dispatch(rt, clean, epoch)
         }
     }
 }
@@ -288,7 +425,7 @@ priv fn speech_speak_live(text: str, epoch: u64, privacy: SpeechPrivacyGate, now
 pub fn speech_poll_live(now_ms: u64) -> bool needs { LibDl, ObjcApi } {
     let protected = false
     speech_with() { mut live =>
-        protected = !live.stage.pending_text.is_empty()
+        protected = !live.stage.pending_text.is_empty() || (live.stage.bound_token.is_some() && !live.stage.bound_failed)
         if !live.stage.speaking() { return }
         let rt = ObjcRt.open()
         let synth = live.synth
