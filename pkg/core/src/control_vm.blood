@@ -13,6 +13,8 @@ pub struct ControlVmState {
     pub spec: ControlSpec
     pub cal: ControlCalibration
     pub route: RouteState
+    pub servo: ServoState = ServoState {}
+    pub intercept: InterceptState = InterceptState {}
     pub start_ms: u64
     pub seen_me_yet: bool = false
     pub ticks: u64 = 0
@@ -24,9 +26,14 @@ pub struct ControlVmState {
 
 pub fn control_vm_start(spec: ControlSpec, cal: ControlCalibration, initial_grid: SenseGrid, now_ms: u64) -> ControlVmState needs {} {
     let route = RouteState { last_step_ms: now_ms, last_progress_ms: now_ms }
-    route_observe(mut route, control_decode_grid(cal, initial_grid), cal.cols.to_u64(), now_ms)
+    if spec.kind == .Route { route_observe(mut route, control_decode_grid(cal, initial_grid), cal.cols.to_u64(), now_ms) }
     let seen_me_yet = route.body_len > 0
-    ControlVmState { spec: spec.clone(), cal: cal.clone(), route, start_ms: now_ms, seen_me_yet }
+    let vm = ControlVmState { spec: spec.clone(), cal: cal.clone(), route, start_ms: now_ms, seen_me_yet }
+    if spec.kind == .Intercept {
+        // Seed tracks from calibration. Only a subsequent matched frame may click.
+        let _ = intercept_tick(mut vm.intercept, spec, cal, initial_grid, now_ms)
+    }
+    vm
 }
 
 priv fn control_location(idx: Option<u64>, cols: u64) -> str needs {} {
@@ -35,15 +42,20 @@ priv fn control_location(idx: Option<u64>, cols: u64) -> str needs {} {
 }
 
 pub fn control_stop_receipt(vm: ControlVmState, reason: str, elapsed_ms: u64) -> str needs {} {
+    if vm.spec.kind == .Servo {
+        return "control stop=$reason kind=servo ms=$elapsed_ms ticks=${vm.ticks} inputs=${vm.inputs} goals=${vm.servo.goals_reached} swapped=${vm.servo.swapped} latency_ms=${vm.servo.latency_ms}"
+    }
+    if vm.spec.kind == .Intercept {
+        return "control stop=$reason kind=intercept ms=$elapsed_ms ticks=${vm.ticks} inputs=${vm.inputs} goals=${vm.intercept.goals_reached} latency_ms=${vm.intercept.latency_ms}"
+    }
     let me = control_location(vm.route.head_idx, vm.cal.cols.to_u64())
     let goal = control_location(vm.route.last_goal_idx, vm.cal.cols.to_u64())
     let last = route_name(vm.route.last_dir_sent)
     "control stop=$reason kind=route ms=$elapsed_ms ticks=${vm.ticks} inputs=${vm.inputs} goals=${vm.route.goals_reached} last=$last me=$me goal=$goal"
 }
 
-priv fn control_halt(mut vm: ControlVmState, reason: ControlStop, now: u64) -> ControlStep needs {} {
-    vm.stopped = reason
-    let name = match reason {
+priv fn control_stop_label(reason: ControlStop) -> str needs {} {
+    match reason {
         .Done => "goal_done",
         .SceneChanged => "scene_changed",
         .MeLost => "me_lost",
@@ -55,11 +67,24 @@ priv fn control_halt(mut vm: ControlVmState, reason: ControlStop, now: u64) -> C
         .Budget => "budget",
         .Running => "running",
     }
-    .Stop { reason, detail: control_stop_receipt(vm, name, now - vm.start_ms) }
+}
+
+priv fn control_halt(mut vm: ControlVmState, reason: ControlStop, now: u64) -> ControlStep needs {} {
+    vm.stopped = reason
+    .Stop { reason, detail: control_stop_receipt(vm, control_stop_label(reason), now - vm.start_ms) }
 }
 
 pub fn control_dry_run_plan(spec: ControlSpec, cal: ControlCalibration, grid: SenseGrid) -> str needs {} {
     let vm = control_vm_start(spec, cal, grid, 0)
+    if spec.kind == .Servo {
+        let first = if spec.start_key.is_empty() { "probe=${spec.key_pos} ms=50" } else { "start=${spec.start_key}" }
+        return "control dry_run kind=servo inputs=0 $first"
+    }
+    if spec.kind == .Intercept {
+        let plan = intercept_plan(vm.intercept, spec, cal, grid, 0, true)
+        let first = if plan is .Some((_, pt)) { "click=${pt.x},${pt.y}" } else { "wait" }
+        return "control dry_run kind=intercept inputs=0 $first"
+    }
     let p = route_plan(vm.route, cal.cols.to_u64(), 0)
     "control dry_run kind=route inputs=0 first=${route_name(p.dir)} path=${p.path}"
 }
@@ -94,6 +119,13 @@ pub fn control_vm_tick(mut vm: ControlVmState, grid: SenseGrid, now_ms: u64) -> 
     if stopped != .Running { return control_halt(mut vm, stopped, now_ms) }
     vm.ticks += 1
     if now_ms - vm.start_ms >= vm.spec.ttl_ms || vm.inputs >= vm.max_inputs { return control_halt(mut vm, .Budget, now_ms) }
+    if vm.spec.kind != .Route {
+        let step = if vm.spec.kind == .Servo { servo_tick(mut vm.servo, vm.spec, vm.cal, grid, now_ms) }
+            else { intercept_tick(mut vm.intercept, vm.spec, vm.cal, grid, now_ms) }
+        if step is .Stop { reason, .. } { return control_halt(mut vm, reason, now_ms) }
+        if step is .Emit(_) { vm.inputs += 1 }
+        return step
+    }
     let fresh = vm.last_frame != .Some(grid.frame_id)
     if fresh {
         vm.last_frame = .Some(grid.frame_id)
@@ -138,4 +170,35 @@ pub fn control_vm_tick(mut vm: ControlVmState, grid: SenseGrid, now_ms: u64) -> 
         return .Emit(.Key(vm.spec.start_key.clone()))
     }
     control_steer(mut vm, now_ms)
+}
+
+@derive(Copy)
+priv struct FeedbackClock {
+    priv start: Option<u64> = .None
+    priv last_frame: Option<u64> = .None
+    priv last_capture: u64 = 0
+    priv last_progress_ms: u64 = 0
+    priv goal_missing_since: Option<u64> = .None
+}
+
+priv fn feedback_status(mut clock: FeedbackClock, spec: ControlSpec, cal: ControlCalibration, grid: SenseGrid, now: u64, goals: u64) -> ControlStop needs {} {
+    if spec.until_goals > 0 && goals >= spec.until_goals { return .Done }
+    if !control_valid_grid(cal, grid) { return .SceneChanged }
+    if clock.start is .Some(start) {
+        if now - start >= spec.ttl_ms { return .Budget }
+    } else { clock.start = .Some(now); clock.last_progress_ms = now }
+    if clock.goal_missing_since is .Some(since) && now - since > 2000 { return .GoalLost }
+    if now - clock.last_progress_ms > 3000 { return .NoProgress }
+    .Running
+}
+
+priv fn feedback_fresh(mut clock: FeedbackClock, grid: SenseGrid) -> bool needs {} {
+    if clock.last_frame == .Some(grid.frame_id) || (grid.captured_ms > 0 && grid.captured_ms <= clock.last_capture) { return false }
+    clock.last_frame = .Some(grid.frame_id)
+    clock.last_capture = grid.captured_ms
+    true
+}
+
+priv fn feedback_stop(reason: ControlStop) -> ControlStep needs {} {
+    .Stop { reason, detail: control_stop_label(reason) }
 }
