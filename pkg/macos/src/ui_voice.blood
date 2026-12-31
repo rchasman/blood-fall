@@ -1,6 +1,13 @@
 namespace fall.macos
 
+@derive(Copy)
+priv struct VoiceSpecStats {
+    enabled: bool = false, hits: u64 = 0, reused: u64 = 0, discarded: u64 = 0, skipped: u64 = 0
+}
+
 struct VoiceMailbox {
+    spec_stats: VoiceSpecStats = VoiceSpecStats {},
+    spec_text: fall.core.VoiceSpecTranscript = fall.core.VoiceSpecTranscript {},
     profile: Option<fall.core.VoiceProfile> = .None, profile_path: str = "", profile_gen: u64 = 0,
     enroll_gen: u64 = 0, enroll_step: u64 = 0, enroll_feedback: str = "",
     enroll_done: bool = false, enroll_cancelled: bool = false, engaged_until_ms: u64 = 0,
@@ -17,6 +24,10 @@ struct VoiceMailbox {
     pub reply_until_ms: u64 = 0, dialogue_gen: u64 = 0, routing: bool = false, routing_gen: u64 = 0,
     fast_release_gen: u64 = 0, fast_release_seq: u64 = 0,
     commands: std.VecDeque<(u64, str, bool)>
+}
+
+priv fn VoiceMailbox.can_reuse_spec(m: VoiceMailbox) -> bool {
+    !m.stop && !m.ptt && m.enroll_gen == 0 && m.local_llm && m.loopback.is_none() && m.cloud_stt.is_none()
 }
 
 pub fn voice_format_score(score: f64) -> str {
@@ -289,7 +300,7 @@ priv fn VoiceSession.http_text(v: VoiceSession, handle: CloudSttHandle, deadline
     .None
 }
 
-priv fn VoiceSession.local_text(v: VoiceSession, samples: Vec<f32>, vocab: Vec<str>, stamp: Option<u64>) -> Option<str> needs { VoiceRecognition } {
+priv fn VoiceSession.local_text(v: VoiceSession, samples: Vec<f32>, vocab: Vec<str>, stamp: Option<u64>, prompt: str = "") -> Option<str> needs { VoiceRecognition } {
     if samples.is_empty() || v.cancelled(stamp) { return .None }
     let override: Option<LocalSttConfig> = .None
     voice_mailbox(v.mail) { mut m => override = m.loopback.clone() }
@@ -302,7 +313,7 @@ priv fn VoiceSession.local_text(v: VoiceSession, samples: Vec<f32>, vocab: Vec<s
     }
     let deadline = now + (if stamp.is_some() { 250u64 } else { budget })
     let ticket = if stamp is .Some(n) { transcribe_asr_submit_partial(n, samples, deadline) }
-        else { transcribe_asr_submit_commit(samples, fall.core.sanitize_qwen_prompt(vocab), deadline) }
+        else { transcribe_asr_submit_commit(samples, prompt, deadline) }
     asr_wait(ticket ?? return .None, deadline) { v.cancelled(stamp) }
 }
 
@@ -314,20 +325,29 @@ fn VoiceSession.recognize_scored(v: VoiceSession, slice: fall.core.VoiceCommit, 
     let vocab: Vec<str> = []
     let vocab_cloud: Vec<str> = []
     let cloud: Option<CloudSttConfig> = .None
+    let native = false
+    let cached: Option<str> = .None
     voice_mailbox(v.mail) { mut m =>
         vocab = if m.screen_gen == slice.gen { m.screen_vocab.clone() } else { m.user_vocab.clone() }
         vocab_cloud = if m.screen_gen == slice.gen { m.screen_vocab_cloud.clone() } else { m.user_vocab.clone() }
         cloud = m.cloud_stt.clone()
-    }
-    let ms = slice.speech_ms
-    if v.local_text(slice.samples, vocab, .None) is .Some(biased) {
-        if fall.core.decide_biased_local_stt(biased, ms, vocab) == .UseBiased { return biased.trim() }
-        if v.local_text(slice.samples, [], .None) is .Some(plain) {
-            let decision = fall.core.decide_plain_local_stt(plain, ms, cloud.is_some())
-            if decision == .NoSpeech { return "" }
-            if decision == .UsePlain { return plain.trim() }
+        native = m.loopback.is_none()
+        if !v.ptt && m.can_reuse_spec() {
+            cached = m.spec_text.take_for(slice)
         }
     }
+    let ms = slice.speech_ms
+    let mode = fall.core.LocalSttMode { native, cloud_allowed: cloud.is_some() }
+    let (local, work) = fall.core.local_stt_attempt(vocab, ms, mode, cached) { prompt, plain =>
+        if plain { v.local_text(slice.samples, [], .None) }
+        else { v.local_text(slice.samples, vocab, .None, prompt) }
+    }
+    if work != .Decoded { voice_mailbox(v.mail) { mut m =>
+        if !m.spec_stats.enabled { return }
+        if work == .ReusedSpec { m.spec_stats.reused += 1 }
+        if work == .SkippedRetry { m.spec_stats.skipped += 1 }
+    } }
+    if local is .Some(text) { return text.clone() }
     let cfg = cloud ?? return ""
     if !v.ptt && score() is .Some(s) && s < (if v.engaged() { 0.36 } else { 0.34 }) {
         v.ignored(.Some(s), ms)
@@ -361,6 +381,15 @@ fn VoiceSession.decode_scored(mut v: VoiceSession, slice: fall.core.VoiceCommit,
         else { v.recognize_scored(slice, sfx_only) { score() } }
     if v.cancelled(stamp) || !fall.core.sfx_allow_transcript(sfx_only, text) { return }
     if !spec && !fall.core.is_trusted_local_transcript(text, slice.speech_ms) { return }
+    if stamp is .Some(n) && slice.spec_clean && !v.ptt {
+        voice_mailbox(v.mail) { mut m =>
+            // Capture closes speaking_gen under this same lock before preempting at commit.
+            if !m.can_reuse_spec() || m.speaking_gen != slice.gen || transcribe_asr_stamp() != n { return }
+            if m.spec_text.complete(slice.gen, slice.spec_seq, text, slice.speech_ms) && m.spec_stats.enabled {
+                m.spec_stats.hits += 1
+            }
+        }
+    }
     if prescore || spec { v.route_text(text, slice, spec, value) }
     else { v.route_text_scored(text, slice, false) { score() } }
 }
@@ -507,6 +536,10 @@ fn VoiceDecoder.run(move d: VoiceDecoder) needs { VoiceRecognition, DeciderNet, 
             },
         }
         if job is .Enroll(_, _, _) || job is .Route(_, .None, _, _) { voice_mailbox(d.mail) { mut m =>
+            if m.spec_stats.enabled {
+                let stats = m.spec_stats
+                m.receipt("Spec hit=${stats.hits} reuse=${stats.reused} resume=${stats.discarded} skip=${stats.skipped}")
+            }
             if m.routing_gen == gen { m.routing_gen = 0 }
             m.refresh_routing()
         } }
@@ -1052,7 +1085,13 @@ priv fn ui_live_voice(id: u64) needs { UiSystem, AxApi, StereoHal, AudioCallback
             }
             match move event {
                 .ResetDetector => reset_detector(mut detector, mut hyst),
-                .Discard(_) => transcribe_asr_preempt(),
+                .Discard(_) => {
+                    transcribe_asr_preempt()
+                    voice_mailbox(id) { mut m =>
+                        m.spec_text = fall.core.VoiceSpecTranscript {}
+                        if m.spec_stats.enabled { m.spec_stats.discarded += 1 }
+                    }
+                },
                 .Speculate(slice) => {
                     transcribe_asr_preempt()
                     if enroll_token == 0 && pending.is_none() { let _ = send.try_send((epoch, VoiceDecode.Route(move slice, .Some(transcribe_asr_stamp()), sfx_only, confirm_token))) }
@@ -1081,6 +1120,7 @@ fn voice_configure(id: u64) needs { std.sys.Env, std.sys.Fs } {
     let cloud_stt = cloud_stt_config()
     let ambient_gate = (std.sys.Env.var("BLOODFALL_AMBIENT_GATE") ?? "1") != "0"
     let local_llm = gateway.is_none() && voice_local_llm_enabled()
+    let spec_stats = (std.sys.Env.var("BLOODFALL_VOICE_SPEC_STATS") ?? "") == "1"
     let loopback = local_stt_config()
     let vocab = fall.core.build_stt_vocabulary(load_user_stt_vocab(), "", [], 40)
     voice_mailbox(id) { mut m =>
@@ -1088,6 +1128,7 @@ fn voice_configure(id: u64) needs { std.sys.Env, std.sys.Fs } {
         m.cloud_stt = cloud_stt.clone()
         m.loopback = loopback.clone()
         m.local_llm = local_llm
+        m.spec_stats.enabled = spec_stats
         m.ambient_gate = ambient_gate
         m.user_vocab = vocab.clone()
     }

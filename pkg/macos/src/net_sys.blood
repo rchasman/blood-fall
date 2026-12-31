@@ -29,6 +29,8 @@ priv struct NetRequest {
     body: str
     hedge_ms: u64 = 4000
     headers_ms: u64 = 15000
+    // Allow long local/planner generations, but bound even a continuously active peer.
+    total_ms: u64 = 300_000
 }
 
 priv const NET_BUFFER_BYTES: u64 = 262_144
@@ -189,9 +191,33 @@ priv struct NetWorkerInput {
     roots: std.sync.Shared<std.sync.Mutex<Option<std.sync.Shared<tls.TrustStore>>>>
 }
 
+// The core retry policy accepts delta-seconds. Convert absolute GMT hints
+// before selecting a winner so both hedge orders pass the same unit onward.
+priv fn retry_seconds(value: str) -> Option<u64> needs { std.sys.Clock } {
+    let numeric: Option<u64> = try std.num.parse_u64(value)
+    if numeric.is_some() { return numeric }
+    let parts = value.split(" ")
+    if parts.len() != 6 || parts[5] != "GMT" || parts[1].len() != 2 || parts[3].len() != 4 || parts[4].len() != 8 { return .None }
+    match parts[0] {
+        "Mon," | "Tue," | "Wed," | "Thu," | "Fri," | "Sat," | "Sun," => (),
+        _ => return .None,
+    }
+    let month = match parts[2] {
+        "Jan" => "01", "Feb" => "02", "Mar" => "03", "Apr" => "04",
+        "May" => "05", "Jun" => "06", "Jul" => "07", "Aug" => "08",
+        "Sep" => "09", "Oct" => "10", "Nov" => "11", "Dec" => "12",
+        _ => return .None,
+    }
+    // Timestamp uses signed nanoseconds. Reject out-of-range years before conversion.
+    let year = std.num.parse_u64(parts[3]) ?? return .None
+    if year < 1970 || year > 2200 { return .None }
+    let target = std.time.parse_rfc3339("${parts[3]}-$month-${parts[1]}T${parts[4]}Z") ?? return .None
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    .Some(std.num.max(0i64, target.ns / 1_000_000_000 - now).to_u64())
+}
+
 priv fn net_request(url: str, headers: Vec<(str, str)>, body: str) -> Option<http.ClientRequest> {
     let req = if body.is_empty() { http.ClientRequest.get(url) } else { http.ClientRequest.post(url).with_json_body(body) }
-    req.timeout = http.ClientTimeout { headers_ms: 15000, idle_ms: 20000, total_ms: 0 }
     for (name, value) in headers {
         let .Ok(_) = try req.headers.set(name, value) else { return .None }
     }
@@ -255,6 +281,7 @@ priv fn net_transport_error(state: std.sync.Shared<std.sync.Mutex<NetStreamState
 
 priv fn net_prepare(config: http.ClientReactorConfig, input: NetWorkerInput, request: NetRequest, secure: bool, addresses: Vec<str>) -> Result<http.PreparedOpen, NetFault> needs { std.sys.TlsRoots } {
     let req = net_request(request.url, request.headers, request.body) ?? return .Err(.Prepare)
+    req.timeout = http.ClientTimeout { headers_ms: request.headers_ms, idle_ms: 20000, total_ms: request.total_ms }
     let roots: Option<std.sync.Shared<tls.TrustStore>> = if secure {
         .Some(net_roots(input.roots) ?? return .Err(.Tls))
     } else { .None }
@@ -277,7 +304,8 @@ priv fn net_run(mut core: http.ClientReactorCore, input: NetWorkerInput, state: 
     }
     if cancelled { return false }
     let started = std.sys.Clock.now()
-    let deadline = started + request.headers_ms * 1_000_000
+    let total_deadline = started + request.total_ms * 1_000_000
+    let deadline = std.num.min(total_deadline, started + request.headers_ms * 1_000_000)
     let url = http.parse_url(request.url) ?? return net_fail(state, .Prepare, "invalid request URL")
     let resolved = dns_wait(input.dns, url.host, deadline) { =>
         std.sync.Shared.with_mutex(state) { mut s => !s.cancelled }
@@ -305,7 +333,7 @@ priv fn net_run(mut core: http.ClientReactorCore, input: NetWorkerInput, state: 
     let hedge_pending = request.hedge_ms > 0
     let primary_live = true
     let held_status: u16 = 0
-    let held_retry = ""
+    let held_retry: Option<u64> = .None
     let winner: Option<http.ReactorTicket> = .None
     let handle: Option<http.BodyHandle> = .None
     let success = false
@@ -317,13 +345,16 @@ priv fn net_run(mut core: http.ClientReactorCore, input: NetWorkerInput, state: 
         let (cancelled, room) = std.sync.Shared.with_mutex(state) { mut s => (s.cancelled, NET_BUFFER_BYTES - s.data.len()) }
         if cancelled || done { break }
         let awaiting = winner.is_none() || !success
-        if awaiting && std.sys.Clock.now() >= deadline {
+        let stop_at = if awaiting { deadline } else { total_deadline }
+        let checked = std.sys.Clock.now()
+        if checked >= stop_at {
+            if success { net_fail(state, .ReadTimeout, "total stream deadline expired") }
             if winner.is_none() && held_status == 0 { net_fail(state, .HeadersTimeout, "response headers deadline expired") }
             break
         }
         if room == 0 {
             let space = std.sync.Shared.with_mutex(state) { mut s => s.space.with_receiver({ rx => rx.share() }) }
-            let _ = space.recv() ?? false
+            let _ = space.recv_timeout(stop_at - checked)
             std.sync.Receiver.release(move space)
             continue
         }
@@ -335,12 +366,9 @@ priv fn net_run(mut core: http.ClientReactorCore, input: NetWorkerInput, state: 
             read = false
         }
         if !core.has_events() {
-            let wait: Option<u64> = .None
             let now = std.sys.Clock.now()
-            if awaiting {
-                if now >= deadline { continue }
-                wait = .Some(deadline - now)
-            }
+            if now >= stop_at { continue }
+            let wait = stop_at - now
             if hedge_pending {
                 let elapsed = now - submitted
                 let delay = request.hedge_ms * 1_000_000
@@ -353,15 +381,15 @@ priv fn net_run(mut core: http.ClientReactorCore, input: NetWorkerInput, state: 
                     }
                     continue
                 }
-                wait = .Some(std.num.min(delay - elapsed, deadline - now))
+                wait = std.num.min(delay - elapsed, wait)
             }
-            let .Ok(_) = try core.poll_once(wait) else {
+            let .Ok(_) = try core.poll_once(.Some(wait)) else {
                 net_fail(state, .Disconnected, "network poll failed")
                 break
             }
         }
         // A poll can return readiness and a deadline in the same wakeup.
-        if awaiting && std.sys.Clock.now() >= deadline { continue }
+        if std.sys.Clock.now() >= stop_at { continue }
         let events = core.take_events()
         for event in move events {
             match move event {
@@ -376,8 +404,8 @@ priv fn net_run(mut core: http.ClientReactorCore, input: NetWorkerInput, state: 
                     let retryable = status == 429 || (status >= 500 && status < 600)
                     let retry = headers.get("retry-after") ?? ""
                     if retryable {
-                        if !retry.is_empty() && (held_retry.is_empty() || (std.num.parse_u64(retry) ?? 0) > (std.num.parse_u64(held_retry) ?? 0)) {
-                            held_retry = retry.clone()
+                        if retry_seconds(retry) is .Some(seconds) {
+                            held_retry = .Some(std.num.max(seconds, held_retry ?? 0))
                         }
                         // Only wait for an already submitted peer. A 429 must never trigger another upload.
                         if opened == ticket { primary_live = false } else { hedge = .None }
@@ -393,7 +421,7 @@ priv fn net_run(mut core: http.ClientReactorCore, input: NetWorkerInput, state: 
                     success = status >= 200 && status < 300
                     std.sync.Shared.with_mutex(state) { mut s =>
                         s.status = status.to_i32()
-                        if retryable { s.retry_after = held_retry.clone() }
+                        if retryable && held_retry is .Some(seconds) { s.retry_after = "$seconds" }
                     }
                     let old = std.mem.replace(mut handle, .Some(move body))
                     if move old is .Some(prev) { net_close(mut core, move prev, .Abort) }
@@ -441,7 +469,10 @@ priv fn net_run(mut core: http.ClientReactorCore, input: NetWorkerInput, state: 
         }
     }
     if winner.is_none() && held_status != 0 {
-        std.sync.Shared.with_mutex(state) { mut s => s.status = held_status.to_i32(); s.retry_after = move held_retry }
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.status = held_status.to_i32()
+            if held_retry is .Some(seconds) { s.retry_after = "$seconds" }
+        }
     }
     if !success && winner is .Some(_) {
         let message = net_diagnostic(diagnostic.into_vec())
