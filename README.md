@@ -88,10 +88,10 @@ Ask by voice or text. The examples below show the model commands. The CLI and MC
 The default shortcut is **⌘⇧Space** (Command + Shift + Space). It requires **Accessibility** permission and does not work in password fields that use macOS Secure Input. This is also the default shortcut for 1Password Quick Access. To avoid a conflict, open **Shortcut** in the BloodFall menu bar and select a different preset or **Record Custom Shortcut…**. Press a key with Command, Control or Option. BloodFall saves a valid shortcut immediately. Choose **Cancel** to keep the current shortcut.
 
 - **Ambient (Always Listening):** Press the shortcut to show the HUD and start listening, or to resume a stopped microphone. Press it again while listening to hide the HUD. An active task continues.
-- **Push-to-Talk (Hold Shortcut):** Hold the shortcut while you speak. Release it to submit the request. The microphone stays ready and buffers a short lead-in. Voice learning works without holding the shortcut. If Accessibility is unavailable, choose **Shortcut: Needs Accessibility** to open Permissions.
+- **Push-to-Talk (Hold Shortcut):** Hold the shortcut while you speak. Release it to submit the request. The microphone stays ready and buffers a short lead-in. If Accessibility is unavailable, choose **Shortcut: Needs Accessibility** to open Permissions.
 - **Off:** Disable the global shortcut and return to Ambient mode.
 
-Click the menu bar icon for **Show / Hide HUD**, **Brain**, **Shortcut**, **Learn My Voice**, **Memory**, **Recent Activity**, **Permissions…** and **Quit BloodFall**. After enrollment, use **Voiceprint: Enrolled** to learn your voice again or forget it. **Recent Activity** shows the last ten receipts, **Copy Last Reply** and **Clear Recent**.
+Click the menu bar icon for **Show / Hide HUD**, **Brain**, **Shortcut**, **Voiceprint**, **Memory**, **Recent Activity**, **Permissions…** and **Quit BloodFall**. The Voiceprint row shows learning progress, the active sample count or Unavailable if the speaker model cannot load. Choose **Reset Voiceprint** to delete the local profile. **Recent Activity** shows the last ten receipts, **Copy Last Reply** and **Clear Recent**.
 
 ## Voice
 
@@ -108,7 +108,7 @@ Measured on an Apple M5 Max:
 
 The 24 American English clips included background noise, technical terms and minimal pairs. Word error rate was **2.35%**. Exact matches: **20/22** scored transcripts. The `ScreenVocabulary` prompt includes names and labels from the screen. Terms from `AXDocument` stay local.
 
-**Learn My Voice.** Choose this option in the menu bar. Read three sentences aloud to save a voiceprint in `~/.config/blood-fall/voiceprint.json`. The pure Blood implementation of WeSpeaker ResNet34 uses Accelerate (`cblas_sgemm` and `vDSP`). In tests, it filtered out YouTube audio, podcasts and other speakers in the room before transcription. **“Stop” bypasses the voiceprint check.**
+**Passive voiceprint.** Blood Fall learns from commands you submit with Push-to-Talk or confirm with Tab. During learning, it can also use commands addressed to Bloodfall when you recently used the keyboard or mouse. Media playback excludes samples. Five consistent samples activate speaker checks. The app stores voice features for Bluetooth and other microphones in `~/.config/blood-fall/voiceprint.json`, without audio or timestamps. WeSpeaker ResNet34 runs locally in pure Blood with Accelerate (`cblas_sgemm` and `vDSP`).
 
 Pure Blood code checks the CoreAudio process list (`kAudioHardwarePropertyProcessObjectList`) for active media playback. While media plays, the idle voiceprint check automatically requires a closer match.
 
@@ -116,7 +116,7 @@ With the lid open, use the built-in mic and play audio through AirPods. For ster
 
 For optional cloud fallback, set `AI_GATEWAY_API_KEY`. Audio can then go to `microsoft/mai-transcribe-2.5` through Vercel AI Gateway with zero data retention (ZDR). Set `BLOODFALL_CLOUD_STT=0` to keep transcription local.
 
-Push-to-Talk skips ambient speech and speaker checks for ordinary requests. Voice approvals still require a match if you enrolled a voiceprint. In Ambient mode, explicit commands and follow-ups skip the addressing check. When idle, Blood Fall can send the transcript, active app, redacted window title and a short excerpt of the last reply to Jev through AI Gateway with ZDR. Set `BLOODFALL_AMBIENT_GATE=0` to disable this check. Check **Recent Activity** for ignored speech. Use **Type** to enter the request yourself.
+Push-to-Talk skips ambient speech and speaker checks for ordinary requests. Use Tab or Push-to-Talk to approve during learning. Hands-free approval and walkthrough dispatch require a close match to a voice with at least two physical confirmations. In Ambient mode, explicit commands and follow-ups skip the addressing check. When idle, Blood Fall can send the transcript, active app, redacted window title and a short excerpt of the last reply to Jev through AI Gateway with ZDR. Set `BLOODFALL_AMBIENT_GATE=0` to disable this check. Check **Recent Activity** for ignored speech. Use **Type** to enter the request yourself.
 
 Say “stop” to interrupt a task, even mid-speech. Replies appear as text. Set `BLOODFALL_SOUNDS=0` to mute the glass cues.
 
