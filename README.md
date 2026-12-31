@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/banner.png" width="960" alt="BLOOD-FALL">
 
-  <p><strong>Voice-first macOS desktop agent. 100% Pure Blood 0.0.27. 53.3% Pass@1 on Realtime-Bench 1.5.</strong></p>
+  <p><strong>Voice-first macOS desktop agent. 100% Pure Blood 0.0.28. 53.3% Pass@1 on Realtime-Bench 1.5.</strong></p>
 
   <p>
     <a href="https://blood-fall.vercel.app/">Website</a> ·
@@ -17,7 +17,7 @@
   <p>
     <a href="https://github.com/rchasman/blood-fall/actions/workflows/ci.yml"><img src="https://github.com/rchasman/blood-fall/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
     <a href="docs/realtime-bench-1.5-report.md"><img src="https://img.shields.io/badge/Realtime--Bench%201.5-53.3%25%20Pass%401-dc1f3a" alt="Realtime-Bench 1.5: 53.3% Pass@1"></a>
-    <a href="https://blood-lang.org/"><img src="https://img.shields.io/badge/Blood-0.0.27-dc1f3a" alt="Blood 0.0.27"></a>
+    <a href="https://blood-lang.org/"><img src="https://img.shields.io/badge/Blood-0.0.28-dc1f3a" alt="Blood 0.0.28"></a>
     <img src="https://img.shields.io/badge/0-non--Blood%20files-dc1f3a" alt="0 non-Blood files">
     <img src="https://img.shields.io/badge/0-vendored%20dylibs-dc1f3a" alt="0 vendored dylibs">
     <img src="https://img.shields.io/badge/8.8%20MB-app-dc1f3a" alt="8.8 MB app">
@@ -211,7 +211,7 @@ For MCP, use `list_windows` to find the target. Pass its `window_number` to `run
 - **Compile-time checks:** `pkg/core` and `pkg/sim` declare `caps: []` for zero ambient capabilities. The `Guide` and `DryRun` paths omit `Input` from `needs`. A call to `Input.perform` there is a compile error.
 - **Single use:** `Input.perform` requires a linear `Approval` token for the exact action. Consumption occurs before checks for expiry, input epoch, action digest and target fingerprint. A stale token cannot be reused. `GrantStore` and `UndoJournal` bound standing grants and reversible actions in RAM.
 
-## Built-in Blood 0.0.27 packages
+## Built-in Blood 0.0.28 packages
 
 | Package | Use in blood-fall |
 | --- | --- |
