@@ -96,9 +96,9 @@ Click the menu bar icon for **Show / Hide HUD**, **Brain**, **Shortcut**, **Lear
 
 ## Voice
 
-Local speech detection and transcription run in the app process with **transcribe.cpp v0.6.0**. After setup, local voice works offline. It uses no sidecar process or loopback HTTP server. The [setup script](scripts/fetch-local-models.sh) installs the model files separately from the app.
+Local speech detection and default transcription run in the app process with **transcribe.cpp v0.6.0**. After setup, local voice works offline. It uses no sidecar process or loopback HTTP server. The [setup script](scripts/fetch-local-models.sh) installs the model files separately from the app.
 
-Before speech recognition (ASR), the pure Blood `declick` filter repairs brief mouth clicks and keyboard ticks. Untimed Metal ASR runs use `TRANSCRIBE_TIMESTAMPS_NONE` to skip timestamp generation.
+Before speech recognition (ASR), the pure Blood `declick` filter repairs brief mouth clicks and keyboard ticks. Untimed Qwen3-ASR runs use `TRANSCRIBE_TIMESTAMPS_NONE` to skip timestamp generation.
 
 Measured on an Apple M5 Max:
 
@@ -107,7 +107,11 @@ Measured on an Apple M5 Max:
 | Speech detection on CPU | `silero-vad-v6.2-F32.gguf` | 36 ms | 15.3 µs/frame |
 | Transcription on Metal | `Qwen3-ASR-1.7B-Q8_0.gguf` | 119 ms cold (`mmap`) | **69.3 ms p50** |
 
-The 24 American English clips included background noise, technical terms and minimal pairs. Word error rate was **2.35%**. Exact matches: **20/22** scored transcripts. The `ScreenVocabulary` prompt includes names and labels from the screen. Terms from `AXDocument` stay local.
+**Qwen3-ASR-1.7B** remains the default for its `ScreenVocabulary` support and **2.35% word error rate**. The 24 American English clips included background noise, technical terms and minimal pairs. Exact matches: **20/22** scored transcripts. The `ScreenVocabulary` prompt includes names and labels from the screen. Terms from `AXDocument` stay local.
+
+**Whisper Lite** is an optional Pure Blood Metal backend. Run `./scripts/fetch-local-models.sh whisper-lite` to install `ggml-base.en.bin` (148 MB), then set `BLOODFALL_ASR_BACKEND=whisper-lite`. Use `auto` to prefer Qwen3 and fall back to Whisper Lite when the Qwen3 model is missing. `BLOOD_FALL_WHISPER_MODEL` overrides the Whisper model path. The engine embeds its kernels in Blood, needs no `.m` or `.metal` files, and checks for cancellation before every decoder token. One warm release run of “Open Safari now” took **19.24 ms** on an M5 Max. This is a single command, not the Qwen3 benchmark above.
+
+[`scripts/voice-stream-test.sh`](scripts/voice-stream-test.sh) runs the local voice probe under a kernel-enforced `sandbox-exec` profile that denies network access. It first verifies that even a localhost TCP connection is blocked.
 
 **Learn My Voice.** Choose this option in the menu bar. Read three sentences aloud to save a voiceprint in `~/.config/blood-fall/voiceprint.json`. The pure Blood implementation of WeSpeaker ResNet34 uses Accelerate (`cblas_sgemm` and `vDSP`). In tests, it filtered out YouTube audio, podcasts and other speakers in the room before transcription. **“Stop” bypasses the voiceprint check.**
 
@@ -328,6 +332,7 @@ Set `BLOODFALL_EVAL_CAPTURE=<absolute-path>` to append opt-in redacted `0600` JS
 Thank you to the people who built these projects and shared their work.
 
 - [**Blood (`anomalyco/blood`)**](https://github.com/anomalyco/blood): [Blood](https://blood-lang.org/) `0.0.26` provides typed effects, linear ownership and a built-in model checker.
+- [**whisper.blood (`Heman10x-NGU/whisper.blood`)**](https://github.com/Heman10x-NGU/whisper.blood) (MIT): Hemant’s Metal kernels and inference pipeline power Whisper Lite.
 - [**transcribe.cpp (`anomalyco/transcribe.cpp`)**](https://github.com/anomalyco/transcribe.cpp): In-process `Qwen3-ASR` transcription on Metal and `Silero VAD v6.2` speech detection on CPU.
 - [**Hex (`anomalyco/hex`, `blood` branch)**](https://github.com/anomalyco/hex/tree/blood): We adapted the pure Blood `declick` filter for transient repair, `TRANSCRIBE_TIMESTAMPS_NONE`, CoreAudio detection of active media processes, screen vocabulary biasing, the mic watchdog and AirPods stereo handling.
 - [**Bandage (`anveld-dev/bandage`)**](https://github.com/anveld-dev/bandage): We use static analysis to check for dead code, unused exports and duplication. The latest scan found 0 issues and 0.0% duplication across 222 files.

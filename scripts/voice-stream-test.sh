@@ -19,7 +19,7 @@ while (($#)); do
 done
 
 if ((guard)); then
-    sources=$(find pkg app tests -type f \( -name '*.m' -o -name '*.mm' -o -name '*.c' -o -name '*.h' -o -name '*.swift' -o -name '*.py' \))
+    sources=$(find pkg app tests -type f \( -name '*.m' -o -name '*.mm' -o -name '*.c' -o -name '*.h' -o -name '*.swift' -o -name '*.py' -o -name '*.metal' -o -name '*.metallib' \))
     if [[ -n $sources ]]; then
         printf 'Found non-Blood sources:\n%s\n' "$sources" >&2
         exit 1
@@ -120,13 +120,22 @@ if ((sandbox)); then
         exit 1
     fi
     probe=(sandbox-exec -p "$SANDBOX_PROFILE" "${probe[@]}")
+else
+    echo "offline proof: skipped (--no-sandbox)" >&2
 fi
 "${probe[@]}" 2>&1 | tee "$log"
 
-stt=qwen3-asr
-if [[ ${BLOODFALL_ASR_BACKEND:-} == whisper-lite ]]; then stt=whisper-lite; fi
+# Match parse_asr_backend_pref without Bash 4 case conversion. Keep internal spaces.
+pref=$(printf '%s' "${BLOODFALL_ASR_BACKEND:-}" | tr '[:upper:]' '[:lower:]')
+pref=${pref#"${pref%%[![:space:]]*}"}
+pref=${pref%"${pref##*[![:space:]]}"}
+case $pref in
+    whisper-lite|whisper_lite|whisper|lite) stt=whisper-lite ;;
+    auto) stt='(qwen3-asr|whisper-lite)' ;;
+    *) stt=qwen3-asr ;;
+esac
 for backend in vad=silero "stt=$stt"; do
-    if ! grep -Fxq "$backend" "$log"; then
+    if ! grep -Exq "$backend" "$log"; then
         echo "Expected $backend" >&2
         exit 1
     fi
