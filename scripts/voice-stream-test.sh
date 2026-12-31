@@ -4,24 +4,32 @@ umask 077
 cd "$(dirname "$0")/.."
 
 guard=1
+sandbox=1
 installed=0
 db=${BLOOD_DB:-/tmp/bf-db-pb-harness}
 while (($#)); do
     case $1 in
         --skip-symbol-guard) guard=0 ;;
         --installed) installed=1 ;;
+        --no-sandbox) sandbox=0 ;;
         --db) db=${2:?Expected a Blood database directory}; shift ;;
-        *) echo "Usage: $0 [--installed] [--skip-symbol-guard] [--db DIR]" >&2; exit 2 ;;
+        *) echo "Usage: $0 [--installed] [--skip-symbol-guard] [--no-sandbox] [--db DIR]" >&2; exit 2 ;;
     esac
     shift
 done
 
 if ((guard)); then
-    sources=$(find pkg app tests -type f \( -name '*.m' -o -name '*.mm' -o -name '*.c' -o -name '*.h' -o -name '*.swift' \))
+    sources=$(find pkg app tests -type f \( -name '*.m' -o -name '*.mm' -o -name '*.c' -o -name '*.h' -o -name '*.swift' -o -name '*.py' \))
     if [[ -n $sources ]]; then
         printf 'Found non-Blood sources:\n%s\n' "$sources" >&2
         exit 1
     fi
+    for manifest in pkg/{core,sim}/package.blood; do
+        if ! grep -Eq '^[[:space:]]*caps:[[:space:]]*\[\][[:space:]]*$' "$manifest" || grep -Fq '.Net' "$manifest"; then
+            echo "Expected caps: [] and no .Net in $manifest" >&2
+            exit 1
+        fi
+    done
     binary=dist/BloodFall.app/Contents/MacOS/BloodFall
     if ((installed)) || [[ ! -x $binary ]]; then binary=$HOME/Applications/BloodFall.app/Contents/MacOS/BloodFall; fi
     exports=$(nm -gU "$binary" | awk '$2 == "T" {print $3}')
@@ -100,8 +108,24 @@ PERL
 )
 
 log="$BLOODFALL_STREAM_DIR/probe.log"
-blood --db "$db" run fall.macos.voice_stream_probe 2>&1 | tee "$log"
-for backend in vad=silero stt=qwen3-asr; do
+probe=(blood --db "$db" run --offline fall.macos.voice_stream_probe)
+if ((sandbox)); then
+    SANDBOX_PROFILE='(version 1)(allow default)(deny network*)'
+    # Require EPERM from Perl itself, not a refused connection or a sandbox startup error.
+    # shellcheck disable=SC2016 # Perl owns $s and $!.
+    if control=$(LC_ALL=C sandbox-exec -p "$SANDBOX_PROFILE" /usr/bin/perl -MIO::Socket::INET -e '
+        my $s = IO::Socket::INET->new(PeerAddr => "127.0.0.1", PeerPort => 9, Proto => "tcp", Timeout => 1) or die $!; exit 0' 2>&1) ||
+        [[ $control != 'Operation not permitted at -e line '* ]]; then
+        echo "Expected sandbox to deny localhost TCP connect: ${control:-connect succeeded}" >&2
+        exit 1
+    fi
+    probe=(sandbox-exec -p "$SANDBOX_PROFILE" "${probe[@]}")
+fi
+"${probe[@]}" 2>&1 | tee "$log"
+
+stt=qwen3-asr
+if [[ ${BLOODFALL_ASR_BACKEND:-} == whisper-lite ]]; then stt=whisper-lite; fi
+for backend in vad=silero "stt=$stt"; do
     if ! grep -Fxq "$backend" "$log"; then
         echo "Expected $backend" >&2
         exit 1

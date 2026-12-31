@@ -1,0 +1,242 @@
+namespace fall.core
+
+pub const WHISPER_EOT: u32 = 50256
+pub const WHISPER_SOT: u32 = 50257
+pub const WHISPER_NO_SPEECH: u32 = 50361
+pub const WHISPER_NO_TIMESTAMPS: u32 = 50362
+pub const WHISPER_TS_BEGIN: u32 = 50363
+pub const WHISPER_TS_LAST: u32 = 51863
+pub const WHISPER_N_VOCAB: u32 = 51864
+/// At most this many tokens are sampled per window.
+pub const WHISPER_SAMPLE_LEN: u32 = 224
+/// 32-bit words of the suppress mask: one bit per vocabulary entry.
+pub const WHISPER_MASK_WORDS: u32 = 1621
+
+priv const WHISPER_SUPPRESS: [u32; 91] = [1, 2, 7, 8, 9, 10, 14, 25, 26, 27, 28, 29, 31, 58, 59, 60, 61, 62, 63, 90, 91, 92, 93,
+    357, 366, 438, 532, 685, 705, 796, 930, 1058, 1220, 1267, 1279, 1303, 1343, 1377, 1391, 1635, 1782, 1875, 2162,
+    2361, 2488, 3467, 4008, 4211, 4600, 4808, 5299, 5855, 6329, 7203, 9609, 9959, 10563, 10786, 11420, 11709,
+    11907, 13163, 13697, 13700, 14808, 15306, 16410, 16791, 17992, 19203, 19510, 20724, 22305, 22935, 27007,
+    30109, 30420, 33409, 34949, 40283, 40493, 40549, 47282, 49146, 50257, 50357, 50358, 50359, 50360, 50361, 50362]
+
+/// `"` and ` "`.
+priv const WHISPER_QUOTES: [u32; 2] = [1, 366]
+
+/// The suppress mask as little-endian u32 words: bit `id % 32` of word `id / 32`.
+pub fn whisper_suppress_mask() -> Vec<u8> {
+    let words: Vec<u32> = Vec.filled(WHISPER_MASK_WORDS.to_u64(), 0u32)
+    for id in WHISPER_SUPPRESS { words[(id / 32).to_u64()] = words[(id / 32).to_u64()] | (1u32 << (id % 32)) }
+    let out: Vec<u8> = []
+    for w in words { out.push_u32_le(w) }
+    out
+}
+
+/// The mask for decoding without timestamps: the same, but double quotes stay allowed. With them
+/// banned, the model skips whole sentences of quoted dialogue.
+pub fn whisper_text_mask() -> Vec<u8> {
+    let out = whisper_suppress_mask()
+    for id in WHISPER_QUOTES { out[(id / 8).to_u64()] = out[(id / 8).to_u64()] & (255u32 ^ (1u32 << (id % 8))).to_u8() }
+    out
+}
+
+/// `{text_lo, text_hi, ts_lo, ts_hi}`, two half-open ranges of allowed IDs after `sampled` (the
+/// tokens after the start token).
+pub fn whisper_next_ranges(sampled: [u32]) -> [u32; 4] {
+    let n = sampled.len()
+    if n == 0 { return [0, 0, WHISPER_TS_BEGIN, WHISPER_TS_BEGIN + 51] }
+    let last = sampled[n - 1]
+    if last >= WHISPER_TS_BEGIN {
+        if n == 1 || sampled[n - 2] >= WHISPER_TS_BEGIN { return [0, WHISPER_TS_BEGIN, 0, 0] }
+        return [WHISPER_EOT, WHISPER_TS_BEGIN, last, WHISPER_N_VOCAB]
+    }
+    let ts_lo: u32 = WHISPER_TS_BEGIN
+    for i in 0u64..n { if sampled[i] >= WHISPER_TS_BEGIN { ts_lo = sampled[i] + 1 } }
+    [0, WHISPER_TS_BEGIN, ts_lo, WHISPER_N_VOCAB]
+}
+
+/// The sum of all log-probabilities, the end token's included, over the token count plus 1.
+pub fn whisper_avg_logprob(sum: f64, n_tokens: u64) -> f32 { (sum / (n_tokens.to_f64() + 1.0)).to_f32() }
+
+pub fn whisper_is_hallucination(no_speech: f32, avg_logprob: f32) -> bool {
+    no_speech > 0.6f32 && avg_logprob < -0.5f32
+}
+
+pub fn whisper_decode_tokens(vocab: [Vec<u8>], tokens: [u32]) -> str {
+    let bytes: Vec<u8> = []
+    for id in tokens {
+        if id < WHISPER_EOT && id.to_u64() < vocab.len() {
+            for byte in vocab[id.to_u64()] { bytes.push(byte) }
+        }
+    }
+    (std.text.from_utf8_slice(bytes) ?? "").trim()
+}
+
+@derive(Copy, Eq)
+pub struct WhisperChunk { pub first: u32, pub n: u32, pub ctx: u32 }
+
+pub fn whisper_trim_ctx(n_frames: u32, trim: bool) -> u32 {
+    let want = (n_frames / 2 + 64 + 63) / 64 * 64
+    if trim && want < 1500 { want } else { 1500 }
+}
+
+/// Search 200 ms windows in 10 ms frames. Greedy chunks favor later ties, lanes earlier ones.
+priv fn whisper_quietest(energy: [u64], lo: u64, hi: u64, latest: bool) -> u64 {
+    let at = lo
+    let best: u64 = 0
+    for j in lo..hi {
+        let start = if j < 10 { 0u64 } else { j - 10 }
+        let end = if j + 10 > energy.len() { energy.len() } else { j + 10 }
+        let sum: u64 = 0
+        for k in start..end { sum += energy[k] }
+        if j == lo || sum < best || (latest && sum == best) { best = sum; at = j }
+    }
+    at
+}
+
+pub fn whisper_plan_chunks(energy: [u64], lo: u64, hi: u64, trim: bool) -> Vec<WhisperChunk> {
+    let chunks: Vec<WhisperChunk> = []
+    if hi == 0 || lo > hi { return chunks }
+    let first: u64 = 0
+    while first < energy.len() {
+        let end = energy.len()
+        if end - first > hi {
+            let step = if lo == 0 { 1u64 } else { lo }
+            end = whisper_quietest(energy, first + step, first + hi, true)
+        }
+        for k in first..end {
+            if energy[k] > 160 {
+                let n = (end - first).to_u32()
+                chunks.push(WhisperChunk { first: first.to_u32(), n: n, ctx: whisper_trim_ctx(n, trim) })
+                break
+            }
+        }
+        first = end
+    }
+    chunks
+}
+
+pub fn whisper_plan_cuts(energy: [u64], max_lanes: u32) -> Vec<u32> {
+    let n = energy.len()
+    let lanes = n / 3000
+    if lanes > max_lanes.to_u64() { lanes = max_lanes.to_u64() }
+    let cuts: Vec<u32> = [0]
+    for i in 1u64..lanes {
+        let mid = n * i / lanes
+        cuts.push(whisper_quietest(energy, mid - 500, mid + 500, false).to_u32())
+    }
+    cuts.push(n.to_u32())
+    cuts
+}
+
+pub const WHISPER_GGML_MAGIC: u32 = 0x67676d6c
+
+@derive(Copy, Eq)
+pub struct WhisperConfig {
+    pub n_vocab: u32
+    pub n_audio_ctx: u32
+    pub n_audio_state: u32
+    pub n_audio_head: u32
+    pub n_audio_layer: u32
+    pub n_text_ctx: u32
+    pub n_text_state: u32
+    pub n_text_head: u32
+    pub n_text_layer: u32
+    pub n_mels: u32
+    pub ftype: u32
+}
+
+@derive(Copy, Eq)
+pub struct WhisperTensorMeta {
+    pub ftype: u32
+    pub n_dims: u32
+    pub d0: u32
+    pub d1: u32
+    pub d2: u32
+    pub data_offset: u64
+    pub byte_len: u64
+}
+
+pub struct WhisperParsedHeader {
+    pub config: WhisperConfig
+    pub mel_filters: Vec<f32>
+    pub vocab: Vec<Vec<u8>>
+    pub tensor_names: Vec<str>
+    pub tensors: Vec<WhisperTensorMeta>
+}
+
+priv fn whisper_word(data: [u8], at: u64) -> u32 { std.bytes.load_u32_le(data, at) }
+
+/// Leave tensor payloads in the input. Check each size against remaining bytes before multiplying.
+pub fn whisper_parse_ggml(data: [u8]) -> Result<WhisperParsedHeader, str> {
+    if data.len() < 56 { return .Err("truncated GGML header") }
+    if whisper_word(data, 0) != WHISPER_GGML_MAGIC { return .Err("invalid GGML magic") }
+    let config = WhisperConfig {
+        n_vocab: whisper_word(data, 4), n_audio_ctx: whisper_word(data, 8),
+        n_audio_state: whisper_word(data, 12), n_audio_head: whisper_word(data, 16), n_audio_layer: whisper_word(data, 20),
+        n_text_ctx: whisper_word(data, 24), n_text_state: whisper_word(data, 28), n_text_head: whisper_word(data, 32),
+        n_text_layer: whisper_word(data, 36), n_mels: whisper_word(data, 40), ftype: whisper_word(data, 44),
+    }
+    if config.ftype > 1 { return .Err("unsupported GGML file type") }
+    let rows = whisper_word(data, 48)
+    let cols = whisper_word(data, 52)
+    if rows == 0 || rows != config.n_mels || cols == 0 { return .Err("invalid mel filter shape") }
+    let count = rows.to_u64() * cols.to_u64()
+    let pos: u64 = 56
+    if count > (data.len() - pos) / 4 { return .Err("truncated mel filters") }
+    let filters: Vec<f32> = []
+    for _i in 0u64..count {
+        filters.push(std.f32.from_bits(whisper_word(data, pos)))
+        pos += 4
+    }
+    if data.len() - pos < 4 { return .Err("missing vocabulary size") }
+    let n_vocab = whisper_word(data, pos)
+    pos += 4
+    if n_vocab > config.n_vocab { return .Err("oversized vocabulary") }
+    let vocab: Vec<Vec<u8>> = []
+    for _i in 0u32..n_vocab {
+        if data.len() - pos < 4 { return .Err("missing token size") }
+        let len = whisper_word(data, pos).to_u64()
+        pos += 4
+        if len > data.len() - pos { return .Err("truncated token") }
+        let token: Vec<u8> = []
+        for i in pos..(pos + len) { token.push(data[i]) }
+        vocab.push(move token)
+        pos += len
+    }
+    let names: Vec<str> = []
+    let tensors: Vec<WhisperTensorMeta> = []
+    let seen: Map<str, u64> = Map.new()
+    while pos < data.len() {
+        if data.len() - pos < 12 { return .Err("truncated tensor header") }
+        let nd = whisper_word(data, pos)
+        let len = whisper_word(data, pos + 4).to_u64()
+        let ty = whisper_word(data, pos + 8)
+        pos += 12
+        if nd == 0 || nd > 3 || len == 0 || len > 256 || ty > 1 { return .Err("invalid tensor header") }
+        let rest = nd.to_u64() * 4 + len
+        if rest > data.len() - pos { return .Err("truncated tensor dimensions or name") }
+        let offset = pos + rest
+        let dims = [1u32, 1u32, 1u32]
+        let bytes: u64 = if ty == 0 { 4 } else { 2 }
+        for i in 0u64..nd.to_u64() {
+            let d = whisper_word(data, pos)
+            pos += 4
+            if d == 0 || d > 0x7fffffff || d.to_u64() > (data.len() - offset) / bytes { return .Err("invalid or truncated tensor") }
+            dims[i] = d
+            bytes *= d.to_u64()
+        }
+        let name = std.text.from_utf8_slice(data[pos..offset]) ?? return .Err("invalid UTF-8 tensor name")
+        if seen.contains(name) { return .Err("duplicate tensor name") }
+        seen.insert(name.clone(), names.len())
+        names.push(move name)
+        tensors.push(WhisperTensorMeta { ftype: ty, n_dims: nd, d0: dims[0], d1: dims[1], d2: dims[2], data_offset: offset, byte_len: bytes })
+        pos = offset + bytes
+    }
+    .Ok(WhisperParsedHeader { config: config, mel_filters: move filters, vocab: move vocab, tensor_names: move names, tensors: move tensors })
+}
+
+pub fn whisper_find_tensor(hdr: WhisperParsedHeader, name: str) -> Option<WhisperTensorMeta> {
+    for i in 0u64..hdr.tensor_names.len() {
+        if hdr.tensor_names[i] == name { return .Some(hdr.tensors[i]) }
+    }
+    .None
+}

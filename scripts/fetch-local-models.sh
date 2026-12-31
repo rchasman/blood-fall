@@ -6,7 +6,7 @@ models=${BLOOD_FALL_MODELS:-"$HOME/Library/Application Support/blood-fall/models
 lock="$root/scripts/local-models.lock"
 
 usage() {
-    echo "Usage: $0 {dylib|vad|asr|speaker|all} ..." >&2
+    echo "Usage: $0 {dylib|vad|asr|speaker|whisper-lite|all} ..." >&2
     exit 2
 }
 
@@ -23,6 +23,7 @@ fetch_model() {
         vad) bytes=1241056 ;;
         asr) bytes=2185030624 ;;
         speaker) bytes=26530309 ;;
+        whisper-lite) bytes=147964211 ;;
         *) usage ;;
     esac
     for cache in "$HOME/Library/Application Support/"{com.kitlangton.Hex,Hex}/models; do
@@ -53,7 +54,7 @@ fetch_group() {
     local wanted=$1 dir=$models group archive_sha output_sha url member dest target archive
     case $wanted in
         dylib) dir="$root/build/vendor" ;;
-        vad|asr|speaker) ;;
+        vad|asr|speaker|whisper-lite) ;;
         all) fetch_group dylib; fetch_group vad; fetch_group asr; fetch_group speaker; return ;;
         *) usage ;;
     esac

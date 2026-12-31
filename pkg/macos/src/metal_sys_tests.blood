@@ -1,0 +1,166 @@
+namespace fall.macos
+
+test "test_metal_sys_compile_error_reports_nserror" {
+    provide { std.Unsafe } { provide { MetalSystem } {
+        let diagnostic = try {
+            let gpu = MetalGpu.open("not valid metal {{{")?
+            gpu.close()
+            ""
+        } catch { MetalError { message } => message }
+        // A missing device or an empty NSError description is not a compiler diagnostic.
+        assert diagnostic.contains("error:") && diagnostic.contains("not valid metal")
+    } }
+}
+
+test "test_metal_sys_vector_add_and_params" {
+    provide { std.Unsafe } { provide { MetalSystem } {
+        let gpu = MetalGpu.open(r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void add_pairs(device const float *a [[buffer(0)]],
+                      device const float *b [[buffer(1)]],
+                      device float *out [[buffer(2)]],
+                      constant uint2 &params [[buffer(3)]],
+                      threadgroup float *sums [[threadgroup(0)]],
+                      uint i [[thread_position_in_grid]],
+                      uint lane [[thread_index_in_threadgroup]],
+                      uint width [[threads_per_threadgroup]]) {
+    sums[lane] = a[i] + b[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    out[i] = sums[lane ^ 1u] + float(params.x * width + params.y);
+}
+"#)?
+        defer gpu.close()
+        let pipe = gpu.pipeline("add_pairs", [])?
+        defer pipe.release()
+        assert gpu.info(0) >= 516 && gpu.info(1) > 0
+        assert pipe.info(0) >= 32 && pipe.info(1) > 0
+
+        let a = gpu.buffer(512)?
+        defer a.release()
+        let b = gpu.buffer(516)?
+        defer b.release()
+        let c = gpu.buffer(512)?
+        defer c.release()
+        let set = gpu.resident([a, b, c])?
+        defer gpu.release_residency(set)
+        assert set != 0
+        let left = std.bytes.Bytes.new()
+        let right = std.bytes.Bytes.new()
+        for i in 0u32..128u32 {
+            left.push_u32_le((i + 1).to_f32().to_bits())
+            right.push_u32_le((2 * i + 3).to_f32().to_bits())
+        }
+        a.write(0, left)?
+        b.write(0, right)?
+
+        let enc = gpu.begin()?
+        enc.pipeline(pipe)
+        enc.buffer(0, a, 0)?
+        enc.buffer(1, b, 0)?
+        enc.buffer(2, c, 0)?
+        enc.u32s(3, [2u32, 3u32])?
+        enc.threadgroup_mem(0, 128)?
+        enc.dispatch(4, 1, 1, 32, 1, 1)?
+        enc.barrier()
+        enc.buffer(0, c, 0)?
+        enc.buffer(2, a, 0)?
+        enc.u32s(3, [1u32, 5u32])?
+        enc.dispatch(4, 1, 1, 32, 1, 1)?
+        enc.commit()
+        let span = enc.wait()?
+        assert span.start_ns > 0 && span.end_ns >= span.start_ns
+
+        a.copy_to(0, b, 4, 512)?
+        let first: [u8; 512] = [0; 512]
+        let copied: [u8; 512] = [0; 512]
+        c.read(0, mut first)?
+        b.read(4, mut copied)?
+        // Each pass exchanges adjacent lanes. Width 32 adds biases of 67 and 37.
+        for i in 0u64..128u64 {
+            let neighbor = i ^ 1
+            assert std.f32.from_bits(std.bytes.load_u32_le(first, i * 4)) == (3 * neighbor + 71).to_f32()
+            assert std.f32.from_bits(std.bytes.load_u32_le(copied, i * 4)) == (3 * i + 2 * neighbor + 111).to_f32()
+        }
+    } }
+}
+
+test "test_metal_sys_function_constants" {
+    provide { std.Unsafe } { provide { MetalSystem } {
+        let gpu = MetalGpu.open(r#"
+#include <metal_stdlib>
+using namespace metal;
+constant uint SCALE [[function_constant(0)]];
+kernel void scale_values(device uint *out [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    out[i] = (i + 1u) * SCALE;
+}
+"#)?
+        defer gpu.close()
+        let three = gpu.pipeline("scale_values", [3u32])?
+        defer three.release()
+        let seven = gpu.pipeline("scale_values", [7u32])?
+        defer seven.release()
+        let a = gpu.buffer(64)?
+        defer a.release()
+        let b = gpu.buffer(64)?
+        defer b.release()
+        let enc = gpu.begin()?
+        enc.pipeline(three)
+        enc.buffer(0, a, 0)?
+        enc.dispatch(1, 1, 1, 16, 1, 1)?
+        enc.pipeline(seven)
+        enc.buffer(0, b, 0)?
+        enc.dispatch(1, 1, 1, 16, 1, 1)?
+        enc.commit()
+        let _ = enc.wait()?
+        let triples: [u8; 64] = [0; 64]
+        let sevens: [u8; 64] = [0; 64]
+        a.read(0, mut triples)?
+        b.read(0, mut sevens)?
+        for i in 0u64..16u64 {
+            assert std.bytes.load_u32_le(triples, i * 4) == (i.to_u32() + 1) * 3
+            assert std.bytes.load_u32_le(sevens, i * 4) == (i.to_u32() + 1) * 7
+        }
+    } }
+}
+
+test "test_metal_sys_mmap_zero_copy" {
+    provide { std.Unsafe } { provide { std.sys.Host, MetalSystem } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("samples.f32")?
+        let samples = Vec.with_capacity<u8>(4096)
+        for i in 0u32..1024u32 { samples.push_u32_le((i.to_f32() - 512.5f32).to_bits()) }
+        std.sys.Fs.write(path, samples)?
+
+        let gpu = MetalGpu.open(r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void twice(device const float *in [[buffer(0)]], device float *out [[buffer(1)]],
+                  uint i [[thread_position_in_grid]]) {
+    out[i] = 2.0f * in[i];
+}
+"#)?
+        defer gpu.close()
+        let pipe = gpu.pipeline("twice", [])?
+        defer pipe.release()
+        let (mapped, file_len) = gpu.map_file(path)?
+        defer mapped.release()
+        assert file_len == 4096
+        let output = gpu.buffer(file_len)?
+        defer output.release()
+        let enc = gpu.begin()?
+        enc.pipeline(pipe)
+        enc.buffer(0, mapped, 0)?
+        enc.buffer(1, output, 0)?
+        enc.dispatch(16, 1, 1, 64, 1, 1)?
+        enc.commit()
+        let _ = enc.wait()?
+        let raw: [u8; 4096] = [0; 4096]
+        output.read(0, mut raw)?
+        for i in 0u64..1024u64 {
+            let value = std.f32.from_bits(std.bytes.load_u32_le(raw, 4 * i))
+            assert value == (2 * i).to_f32() - 1025.0f32
+        }
+    } }
+}
