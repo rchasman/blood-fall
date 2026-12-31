@@ -45,6 +45,9 @@ priv struct Step {
     priv receipt_ax: u64 = 0
     priv verified_ax: Option<u64> = .None
     priv pixel_changed: bool = false
+    priv pending_requires: Vec<Action> = []
+    priv shown_seq: u64 = 0
+    priv reply_parsed: bool = false
     priv pending_cases: Vec<WatchCase> = []
     priv pending_cases_bad: bool = false
     priv observed_ax: Option<u64> = .None
@@ -78,6 +81,12 @@ priv struct Step {
 }
 
 priv struct RunState {
+    priv news: NewsLog = news_log_new()
+    priv news_focus: str = ""
+    priv motion_tracker: MotionDigestTracker = MotionDigestTracker {}
+    priv written_fields: Vec<WrittenField> = []
+    priv form_place: str = ""
+    priv last_held_commit: Option<(u64, str)> = .None
     priv supervisor: Supervisor = Supervisor {}
     priv auth: Authority
     priv scene: Scene
@@ -96,6 +105,42 @@ priv struct RunState {
     priv clicked_toggles: Vec<Element> = []
 }
 
+priv fn agent_dsl_input(mut run: RunState, mut step: Step, raw: Action) -> Result<Action, str> needs { Desktop, Ui, Clock } {
+    let checked = turn_check_input(mut run, mut step, raw, 200)
+    if !(checked is .Continue) {
+        if checked is .Failed(reason) { return .Err(reason.clone()) }
+        return .Err(run.transcript.receipt.clone())
+    }
+    let action = if step.awaited_snap is .Some(original) {
+        agent_rebind_action(original, step.snap, raw) ?? return .Err("Target changed before input")
+    } else { raw.clone() }
+    if agent_form_hold(mut run, step, action) is .Some(reason) { return .Err(reason.clone()) }
+    .Ok(move action)
+}
+
+priv fn agent_dsl_wait(mut run: RunState, mut step: Step, action: Action) -> ExecOutcome needs { Desktop, Ui, Clock, AgentExecutor } {
+    let start = Clock.now_ms()
+    let waited = provide { Trace.Off } { agent_await_condition(mut run, mut step, action, 200) }
+    let ok = waited is .Continue
+    let message = match waited {
+        .Failed(reason) => reason.clone(),
+        .Interrupted => "Stopped (interrupted)",
+        .Look | .Continue => run.transcript.receipt.clone(),
+        _ => "Wait interrupted",
+    }
+    ExecOutcome { ok, message, denied: false, finished: false, needs_vision: false, ui_changed: false, duration_ms: (Clock.now_ms() - start).to_f64() }
+}
+
+priv fn agent_dsl_receipt(mut run: RunState, step: Step, action: Action, mut out: ExecOutcome) needs { AgentExecutor } {
+    if !out.ok {
+        if AgentExecutor.confirmation_change() is .Some(issue) {
+            out.denied = false
+            out.message = focus_issue_message(issue)
+        }
+    }
+    if out.ok { agent_record_write(mut run, step.snap, action) }
+}
+
 priv fn agent_dsl(lines: str, mode: Mode, origin: Origin) -> Vec<ExecOutcome> needs { Desktop, Clock, Ui, AgentExecutor } {
     let initial = agent_epochs()
     let epochs = initial.baseline()
@@ -106,48 +151,39 @@ priv fn agent_dsl(lines: str, mode: Mode, origin: Origin) -> Vec<ExecOutcome> ne
     let actions = parser.feed(lines)
     for tail in parser.finish(true) { actions.push(tail.clone()) }
     let outcomes: Vec<ExecOutcome> = []
-    let ui_changed = false
-    let focus = Focus.Observed
     let nonce = Clock.now_ms()
-    for action in actions {
+    let run = agent_start("", mode, AgentThread.new(), nonce, initial)
+    let step = agent_step_new(agent_event(0, "ax", 0.0, false), move snapshot)
+    agent_observation_baseline(mut run, mut step)
+    for raw in actions {
         if agent_cancelled(epochs) {
             outcomes.push(agent_error("Stopped (interrupted)"))
             break
         }
-        if action is .Ignore { break }
-        if action is .Note(_) || action is .Goal(_) { continue }
+        if raw is .Ignore { break }
+        if raw is .Note(_) || raw is .Goal(_) { continue }
+        if raw is .RequireText { .. } || raw is .RequireValue { .. } { step.pending_requires.push(raw.clone()); continue }
+        let action = match move agent_dsl_input(mut run, mut step, raw) {
+            .Ok(resolved) => resolved,
+            .Err(reason) => { outcomes.push(agent_error(reason)); break },
+        }
         let basis = ""
         let blocker: Option<ModalBlocker> = .None
-        if agent_focus_jumped(mut focus, snapshot, action, .None, mut basis, mut blocker) {
+        if agent_focus_jumped(mut step.focus, step.snap, action, .None, mut basis, mut blocker) {
             outcomes.push(agent_error("Focused app changed"))
             break
         }
-        if action is .AwaitText { .. } || action is .AwaitValue { .. } {
-            let start = Clock.now_ms()
-            let run = agent_start("", mode, AgentThread.new(), start, initial)
-            let step = agent_step_new(agent_event(0, "ax", 0.0, false), snapshot.clone())
-            step.ui_changed = ui_changed
-            let waited = provide { Trace.Off } { agent_await_condition(mut run, mut step, action, 200) }
-            let ok = waited is .Continue
-            let message = match waited {
-                .Failed(reason) => reason.clone(),
-                .Interrupted => "Stopped (interrupted)",
-                .Look | .Continue => run.transcript.receipt.clone(),
-                _ => "Wait interrupted",
-            }
-            outcomes.push(ExecOutcome { ok, message, denied: false, finished: false, needs_vision: false, ui_changed: false, duration_ms: (Clock.now_ms() - start).to_f64() })
+        if action is .AwaitText { .. } || action is .AwaitValue { .. } || action is .AwaitNews { .. } {
+            let out = agent_dsl_wait(mut run, mut step, action)
+            let ok = out.ok
+            outcomes.push(move out)
             if !ok { break }
             continue
         }
-        let out = AgentExecutor.execute(action, snapshot, .None, mode, origin, nonce + outcomes.len() * 65, .None, epochs, mut grants, nonce, mut undo, nonce)
-        if !out.ok {
-            if AgentExecutor.confirmation_change() is .Some(issue) {
-                out.denied = false
-                out.message = focus_issue_message(issue)
-            }
-        }
-        if out.ui_changed { ui_changed = true; agent_track_focus(mut focus, action) }
-        let _ = agent_guard(mut out, action, snapshot, 200, epochs)
+        let out = AgentExecutor.execute(action, step.snap, .None, mode, origin, nonce + outcomes.len() * 65, .None, epochs, mut grants, nonce, mut undo, nonce)
+        agent_dsl_receipt(mut run, step, action, mut out)
+        if out.ui_changed { step.ui_changed = true; agent_track_focus(mut step.focus, action) }
+        let _ = agent_guard(mut out, action, step.snap, 200, epochs)
         let stop = !out.ok || out.finished || out.needs_vision
         outcomes.push(move out)
         if stop { break }
@@ -275,11 +311,11 @@ priv fn agent_observe_fenced(mut run: RunState, config: AgentConfig) -> Result<S
     .Ok(move step)
 }
 
-priv fn agent_refresh_targets(run: RunState, mut step: Step, config: AgentConfig, exact: bool = false) -> StepOutcome needs { Desktop, Ui, Clock } {
+priv fn agent_refresh_targets(run: RunState, mut step: Step, max_elements: u64, exact: bool = false) -> StepOutcome needs { Desktop, Ui, Clock } {
     let revision = Desktop.ax_change_count()
     let budget = agent_remaining(run, 100)
     if budget == 0 { return turn_fault(run, .Expired) }
-    let fresh = Desktop.capture_snapshot(config.ax_max_elements, budget) catch {
+    let fresh = Desktop.capture_snapshot(max_elements, budget) catch {
         DesktopError { .. } => return .Look,
     }
     if context_place(fresh.bundle_id, fresh.app_name, fresh.window_title).is_none() {
@@ -297,34 +333,47 @@ priv fn agent_refresh_targets(run: RunState, mut step: Step, config: AgentConfig
     .Continue
 }
 
+priv fn agent_control(mut run: RunState, mut step: Step, raw: Action, config: AgentConfig) -> Option<StepOutcome> needs { AgentExecutor, Desktop, Model, Ui, Clock, Trace } {
+    if raw is .RequireText { .. } || raw is .RequireValue { .. } {
+        step.pending_requires.push(raw.clone())
+        return .Some(.Continue)
+    }
+    if raw is .Rejected(err) {
+        step.pending_cases = []
+        step.pending_cases_bad = true
+        return .Some(agent_look_receipt(mut run, "Invalid command: $err"))
+    }
+    if !step.pending_requires.is_empty() && (raw is .OnCase(_) || raw is .Arm(_) || raw is .When { .. } || raw is .Policy(_)) {
+        return .Some(agent_look_receipt(mut run, "A requirement must precede a direct input"))
+    }
+    if raw is .OnCase(c) {
+        if !config.enable_watchers { return .Some(agent_look_receipt(mut run, "Watchers disabled")) }
+        if !step.pending_cases_bad { step.pending_cases.push(c.clone()) }
+        return .Some(.Continue)
+    }
+    if raw is .Arm(ms) {
+        if !config.enable_watchers { return .Some(agent_look_receipt(mut run, "Watchers disabled")) }
+        if step.pending_cases_bad { return .Some(agent_look_receipt(mut run, "Invalid watcher batch")) }
+        if watch_cases_validate_batch(step.pending_cases) is .Err(err) { return .Some(agent_look_receipt(mut run, err)) }
+        return .Some(agent_race(mut run, mut step, ms, config))
+    }
+    if raw is .Policy(src) { return .Some(agent_run_policy(mut run, mut step, src, config)) }
+    .None
+}
+
 priv fn agent_dispatch(mut run: RunState, mut step: Step, batch: Vec<Action>, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Model, Ui, Clock, Trace } {
     let short_wait = regime_current(run.scene.regime) == .Live || !step.countdown.is_empty()
     let profile = turn_profile(step.route, run.scene.motion.active, short_wait, run.policy.unattended)
     for raw in batch {
+        step.reply_parsed = true
         let polled = agent_poll(mut run, mut step)
         if !(polled is .Continue) { return polled }
         let held = agent_hold_for_speech(mut run, mut step)
         if !(held is .Continue) { return held }
-        if raw is .AwaitNews { .. } || raw is .RequireText { .. } || raw is .RequireValue { .. } {
-            return agent_look_receipt(mut run, "Screen condition unavailable")
+        if agent_control(mut run, mut step, raw, config) is .Some(outcome) {
+            if outcome is .Continue { continue }
+            return outcome
         }
-        if raw is .Rejected(err) {
-            step.pending_cases = []
-            step.pending_cases_bad = true
-            return agent_look_receipt(mut run, "Invalid command: $err")
-        }
-        if raw is .OnCase(c) {
-            if !config.enable_watchers { return agent_look_receipt(mut run, "Watchers disabled") }
-            if !step.pending_cases_bad { step.pending_cases.push(c.clone()) }
-            continue
-        }
-        if raw is .Arm(ms) {
-            if !config.enable_watchers { return agent_look_receipt(mut run, "Watchers disabled") }
-            if step.pending_cases_bad { return agent_look_receipt(mut run, "Invalid watcher batch") }
-            if watch_cases_validate_batch(step.pending_cases) is .Err(err) { return agent_look_receipt(mut run, err) }
-            return agent_race(mut run, mut step, ms, config)
-        }
-        if raw is .Policy(src) { return agent_run_policy(mut run, mut step, src, config) }
         if raw is .Goal(op) {
             let now = Clock.now_ms()
             let at = now - std.num.min(now, run.auth.started_ms)
@@ -342,9 +391,12 @@ priv fn agent_dispatch(mut run: RunState, mut step: Step, batch: Vec<Action>, co
             .Ok(mapped) => mapped.clone(),
             .Err(reason) => { run.transcript.receipt_ax = .None; run.transcript.receipt = reason.clone(); return .Look },
         }
+        let guarded = !step.pending_requires.is_empty() && (mapped_action.causes_ui_change() || mapped_action is .Move(_))
+        let checked = turn_check_input(mut run, mut step, mapped_action, config.ax_max_elements)
+        if !(checked is .Continue) { return checked }
         let element = gate_primary(mapped_action) is .Some(.Element(_)) || gate_destination(mapped_action) is .Some(.Element(_))
         if step.snap_stale && (element || mapped_action is .AwaitValue { .. }) {
-            if !(agent_refresh_targets(run, mut step, config) is .Continue) { return .Look }
+            if !(agent_refresh_targets(run, mut step, config.ax_max_elements) is .Continue) { return .Look }
         }
         let action = if step.awaited_snap is .Some(old_snap) {
             match agent_rebind_action(old_snap, step.snap, mapped_action, step.exact_rebind) {
@@ -352,13 +404,16 @@ priv fn agent_dispatch(mut run: RunState, mut step: Step, batch: Vec<Action>, co
                 .None => return agent_void_target(mut run, mapped_action, step.exact_rebind),
             }
         } else { mapped_action.clone() }
+        if guarded && step.observed_ax != .Some(Desktop.ax_change_count()) {
+            return agent_look_receipt(mut run, "AX changed during require. No input sent.")
+        }
         // AwaitValue has no gate target: the changing value is precisely what it observes.
         if element && run.mode != .Guide && run.mode != .DryRun && step.observed_ax is .Some(revision) &&
             Desktop.ax_change_count() != revision {
             let .Some(live) = Desktop.focused_context() else { return agent_void_target(mut run, action, true) }
             if !agent_target_surface(step.snap, live) { return agent_void_target(mut run, action, true) }
             if !agent_handles_current(step.snap, action) {
-                let refreshed = agent_refresh_targets(run, mut step, config, true)
+                let refreshed = agent_refresh_targets(run, mut step, config.ax_max_elements, true)
                 if refreshed is .Look { return agent_void_target(mut run, action, true) }
                 if !(refreshed is .Continue) { return refreshed }
                 let .Some(original) = step.awaited_snap else { return agent_void_target(mut run, action, true) }
@@ -432,6 +487,7 @@ priv fn agent_dispatch(mut run: RunState, mut step: Step, batch: Vec<Action>, co
         if commit is .Some(c) && commit_should_hold(run, step, c, config) {
             return commit_hold(mut run, step, action, c, Clock.now_ms())
         }
+        if agent_form_hold(mut run, step, action) is .Some(reason) { return agent_look_receipt(mut run, reason) }
         let resolved: Action = match action {
             .Scroll { dx, dy, at: .None } if run.policy.unattended => if step.frame is .Some(f) {
                 .Scroll { dx, dy, at: .Some(.Point(agent_unattended_scroll_point(step.snap, f))) }
@@ -461,7 +517,7 @@ priv fn agent_dispatch(mut run: RunState, mut step: Step, batch: Vec<Action>, co
         }
         if resolved is .WaitChange(_) { step.snap_stale = true }
         if is_await {
-            let refreshed = agent_refresh_targets(run, mut step, config)
+            let refreshed = agent_refresh_targets(run, mut step, config.ax_max_elements)
             if !(refreshed is .Continue) { return refreshed }
         }
         step.failed_action = "stream"
@@ -557,7 +613,7 @@ priv fn agent_act(mut run: RunState, mut step: Step, action: Action, config: Age
         }
         run.scripts_used += 1
     }
-    if action is .AwaitText { .. } || action is .AwaitValue { .. } {
+    if action is .AwaitText { .. } || action is .AwaitValue { .. } || action is .AwaitNews { .. } {
         return agent_await_condition(mut run, mut step, action, config.ax_max_elements)
     }
     let out = agent_execute_timed(mut run, mut step, action, .Agent)
@@ -619,6 +675,7 @@ priv fn agent_act(mut run: RunState, mut step: Step, action: Action, config: Age
         run.transcript.receipt = "Last action: ${action_log_label(failed)} -> FAIL (${out.message})"
         return agent_fault(run, out, status)
     }
+    agent_record_write(mut run, step.snap, action)
     if out.ui_changed {
         run.transcript.receipt = "Last action: ${action_log_label(action)} -> OK"
         run.transcript.receipt_ax = .Some(AxSummary { pid: step.snap.pid, bundle: step.snap.bundle_id.clone(), window: step.snap.window_title.clone(), controls: step.snap.elements.len() })
@@ -727,12 +784,22 @@ priv fn agent_regime_poll(mut run: RunState) needs { Model, Trace } {
     }
 }
 
+priv fn agent_acknowledge_news(mut news: NewsLog, step: Step, outcome: StepOutcome) {
+    if !step.reply_parsed { return }
+    match outcome {
+        .Continue | .Finished(_) | .Look | .AwaitHuman | .AwaitScreen => news_log_advance(mut news, step.shown_seq),
+        _ => {},
+    }
+}
+
 priv fn agent_stream_messages(mut run: RunState, mut step: Step, config: AgentConfig, command: Option<str>) -> StepOutcome needs { AgentExecutor, Desktop, Model, Clock, Ui, Trace } {
     let attempt: u64 = 0
     let interrupts = 0u64
     let watch = agent_watch_deliberation(run, command)
     while !agent_cancelled(run.auth.epochs) {
+        agent_observation_baseline(mut run, mut step)
         let built = prompt_build(mut run, step, command, attempt, config)
+        agent_prompt_extra(mut run, step, route_is_motion(step.route), config.enable_watchers, mut built.messages)
         let retry = false
         let outcome = agent_stream_attempt(mut run, mut step, config, move built, watch && interrupts < 2) catch {
             ModelError { code, message } => {
@@ -763,7 +830,10 @@ priv fn agent_stream_messages(mut run: RunState, mut step: Step, config: AgentCo
             agent_regime_cancel(mut run.scene.regime)
             run.scene.regime.pending = .None
             Trace.line("model interrupted: focus changed ($interrupts/2)")
-        } else if !retry { return outcome }
+        } else if !retry {
+            agent_acknowledge_news(mut run.news, step, outcome)
+            return outcome
+        }
         step = match move agent_observe_fenced(mut run, config) {
             .Ok(fresh) => fresh,
             .Err(fault) => return agent_transient(mut run, fault),
@@ -773,6 +843,16 @@ priv fn agent_stream_messages(mut run: RunState, mut step: Step, config: AgentCo
         agent_prepare_model(mut run, mut step, config)
     }
     .Interrupted
+}
+
+priv fn agent_monitor_focus(step: Step) -> bool {
+    step.actions.is_empty() && step.goal_lines.is_empty() && !step.previewed && step.first_input && !step.ui_changed && step.focus is .Observed
+}
+
+priv fn agent_stream_focus_changed(snap: Snapshot) -> bool needs { Desktop } {
+    let .Some(live) = Desktop.focused_context() else { return false }
+    agent_focus_changed(snap, live) && (live.modal_id != 0 || snap.modal_id == 0 || live.bundle_id != snap.bundle_id ||
+        live.pid != snap.pid || live.window_id != snap.window_id)
 }
 
 priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentConfig, move built: BuiltPrompt, watch: bool) -> StepOutcome needs { AgentExecutor, Desktop, Model, Clock, Ui, Trace } fails { ModelError } {
@@ -803,6 +883,7 @@ priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentCon
     }
     let first_limit = match step.route { .Planner => 30_000u64, .Motion { .. } => motion_limit, .Fast => 15_000u64 }
     let total_limit = first_limit * 3
+    let sample = NewsSample { revision: step.observed_ax ?? 0, fallback: started + 500 }
     let first_delta = true
     let stream_bytes: u64 = 0
     loop {
@@ -826,12 +907,9 @@ priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentCon
         }
         let poll = Model.poll_stream(id)
         let now = Clock.now_ms()
-        if watch && !sent_motion && now >= next_focus && step.actions.is_empty() && step.goal_lines.is_empty() && !step.previewed &&
-            step.first_input && !step.ui_changed && step.focus is .Observed {
+        if watch && !sent_motion && now >= next_focus && agent_monitor_focus(step) {
             next_focus = now + 180u64
-            if Desktop.focused_context() is .Some(live) && agent_focus_changed(step.snap, live) &&
-                (live.modal_id != 0 || step.snap.modal_id == 0 || live.bundle_id != step.snap.bundle_id ||
-                live.pid != step.snap.pid || live.window_id != step.snap.window_id) {
+            if agent_stream_focus_changed(step.snap) {
                 step.focus_interrupt = true
                 return agent_abort(id, .Look)
             }
@@ -844,7 +922,10 @@ priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentCon
         }
         match poll {
             .Delta(chunk) => {
-                if chunk.is_empty() { continue }
+                if chunk.is_empty() {
+                    agent_sample_news(mut run, step, mut sample, now, config.ax_max_elements)
+                    continue
+                }
                 stream_bytes += chunk.len()
                 if first_delta || stream_bytes >= 24 {
                     Ui.signal(.Stream { bytes: stream_bytes })
@@ -858,6 +939,7 @@ priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentCon
                 let batch = parser.feed(chunk)
                 if parser.runaway() is .Some(reason) { return agent_abort(id, .Retry("Model stream looped ($reason); escalating.")) }
                 if !batch.is_empty() {
+                    sample.dispatched = true
                     let d0 = Clock.now_ms()
                     let acted = agent_dispatch(mut run, mut step, batch, config)
                     let d1 = Clock.now_ms()
