@@ -1,5 +1,150 @@
 namespace fall.app
 
-pub struct WalkStore {}
+pub struct WalkStore {
+    pub id: str = ""
+    pub dir: str = ""
+}
 
 pub fn WalkStore.new() -> WalkStore { WalkStore {} }
+
+@derive(std.Json)
+priv struct WalkPreferences {
+    workspace: str
+    agent: str
+}
+
+pub fn load_walk_preferences() -> (str, fall.core.AgentKind) needs { std.sys.Env, std.sys.Fs, fall.macos.PrefsSystem } {
+    let path = fall.macos.data_dir_path("walkthrough.json") ?? return ("", .Fx)
+    let .Ok(.Some(file)) = fall.macos.secure_load_at(path, 16384) else { return ("", .Fx) }
+    let prefs = std.json.decode<WalkPreferences>(file.text) ?? return ("", .Fx)
+    (prefs.workspace, fall.core.agent_kind_from_id(prefs.agent) ?? .Fx)
+}
+
+pub fn save_walk_preferences(workspace: str, kind: fall.core.AgentKind) -> bool needs { std.sys.Env, std.sys.Fs, fall.macos.PrefsSystem } {
+    let path = fall.macos.data_dir_path("walkthrough.json") ?? return false
+    let prefs = WalkPreferences { workspace: workspace.clone(), agent: fall.core.agent_kind_id(kind) }
+    fall.macos.secure_save_at(path, std.json.encode(prefs), 16384)
+}
+
+priv fn walk_directory(path: str, private: bool) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.create_dir_mode(path, 0o700)) is .Err(e) {
+        if e.kind == .NotFound {
+            let parent = std.path.parent(path) ?? return false
+            if parent == path || !walk_directory(parent, false) { return false }
+            std.sys.Fs.create_dir_mode(path, 0o700) ?? return false
+        } else if e.kind != .Exists { return false }
+    }
+    let stat = std.sys.Fs.lstat(path) ?? return false
+    stat.kind == .Dir && (!private || (stat.mode & 0o777) == 0o700)
+}
+
+pub fn WalkStore.begin(mut store: WalkStore, now_ms: u64, keep_ids: Vec<str>) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    store = WalkStore.new()
+    let data = fall.macos.data_dir_root() ?? return false
+    let root = "$data/walkthroughs"
+    if !walk_directory(data, false) || !walk_directory(root, true) { return false }
+    let (_, nonce) = std.sys.Fs.temp_seed("walk")
+    let id = "walk-$now_ms-$nonce"
+    let dir = "$root/$id"
+    std.sys.Fs.create_dir_mode(dir, 0o700) ?? return false
+    store.id = move id
+    store.dir = move dir
+    let protected = keep_ids.clone()
+    protected.push(store.id.clone())
+    prune_old_sessions(root, protected, now_ms)
+    true
+}
+
+priv fn WalkStore.ready(store: WalkStore) -> bool needs { std.sys.Fs } {
+    if store.dir.is_empty() { return false }
+    let root = std.path.parent(store.dir) ?? return false
+    for path in [root, store.dir.clone()] {
+        let info = std.sys.Fs.lstat(path) ?? return false
+        if info.kind != .Dir || (info.mode & 0o777) != 0o700 { return false }
+    }
+    true
+}
+
+priv fn write_private_bytes(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let file = std.sys.AtomicFile.create(path, 0o600) ?? return false
+    if (try file.write_all(bytes)).is_err() {
+        std.sys.AtomicFile.abort(move file)
+        return false
+    }
+    (try std.sys.AtomicFile.commit(move file)).is_ok()
+}
+
+priv fn note_filename(seq: u64) -> str {
+    if seq < 10 { return "note-0$seq.jpg" }
+    "note-$seq.jpg"
+}
+
+pub fn WalkStore.save_image(store: WalkStore, seq: u64, jpeg: Vec<u8>) -> Option<str> needs { std.sys.Fs } {
+    if seq == 0 || seq > fall.core.WALK_MAX_NOTES || jpeg.is_empty() || !store.ready() { return .None }
+    let path = "${store.dir}/${note_filename(seq)}"
+    if !write_private_bytes(path, jpeg.view_of()) { return .None }
+    .Some(move path)
+}
+
+pub fn WalkStore.save_brief(store: WalkStore, text: str) -> bool needs { std.sys.Fs } {
+    store.ready() && write_private_bytes("${store.dir}/brief.md", text)
+}
+
+pub fn WalkStore.log_path(store: WalkStore, n: u64) -> Option<str> needs { std.sys.Fs } {
+    if !store.ready() { return .None }
+    let path = "${store.dir}/job-$n.log"
+    if (try std.sys.Fs.lstat(path)) is .Err(e) {
+        if e.kind == .NotFound { return .Some(move path) }
+    }
+    .None
+}
+
+priv fn walk_session_time(id: str) -> Option<u64> {
+    let parts = id.split("-")
+    if parts.len() != 3 || parts[0] != "walk" { return .None }
+    let time = std.num.parse_u64(parts[1]) ?? return .None
+    let nonce = std.num.parse_u64(parts[2]) ?? return .None
+    if id != "walk-$time-$nonce" { return .None }
+    .Some(time)
+}
+
+priv fn walk_artifact(name: str) -> bool {
+    if name == "brief.md" { return true }
+    if name.starts_with("job-") && name.ends_with(".log") && name.len() > 8 {
+        let n = std.num.parse_u64(name[4..name.len() - 4]) ?? return false
+        return name == "job-$n.log"
+    }
+    if name.len() != 11 || !name.starts_with("note-") || !name.ends_with(".jpg") { return false }
+    let seq = std.num.parse_u64(name[5..7]) ?? return false
+    seq > 0 && seq <= fall.core.WALK_MAX_NOTES && name == note_filename(seq)
+}
+
+priv fn prune_walk_dir(root: std.os.DirFd, path: str, id: str) needs { std.sys.Fs, std.os.Libc } {
+    let dir = root.open_dir_at_nofollow(id) ?? return
+    defer std.os.DirFd.close(move dir) ?? ()
+    let entries = std.sys.Fs.list("$path/$id") ?? return
+    for entry in entries {
+        if !walk_artifact(entry.name) { continue }
+        let raw = dir.fstatat(entry.name, std.os.AT_SYMLINK_NOFOLLOW) ?? continue
+        if std.sys.stat_meta(raw).kind == .File { dir.unlink_at(entry.name, 0) ?? continue }
+    }
+    root.unlink_at(id, std.os.AT_REMOVEDIR) ?? return
+}
+
+pub fn prune_old_sessions(root: str, keep_ids: Vec<str>, now_ms: u64) needs { std.sys.Fs, std.os.Libc } {
+    let parent = std.os.DirFd.open_dir_nofollow(root) ?? return
+    defer std.os.DirFd.close(move parent) ?? ()
+    let entries = std.sys.Fs.list(root) ?? return
+    let sessions: Vec<(u64, str)> = []
+    for entry in entries {
+        let time = walk_session_time(entry.name) ?? continue
+        let raw = parent.fstatat(entry.name, std.os.AT_SYMLINK_NOFOLLOW) ?? continue
+        if std.sys.stat_meta(raw).kind == .Dir { sessions.push((time, entry.name.clone())) }
+    }
+    sessions.sort_by(|a, b| if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal })
+    for i in 0..sessions.len() {
+        let (created, id) = sessions[i]
+        if keep_ids.contains(id) { continue }
+        if i >= 5 || (now_ms > created && now_ms - created > 604_800_000) { prune_walk_dir(parent, root, id) }
+    }
+}
