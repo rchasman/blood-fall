@@ -1,15 +1,363 @@
 namespace fall.app
 
+@derive(Copy, Eq)
+pub enum HudForeground { Idle, Busy }
+
+priv struct WalkUpgrade {
+    stream_id: u64
+    session: u64
+    rev: u64
+    started_ms: u64
+    acc: str = ""
+}
+
+priv struct WalkHub {
+    state: fall.core.WalkState
+    store: WalkStore = WalkStore.new()
+    images: Vec<str> = []
+    frames: Vec<fall.core.ModelMessage> = []
+    upgrade: Option<WalkUpgrade> = .None
+    live: Vec<(u64, str)> = []
+    agents: Vec<(fall.core.AgentKind, str)>
+    last: Option<fall.core.WalkView> = .None
+    jobs: Option<Vec<fall.core.JobView>> = .None
+    saved: bool = false
+}
+
 pub struct WalkHost {
-    priv state: fall.core.WalkState
-    priv store: WalkStore
+    priv hub: std.sync.Shared<std.sync.Mutex<WalkHub>>
 }
 
-pub fn WalkHost.new() -> WalkHost {
-    WalkHost { state: fall.core.walk_state_new(), store: WalkStore.new() }
+pub fn WalkHost.new() -> WalkHost needs { std.sys.Env, std.sys.Fs, fall.macos.PrefsSystem, fall.macos.AgentJobs } {
+    let state = fall.core.walk_state_new()
+    let (path, kind) = load_walk_preferences()
+    state.agent = kind
+    if !path.is_empty() {
+        if fall.macos.AgentJobs.validate_workspace(path) is .Ok(canonical) {
+            if canonical == path { state.workspace = canonical.clone() }
+        }
+        if state.workspace.is_empty() { let _ = save_walk_preferences("", kind) }
+    }
+    WalkHost { hub: std.sync.Shared.new_mutex(WalkHub { state, agents: fall.macos.AgentJobs.discover_agents() }) }
 }
 
-pub fn walk_pump(mut host: WalkHost, now: u64) needs { fall.macos.HostBridge, fall.macos.AgentJobs } {
-    let _ = host
-    let _ = now
+priv fn WalkHub.cancel_upgrade(mut hub: WalkHub) needs { fall.core.Model } {
+    if hub.upgrade is .Some(stream) { fall.core.Model.cancel_stream(stream.stream_id) }
+    hub.upgrade = .None
+}
+
+pub fn WalkHost.release(move host: WalkHost) needs { fall.core.Model } {
+    std.sync.Shared.with_mutex(host.hub) { mut hub => hub.cancel_upgrade() }
+    std.sync.Shared.release_mutex(move host.hub)
+}
+
+pub fn walk_is_recording_or_closing(host: WalkHost) -> bool {
+    std.sync.Shared.with_mutex(host.hub) { mut hub => hub.state.phase == .Recording || hub.state.phase == .Closing }
+}
+
+priv fn WalkHub.notice(mut hub: WalkHub, text: str, now: u64) {
+    hub.state.notice = text.clone()
+    hub.state.notice_until_ms = now + 3500
+}
+
+priv fn walk_pin(pointer: fall.core.PointerState, bounds: fall.core.Rect) -> Option<(u32, u32)> {
+    let .At(ptr) = pointer else { return .None }
+    if bounds.is_empty() || !(bounds.x + bounds.width).is_finite() || !(bounds.y + bounds.height).is_finite() { return .None }
+    let x = (ptr.at.x - bounds.x) / bounds.width
+    let y = (ptr.at.y - bounds.y) / bounds.height
+    if !(x >= 0.0 && x < 1.0 && y >= 0.0 && y < 1.0) { return .None }
+    .Some(((x * 1000.0 + 0.5).to_u32(), (y * 1000.0 + 0.5).to_u32()))
+}
+
+priv fn private_walk_context(snap: fall.core.Snapshot, blocked: Vec<str>) -> bool {
+    snap.bundle_id.is_empty() || fall.core.is_password_manager_context(.Some(snap.clone())) ||
+        fall.core.is_user_blocked(snap.bundle_id, snap.window_title, blocked) || fall.core.is_user_blocked(snap.app_name, snap.window_title, blocked)
+}
+
+priv fn capture_note(mut hub: WalkHub, mut note: fall.core.WalkNote) -> u64 needs { fall.core.Desktop, std.sys.Env, std.sys.Fs } {
+    note.omitted = "private screen"
+    let .Ok(blocked) = load_blocked() else { return 0 }
+    for attempt in 0..2 {
+        let first = fall.core.Desktop.focus_info(250) ?? return 0
+        let pointer = fall.core.Desktop.pointer_state()
+        let before = fall.core.Desktop.focused_context() ?? return 0
+        if first.secure || first.selection.redacted != 0 || pointer is .Protected || private_walk_context(before, blocked) { return 0 }
+        if pointer is .At(ptr) && (fall.core.is_password_manager_bundle(ptr.bundle_id) || fall.core.is_user_blocked(ptr.bundle_id, ptr.app_name, blocked)) { return 0 }
+        let frame = fall.core.Desktop.capture_frame_clean(1280, 0.75) ?? return 0
+        let second = fall.core.Desktop.focus_info(250) ?? return 0
+        let after = fall.core.Desktop.focused_context() ?? return 0
+        if !frame.privacy_complete || frame.redacted_count != 0 || second.secure || second.selection.redacted != 0 || private_walk_context(after, blocked) { return 0 }
+        if first.pid <= 0 || first.pid != second.pid || before.pid != first.pid || after.pid != second.pid ||
+            before.bundle_id != after.bundle_id || before.window_title != after.window_title || before.window_id != after.window_id || before.modal_id != after.modal_id {
+            if attempt == 0 { continue }
+            note.omitted = "window changed"
+            return 0
+        }
+        note.app = fall.core.walk_note_text(before.app_name)
+        note.window = fall.core.walk_note_text(before.window_title)
+        note.url = first.url.clone()
+        note.control = fall.core.walk_note_text(first.label)
+        note.omitted = "session image limit"
+        if frame.jpeg.len() > fall.core.WALK_SESSION_IMAGE_BYTES - hub.state.image_bytes { return 0 }
+        note.omitted = "image unavailable"
+        let path = hub.store.save_image(note.seq, frame.jpeg) ?? return 0
+        note.pin = walk_pin(pointer, frame.display.bounds)
+        note.image = path.clone()
+        hub.images.push(move path)
+        let size = frame.jpeg.len()
+        if hub.frames.len() < fall.core.WALK_MODEL_IMAGES {
+            hub.frames.push(fall.core.ModelMessage { role: "user", text: "Note ${note.seq}", jpeg: frame.jpeg, crop_jpeg: [], crop_label: "" })
+        }
+        return size
+    }
+    0
+}
+
+priv fn WalkHub.record(mut hub: WalkHub, event: fall.core.WalkVoiceEvent, now: u64) needs { fall.core.Desktop, std.sys.Env, std.sys.Fs } {
+    if hub.state.phase != .Recording && hub.state.phase != .Closing { return }
+    if event.onset_ms < hub.state.started_ms || event.onset_ms - hub.state.started_ms > fall.core.WALK_MAX_MS ||
+        (hub.state.phase == .Closing && event.onset_ms > hub.state.closing_at_ms) || hub.state.notes.len() >= fall.core.WALK_MAX_NOTES { return }
+    let text = fall.core.walk_note_text(event.text)
+    if text.is_empty() { return }
+    let note = fall.core.WalkNote { seq: hub.state.notes.len() + 1, offset_ms: event.onset_ms - hub.state.started_ms,
+        text, app: "", window: "", url: "", control: "", pin: .None, image: "", omitted: "" }
+    let size = capture_note(mut hub, mut note)
+    let _ = fall.core.walk_add_note(mut hub.state, note, size, now)
+}
+
+priv fn same_walk_view(a: fall.core.WalkView, b: fall.core.WalkView) -> bool {
+    a.session == b.session && a.rev == b.rev && a.phase == b.phase && a.elapsed_ms / 1000 == b.elapsed_ms / 1000 &&
+        a.notes == b.notes && a.images == b.images && a.notice == b.notice && a.brief == b.brief && a.workspace == b.workspace &&
+        a.agent == b.agent && a.installed == b.installed && a.can_dispatch == b.can_dispatch
+}
+
+priv fn same_walk_jobs(a: Vec<fall.core.JobView>, b: Vec<fall.core.JobView>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x = a[i]
+        let y = b[i]
+        if x.id != y.id || x.title != y.title || x.kind != y.kind || x.phase != y.phase || x.seconds != y.seconds ||
+            x.exit_code != y.exit_code || x.tail != y.tail { return false }
+    }
+    true
+}
+
+priv fn WalkHub.poll_jobs(mut hub: WalkHub, now: u64) needs { fall.macos.AgentJobs, fall.macos.HostBridge } {
+    let views = fall.macos.AgentJobs.poll(now)
+    if hub.jobs is .Some(last) && same_walk_jobs(last, views) { return }
+    let live: Vec<(u64, str)> = []
+    for view in views {
+        if view.phase != .Running && view.phase != .Stopping { continue }
+        for pair in hub.live { if pair.0 == view.id { live.push(pair.clone()) } }
+    }
+    hub.live = move live
+    fall.macos.HostBridge.jobs_update(views)
+    hub.jobs = .Some(move views)
+}
+
+priv fn WalkHub.publish(mut hub: WalkHub, now: u64) needs { fall.macos.HostBridge, std.sys.Env } {
+    let installed = [agent.0 for agent in hub.agents]
+    let enabled = hub.saved && !hub.state.workspace.is_empty() && installed.contains(hub.state.agent) &&
+        hub.live.len() < fall.core.JOB_MAX_RUNNING && std.sys.Env.var("BLOODFALL_SIM") != .Some("1")
+    let view = fall.core.walk_view(hub.state, now, installed, enabled)
+    if hub.last is .Some(last) && same_walk_view(last, view) { return }
+    let mode: fall.core.WalkVoiceMode = match view.phase {
+        .Recording => .Recording,
+        .Review if view.can_dispatch => .Review(view.rev),
+        _ => .Idle,
+    }
+    fall.macos.HostBridge.set_walk_voice_mode(mode, view.session)
+    fall.macos.HostBridge.walk_update(view)
+    hub.last = .Some(move view)
+}
+
+priv fn WalkHub.write_brief(mut hub: WalkHub, now: u64) needs { std.sys.Fs } {
+    hub.saved = hub.store.save_brief(hub.state.brief)
+    if !hub.saved { hub.notice("Could not save the brief", now) }
+}
+
+priv fn WalkHub.finish(mut hub: WalkHub, config: Option<fall.core.AgentConfig>, now: u64) needs { fall.core.Model, fall.macos.HostBridge, std.sys.Env, std.sys.Fs } {
+    fall.core.walk_complete_finish(mut hub.state)
+    hub.write_brief(now)
+    hub.publish(now)
+    let messages = move hub.frames
+    hub.frames = []
+    let cfg = config ?? return
+    messages.push(fall.core.ModelMessage { role: "user", text: fall.core.brief_model_prompt(hub.state.notes), jpeg: [], crop_jpeg: [], crop_label: "" })
+    let id = fall.core.Model.start_stream(cfg, messages, false) ?? return
+    hub.upgrade = .Some(WalkUpgrade { stream_id: id, session: hub.state.session, rev: hub.state.rev, started_ms: now })
+}
+
+priv fn WalkHub.poll_upgrade(mut hub: WalkHub, now: u64) needs { fall.core.Model, std.sys.Fs } {
+    let pending = move hub.upgrade
+    hub.upgrade = .None
+    let stream = pending ?? return
+    if now >= stream.started_ms + 8000 || hub.state.rev != stream.rev || hub.state.brief_frozen {
+        fall.core.Model.cancel_stream(stream.stream_id)
+        return
+    }
+    for _ in 0..8 {
+        match fall.core.Model.try_poll_stream(stream.stream_id) {
+            .Delta(chunk) => {
+                if chunk.is_empty() { break }
+                if stream.acc.len() + chunk.len() > fall.core.WALK_BRIEF_BYTES { fall.core.Model.cancel_stream(stream.stream_id); return }
+                stream.acc.push(chunk)
+            },
+            .Done(result) => {
+                if !result.normal_stop { return }
+                fall.core.walk_apply_model_brief(mut hub.state, stream.session, stream.rev, stream.acc)
+                if hub.state.rev != stream.rev { hub.write_brief(now) }
+                return
+            },
+            .Failed(_) => return,
+        }
+    }
+    hub.upgrade = .Some(move stream)
+}
+
+priv fn WalkHub.persist(mut hub: WalkHub, now: u64) needs { std.sys.Env, std.sys.Fs, fall.macos.PrefsSystem } {
+    if !save_walk_preferences(hub.state.workspace, hub.state.agent) { hub.notice("Could not save walkthrough preferences", now) }
+}
+
+priv fn WalkHub.poll_folder(mut hub: WalkHub, now: u64) needs { fall.macos.AgentJobs, std.sys.Env, std.sys.Fs, fall.macos.PrefsSystem } {
+    let choice = fall.macos.AgentJobs.take_folder() ?? return
+    match choice {
+        .Err(reason) => hub.notice(reason, now),
+        .Ok(path) => match fall.macos.AgentJobs.validate_workspace(path) {
+            .Err(reason) => hub.notice(reason, now),
+            .Ok(canonical) => {
+                fall.core.walk_set_workspace(mut hub.state, canonical)
+                hub.persist(now)
+            },
+        },
+    }
+}
+
+priv fn WalkHub.binary(hub: WalkHub) -> Option<str> {
+    for agent in hub.agents { if agent.0 == hub.state.agent { return .Some(agent.1.clone()) } }
+    .None
+}
+
+priv fn WalkHub.dispatch(mut hub: WalkHub, rev: u64, now: u64) needs { fall.core.Model, fall.macos.AgentJobs, std.sys.Clock, std.sys.Env, std.sys.Fs, fall.macos.PrefsSystem } {
+    let (_, brief) = fall.core.walk_consume_dispatch(mut hub.state, rev) ?? return
+    hub.cancel_upgrade()
+    if std.sys.Env.var("BLOODFALL_SIM") == .Some("1") { hub.notice("Dispatch is disabled in simulation", now); return }
+    if !hub.saved || hub.state.workspace.is_empty() { hub.notice("Save a brief and choose a workspace first", now); return }
+    let checked = fall.macos.AgentJobs.validate_workspace(hub.state.workspace)
+    if !(checked is .Ok(canonical) && canonical == hub.state.workspace) {
+        fall.core.walk_set_workspace(mut hub.state, "")
+        hub.notice("Workspace changed. Choose the folder again", now)
+        hub.persist(now)
+        return
+    }
+    let previous = hub.binary()
+    hub.agents = fall.macos.AgentJobs.discover_agents()
+    let bin = hub.binary() ?? { hub.notice("Agent unavailable", now); return }
+    if previous != .Some(bin.clone()) { hub.notice("Agent changed. Review before sending", now); return }
+    let log = hub.store.log_path(rev) ?? { hub.notice("Cannot create a private agent log", now); return }
+    let images = hub.images.slice(0, std.num.min(hub.images.len(), fall.core.WALK_AGENT_IMAGES))
+    let prompt = fall.core.dispatch_prompt(brief, "${hub.store.dir}/brief.md", images)
+    let spec = fall.core.build_agent_spec(hub.state.agent, bin, hub.state.workspace, hub.store.dir,
+        "Walkthrough ${hub.state.session}", prompt, images, log)
+    match spec {
+        .Err(reason) => hub.notice(reason, now),
+        .Ok(job) => match fall.macos.AgentJobs.start(job) {
+            .Err(reason) => hub.notice(reason, now),
+            .Ok(id) => {
+                hub.live.push((id, hub.store.id.clone()))
+                let root = std.path.parent(hub.store.dir) ?? return
+                prune_old_sessions(root, [pair.1.clone() for pair in hub.live], wall_now_ms())
+                hub.notice("Agent started", now)
+            },
+        },
+    }
+}
+
+priv fn WalkHub.start(mut hub: WalkHub, now: u64, foreground: HudForeground) needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.os.Libc, fall.macos.AgentJobs } {
+    if hub.state.phase != .Idle { return }
+    if foreground == .Busy { hub.notice("Finish the active task first", now); return }
+    if !hub.store.begin(wall_now_ms(), [pair.1.clone() for pair in hub.live]) {
+        hub.notice("Cannot create a private walkthrough folder", now)
+        return
+    }
+    hub.agents = fall.macos.AgentJobs.discover_agents()
+    fall.core.walk_start(mut hub.state, now)
+}
+
+priv fn WalkHub.command(mut hub: WalkHub, command: fall.core.WalkCommand, now: u64, foreground: HudForeground)
+    needs { fall.core.Desktop, fall.core.Model, fall.macos.AgentJobs, std.sys.Clock, std.sys.Env, std.sys.Fs, fall.macos.PrefsSystem } {
+    match command {
+        .Start => hub.start(now, foreground),
+        .Finish => fall.core.walk_begin_finish(mut hub.state, now),
+        .Discard => fall.core.walk_discard(mut hub.state),
+        .HardStop => fall.core.walk_hard_stop(mut hub.state, now),
+        .Voice(event) => {
+            if event.session != hub.state.session { return }
+            match event.action {
+                .Start => hub.start(now, foreground),
+                .Finish => fall.core.walk_begin_finish(mut hub.state, now),
+                .Discard => fall.core.walk_discard(mut hub.state),
+                .Note => hub.record(event, now),
+                .Dispatch(rev) => hub.dispatch(rev, now),
+            }
+        },
+        .ChooseWorkspace => {
+            if !fall.macos.AgentJobs.pick_folder() { hub.notice("Cannot open the folder picker", now) }
+        },
+        .SelectAgent(kind) => {
+            fall.core.walk_set_agent(mut hub.state, kind)
+            hub.persist(now)
+        },
+        .Dispatch(rev) => hub.dispatch(rev, now),
+        .Freeze(rev) => {
+            fall.core.walk_freeze(mut hub.state, rev)
+            if hub.state.brief_frozen { hub.cancel_upgrade() }
+        },
+        .CloseReview => fall.core.walk_close_review(mut hub.state),
+        .JobCancel(id) => fall.macos.AgentJobs.cancel(id),
+    }
+}
+
+priv fn WalkHub.clear_idle(mut hub: WalkHub) needs { fall.core.Model } {
+    if hub.state.phase != .Idle || hub.store.id.is_empty() { return }
+    hub.cancel_upgrade()
+    hub.store = WalkStore.new()
+    hub.frames = []
+    hub.images = []
+    hub.saved = false
+}
+
+pub fn walk_pump(host: WalkHost, config: Option<fall.core.AgentConfig>, now: u64, foreground: HudForeground)
+    needs { fall.core.Desktop, fall.core.Model, fall.macos.AgentJobs, fall.macos.HostBridge, std.sys.Clock, std.sys.Env, std.sys.Fs, fall.macos.PrefsSystem } {
+    std.sync.Shared.with_mutex(host.hub) { mut hub =>
+        hub.poll_jobs(now)
+        hub.poll_folder(now)
+        let phase = hub.state.phase
+        fall.core.walk_tick(mut hub.state, now)
+        if phase != .Review && hub.state.phase == .Review { hub.finish(config, now) }
+        hub.clear_idle()
+        while fall.macos.HostBridge.take_walk_command() is .Some(command) {
+            hub.command(command, now, foreground)
+            hub.clear_idle()
+            hub.publish(now)
+        }
+        if fall.core.walk_finish_ready(hub.state, now, false) { hub.finish(config, now) }
+        hub.poll_upgrade(now)
+        hub.publish(now)
+    }
+}
+
+pub layer Model.WithWalk(host: WalkHost, config: Option<fall.core.AgentConfig>): fall.core.Model
+    needs { fall.core.Model, fall.core.Clock, fall.macos.AgentJobs, fall.macos.HostBridge, std.sys.Fs, std.sys.Env } {
+    fn poll_stream(stream_id: u64) -> fall.core.StreamPoll {
+        let _ = config
+        let now = fall.core.Clock.now_ms()
+        std.sync.Shared.with_mutex(host.hub) { mut hub =>
+            hub.poll_jobs(now)
+            hub.poll_upgrade(now)
+            hub.publish(now)
+        }
+        fall.core.Model.poll_stream(stream_id)
+    }
+    ..
 }
