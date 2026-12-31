@@ -1,0 +1,252 @@
+namespace fall.core
+
+@derive(Copy, Eq)
+pub enum DuplexIntent {
+    Backchannel, StatusQuery, SideConversation, StartTask, QueueTask, Correction,
+    StopSpeaking, StopWorking, EmergencyStop, BoundConfirmation, DenyConfirmation, Ambiguous
+}
+
+pub struct DuplexUtterance {
+    pub text: str
+    pub onset_ms: u64
+    pub at_ms: u64
+    pub speech_echo: bool = false
+    pub physical_input: bool = false
+    pub prompt_id: u64 = 0
+    // Asynchronous interpretations must carry the task and epoch they saw.
+    // Zeroes together mean immediate local speech on the current floor.
+    pub task_id: u64 = 0
+    pub expected_revision: u64 = 0
+}
+
+pub struct DuplexDecision {
+    pub intent: DuplexIntent
+    pub ignored: bool = false
+    pub conflict: bool = false
+    pub task_id: u64 = 0
+    pub challenge_id: u64 = 0
+    pub verdict: DuplexVerdict = .NotApplicable
+    pub text: str = ""
+    pub effects: Vec<VoiceTurnEffect> = []
+}
+
+@derive(Copy, Eq)
+pub struct DuplexChallenge {
+    pub prompt_id: u64
+    pub challenge_id: u64
+    pub task_id: u64
+    pub revision: u64
+}
+
+pub struct DuplexDirector {
+    pub voice: VoiceTurnState = .{}
+    pub bus: DuplexTaskBus = .{}
+    pub ledger: DuplexLedger = .{}
+    pub pending_challenge: Option<DuplexChallenge> = .None
+}
+
+priv fn duplex_stop(words: str) -> Option<DuplexIntent> needs {} {
+    match words {
+        "emergency stop" | "stop everything" | "cancel everything" | "stop all" | "cancel all" => .Some(.EmergencyStop),
+        "stop speaking" | "stop talking" | "be quiet" | "quiet" | "mute" => .Some(.StopSpeaking),
+        "stop working" | "cancel task" | "cancel the task" | "stop the task" => .Some(.StopWorking),
+        _ => if is_stop_phrase(words, false) { .Some(.StopWorking) } else { .None },
+    }
+}
+
+priv fn duplex_classify(words: str, active: bool) -> DuplexIntent needs {} {
+    match words {
+        "yes" | "approve" | "approved" | "yes approve" | "confirm" | "go ahead" | "do it" => return .BoundConfirmation,
+        "no" | "nope" | "deny" | "don t" | "dont" | "do not" | "reject" => return .DenyConfirmation,
+        _ => {},
+    }
+    if duplex_stop(words) is .Some(stop) { return stop }
+    match words {
+        "status" | "status update" | "progress" | "what s the status" | "what is the status" | "how s it going"
+        | "how is it going" | "what are you doing" | "are you done" | "are you finished" | "where are we" => return .StatusQuery,
+        _ => {},
+    }
+    if words.is_empty() { return .Ambiguous }
+    match words.split(" ")[0] {
+        "what" | "where" | "why" | "when" | "which" | "who" | "how" | "is" | "are" | "tell" | "explain" | "describe" => return .SideConversation,
+        _ => {},
+    }
+    let kind = voice_revision_words(words)
+    if words.starts_with("queue ") || words.starts_with("new task ") || words.starts_with("next task ")
+        || (kind == .Unrelated && has_explicit_voice_action(words)) {
+        return if active { .QueueTask } else { .StartTask }
+    }
+    if voice_backchannel_membership(words) != .Neither { return .Backchannel }
+    if active && (kind == .Replace || kind == .Amend || kind == .Append) { return .Correction }
+    .Ambiguous
+}
+
+// Bind only a real prompt already admitted by the playback queue. The result
+// of a reply identifies the challenge; it is never an executable Approval.
+pub fn DuplexDirector.bind_challenge(mut d: DuplexDirector, prompt_id: u64, challenge_id: u64) -> bool needs {} {
+    if d.voice.privacy.is_blocked() || d.bus.paused || d.bus.active_task_id == 0 || prompt_id == 0 || challenge_id == 0
+        || d.voice.playback.prompt_id != prompt_id || d.voice.playback.required_key_chunks == 0
+        || d.voice.revision_epoch != d.bus.revision { return false }
+    if d.pending_challenge is .Some(old) { if old.prompt_id >= prompt_id { return false } }
+    d.pending_challenge = .Some(.{ prompt_id, challenge_id, task_id: d.bus.active_task_id, revision: d.bus.revision })
+    true
+}
+
+priv fn duplex_reply(mut d: DuplexDirector, u: DuplexUtterance, mut result: DuplexDecision) needs {} {
+    let .Some(challenge) = d.pending_challenge else { result.ignored = true; return }
+    if u.prompt_id != challenge.prompt_id || d.voice.playback.prompt_id != challenge.prompt_id
+        || challenge.task_id != d.bus.active_task_id || challenge.revision != d.bus.revision
+        || challenge.revision != d.voice.revision_epoch || d.bus.paused {
+        result.ignored = true
+        return
+    }
+    let deny = result.intent == .DenyConfirmation
+    result.effects = voice_turn_step(mut d.voice, .UserSpeech { text: if deny { "no" } else { "approve" },
+        at_ms: u.at_ms, onset_ms: u.onset_ms, physical_input: u.physical_input, speech_echo: u.speech_echo })
+    if deny || result.effects.contains(.AcceptApproval { revision_epoch: challenge.revision }) {
+        result.challenge_id = challenge.challenge_id
+        d.pending_challenge = .None
+    } else if d.voice.playback.required_key_chunks == 0 { d.pending_challenge = .None }
+}
+
+priv fn duplex_sync_task(mut d: DuplexDirector) needs {} {
+    d.pending_challenge = .None
+    voice_disarm(mut d.voice.playback)
+    d.voice.revision_epoch = d.bus.revision
+    d.voice.task_active = d.bus.active_task_id != 0
+    d.voice.receipt_pending = false
+    d.voice.needs_reobserve = d.bus.needs_reobserve
+    d.voice.last_delivery = .None
+    d.voice.paused_for_clarification = false
+    d.voice.verified_goals = []
+    d.voice.pending_goals = []
+    if d.voice.task_active { d.voice.pending_goals.push(d.bus.active_goal.clone()) }
+}
+
+pub fn duplex_director_step(mut d: DuplexDirector, u: DuplexUtterance) -> DuplexDecision needs {} {
+    let echo = !u.physical_input && voice_is_probable_echo(d.voice, u.onset_ms, u.speech_echo)
+    let words = normalize_voice_words(u.text)
+    let stop = duplex_stop(words)
+    // Non-matching stop speech may cut through playback, never a TTS match.
+    if (echo && (u.speech_echo || stop == .None)) || words.is_empty() {
+        return .{ intent: .Ambiguous, ignored: true }
+    }
+    let blocked = d.voice.privacy.is_blocked()
+    if blocked && stop != .Some(.EmergencyStop) && stop != .Some(.StopWorking) {
+        return .{ intent: .Ambiguous, ignored: true }
+    }
+    let task_id = d.bus.active_task_id
+    let intent = duplex_classify(words, task_id != 0)
+    let result = DuplexDecision { intent, task_id }
+    match intent {
+        .BoundConfirmation | .DenyConfirmation => duplex_reply(mut d, u, mut result),
+        .StopSpeaking => {
+            result.effects = voice_turn_step(mut d.voice, .BargeIn { at_ms: u.at_ms, physical_input: u.physical_input })
+            if d.voice.playback.required_key_chunks == 0 { d.pending_challenge = .None }
+        },
+        .EmergencyStop | .StopWorking => {
+            if intent == .EmergencyStop { d.bus.emergency_stop_all(u.at_ms) }
+            else if !d.bus.cancel_task(task_id, u.at_ms) { result.ignored = true; return result }
+            d.pending_challenge = .None
+            duplex_apply_voice_revision(mut d.voice, .Cancel, "cancel", u.at_ms, d.bus.revision, mut result.effects)
+        },
+        .StatusQuery => {
+            let status = duplex_ledger_honest_status(d.ledger, task_id)
+            result.text = status.text.clone()
+        },
+        .SideConversation => {},
+        .StartTask | .QueueTask => {
+            result.task_id = d.bus.start_task(u.text, u.at_ms)
+            if intent == .StartTask { duplex_sync_task(mut d) }
+            result.verdict = .Unknown
+        },
+        .Backchannel => {
+            result.ignored = true
+            result.effects.push(.BackchannelIgnored)
+        },
+        .Correction => {
+            let local = u.task_id == 0 && u.expected_revision == 0
+            let target = if local { task_id } else { u.task_id }
+            let expected = if local { d.voice.revision_epoch } else { u.expected_revision }
+            let kind = voice_revision_words(words)
+            if d.bus.revise_task(target, expected, kind, u.text, u.at_ms) == .Conflict {
+                result.conflict = true
+                return result
+            }
+            d.pending_challenge = .None
+            duplex_apply_voice_revision(mut d.voice, kind, u.text, u.at_ms, d.bus.revision, mut result.effects)
+            result.verdict = .Unknown
+        },
+        .Ambiguous => {
+            d.bus.paused = task_id != 0
+            d.pending_challenge = .None
+            duplex_apply_voice_revision(mut d.voice, .Ambiguous, u.text, u.at_ms, d.bus.revision, mut result.effects)
+        },
+    }
+    if !blocked && !result.ignored {
+        let _ = d.ledger.record(.UserAudioCaptured { task_id: result.task_id, at_ms: u.onset_ms })
+        let _ = d.ledger.record(.UtteranceCommitted { task_id: result.task_id, revision: d.bus.revision })
+    }
+    result
+}
+
+pub fn DuplexDirector.change_privacy(mut d: DuplexDirector, privacy: VoicePrivacyState, at_ms: u64) -> Vec<VoiceTurnEffect> needs {} {
+    if privacy.is_blocked() {
+        d.pending_challenge = .None
+        let epoch = d.ledger.privacy_epoch + 1
+        d.ledger.purge_privacy(epoch)
+    }
+    voice_turn_step(mut d.voice, .PrivacyChanged { privacy, at_ms })
+}
+
+// The local gate must consume the linear Approval and check the live target.
+// This records only the resulting authority to dispatch, never a permit.
+pub fn DuplexDirector.begin_dispatch(mut d: DuplexDirector, binding: CallBinding) -> DuplexDispatchResult needs {} {
+    if d.voice.privacy.is_blocked() || binding.call_id == 0 { return .Blocked }
+    let result = d.bus.begin_dispatch(binding)
+    if result == .Started && !d.ledger.record(.ActionAuthorized { binding }) {
+        d.bus.pending = .None
+        return .Blocked
+    }
+    result
+}
+
+pub fn DuplexDirector.complete_call(mut d: DuplexDirector, binding: CallBinding, delivery: ActionDeliveryState, receipt_ms: u64, held_inputs: bool) -> Vec<VoiceTurnEffect> needs {} {
+    if d.bus.pending != .Some(binding) { return [] }
+    let current = d.bus.complete_call(binding, delivery, receipt_ms)
+    if current && !d.voice.privacy.is_blocked() {
+        let _ = d.ledger.record(.ActionDelivered { binding, delivery, receipt_ms })
+    }
+    let effects = voice_turn_step(mut d.voice, .ActionReceipt { revision_epoch: binding.revision,
+        action_id: binding.call_id, receipt_ms, delivery, held_inputs })
+    if d.bus.needs_reobserve { d.voice.needs_reobserve = true }
+    effects
+}
+
+@derive(Copy, Eq)
+pub struct DuplexObservation {
+    pub obs_start_ms: u64
+    pub ui_changed: bool
+    pub conflicting_human_input: bool
+    pub verdict: DuplexVerdict
+}
+
+pub fn DuplexDirector.observe(mut d: DuplexDirector, binding: CallBinding, obs: DuplexObservation) -> DuplexVerdict needs {} {
+    if d.voice.privacy.is_blocked() || !duplex_live(d.bus, binding) { return .Unknown }
+    if !d.ledger.record(.ObservationRecorded { binding, obs_start_ms: obs.obs_start_ms,
+        ui_changed: obs.ui_changed, conflicting_human_input: obs.conflicting_human_input,
+        verdict: obs.verdict }) { return .Unknown }
+    if !obs.conflicting_human_input && d.bus.reobserve(binding.task_id, binding.revision, obs.obs_start_ms, obs.ui_changed) {
+        d.voice.needs_reobserve = false
+    }
+    let status = duplex_ledger_honest_status(d.ledger, binding.task_id)
+    if status.verdict == .Verified { d.voice.receipt_pending = false }
+    status.verdict
+}
+
+pub fn DuplexDirector.finish_task(mut d: DuplexDirector, task_id: u64, expected_revision: u64, at_ms: u64) -> bool needs {} {
+    if d.voice.privacy.is_blocked() || !d.bus.finish_task(task_id, expected_revision, at_ms) { return false }
+    let _ = d.bus.promote_next_queued(at_ms)
+    duplex_sync_task(mut d)
+    true
+}

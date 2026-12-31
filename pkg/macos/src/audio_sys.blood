@@ -3,6 +3,12 @@ namespace fall.macos
 @derive(Copy, Eq)
 pub enum MicMode { Auto, Raw, Vpio }
 
+@derive(Copy, Eq)
+pub enum AudioFallbackReason { RequestedRaw, AirpodsStereo, VpioOpenFailed, VpioUnhealthy }
+
+@derive(Copy, Eq)
+pub enum DuplexAudioStatus { FullDuplexVpio, RawNoAec(AudioFallbackReason) }
+
 pub fn parse_mic_mode(raw: str) -> MicMode {
     let mode = std.text.lower(raw.trim())
     if mode == "raw" || mode == "hal" { return .Raw }
@@ -89,7 +95,7 @@ struct AudioFormat {
 }
 
 extern service AudioCallbacks {
-    @c_symbol("bf_audio_vpio_cb") fn input() -> std.ffi.CFn<fn(u64, u64, u64, u32, u32, u64) -> i32>
+    @c_symbol("bf_audio_vpio_cb") fn callback() -> std.ffi.CFn<fn(u64, u64, u64, u32, u32, u64) -> i32>
 }
 
 extern service AudioApi {
@@ -144,7 +150,15 @@ priv fn audio_header(ctx: u64) -> std.ffi.MutPtr<AudioRenderState> needs { std.U
     std.ffi.MutPtr.from_raw(ctx + AUDIO_HEADER)
 }
 
-fn audio_allocate() -> u64 needs { LibDl, AudioApi, std.Unsafe } {
+// Only duplex units append playback storage. The input list and scratch planes
+// belong exclusively to bus 1, even when both callbacks run concurrently.
+priv fn audio_playback_base(ctx: u64) -> u64 { audio_scratch(ctx) + AUDIO_SLICE * AUDIO_CHANNEL_LIMIT * 4 }
+priv const PLAYBACK_READ: u64 = 8
+priv const PLAYBACK_DISCARD: u64 = 16
+priv const PLAYBACK_STATUS: u64 = 24
+priv const PLAYBACK_PCM: u64 = 32
+
+fn audio_allocate(duplex: bool = false) -> u64 needs { LibDl, AudioApi, std.Unsafe } {
     let load = dl_sym(DL_RTLD_DEFAULT, "__atomic_load_8")
     let store = dl_sym(DL_RTLD_DEFAULT, "__atomic_store_8")
     let load_status = dl_sym(DL_RTLD_DEFAULT, "__atomic_load_4")
@@ -153,18 +167,138 @@ fn audio_allocate() -> u64 needs { LibDl, AudioApi, std.Unsafe } {
     let alloc = dl_sym(DL_RTLD_DEFAULT, "malloc")
     let clear = dl_sym(DL_RTLD_DEFAULT, "memset")
     if alloc == 0 || clear == 0 || dl_sym(DL_RTLD_DEFAULT, "free") == 0 { return 0 }
-    let size = audio_scratch(0) + AUDIO_SLICE * AUDIO_CHANNEL_LIMIT * 4
+    let size = audio_playback_base(0)
+    if duplex { size += PLAYBACK_PCM + AUDIO_RING_SIZE * 4 }
     let ctx = LibDl.call_ptr_ptr(alloc, size)
     if ctx != 0 {
         // Touch every page before the render thread starts.
         let _ = AudioApi.clear(clear, ctx, 0, size)
         std.ffi.MutPtr.write(audio_header(ctx), AudioRenderState { unit: 0, render: 0, channels: 1, planes: 1, load, store, load_status, store_status })
+        // Starting the AudioUnit does not prove the output callback runs.
+        if duplex { AudioApi.store_status(store_status, audio_playback_base(ctx) + PLAYBACK_STATUS, -1, AUDIO_RELEASE) }
     }
     ctx
 }
 
 fn audio_free(ctx: u64) needs { LibDl } {
     LibDl.call_ptr_void(dl_sym(DL_RTLD_DEFAULT, "free"), ctx)
+}
+
+@derive(Copy)
+pub struct AudioPlaybackSnapshot {
+    pub generation: u64, pub utterance_id: u64, pub total_frames: u64, pub rendered_frames: u64 = 0,
+    pub sample_rate: u32, pub device_latency_ms: u64, pub flushed: bool = false,
+}
+
+pub fn AudioPlaybackSnapshot.rendered_ms(s: AudioPlaybackSnapshot) -> u64 {
+    if s.sample_rate == 0 { return 0 }
+    s.rendered_frames * 1000 / s.sample_rate.to_u64()
+}
+
+pub fn AudioPlaybackSnapshot.heard_ms(s: AudioPlaybackSnapshot) -> u64 {
+    let rendered = s.rendered_ms()
+    if rendered > s.device_latency_ms { rendered - s.device_latency_ms } else { 0 }
+}
+
+pub fn AudioPlaybackSnapshot.played_ms_for_ledger(s: AudioPlaybackSnapshot, duration_ms: u64) -> u64 {
+    if !s.flushed && s.total_frames != 0 && s.rendered_frames >= s.total_frames { return duration_ms }
+    std.num.min(s.rendered_ms(), duration_ms)
+}
+
+@derive(Copy)
+struct AudioPlaybackSpan { start: u64, snapshot: AudioPlaybackSnapshot }
+
+// The capture handle serializes producers and protects the context lifetime.
+// Only the producer sees the ledger. Bus 0 uses three atomic absolute cursors
+// and the pre-touched PCM array, never a box, mutex, allocation or vector.
+pub struct AudioPlaybackRing {
+    ctx: u64, sample_rate: u32, device_latency_ms: u64,
+    generation: u64 = 1, write: u64 = 0, discard: u64 = 0,
+    pending: Vec<AudioPlaybackSpan> = [],
+}
+
+priv fn AudioPlaybackRing.read_cursor(r: AudioPlaybackRing) -> u64 needs { std.Unsafe, AudioApi } {
+    let api = std.ffi.MutPtr.read(audio_header(r.ctx))
+    AudioApi.load(api.load, audio_playback_base(r.ctx) + PLAYBACK_READ, AUDIO_ACQUIRE)
+}
+
+fn AudioPlaybackRing.queued_ms(r: AudioPlaybackRing) -> u64 needs { std.Unsafe, AudioApi } {
+    if r.sample_rate == 0 { return 0 }
+    let frames = r.write - std.num.max(r.discard, r.read_cursor())
+    (frames * 1000 + r.sample_rate.to_u64() - 1) / r.sample_rate.to_u64()
+}
+
+fn AudioPlaybackRing.enqueue(mut r: AudioPlaybackRing, utterance_id: u64, pcm: [f32]) -> bool needs { std.Unsafe, AudioApi } {
+    if r.sample_rate == 0 || utterance_id == 0 || pcm.len() == 0 || r.pending.len() >= 1024 { return false }
+    let read = r.read_cursor()
+    // A flush frees logical lookahead immediately, but only the callback can
+    // release physical slots that an in-flight render might still be copying.
+    if pcm.len() > AUDIO_RING_SIZE - (r.write - read) { return false }
+    let queued = r.write - std.num.max(r.discard, read)
+    if (queued + pcm.len()) * 1000 > r.sample_rate.to_u64() * fall.core.VOICE_PLAYBACK_LOOKAHEAD_CAP_MS { return false }
+    let base = audio_playback_base(r.ctx)
+    let dst: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw(base + PLAYBACK_PCM)
+    for i in 0..pcm.len() { std.ffi.MutPtr.write_at(dst, (r.write + i) & (AUDIO_RING_SIZE - 1), pcm[i]) }
+    r.pending.push(AudioPlaybackSpan { start: r.write, snapshot: AudioPlaybackSnapshot {
+        generation: r.generation, utterance_id, total_frames: pcm.len(), sample_rate: r.sample_rate, device_latency_ms: r.device_latency_ms,
+    } })
+    r.write += pcm.len()
+    let api = std.ffi.MutPtr.read(audio_header(r.ctx))
+    AudioApi.store(api.store, base, r.write, AUDIO_RELEASE)
+    true
+}
+
+priv fn AudioPlaybackSpan.at_cursor(span: AudioPlaybackSpan, read: u64) -> AudioPlaybackSnapshot {
+    let s = span.snapshot
+    if !s.flushed && read > span.start { s.rendered_frames = std.num.min(read - span.start, s.total_frames) }
+    s
+}
+
+// Deliver each terminal snapshot once, in ledger order, even if a single
+// callback consumed multiple utterances between polls.
+fn AudioPlaybackRing.progress(mut r: AudioPlaybackRing) -> Option<AudioPlaybackSnapshot> needs { std.Unsafe, AudioApi } {
+    if r.pending.is_empty() { return .None }
+    let s = r.pending[0].at_cursor(r.read_cursor())
+    if s.flushed || s.rendered_frames >= s.total_frames {
+        let _ = r.pending.remove(0) catch { NotFound { .. } => return .None }
+    }
+    .Some(s)
+}
+
+fn AudioPlaybackRing.flush(mut r: AudioPlaybackRing) needs { std.Unsafe, AudioApi } {
+    let api = std.ffi.MutPtr.read(audio_header(r.ctx))
+    let read = r.read_cursor()
+    r.generation += 1
+    r.discard = r.write
+    AudioApi.store(api.store, audio_playback_base(r.ctx) + PLAYBACK_DISCARD, r.discard, AUDIO_RELEASE)
+    for i in 0..r.pending.len() {
+        let s = r.pending[i].at_cursor(read)
+        if s.rendered_frames < s.total_frames { s.flushed = true }
+        r.pending[i].snapshot = s
+    }
+}
+
+priv fn audio_playback_silence(dst: std.ffi.MutPtr<f32>, start: u64, frames: u64) needs { std.Unsafe } {
+    for i in start..frames { std.ffi.MutPtr.write_at(dst, i, 0.0f32) }
+}
+
+fn audio_playback_render(ctx: u64, output: u64, frames: u64) needs { std.Unsafe, AudioApi } {
+    let api = std.ffi.MutPtr.read(audio_header(ctx))
+    let base = audio_playback_base(ctx)
+    let dst: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw(output)
+    let src: std.ffi.Ptr<f32> = std.ffi.Ptr.from_raw(base + PLAYBACK_PCM)
+    let write = AudioApi.load(api.load, base, AUDIO_ACQUIRE)
+    let discard = AudioApi.load(api.load, base + PLAYBACK_DISCARD, AUDIO_ACQUIRE)
+    let read = std.num.max(discard, AudioApi.load(api.load, base + PLAYBACK_READ, 0))
+    let count = if write > read { std.num.min(write - read, frames) } else { 0u64 }
+    for i in 0..count { std.ffi.MutPtr.write_at(dst, i, std.ffi.Ptr.read_at(src, (read + i) & (AUDIO_RING_SIZE - 1))) }
+    audio_playback_silence(dst, count, frames)
+    let cut = AudioApi.load(api.load, base + PLAYBACK_DISCARD, AUDIO_ACQUIRE)
+    if cut != discard || AudioApi.load(api.load, ctx + AUDIO_CLOSING, AUDIO_ACQUIRE) != 0 {
+        audio_playback_silence(dst, 0, count)
+        return
+    }
+    AudioApi.store(api.store, base + PLAYBACK_READ, read + count, AUDIO_RELEASE)
 }
 
 // Never overwrite unread frames. Only the producer publishes the write cursor.
@@ -207,10 +341,34 @@ fn audio_consume(ctx: u64, mut state: AudioResampler, mut out: Vec<f32>) -> u64 
     out.len() - before
 }
 
+priv fn audio_render_output(ctx: u64, bus: u32, frames: u64, list: u64) -> i32 needs { std.Unsafe, AudioApi } {
+    if frames == 0 { return 0 }
+    if bus != 0 || list == 0 { return -50 }
+    let words: std.ffi.Ptr<u32> = std.ffi.Ptr.from_raw(list)
+    let ptrs: std.ffi.Ptr<u64> = std.ffi.Ptr.from_raw(list)
+    if std.ffi.Ptr.read_at(words, 0) != 1 || std.ffi.Ptr.read_at(words, 2) != 1 ||
+        std.ffi.Ptr.read_at(words, 3).to_u64() < frames * 4 { return -50 }
+    let dst = std.ffi.Ptr.read_at(ptrs, 2)
+    if dst == 0 { return -50 }
+    audio_playback_render(ctx, dst, frames)
+    0
+}
+
+// Both registrations share the package's C entry point. Tag the opaque
+// refCon (malloc is aligned) rather than inferring direction from ioData.
+fn audio_playback_refcon(ctx: u64) -> u64 { ctx + 1 }
+
 @c_fn("bf_audio_vpio_cb")
-pub fn bf_audio_vpio_cb(ctx: u64, flags: u64, time: u64, _bus: u32, frames: u32, _data: u64) -> i32 {
+pub fn bf_audio_vpio_cb(ctx: u64, flags: u64, time: u64, bus: u32, frames: u32, data: u64) -> i32 {
     provide { std.Unsafe } {
         provide { AudioApi } {
+            if (ctx & 1) != 0 {
+                let input = ctx - 1
+                let status = audio_render_output(input, bus, frames.to_u64(), data)
+                let api = std.ffi.MutPtr.read(audio_header(input))
+                AudioApi.store_status(api.store_status, audio_playback_base(input) + PLAYBACK_STATUS, status, AUDIO_RELEASE)
+                return status
+            }
             let api = std.ffi.MutPtr.read(audio_header(ctx))
             if AudioApi.load(api.load, ctx + AUDIO_CLOSING, AUDIO_ACQUIRE) != 0 { return 0 }
             let status: i32 = if frames.to_u64() > AUDIO_SLICE { -10874 } else {
@@ -404,10 +562,10 @@ fn audio_configure(voice: bool, selection: AudioSelection, readback: (u32, u32) 
     finish()
 }
 
-priv fn audio_format(unit: u64, get: u64, scope: u32) -> Option<AudioFormat> needs { AudioApi } {
+priv fn audio_format(unit: u64, get: u64, scope: u32, bus: u32 = 1) -> Option<AudioFormat> needs { AudioApi } {
     let fmt = AudioFormat { rate: 0.0 }
     let size = 40u32
-    if AudioApi.get_format(get, unit, 8, scope, 1, mut fmt, mut size) != 0 || size != 40 { return .None }
+    if AudioApi.get_format(get, unit, 8, scope, bus, mut fmt, mut size) != 0 || size != 40 { return .None }
     if !(fmt.rate >= 1.0 && fmt.rate <= 768000.0) || fmt.channels == 0 { return .None }
     .Some(fmt)
 }
@@ -417,26 +575,33 @@ priv fn audio_initialize(unit: u64, api: AudioFunctions, format: AudioFormat) ->
     AudioApi.set_format(api.set, unit, 8, 2, 1, mut fmt, 40) == 0 && LibDl.call_ptr_i32(api.initialize, unit) == 0
 }
 
-priv fn audio_configure_unit(unit: u64, api: AudioFunctions, ctx: u64, voice: bool, selection: AudioSelection) -> bool needs { LibDl, AudioApi, AudioCallbacks } {
+priv fn audio_configure_unit(unit: u64, api: AudioFunctions, ctx: u64, voice: bool, selection: AudioSelection, output_rate: u32) -> bool needs { LibDl, AudioApi, AudioCallbacks } {
     let on = 1u32
-    let off = 0u32
+    let output = if output_rate != 0 { 1u32 } else { 0u32 }
     if AudioApi.set_word(api.set, unit, 2003, 1, 1, mut on, 4) != 0 ||
-        AudioApi.set_word(api.set, unit, 2003, 2, 0, mut off, 4) != 0 { return false }
+        AudioApi.set_word(api.set, unit, 2003, 2, 0, mut output, 4) != 0 { return false }
     audio_configure(voice, selection, |device, element| {
         audio_pin_readback(unit, api, device, element)
-    }) { audio_finish_configuration(unit, api, ctx, voice) }
+    }) { audio_finish_configuration(unit, api, ctx, voice, output_rate) }
 }
 
-priv fn audio_finish_configuration(unit: u64, api: AudioFunctions, ctx: u64, voice: bool) -> bool needs { LibDl, AudioApi, AudioCallbacks } {
+priv fn audio_finish_configuration(unit: u64, api: AudioFunctions, ctx: u64, voice: bool, output_rate: u32) -> bool needs { LibDl, AudioApi, AudioCallbacks } {
     if voice {
         let duck = std.bytes.Bytes.zeroed(8)
         duck.put_u32_le(4, 10)
         let _ = AudioApi.set(api.set, unit, 2108, 0, 0, duck.view_of(), 8)
     }
     let callback = std.bytes.Bytes.zeroed(16)
-    callback.put_u64_le(0, std.ffi.CFn.raw(AudioCallbacks.input()))
+    callback.put_u64_le(0, std.ffi.CFn.raw(AudioCallbacks.callback()))
     callback.put_u64_le(8, ctx)
     if AudioApi.set(api.set, unit, 2005, 0, 1, callback.view_of(), 16) != 0 { return false }
+    if output_rate != 0 {
+        // Client supplies mono Float32 to the input scope of output bus 0.
+        let output = AudioFormat { rate: output_rate.to_f64() }
+        callback.put_u64_le(8, audio_playback_refcon(ctx))
+        if AudioApi.set_format(api.set, unit, 8, 1, 0, mut output, 40) != 0 ||
+            AudioApi.set(api.set, unit, 23, 1, 0, callback.view_of(), 16) != 0 { return false }
+    }
     let fmt = AudioFormat { rate: 16000.0 }
     // HAL can accept a mismatched rate yet deliver no input callbacks.
     if voice && audio_initialize(unit, api, fmt) { return true }
@@ -475,6 +640,8 @@ struct AudioReader { ctx: u64, state: AudioResampler }
 
 pub struct AudioCapture {
     ctx: u64, unit: u64, device_id: u32, cleanup: AudioCleanup, vpio: bool,
+    pub duplex_status: DuplexAudioStatus,
+    playback: AudioPlaybackRing,
     reader: std.sync.Shared<std.sync.Mutex<AudioReader>>,
 }
 
@@ -492,51 +659,114 @@ priv fn audio_finish(move capture: AudioCapture) needs { LibDl } {
     std.sync.Shared.release_mutex(move capture.reader)
 }
 
-priv fn audio_try_open(api: AudioFunctions, voice: bool, selection: AudioSelection) -> Option<u64> needs { std.Unsafe, LibDl, AudioApi, AudioCallbacks } {
+priv fn audio_output_matches(unit: u64, get: u64, rate: u32) -> bool needs { AudioApi } {
+    if rate == 0 { return true }
+    let fmt = audio_format(unit, get, 1, 0) ?? return false
+    fmt.rate == rate.to_f64() && fmt.format == 0x6c70636d && (fmt.flags & 3) == 1 &&
+        fmt.channels == 1 && fmt.bits == 32 && fmt.frame_bytes == 4
+}
+
+priv fn audio_try_open(api: AudioFunctions, status: DuplexAudioStatus, selection: AudioSelection, sample_rate: u32, device_latency_ms: u64) -> Option<u64> needs { std.Unsafe, LibDl, AudioApi, AudioCallbacks } {
+    let voice = status == .FullDuplexVpio
+    let output_rate = if voice { sample_rate } else { 0u32 }
     let desc = std.bytes.Bytes.zeroed(20)
     desc.put_u32_le(0, 0x61756f75)
     desc.put_u32_le(4, if voice { 0x7670696f } else { 0x6168616c })
     desc.put_u32_le(8, 0x6170706c)
     let component = AudioApi.find(api.find, 0, desc.view_of())
     if component == 0 { return .None }
-    let ctx = audio_allocate()
+    let ctx = audio_allocate(output_rate != 0)
     if ctx == 0 { return .None }
     let unit = 0u64
     if AudioApi.create(api.create, component, mut unit) != 0 || unit == 0 { audio_free(ctx); return .None }
-    let initialized = audio_configure_unit(unit, api, ctx, voice, selection)
+    let initialized = audio_configure_unit(unit, api, ctx, voice, selection, output_rate)
     if !initialized { audio_release(api.cleanup, unit, ctx, false); return .None }
     let fmt = audio_format(unit, api.get, 2) ?? { audio_release(api.cleanup, unit, ctx, true); return .None }
-    if !audio_prepare(ctx, unit, api.render, fmt) || LibDl.call_ptr_i32(api.start, unit) != 0 {
+    if !audio_output_matches(unit, api.get, output_rate) || !audio_prepare(ctx, unit, api.render, fmt) || LibDl.call_ptr_i32(api.start, unit) != 0 {
         audio_release(api.cleanup, unit, ctx, true)
         return .None
     }
     let reader = std.sync.Shared.new_mutex(AudioReader { ctx, state: AudioResampler { rate: fmt.rate } })
-    let capture = AudioCapture { ctx, unit, device_id: selection.device_id(), cleanup: api.cleanup, vpio: voice, reader }
+    let playback = AudioPlaybackRing { ctx, sample_rate: output_rate, device_latency_ms }
+    // vpio still describes the input unit for capture-only recovery. It is
+    // not proof of a live echo reference when output bus 0 was disabled.
+    let duplex_status = if voice && output_rate == 0 { DuplexAudioStatus.RawNoAec(.VpioUnhealthy) } else { status }
+    let capture = AudioCapture { ctx, unit, device_id: selection.device_id(), cleanup: api.cleanup, vpio: voice, duplex_status, playback, reader }
     match std.hot.try_box_new_shared(move capture) {
         .Ok(id) => .Some(id),
         .Err(unused) => { audio_finish(move unused); .None },
     }
 }
 
-fn open_mic(mode: MicMode, attempt: (bool) -> Option<u64>) -> Option<u64> {
+priv fn audio_open_route(mode: MicMode, raw_reason: AudioFallbackReason, attempt: (DuplexAudioStatus) -> Option<u64>) -> (Option<u64>, DuplexAudioStatus) {
     if mode != .Raw {
-        if attempt(true) is .Some(id) { return .Some(id) }
+        if attempt(.FullDuplexVpio) is .Some(id) { return (.Some(id), .FullDuplexVpio) }
     }
-    attempt(false)
+    let status = DuplexAudioStatus.RawNoAec(if mode == .Raw { raw_reason } else { AudioFallbackReason.VpioOpenFailed })
+    (attempt(status), status)
 }
 
-pub fn audio_capture_open_mode(mode: MicMode) -> Option<u64> needs { std.Unsafe, LibDl, AudioApi, AudioCallbacks, ObjcApi, std.sys.Env } {
+pub fn open_mic_with_reason(mode: MicMode, attempt: (bool) -> Option<u64>) -> (Option<u64>, DuplexAudioStatus) {
+    audio_open_route(mode, .RequestedRaw) { status => attempt(status == .FullDuplexVpio) }
+}
+
+fn open_mic(mode: MicMode, attempt: (bool) -> Option<u64>) -> Option<u64> {
+    let (id, _) = open_mic_with_reason(mode, attempt)
+    id
+}
+
+priv fn audio_open_capture(mode: MicMode, sample_rate: u32, device_latency_ms: u64, raw_reason: AudioFallbackReason) -> Option<u64> needs { std.Unsafe, LibDl, AudioApi, AudioCallbacks, ObjcApi, std.sys.Env } {
     let api = audio_functions() ?? return .None
     let selection = audio_with_core() { core, get =>
         let rt = ObjcRt.open()
         rt.with_pool() { audio_selection(rt, core, get) }
     } ?? return .None
-    open_mic(mode) { voice => audio_try_open(api, voice, selection) }
+    let (id, _) = audio_open_route(mode, raw_reason) { status => audio_try_open(api, status, selection, sample_rate, device_latency_ms) }
+    id
+}
+
+pub fn audio_capture_open_mode(mode: MicMode) -> Option<u64> needs { std.Unsafe, LibDl, AudioApi, AudioCallbacks, ObjcApi, std.sys.Env } {
+    audio_open_capture(mode, 0, 0, .RequestedRaw)
+}
+
+// Pass .Raw with .AirpodsStereo while the stereo lease requires HAL, or
+// .VpioUnhealthy when retrying a stalled unit. Raw never enables output.
+pub fn audio_capture_open_duplex(mode: MicMode, sample_rate: u32 = 16000, device_latency_ms: u64 = 0, raw_reason: AudioFallbackReason = .RequestedRaw) -> Option<u64> needs { std.Unsafe, LibDl, AudioApi, AudioCallbacks, ObjcApi, std.sys.Env } {
+    if sample_rate == 0 || sample_rate.to_u64() * fall.core.VOICE_PLAYBACK_LOOKAHEAD_CAP_MS > AUDIO_RING_SIZE * 1000 { return .None }
+    audio_open_capture(mode, sample_rate, device_latency_ms, raw_reason)
+}
+
+pub fn audio_playback_enqueue(id: u64, utterance_id: u64, pcm: [f32]) -> bool needs { std.Unsafe, AudioApi } {
+    let capture = std.hot.try_box_take<AudioCapture>(id) ?? return false
+    defer std.hot.box_put(id, move capture)
+    capture.playback.enqueue(utterance_id, pcm)
+}
+
+pub fn audio_playback_progress(id: u64) -> Option<AudioPlaybackSnapshot> needs { std.Unsafe, AudioApi } {
+    let capture = std.hot.try_box_take<AudioCapture>(id) ?? return .None
+    defer std.hot.box_put(id, move capture)
+    capture.playback.progress()
+}
+
+pub fn audio_playback_queued_ms(id: u64) -> Option<u64> needs { std.Unsafe, AudioApi } {
+    let capture = std.hot.try_box_take<AudioCapture>(id) ?? return .None
+    defer std.hot.box_put(id, move capture)
+    if capture.playback.sample_rate == 0 { return .None }
+    .Some(capture.playback.queued_ms())
+}
+
+pub fn audio_playback_flush(id: u64) -> bool needs { std.Unsafe, AudioApi } {
+    let capture = std.hot.try_box_take<AudioCapture>(id) ?? return false
+    defer std.hot.box_put(id, move capture)
+    if capture.playback.sample_rate == 0 { return false }
+    capture.playback.flush()
+    true
 }
 
 @derive(Copy)
 pub struct AudioHealth {
     pub device_id: u32 = 0, pub callbacks: u64 = 0, pub last_status: i32 = 0, pub dropped: u64 = 0, pub vpio: bool = false,
+    pub duplex_status: DuplexAudioStatus = .RawNoAec(.VpioUnhealthy),
 }
 
 fn audio_health(ctx: u64, voice: bool) -> AudioHealth needs { AudioApi, std.Unsafe } {
@@ -553,6 +783,13 @@ pub fn audio_capture_health(id: u64) -> AudioHealth needs { AudioApi, std.Unsafe
     defer std.hot.box_put(id, move capture)
     let health = audio_health(capture.ctx, capture.vpio)
     health.device_id = capture.device_id
+    if !capture.vpio { health.duplex_status = capture.duplex_status }
+    else if capture.playback.sample_rate != 0 && health.callbacks != 0 && health.last_status == 0 {
+        let api = std.ffi.MutPtr.read(audio_header(capture.ctx))
+        if AudioApi.load_status(api.load_status, audio_playback_base(capture.ctx) + PLAYBACK_STATUS, AUDIO_ACQUIRE) == 0 {
+            health.duplex_status = capture.duplex_status
+        }
+    }
     health
 }
 

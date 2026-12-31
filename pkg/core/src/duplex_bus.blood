@@ -1,0 +1,180 @@
+namespace fall.core
+
+@derive(Copy, Eq)
+pub struct CallBinding {
+    pub task_id: u64
+    pub revision: u64
+    pub call_id: u64
+    pub args_hash: u64
+}
+
+@derive(Copy, Eq)
+pub enum DuplexRevisionResult { Applied, Conflict }
+
+@derive(Copy, Eq)
+pub enum DuplexDispatchResult { Started, Shared, Cached, RejectedHashConflict, RejectedStale, Blocked }
+
+pub struct DuplexQueuedTask {
+    pub task_id: u64
+    pub goal: str
+}
+
+@derive(Copy, Eq)
+pub struct DuplexReceipt {
+    pub binding: CallBinding
+    pub delivery: ActionDeliveryState
+    pub receipt_ms: u64
+}
+
+// One bus per session. Only activation and changes to active authority
+// advance the epoch. Queue edits never revoke an unrelated approval.
+pub struct DuplexTaskBus {
+    pub active_task_id: u64 = 0
+    pub active_goal: str = ""
+    pub revision: u64 = 1
+    pub needs_reobserve: bool = false
+    pub paused: bool = false
+    pub next_task_id: u64 = 1
+    pub queued: Vec<DuplexQueuedTask> = []
+    pub pending: Option<CallBinding> = .None
+    pub receipts: Vec<DuplexReceipt> = []
+    pub barrier_ms: u64 = 0
+}
+
+priv fn duplex_advance(mut bus: DuplexTaskBus, at_ms: u64) needs {} {
+    bus.revision += 1
+    bus.paused = false
+    if bus.pending is .Some(_) { bus.needs_reobserve = true }
+    bus.barrier_ms = std.num.max(bus.barrier_ms, at_ms)
+}
+
+priv fn duplex_retire(mut bus: DuplexTaskBus, at_ms: u64) needs {} {
+    duplex_advance(mut bus, at_ms)
+    bus.active_task_id = 0
+    bus.active_goal = ""
+}
+
+priv fn duplex_activate(mut bus: DuplexTaskBus, task_id: u64, goal: str, at_ms: u64) needs {} {
+    if task_id != 1 { duplex_advance(mut bus, at_ms) }
+    bus.active_task_id = task_id
+    bus.active_goal = goal.clone()
+    bus.barrier_ms = std.num.max(bus.barrier_ms, at_ms)
+}
+
+pub fn DuplexTaskBus.start_task(mut bus: DuplexTaskBus, goal: str, at_ms: u64) -> u64 needs {} {
+    let task_id = bus.next_task_id
+    bus.next_task_id += 1
+    if bus.active_task_id == 0 {
+        duplex_activate(mut bus, task_id, goal, at_ms)
+    } else {
+        bus.queued.push(DuplexQueuedTask { task_id, goal: goal.clone() })
+    }
+    task_id
+}
+
+pub fn DuplexTaskBus.promote_next_queued(mut bus: DuplexTaskBus, at_ms: u64) -> u64 needs {} {
+    if bus.active_task_id != 0 { return 0 }
+    let next = bus.queued.remove(0) catch { NotFound { .. } => return 0 }
+    duplex_activate(mut bus, next.task_id, next.goal, at_ms)
+    next.task_id
+}
+
+pub fn DuplexTaskBus.revise_task(mut bus: DuplexTaskBus, task_id: u64, expected_revision: u64, kind: GoalRevisionKind, text: str, at_ms: u64) -> DuplexRevisionResult needs {} {
+    if task_id == 0 || task_id != bus.active_task_id || expected_revision != bus.revision { return .Conflict }
+    if kind == .Cancel {
+        duplex_retire(mut bus, at_ms)
+    } else {
+        duplex_advance(mut bus, at_ms)
+        if kind == .Replace {
+            bus.active_goal = text.clone()
+        } else if kind == .Amend || kind == .Append {
+            bus.active_goal = "${bus.active_goal}\n${text}"
+        } else {
+            bus.paused = true
+        }
+    }
+    .Applied
+}
+
+pub fn DuplexTaskBus.cancel_task(mut bus: DuplexTaskBus, task_id: u64, at_ms: u64) -> bool needs {} {
+    if task_id == 0 { return false }
+    if task_id == bus.active_task_id {
+        duplex_retire(mut bus, at_ms)
+        return true
+    }
+    for i in 0..bus.queued.len() {
+        if bus.queued[i].task_id == task_id {
+            let _ = bus.queued.remove(i) catch { NotFound { .. } => return false }
+            return true
+        }
+    }
+    false
+}
+
+pub fn DuplexTaskBus.emergency_stop_all(mut bus: DuplexTaskBus, at_ms: u64) needs {} {
+    duplex_retire(mut bus, at_ms)
+    bus.queued = []
+}
+
+pub fn DuplexTaskBus.finish_task(mut bus: DuplexTaskBus, task_id: u64, expected_revision: u64, at_ms: u64) -> bool needs {} {
+    if task_id == 0 || task_id != bus.active_task_id || expected_revision != bus.revision
+        || bus.paused || bus.needs_reobserve || bus.pending is .Some(_) { return false }
+    duplex_retire(mut bus, at_ms)
+    true
+}
+
+priv fn duplex_live(bus: DuplexTaskBus, binding: CallBinding) -> bool needs {} {
+    binding.task_id != 0 && binding.task_id == bus.active_task_id && binding.revision == bus.revision
+}
+
+// Call IDs are session-wide. Keep the original binding on a cached result:
+// replay cannot turn an earlier task's receipt into proof for a new goal.
+priv fn duplex_receipt(bus: DuplexTaskBus, call_id: u64) -> Option<DuplexReceipt> needs {} {
+    for receipt in bus.receipts {
+        if receipt.binding.call_id == call_id { return .Some(receipt) }
+    }
+    .None
+}
+
+pub fn DuplexTaskBus.cached_receipt(bus: DuplexTaskBus, binding: CallBinding) -> Option<DuplexReceipt> needs {} {
+    if !duplex_live(bus, binding) { return .None }
+    let .Some(receipt) = duplex_receipt(bus, binding.call_id) else { return .None }
+    if receipt.binding.args_hash != binding.args_hash { return .None }
+    .Some(receipt)
+}
+
+// Only Started may enter the local approval gate. Reserve the single desktop
+// slot in the same mutation as the authority and idempotency checks.
+pub fn DuplexTaskBus.begin_dispatch(mut bus: DuplexTaskBus, binding: CallBinding) -> DuplexDispatchResult needs {} {
+    if !duplex_live(bus, binding) { return .RejectedStale }
+    if bus.pending is .Some(pending) && pending.call_id == binding.call_id {
+        if pending.args_hash != binding.args_hash { return .RejectedHashConflict }
+        return .Shared
+    }
+    if duplex_receipt(bus, binding.call_id) is .Some(receipt) {
+        if receipt.binding.args_hash != binding.args_hash { return .RejectedHashConflict }
+        return .Cached
+    }
+    if bus.paused || bus.needs_reobserve || bus.pending is .Some(_) { return .Blocked }
+    bus.pending = .Some(binding)
+    .Started
+}
+
+pub fn DuplexTaskBus.complete_call(mut bus: DuplexTaskBus, binding: CallBinding, delivery: ActionDeliveryState, receipt_ms: u64) -> bool needs {} {
+    let .Some(pending) = bus.pending else { return false }
+    if pending != binding { return false }
+    // Drain even a revoked reservation so its last possible desktop effect
+    // sets the observation floor. It cannot complete the new authority.
+    bus.pending = .None
+    bus.receipts.push(DuplexReceipt { binding, delivery, receipt_ms })
+    bus.barrier_ms = std.num.max(bus.barrier_ms, receipt_ms)
+    if delivery == .Partial || delivery == .Uncertain { bus.needs_reobserve = true }
+    duplex_live(bus, binding)
+}
+
+pub fn DuplexTaskBus.reobserve(mut bus: DuplexTaskBus, task_id: u64, expected_revision: u64, obs_start_ms: u64, ui_changed: bool) -> bool needs {} {
+    if task_id == 0 || task_id != bus.active_task_id || expected_revision != bus.revision
+        || !bus.needs_reobserve || bus.pending is .Some(_) || !ui_changed || obs_start_ms <= bus.barrier_ms { return false }
+    bus.needs_reobserve = false
+    true
+}

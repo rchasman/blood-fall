@@ -1,0 +1,220 @@
+namespace fall.core
+
+@derive(Copy, Eq)
+pub enum DuplexVerdict { Verified, PassedUnverified, Disproved, Unknown, NotApplicable }
+
+pub struct DuplexStatus {
+    pub verdict: DuplexVerdict
+    pub text: str
+}
+
+pub enum DuplexLedgerEvent {
+    UserAudioCaptured { task_id: u64, at_ms: u64 }
+    UtteranceCommitted { task_id: u64, revision: u64 }
+    ReplyProposed { task_id: u64, utterance_id: u64, text: str }
+    PlaybackStarted { utterance_id: u64, duration_ms: u64 }
+    PlayedThrough { utterance_id: u64, played_ms: u64, heard_ms: u64, interrupted: bool }
+    ActionProposed { binding: CallBinding }
+    ActionAuthorized { binding: CallBinding }
+    ActionDelivered { binding: CallBinding, delivery: ActionDeliveryState, receipt_ms: u64 }
+    ObservationRecorded { binding: CallBinding, obs_start_ms: u64, ui_changed: bool, conflicting_human_input: bool, verdict: DuplexVerdict }
+}
+
+// Compact each event stream independently. Losing playback history must not
+// expose an older successful action or erase a pending delivery.
+priv fn duplex_ledger_limit() -> u64 needs {} { 64 }
+
+@derive(Copy, Eq)
+priv enum DuplexCallPhase { Proposed, Authorized, Closed }
+
+priv struct DuplexTaskEvidence {
+    priv task_id: u64
+    priv captured_ms: u64 = 0
+    priv revision: u64 = 0
+    priv binding: Option<CallBinding> = .None
+    priv phase: DuplexCallPhase = .Proposed
+    priv delivery: ActionDeliveryState = .None
+    priv receipt_ms: u64 = 0
+    priv obs_start_ms: u64 = 0
+    priv conflict: bool = false
+    priv verdict: DuplexVerdict = .Unknown
+}
+
+priv struct DuplexSpeechEvidence {
+    priv utterance_id: u64
+    priv text: str
+    priv duration_ms: u64 = 0
+    priv played_ms: u64 = 0
+    priv heard_ms: u64 = 0
+    priv interrupted: bool = false
+}
+
+pub struct DuplexLedger {
+    pub privacy_epoch: u64 = 1
+    priv tasks: Vec<DuplexTaskEvidence> = []
+    priv speech: Vec<DuplexSpeechEvidence> = []
+}
+
+pub fn DuplexLedger.purge_privacy(mut ledger: DuplexLedger, new_epoch: u64) needs {} {
+    ledger.tasks = []
+    ledger.speech = []
+    ledger.privacy_epoch = std.num.max(ledger.privacy_epoch, new_epoch)
+}
+
+priv fn duplex_task_slot(mut ledger: DuplexLedger, task_id: u64) -> u64 needs {} {
+    for i in 0..ledger.tasks.len() {
+        if ledger.tasks[i].task_id == task_id { return i }
+    }
+    if ledger.tasks.len() == duplex_ledger_limit() {
+        let _ = ledger.tasks.remove(0) catch { NotFound { .. } => return 0 }
+    }
+    ledger.tasks.push(DuplexTaskEvidence { task_id })
+    ledger.tasks.len() - 1
+}
+
+priv fn duplex_begin_call(mut ledger: DuplexLedger, binding: CallBinding, authorized: bool) -> bool needs {} {
+    if binding.task_id == 0 || binding.revision == 0 || binding.call_id == 0 { return false }
+    let i = duplex_task_slot(mut ledger, binding.task_id)
+    if ledger.tasks[i].revision > binding.revision { return false }
+    if ledger.tasks[i].binding is .Some(prior) {
+        if prior.revision == binding.revision {
+            if ledger.tasks[i].phase == .Proposed {
+                if !authorized || prior != binding { return false }
+                ledger.tasks[i].phase = .Authorized
+                return true
+            }
+            if prior.call_id == binding.call_id || ledger.tasks[i].phase != .Closed { return false }
+        }
+    }
+    let phase: DuplexCallPhase = if authorized { .Authorized } else { .Proposed }
+    ledger.tasks[i] = DuplexTaskEvidence { task_id: binding.task_id, revision: binding.revision, binding: .Some(binding), phase }
+    true
+}
+
+priv fn duplex_observe(mut task: DuplexTaskEvidence, start: u64, changed: bool, conflict: bool, verdict: DuplexVerdict) -> bool needs {} {
+    if task.delivery == .None || start <= task.receipt_ms || start <= task.obs_start_ms { return false }
+    task.obs_start_ms = start
+    // Once another person could have caused this transition, a later frame
+    // without fresh human input cannot re-establish attribution.
+    task.conflict = task.conflict || conflict
+    task.verdict = verdict
+    if task.conflict || verdict == .NotApplicable {
+        task.verdict = .Unknown
+    } else if verdict == .Verified && (!changed || task.delivery != .Confirmed) {
+        task.verdict = .PassedUnverified
+    }
+    true
+}
+
+pub fn DuplexLedger.record(mut ledger: DuplexLedger, event: DuplexLedgerEvent) -> bool needs {} {
+    match event {
+        .UserAudioCaptured { task_id, at_ms } => {
+            let i = duplex_task_slot(mut ledger, task_id)
+            if at_ms < ledger.tasks[i].captured_ms { return false }
+            ledger.tasks[i].captured_ms = at_ms
+        },
+        .UtteranceCommitted { task_id, revision } => {
+            if revision == 0 { return false }
+            let i = duplex_task_slot(mut ledger, task_id)
+            if revision <= ledger.tasks[i].revision { return false }
+            let captured_ms = ledger.tasks[i].captured_ms
+            ledger.tasks[i] = DuplexTaskEvidence { task_id, revision, captured_ms }
+        },
+        .ActionProposed { binding } => return duplex_begin_call(mut ledger, binding, false),
+        .ActionAuthorized { binding } => return duplex_begin_call(mut ledger, binding, true),
+        .ActionDelivered { binding, delivery, receipt_ms } => {
+            for i in 0..ledger.tasks.len() {
+                if ledger.tasks[i].binding != .Some(binding) { continue }
+                if ledger.tasks[i].phase != .Authorized { return false }
+                ledger.tasks[i].phase = .Closed
+                ledger.tasks[i].delivery = delivery
+                ledger.tasks[i].receipt_ms = receipt_ms
+                return true
+            }
+            return false
+        },
+        .ObservationRecorded { binding, obs_start_ms, ui_changed, conflicting_human_input, verdict } => {
+            for i in 0..ledger.tasks.len() {
+                if ledger.tasks[i].binding == .Some(binding) {
+                    return duplex_observe(mut ledger.tasks[i], obs_start_ms, ui_changed, conflicting_human_input, verdict)
+                }
+            }
+            return false
+        },
+        .ReplyProposed { task_id, utterance_id, text } => {
+            if utterance_id == 0 || text.len() > 4096 { return false }
+            for reply in ledger.speech {
+                if reply.utterance_id == utterance_id { return false }
+            }
+            if ledger.speech.len() == duplex_ledger_limit() {
+                let _ = ledger.speech.remove(0) catch { NotFound { .. } => return false }
+            }
+            ledger.speech.push(DuplexSpeechEvidence { utterance_id, text: text.clone() })
+            let i = duplex_task_slot(mut ledger, task_id)
+            if ledger.tasks[i].binding.is_none() { ledger.tasks[i].verdict = .NotApplicable }
+        },
+        .PlaybackStarted { utterance_id, duration_ms } => {
+            if duration_ms == 0 { return false }
+            for i in 0..ledger.speech.len() {
+                if ledger.speech[i].utterance_id != utterance_id { continue }
+                if ledger.speech[i].duration_ms != 0 { return false }
+                ledger.speech[i].duration_ms = duration_ms
+                return true
+            }
+            return false
+        },
+        .PlayedThrough { utterance_id, played_ms, heard_ms, interrupted } => {
+            for i in 0..ledger.speech.len() {
+                if ledger.speech[i].utterance_id != utterance_id { continue }
+                if ledger.speech[i].interrupted || ledger.speech[i].duration_ms == 0
+                    || played_ms > ledger.speech[i].duration_ms || heard_ms > played_ms
+                    || played_ms < ledger.speech[i].played_ms || heard_ms < ledger.speech[i].heard_ms { return false }
+                ledger.speech[i].played_ms = played_ms
+                ledger.speech[i].heard_ms = heard_ms
+                ledger.speech[i].interrupted = interrupted
+                return true
+            }
+            return false
+        },
+    }
+    true
+}
+
+pub fn duplex_ledger_honest_status(ledger: DuplexLedger, task_id: u64) -> DuplexStatus needs {} {
+    for task in ledger.tasks {
+        if task.task_id != task_id { continue }
+        if task.conflict {
+            return DuplexStatus { verdict: .Unknown, text: "There was human input. I can't tell what caused the result." }
+        }
+        if task.delivery == .Partial || task.delivery == .Uncertain {
+            return DuplexStatus { verdict: task.verdict, text: "Delivery was incomplete or uncertain. I need to check the result." }
+        }
+        let text = match task.verdict {
+            .Verified => "Done",
+            .PassedUnverified => "I couldn't verify the result.",
+            .Disproved => "The expected result didn't happen.",
+            .NotApplicable => "No action was required.",
+            .Unknown => "I don't know the result yet.",
+        }
+        return DuplexStatus { verdict: task.verdict, text }
+    }
+    DuplexStatus { verdict: .Unknown, text: "I have no evidence for that task." }
+}
+
+// Without word timestamps this is an estimate. Round down to whole words
+// using heard time, never the queued or rendered duration as progress.
+pub fn duplex_ledger_audible_prefix(ledger: DuplexLedger, utterance_id: u64) -> str needs {} {
+    for reply in ledger.speech {
+        if reply.utterance_id != utterance_id || reply.heard_ms == 0 { continue }
+        if reply.heard_ms == reply.duration_ms { return reply.text.clone() }
+        let words = reply.text.split(" ")
+        let n = words.len()
+        if n == 0 { return "" }
+        // Split the product so even a maximal u64 duration cannot overflow.
+        for i in 1..=n {
+            let end_ms = (reply.duration_ms / n) * i + ((reply.duration_ms % n) * i + n - 1) / n
+            if end_ms > reply.heard_ms { return std.text.join(words.slice(0, i - 1), " ") }
+        }
+    }
+    ""
+}

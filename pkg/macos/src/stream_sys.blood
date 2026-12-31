@@ -34,25 +34,83 @@ priv fn stream_scope(display: u32, bounds: fall.core.Rect, blocked: Vec<str>) ->
     StreamScope { display, bounds, blocklist_hash: hash, blocked: blocked.clone() }
 }
 
-pub fn stream_set_capture_scope(pid: i32) needs { LibDl, ObjcApi, InputCgApi } {
-    if pid == 0 { ax_reset_quarantine() }
+// AX scans take NSWorkspace before reading the stream. Keep that order and
+// serialize a final quarantine reset with the next grant, never with pixel I/O.
+priv fn stream_update_scope<R>(update: (mut fall.core.ScopeLeaseTable) -> (R, bool, bool)) -> R needs { LibDl, ObjcApi, InputCgApi } {
     let rt = ObjcRt.open()
-    rt.with_pool() {
-        let images: Vec<u64> = stream_with(rt) { mut state =>
-            if state.capture_scope_pid == pid { return [] }
-            state.capture_scope_pid = pid
+    let pool = LibDl.call_void_ptr(rt.pool_push)
+    defer LibDl.call_ptr_void(rt.pool_pop, pool)
+    let owner = rt.cls("NSWorkspace")
+    let _ = rt.sync_enter(owner)
+    let (result, images, reset_ax_quarantine) = stream_with(rt) { mut state =>
+        let (result, stream_pid_changed, reset) = update(mut state.capture_scope)
+        let removed: Vec<u64> = []
+        if stream_pid_changed {
             state.retry_after = 0
-            let removed = stream_drop(mut state)
+            removed = stream_drop(mut state)
             vision_clear(mut state, mut removed, "scope_changed")
-            move removed
         }
-        stream_release_images(images)
+        (move result, move removed, reset)
+    }
+    if reset_ax_quarantine { ax_reset_quarantine() }
+    rt.sync_exit(owner)
+    stream_release_images(images)
+    move result
+}
+
+pub fn stream_acquire_capture_scope(owner_id: u64, pid: i32) -> fall.core.ScopeLeaseAcquire needs { LibDl, ObjcApi, InputCgApi } {
+    stream_update_scope() { mut table =>
+        let result = table.acquire(owner_id, pid)
+        let changed = result is .Granted { stream_pid_changed: true, .. }
+        (result, changed, false)
     }
 }
 
-pub fn stream_capture_scope_pid() -> i32 needs { LibDl, ObjcApi, InputCgApi } {
+pub fn stream_release_capture_scope(token: fall.core.ScopeLeaseToken) -> fall.core.ScopeLeaseRelease needs { LibDl, ObjcApi, InputCgApi } {
+    stream_update_scope() { mut table =>
+        let result = table.release(token)
+        if result is .Released { stream_pid_changed, reset_ax_quarantine, .. } {
+            return (result, stream_pid_changed, reset_ax_quarantine)
+        }
+        (result, false, false)
+    }
+}
+
+pub fn stream_invalidate_capture_scope_covered(expected_generation: u64) -> bool needs { LibDl, ObjcApi, InputCgApi } {
+    stream_update_scope() { mut table =>
+        let invalidated = table.invalidate_covered(expected_generation)
+        (invalidated, invalidated, invalidated)
+    }
+}
+
+// Compatibility setter intentionally replaces the scope. Repeated sets must
+// not accumulate leases, and clearing an idle table is a no-op.
+pub fn stream_set_capture_scope(pid: i32) needs { LibDl, ObjcApi, InputCgApi } {
+    let _ = stream_update_scope() { mut table =>
+        if pid == table.active_pid { return (false, false, false) }
+        if pid == 0 {
+            let generation = table.generation
+            let cleared = table.invalidate_covered(generation)
+            return (cleared, cleared, cleared)
+        }
+        let changed = table.preempt(0, pid) is .Granted { stream_pid_changed: true, .. }
+        (changed, changed, false)
+    }
+}
+
+priv fn stream_capture_scope_snapshot() -> (i32, u64) needs { LibDl, ObjcApi, InputCgApi } {
     let rt = ObjcRt.open()
-    rt.with_pool() { stream_with(rt) { mut state => state.capture_scope_pid } }
+    rt.with_pool() { stream_with(rt) { mut state => (state.capture_scope.active_pid, state.capture_scope.generation) } }
+}
+
+pub fn stream_capture_scope_pid() -> i32 needs { LibDl, ObjcApi, InputCgApi } {
+    let (pid, _) = stream_capture_scope_snapshot()
+    pid
+}
+
+pub fn stream_capture_scope_generation() -> u64 needs { LibDl, ObjcApi, InputCgApi } {
+    let (_, generation) = stream_capture_scope_snapshot()
+    generation
 }
 
 // CG returns front-to-back order. Never use the app-filtered capture list for hit testing.
@@ -93,7 +151,7 @@ pub fn stream_point_covered_by_other(pt: fall.core.Point, scoped_pid: i32) -> bo
 }
 
 priv fn stream_only_pid(rt: ObjcRt, front: i32) -> i32 needs { LibDl, ObjcApi, InputCgApi } {
-    stream_with(rt) { mut state => if front > 0 && state.capture_scope_pid == front { front } else { 0i32 } }
+    stream_with(rt) { mut state => if front > 0 && state.capture_scope.active_pid == front { front } else { 0i32 } }
 }
 
 priv fn stream_live_scope(rt: ObjcRt, display: u32, bounds: fall.core.Rect) -> StreamScope needs { CaptureSystem, std.Unsafe } {
@@ -449,7 +507,7 @@ priv fn stream_now(rt: ObjcRt, display: u32, bounds: CgRect, width: u32, deadlin
 }
 
 priv struct ScreenStreamState {
-    capture_scope_pid: i32 = 0
+    capture_scope: fall.core.ScopeLeaseTable = fall.core.ScopeLeaseTable {}
     delegate: u64 = 0
     stream: u64 = 0
     generation: u64 = 0

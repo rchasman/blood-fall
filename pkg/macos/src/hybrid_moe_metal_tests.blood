@@ -1,0 +1,317 @@
+namespace fall.macos
+
+priv fn hybrid_moe_upload(gpu: MetalGpu, bytes: [u8]) -> MetalBuf needs { MetalSystem } fails { MetalError } {
+    let buf = gpu.buffer(bytes.len())?
+    errdefer buf.release()
+    buf.write(0, bytes)?
+    buf
+}
+
+priv fn hybrid_moe_floats(gpu: MetalGpu, values: [f32]) -> MetalBuf needs { MetalSystem } fails { MetalError } {
+    let bytes: Vec<u8> = []
+    for value in values { bytes.push_u32_le(value.to_bits()) }
+    hybrid_moe_upload(gpu, bytes)?
+}
+
+priv fn hybrid_moe_read(buf: MetalBuf) -> Vec<u8> needs { MetalSystem } fails { MetalError } {
+    let bytes = Vec.filled(buf.length, 0u8)
+    buf.read(0, mut bytes)?
+    bytes
+}
+
+priv fn hybrid_moe_at(bytes: [u8], i: u64) -> f64 {
+    std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4)).to_f64()
+}
+
+priv fn hybrid_moe_matches(actual: f64, expected: f64) -> bool {
+    if expected == 0.0 { return actual == 0.0 }
+    (actual - expected).abs() / expected.abs() < 1e-3
+}
+
+priv fn hybrid_moe_values(n: u64, seed: u64) -> Vec<f32> {
+    let values: Vec<f32> = []
+    for i in 0..n {
+        let code = (i * 37 + seed * 53 + i * seed * 7 + i / 5) % 61
+        values.push((code.to_f32() - 30.0f32) / 128.0f32)
+    }
+    values
+}
+
+// Fill the packed fields directly, including the split high scale/min bits,
+// signed scales and all four Q6 high-bit planes. Only the fp16 fields need
+// special treatment to guarantee finite, exactly representable block scales.
+priv fn hybrid_moe_blocks(bits: u64, count: u64) -> Vec<u8> {
+    let raw: Vec<u8> = []
+    for b in 0..count {
+        let d = (1 + b % 7).to_f32() / 2048.0f32
+        if bits == 4 {
+            raw.push_u16_le(d.to_f16().to_bits())
+            raw.push_u16_le(((1 + b % 5).to_f32() / 512.0f32).to_f16().to_bits())
+        }
+        if bits == 8 { raw.push_u16_le((d * 8.0f32).to_f16().to_bits()) }
+        let n = if bits == 4 { 140u64 } else if bits == 6 { 208u64 } else { 32u64 }
+        for i in 0..n {
+            raw.push(((i * 73 + b * 113 + i * b * 13 + i / 3 * 29 + b / 3) % 256).to_u8())
+        }
+        if bits == 6 { raw.push_u16_le((d / 4.0f32).to_f16().to_bits()) }
+    }
+    raw
+}
+
+priv fn hybrid_moe_half(raw: [u8], off: u64) -> f64 {
+    std.f16.from_bits(std.bytes.load_u16_le(raw, off)).to_f64()
+}
+
+priv fn hybrid_moe_signed(byte: u8) -> f64 {
+    if byte < 128 { byte.to_f64() } else { byte.to_f64() - 256.0 }
+}
+
+// Scalar GGML indexing by logical weight, independent of the SIMD lane layout.
+priv fn hybrid_moe_weight(raw: [u8], bits: u64, index: u64) -> f64 {
+    if bits == 8 {
+        let base = index / 32 * 34
+        return hybrid_moe_half(raw, base) * hybrid_moe_signed(raw[base + 2 + index % 32])
+    }
+    let j = index % 256
+    if bits == 4 {
+        let base = index / 256 * 144
+        let group = j / 32
+        let s = base + 4 + group % 4
+        let scale = if group < 4 { raw[s] % 64 } else { raw[s + 8] % 16 + raw[s] / 64 * 16 }
+        let minimum = if group < 4 { raw[s + 4] % 64 } else { raw[s + 8] / 16 + raw[s + 4] / 64 * 16 }
+        let pair = raw[base + 16 + j / 64 * 32 + j % 32]
+        let q = if group % 2 == 0 { pair % 16 } else { pair / 16 }
+        return hybrid_moe_half(raw, base) * scale.to_f64() * q.to_f64() - hybrid_moe_half(raw, base + 2) * minimum.to_f64()
+    }
+    let base = index / 256 * 210
+    let low = raw[base + j / 128 * 64 + j % 64]
+    let high = raw[base + 128 + j / 128 * 32 + j % 32].to_u64()
+    let lo = if j % 128 < 64 { low % 16 } else { low / 16 }
+    let plane = match (j / 32 % 4) {
+        0 => 1u64
+        1 => 4u64
+        2 => 16u64
+        _ => 64u64
+    }
+    let hi = high / plane % 4
+    let scale = hybrid_moe_signed(raw[base + 192 + j / 16])
+    hybrid_moe_half(raw, base + 208) * scale * (lo.to_f64() + 16.0 * hi.to_f64() - 32.0)
+}
+
+priv fn hybrid_moe_dot(raw: [u8], bits: u64, row: u64, x: [f32]) -> f64 {
+    let sum = 0.0f64
+    for i in 0..x.len() { sum += hybrid_moe_weight(raw, bits, row * x.len() + i) * x[i].to_f64() }
+    sum
+}
+
+test "hybrid_moe_gemv_matches_scalar_ggml" {
+    provide { std.Unsafe } { provide { MetalSystem } {
+        let m = HybridMoeMetal.open()?
+        defer m.close()
+        let input = hybrid_moe_values(768, 7)
+        let x = hybrid_moe_floats(m.gpu, input)?
+        defer x.release()
+        let y = m.gpu.buffer(13 * 4)?
+        defer y.release()
+        for bits in [4u64, 6u64, 8u64] {
+            let width = if bits == 8 { 32u64 } else { 256u64 }
+            let raw = hybrid_moe_blocks(bits, 13 * input.len() / width)
+            let w = hybrid_moe_upload(m.gpu, raw)?
+            defer w.release()
+            if bits == 4 { m.q4_k_gemv(w, x, y, 13, 768)? }
+            if bits == 6 { m.q6_k_gemv(w, x, y, 13, 768)? }
+            if bits == 8 { m.q8_0_gemv_cmp(w, x, y, 13, 768)? }
+            let output = hybrid_moe_read(y)?
+            for row in 0u64..13u64 {
+                let expected = hybrid_moe_dot(raw, bits, row, input)
+                assert hybrid_moe_matches(hybrid_moe_at(output, row), expected)
+            }
+        }
+    } }
+}
+
+test "hybrid_moe_top8_selected_softmax_ties_and_q4_k_mixture" {
+    provide { std.Unsafe } { provide { MetalSystem } {
+        let m = HybridMoeMetal.open()?
+        defer m.close()
+        // Equal maxima and a three-way tie across the cutoff. The large common
+        // offset also rejects exponentiation without first removing the max.
+        let scores = [99.0f32, 102.0f32, 100.0f32, 101.5f32, 98.0f32, 100.5f32, 102.0f32, 99.0f32, 101.0f32, 99.0f32, 99.5f32, 97.0f32]
+        let known = [1u32, 6u32, 3u32, 8u32, 5u32, 2u32, 10u32, 0u32]
+        // A candidate's scalar rank counts all experts that outrank it.
+        let selected = Vec.filled(8, scores.len().to_u32())
+        for i in 0..scores.len() {
+            let rank = 0u64
+            for j in 0..scores.len() {
+                if scores[j] > scores[i] || (scores[j] == scores[i] && j < i) { rank += 1 }
+            }
+            if rank < selected.len() { selected[rank] = i.to_u32() }
+        }
+        for i in 0..known.len() { assert selected[i] == known[i] }
+        let peak = scores[selected[0].to_u64()].to_f64()
+        let input = hybrid_moe_values(512, 13)
+        let raw = hybrid_moe_blocks(4, scores.len() * 7 * 2)
+        let w = hybrid_moe_upload(m.gpu, raw)?
+        defer w.release()
+        let x = hybrid_moe_floats(m.gpu, input)?
+        defer x.release()
+        let logits = hybrid_moe_floats(m.gpu, scores)?
+        defer logits.release()
+        let ids = m.gpu.buffer(32)?
+        defer ids.release()
+        let probs = m.gpu.buffer(32)?
+        defer probs.release()
+        let y = m.gpu.buffer(7 * 4)?
+        defer y.release()
+        m.moe_topk_q4_k(w, x, logits, ids, probs, y, 7, 512, 12, 8)?
+        let indices = hybrid_moe_read(ids)?
+        let probabilities = hybrid_moe_read(probs)?
+        let output = hybrid_moe_read(y)?
+        let denominator = 0.0f64
+        for id in selected { denominator += (scores[id.to_u64()].to_f64() - peak).exp() }
+        let expected = Vec.filled(7, 0.0f64)
+        for i in 0..selected.len() {
+            let id = selected[i].to_u64()
+            assert std.bytes.load_u32_le(indices, i * 4) == selected[i]
+            let p = (scores[id].to_f64() - peak).exp() / denominator
+            assert hybrid_moe_matches(hybrid_moe_at(probabilities, i), p)
+            for row in 0..expected.len() { expected[row] += p * hybrid_moe_dot(raw, 4, id * 7 + row, input) }
+        }
+        for row in 0..expected.len() { assert hybrid_moe_matches(hybrid_moe_at(output, row), expected[row]) }
+    } }
+}
+
+// Reference matrix [head, value, key]. Predict from the original matrix,
+// then apply decay and the rank-one correction before querying the new state.
+priv fn hybrid_moe_delta_reference(mut state: Vec<f64>, q: [f32], k: [f32], v: [f32], decay: [f32], beta: [f32]) -> Vec<f64> {
+    let keys = q.len() / decay.len()
+    let values = v.len() / decay.len()
+    let result = Vec.filled(v.len(), 0.0f64)
+    for row in 0..v.len() {
+        let head = row / values
+        let predicted = 0.0f64
+        for j in 0..keys { predicted += state[row * keys + j] * k[head * keys + j].to_f64() }
+        let correction = beta[head].to_f64() * (v[row].to_f64() - predicted)
+        for j in 0..keys {
+            let index = row * keys + j
+            let column = head * keys + j
+            state[index] = state[index] * decay[head].to_f64() + correction * k[column].to_f64()
+            result[row] += state[index] * q[column].to_f64()
+        }
+    }
+    result
+}
+
+test "hybrid_moe_deltanet_multihead_rollback_clean_replay_restore_and_purge" {
+    provide { std.Unsafe } { provide { MetalSystem } {
+        let m = HybridMoeMetal.open()?
+        defer m.close()
+        let s = HybridMoeDeltaNetState.new(m.gpu, 3, 5, 37)?
+        defer s.release()
+        let clean = HybridMoeDeltaNetState.new(m.gpu, 3, 5, 37)?
+        defer clean.release()
+        let y = m.gpu.buffer(15 * 4)?
+        defer y.release()
+        let other = m.gpu.buffer(15 * 4)?
+        defer other.release()
+        let reference = Vec.filled(15 * 37, 0.0f64)
+        let zeros = Vec.filled(15 * 37 * 4, 0u8)
+        assert hybrid_moe_read(s.committed())? == zeros
+        // A commits and is snapshotted. B is speculative. C must be identical
+        // to a second state that has never seen B, even after restoring A.
+        for step in 0u64..3u64 {
+            let query = hybrid_moe_values(3 * 37, 3 * step + 1)
+            let key = hybrid_moe_values(3 * 37, 3 * step + 2)
+            let value = hybrid_moe_values(15, 3 * step + 3)
+            let fades = [0.875f32, 0.5f32, 0.75f32]
+            let rates = [0.25f32, 0.625f32, 0.9375f32]
+            let q = hybrid_moe_floats(m.gpu, query)?
+            defer q.release()
+            let k = hybrid_moe_floats(m.gpu, key)?
+            defer k.release()
+            let v = hybrid_moe_floats(m.gpu, value)?
+            defer v.release()
+            let decay = hybrid_moe_floats(m.gpu, fades)?
+            defer decay.release()
+            let beta = hybrid_moe_floats(m.gpu, rates)?
+            defer beta.release()
+            let before = hybrid_moe_read(s.committed())?
+            let next = reference.clone()
+            let expected = hybrid_moe_delta_reference(mut next, query, key, value, fades, rates)
+            s.step(m, q, k, v, decay, beta, y)?
+            let output = hybrid_moe_read(y)?
+            for i in 0..expected.len() { assert hybrid_moe_matches(hybrid_moe_at(output, i), expected[i]) }
+            assert hybrid_moe_read(s.committed())? == before
+            let pending = if s.committed().raw == s.state_a.raw { s.state_b } else { s.state_a }
+            let proposed = hybrid_moe_read(pending)?
+            for i in 0..next.len() { assert hybrid_moe_matches(hybrid_moe_at(proposed, i), next[i]) }
+            if step == 1 {
+                s.rollback()
+                let rejected = try {
+                    s.commit()?
+                    false
+                } catch { MetalError { .. } => true }
+                assert rejected
+                assert hybrid_moe_read(s.committed())? == before
+                assert hybrid_moe_read(s.snapshot)? == before
+            } else {
+                clean.step(m, q, k, v, decay, beta, other)?
+                clean.commit()?
+                s.commit()?
+                let committed = hybrid_moe_read(s.committed())?
+                assert committed != before && committed == hybrid_moe_read(clean.committed())?
+                assert output == hybrid_moe_read(other)?
+                assert committed == proposed
+                for i in 0..next.len() { reference[i] = next[i] }
+                if step == 0 {
+                    s.snapshot_copy()?
+                    assert hybrid_moe_read(s.snapshot)? == committed
+                } else {
+                    assert hybrid_moe_read(s.snapshot)? == before
+                    s.restore_snapshot()?
+                    assert hybrid_moe_read(s.committed())? == before
+                    s.step(m, q, k, v, decay, beta, y)?
+                    s.commit()?
+                    assert hybrid_moe_read(y)? == output
+                    assert hybrid_moe_read(s.committed())? == committed
+                }
+            }
+        }
+        assert hybrid_moe_read(s.state_a)? != zeros
+        assert hybrid_moe_read(s.state_b)? != zeros
+        assert hybrid_moe_read(s.snapshot)? != zeros
+        s.purge_privacy()?
+        let restore_rejected = try {
+            s.restore_snapshot()?
+            false
+        } catch { MetalError { .. } => true }
+        assert restore_rejected
+        assert hybrid_moe_read(s.state_a)? == zeros
+        assert hybrid_moe_read(s.state_b)? == zeros
+        assert hybrid_moe_read(s.snapshot)? == zeros
+    } }
+}
+
+priv fn hybrid_moe_valid_stats(stats: HybridMoeBenchStats) -> bool {
+    let ns: f64 = stats.median_ms * 1000000.0
+    let gb: f64 = stats.bytes_per_call.to_f64() / ns
+    let gw: f64 = stats.weights_per_call.to_f64() / ns
+    stats.p10_ms > 0.0 && stats.p10_ms <= stats.median_ms && stats.median_ms <= stats.p90_ms &&
+        (stats.gb_per_s - gb).abs() < 1e-12 * gb && (stats.gweights_per_s - gw).abs() < 1e-12 * gw
+}
+
+test "hybrid_moe_bench_gemv_16_mib_smoke" {
+    provide { std.Unsafe } { provide { MetalSystem } {
+        let m = HybridMoeMetal.open()?
+        defer m.close()
+        let (q8, q4) = hybrid_moe_bench_gemv(m, 1024, 2048, 16, 3)?
+        let weights = 1024u64 * 2048
+        assert q8.format == "Q8_0" && q4.format == "Q4_K"
+        assert q8.iterations == 3 && q4.iterations == 3
+        assert q8.weights_per_call == weights && q4.weights_per_call == weights
+        assert q8.bytes_per_call == weights / 32 * 34
+        assert q4.bytes_per_call == weights / 256 * 144
+        assert hybrid_moe_valid_stats(q8)
+        assert hybrid_moe_valid_stats(q4)
+    } }
+}

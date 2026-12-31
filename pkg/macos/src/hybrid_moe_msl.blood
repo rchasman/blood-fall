@@ -1,0 +1,166 @@
+namespace fall.macos
+
+// Each 64-thread group computes two rows. A lane consumes 16 weights per
+// tile in every format. No threadgroup scratch or cross-SIMD reduction.
+pub fn hybrid_moe_msl_source() -> str {
+    r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct HybridMoeQ4 { half d, dmin; uchar scales[12]; uchar4 qs[32]; };
+struct HybridMoeQ6 { packed_uchar4 ql[32], qh[16]; char scales[16]; half d; };
+struct HybridMoeQ8 { half d; packed_char4 qs[8]; };
+static_assert(sizeof(HybridMoeQ4) == 144 && sizeof(HybridMoeQ6) == 210 &&
+              sizeof(HybridMoeQ8) == 34, "incorrect GGML block stride");
+struct HybridMoeRows { uint rows, cols; };
+
+// Two adjacent get_scale_min_k4 entries. Entries 4..7 take their high
+// two bits from the corresponding scale/min byte for entries 0..3.
+static inline float hybrid_moe_q4_dot(device const HybridMoeQ4 *w, device const float4 *x,
+                                      uint cols, uint lane) {
+    uint group = (lane / 4) % 4, j = (lane % 4) * 2;
+    uint s = 2 * (group % 2);
+    float acc = 0;
+    for (uint i = lane / 16; i < cols / 256; i += 2) {
+        device const HybridMoeQ4 &b = w[i];
+        uint2 a = uint2(b.scales[s], b.scales[s+1]);
+        uint2 m = uint2(b.scales[s+4], b.scales[s+5]);
+        uint2 packed = uint2(b.scales[s+8], b.scales[s+9]);
+        uint2 sc = group < 2 ? a & 63u : (packed & 15u) | ((a >> 6) << 4);
+        uint2 mn = group < 2 ? m & 63u : (packed >> 4) | ((m >> 6) << 4);
+        float2 d = float(b.d) * float2(sc), bias = float(b.dmin) * float2(mn);
+        #pragma clang loop unroll(full)
+        for (uint t = 0; t < 2; ++t) {
+            uchar4 q = b.qs[group*8+j+t];
+            uint xi = i*64 + group*16 + j+t;
+            acc += dot(x[xi], float4(q & uchar(15)) * d.x - bias.x);
+            acc += dot(x[xi+8], float4(q >> 4) * d.y - bias.y);
+        }
+    }
+    return acc;
+}
+
+kernel void hybrid_moe_q4_k_gemv(device const HybridMoeQ4 *w [[buffer(0)]],
+    device const float4 *x [[buffer(1)]], device float *y [[buffer(2)]],
+    constant HybridMoeRows &p [[buffer(3)]], uint tid [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    uint row = tid / 32;
+    if (row >= p.rows) return;
+    float sum = simd_sum(hybrid_moe_q4_dot(w + ulong(row)*(p.cols/256), x, p.cols, lane));
+    if (!lane) y[row] = sum;
+}
+
+kernel void hybrid_moe_q6_k_gemv(device const HybridMoeQ6 *w [[buffer(0)]],
+    device const float4 *x [[buffer(1)]], device float *y [[buffer(2)]],
+    constant HybridMoeRows &p [[buffer(3)]], uint tid [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    uint row = tid / 32;
+    if (row >= p.rows) return;
+    w += ulong(row)*(p.cols/256);
+    uint h = (lane / 8) % 2, j = lane % 8;
+    float acc = 0;
+    for (uint i = lane / 16; i < p.cols / 256; i += 2) {
+        device const HybridMoeQ6 &b = w[i];
+        uchar4 high = uchar4(b.qh[h*8+j]);
+        float part = 0;
+        #pragma clang loop unroll(full)
+        for (uint t = 0; t < 4; ++t) {
+            uchar4 low = uchar4(b.ql[h*16+(t%2)*8+j]);
+            uchar4 q = ((low >> (4*(t/2))) & uchar(15)) | (((high >> (2*t)) & uchar(3)) << 4);
+            float sc = float(b.scales[h*8 + 2*t + j/4]);
+            part += sc * dot(x[i*64+h*32+t*8+j], float4(q) - 32.0f);
+        }
+        acc += float(b.d) * part;
+    }
+    float sum = simd_sum(acc);
+    if (!lane) y[row] = sum;
+}
+
+kernel void hybrid_moe_q8_0_gemv_cmp(device const HybridMoeQ8 *w [[buffer(0)]],
+    device const float4 *x [[buffer(1)]], device float *y [[buffer(2)]],
+    constant HybridMoeRows &p [[buffer(3)]], uint tid [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    uint row = tid / 32;
+    if (row >= p.rows) return;
+    w += ulong(row)*(p.cols/32);
+    float acc = 0;
+    for (uint i = lane / 2; i < p.cols / 32; i += 16) {
+        float part = 0;
+        #pragma clang loop unroll(full)
+        for (uint t = 0; t < 4; ++t) {
+            uint j = 4*(lane%2)+t;
+            // Only halfword alignment is guaranteed at stride 34.
+            ushort2 q = ushort2(*(device const packed_ushort2 *)&w[i].qs[j]);
+            part += dot(x[i*8+j], float4(as_type<char4>(q)));
+        }
+        acc += float(w[i].d) * part;
+    }
+    float sum = simd_sum(acc);
+    if (!lane) y[row] = sum;
+}
+
+// Descending logits, lower ID first on ties. Softmax over the selected
+// experts equals full softmax followed by top-k renormalization.
+kernel void hybrid_moe_topk_router(device const float *logits [[buffer(0)]],
+    device uint *ids [[buffer(1)]], device float *probs [[buffer(2)]],
+    constant uint2 &p [[buffer(3)]], uint lane [[thread_index_in_simdgroup]]) {
+    float last = 0, peak = 0, total = 0;
+    uint prev = 0;
+    for (uint rank = 0; rank < p.y; ++rank) {
+        float best = -FLT_MAX;
+        uint id = UINT_MAX;
+        for (uint i = lane; i < p.x; i += 32) {
+            float z = logits[i];
+            if ((as_type<uint>(z) & 0x7f800000u) == 0x7f800000u) z = -FLT_MAX;
+            if (rank && (z > last || (z == last && i <= prev))) continue;
+            if (z > best || (z == best && i < id)) { best = z; id = i; }
+        }
+        last = simd_max(best);
+        prev = simd_min(best == last ? id : UINT_MAX);
+        if (!rank) peak = last;
+        float a = precise::exp(last - peak);
+        total += a;
+        if (!lane) { ids[rank] = prev; probs[rank] = a; }
+    }
+    if (!lane) for (uint i = 0; i < p.y; ++i) probs[i] /= total;
+}
+
+kernel void hybrid_moe_q4_k_expert_gemv(device const HybridMoeQ4 *w [[buffer(0)]],
+    device const float4 *x [[buffer(1)]], device float *y [[buffer(2)]],
+    constant HybridMoeRows &p [[buffer(3)]], device const uint *ids [[buffer(4)]],
+    device const float *probs [[buffer(5)]], constant uint &k [[buffer(6)]],
+    uint tid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    uint row = tid / 32;
+    if (row >= p.rows) return;
+    float acc = 0;
+    for (uint i = 0; i < k; ++i) {
+        ulong offset = (ulong(ids[i])*p.rows + row)*(p.cols/256);
+        acc += probs[i] * hybrid_moe_q4_dot(w + offset, x, p.cols, lane);
+    }
+    float sum = simd_sum(acc);
+    if (!lane) y[row] = sum;
+}
+
+// [head, value, key]. One SIMD group owns a value row. Both projections
+// reduce across keys; the prediction uses the original, undecayed state.
+kernel void hybrid_moe_deltanet_recurrent_step(device const float *src [[buffer(0)]],
+    device float *dst [[buffer(1)]], device const float *q [[buffer(2)]],
+    device const float *k [[buffer(3)]], device const float *v [[buffer(4)]],
+    device const float *decay [[buffer(5)]], device const float *beta [[buffer(6)]],
+    device float *y [[buffer(7)]], constant uint2 &dims [[buffer(8)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    ulong row = ulong(tg.y)*dims.x + tg.x, base = row*dims.y, head = ulong(tg.y)*dims.y;
+    float pred = 0;
+    for (uint j = lane; j < dims.y; j += 32) pred += src[base+j] * k[head+j];
+    float delta = beta[tg.y] * (v[row] - simd_sum(pred));
+    float out = 0;
+    for (uint j = lane; j < dims.y; j += 32) {
+        float next = decay[tg.y] * src[base+j] + delta * k[head+j];
+        dst[base+j] = next;
+        out += next * q[head+j];
+    }
+    float sum = simd_sum(out);
+    if (!lane) y[row] = sum;
+}
+"#
+}

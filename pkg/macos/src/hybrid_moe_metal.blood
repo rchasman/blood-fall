@@ -1,0 +1,349 @@
+namespace fall.macos
+
+// Owns all six pipelines and the device. Dispatches are synchronous: callers
+// may reuse or physically erase buffers on return, including after GPU errors.
+pub struct HybridMoeMetal {
+    pub gpu: MetalGpu
+    priv q4: MetalPipe
+    priv q6: MetalPipe
+    priv q8: MetalPipe
+    priv router: MetalPipe
+    priv expert: MetalPipe
+    priv delta: MetalPipe
+}
+
+priv fn hybrid_moe_pipe(g: MetalGpu, name: str) -> MetalPipe needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let p = g.pipeline(name, [])?
+    errdefer p.release()
+    if p.info(1) != 32 || p.info(0) < 64 { fail MetalError { message: "Unsupported SIMD width for $name" } }
+    p
+}
+
+pub fn HybridMoeMetal.open() -> HybridMoeMetal needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let gpu = MetalGpu.open(hybrid_moe_msl_source())?
+    errdefer gpu.close()
+    let q4 = hybrid_moe_pipe(gpu, "hybrid_moe_q4_k_gemv")?
+    errdefer q4.release()
+    let q6 = hybrid_moe_pipe(gpu, "hybrid_moe_q6_k_gemv")?
+    errdefer q6.release()
+    let q8 = hybrid_moe_pipe(gpu, "hybrid_moe_q8_0_gemv_cmp")?
+    errdefer q8.release()
+    let router = hybrid_moe_pipe(gpu, "hybrid_moe_topk_router")?
+    errdefer router.release()
+    let expert = hybrid_moe_pipe(gpu, "hybrid_moe_q4_k_expert_gemv")?
+    errdefer expert.release()
+    let delta = hybrid_moe_pipe(gpu, "hybrid_moe_deltanet_recurrent_step")?
+    HybridMoeMetal { gpu, q4, q6, q8, router, expert, delta }
+}
+
+pub fn HybridMoeMetal.close(m: HybridMoeMetal) needs { MetalSystem } {
+    m.delta.release()
+    m.expert.release()
+    m.router.release()
+    m.q8.release()
+    m.q6.release()
+    m.q4.release()
+    m.gpu.close()
+}
+
+priv fn hybrid_moe_matrix_bytes(dtype: u32, rows: u32, cols: u32) -> u64 fails { MetalError } {
+    let stride = fall.core.gguf_tensor_bytes_kquant(dtype, cols.to_u64()) ?? fail MetalError { message: "Incomplete quantized row" }
+    // The shader maps a 32-bit global thread index to a row.
+    if rows == 0 || rows > 0x08000000 { fail MetalError { message: "Invalid hybrid GEMV row count" } }
+    stride * rows.to_u64()
+}
+
+priv fn hybrid_moe_output(b: MetalBuf, count: u64, inputs: [MetalBuf]) needs { MetalSystem } fails { MetalError } {
+    if b.length / 4 < count { fail MetalError { message: "Short hybrid output" } }
+    for src in inputs {
+        if src.raw == b.raw { fail MetalError { message: "Aliased hybrid output" } }
+    }
+    // A zero-length write still checks that the buffer is not a read-only mapping.
+    b.write(0, [])?
+}
+
+priv fn hybrid_moe_bind(e: MetalEnc, p: MetalPipe, w: MetalBuf, x: MetalBuf, y: MetalBuf, rows: u32, cols: u32) needs { MetalSystem } fails { MetalError } {
+    e.pipeline(p)
+    e.buffer(0, w, 0)?
+    e.buffer(1, x, 0)?
+    e.buffer(2, y, 0)?
+    e.u32s(3, [rows, cols])?
+}
+
+priv fn hybrid_moe_gemv(m: HybridMoeMetal, p: MetalPipe, dtype: u32, w: MetalBuf, x: MetalBuf, y: MetalBuf, rows: u32, cols: u32) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let size = hybrid_moe_matrix_bytes(dtype, rows, cols)?
+    if w.length < size || x.length / 4 < cols.to_u64() { fail MetalError { message: "Short hybrid GEMV input" } }
+    hybrid_moe_output(y, rows.to_u64(), [w, x])?
+    let e = m.gpu.begin()?
+    hybrid_moe_bind(e, p, w, x, y, rows, cols)?
+    e.dispatch((rows + 1) / 2, 1, 1, 64, 1, 1)?
+    e.commit()
+    let _ = e.wait()?
+}
+
+pub fn HybridMoeMetal.q4_k_gemv(m: HybridMoeMetal, w: MetalBuf, x: MetalBuf, y: MetalBuf, rows: u32, cols: u32) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    hybrid_moe_gemv(m, m.q4, fall.core.GGUF_TYPE_Q4_K, w, x, y, rows, cols)?
+}
+
+pub fn HybridMoeMetal.q6_k_gemv(m: HybridMoeMetal, w: MetalBuf, x: MetalBuf, y: MetalBuf, rows: u32, cols: u32) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    hybrid_moe_gemv(m, m.q6, fall.core.GGUF_TYPE_Q6_K, w, x, y, rows, cols)?
+}
+
+pub fn HybridMoeMetal.q8_0_gemv_cmp(m: HybridMoeMetal, w: MetalBuf, x: MetalBuf, y: MetalBuf, rows: u32, cols: u32) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    hybrid_moe_gemv(m, m.q8, fall.core.GGUF_TYPE_Q8_0, w, x, y, rows, cols)?
+}
+
+/// Weights [expert, row, col], logits [expert]. Return k ordered u32 IDs,
+/// their renormalized f32 probabilities, and the weighted sum of expert rows.
+pub fn HybridMoeMetal.moe_topk_q4_k(m: HybridMoeMetal, w: MetalBuf, x: MetalBuf, logits: MetalBuf, ids: MetalBuf, probs: MetalBuf, y: MetalBuf,
+    rows: u32, cols: u32, experts: u32, k: u32) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let size = hybrid_moe_matrix_bytes(fall.core.GGUF_TYPE_Q4_K, rows, cols)?
+    if k == 0 || k > experts || experts > 0xffffffe0 || logits.length / 4 < experts.to_u64() ||
+        w.length / size < experts.to_u64() || x.length / 4 < cols.to_u64() {
+        fail MetalError { message: "Invalid hybrid expert dimensions" }
+    }
+    hybrid_moe_output(ids, k.to_u64(), [w, x, logits])?
+    hybrid_moe_output(probs, k.to_u64(), [w, x, logits, ids])?
+    hybrid_moe_output(y, rows.to_u64(), [w, x, logits, ids, probs])?
+    let e = m.gpu.begin()?
+    e.pipeline(m.router)
+    e.buffer(0, logits, 0)?
+    e.buffer(1, ids, 0)?
+    e.buffer(2, probs, 0)?
+    e.u32s(3, [experts, k])?
+    e.dispatch(1, 1, 1, 32, 1, 1)?
+    e.barrier()
+    hybrid_moe_bind(e, m.expert, w, x, y, rows, cols)?
+    e.buffer(4, ids, 0)?
+    e.buffer(5, probs, 0)?
+    e.u32s(6, [k])?
+    e.dispatch((rows + 1) / 2, 1, 1, 64, 1, 1)?
+    e.commit()
+    let _ = e.wait()?
+}
+
+/// One owner per duplex slot. The snapshot is independent of both ping-pong
+/// buffers, so it survives any number of speculative steps and commits.
+pub struct HybridMoeDeltaNetState {
+    pub state_a: MetalBuf
+    pub state_b: MetalBuf
+    pub snapshot: MetalBuf
+    priv heads: u32
+    priv v_dim: u32
+    priv k_dim: u32
+    priv active_b: bool
+    priv pending: bool
+    priv saved: bool
+}
+
+pub fn HybridMoeDeltaNetState.new(g: MetalGpu, heads: u32, v_dim: u32, k_dim: u32) -> HybridMoeDeltaNetState needs { MetalSystem } fails { MetalError } {
+    let rows = heads.to_u64() * v_dim.to_u64()
+    if rows == 0 || k_dim == 0 || k_dim > 0xffffffe0 || rows > g.info(0) / 4 / k_dim.to_u64() {
+        fail MetalError { message: "Invalid DeltaNet state dimensions" }
+    }
+    let size = rows * k_dim.to_u64() * 4
+    let state_a = g.buffer(size)?
+    errdefer state_a.release()
+    let state_b = g.buffer(size)?
+    errdefer state_b.release()
+    let snapshot = g.buffer(size)?
+    errdefer snapshot.release()
+    state_a.zero()?
+    state_b.zero()?
+    snapshot.zero()?
+    HybridMoeDeltaNetState { state_a, state_b, snapshot, heads, v_dim, k_dim, active_b: false, pending: false, saved: false }
+}
+
+pub fn HybridMoeDeltaNetState.committed(s: HybridMoeDeltaNetState) -> MetalBuf {
+    if s.active_b { s.state_b } else { s.state_a }
+}
+
+/// q,k: [heads,k_dim], v,y: [heads,v_dim], decay,beta: [heads]. Only a
+/// successfully completed GPU command can make the inactive state committable.
+pub fn HybridMoeDeltaNetState.step(mut s: HybridMoeDeltaNetState, m: HybridMoeMetal, q: MetalBuf, k: MetalBuf, v: MetalBuf,
+    decay: MetalBuf, beta: MetalBuf, y: MetalBuf) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    if s.pending { fail MetalError { message: "Commit or roll back the pending DeltaNet step" } }
+    let heads = s.heads.to_u64()
+    let nk = heads * s.k_dim.to_u64()
+    let nv = heads * s.v_dim.to_u64()
+    if q.length / 4 < nk || k.length / 4 < nk || v.length / 4 < nv || decay.length / 4 < heads || beta.length / 4 < heads {
+        fail MetalError { message: "Short DeltaNet input" }
+    }
+    let src = s.committed()
+    let dst = if s.active_b { s.state_a } else { s.state_b }
+    hybrid_moe_output(y, nv, [q, k, v, decay, beta, src, dst, s.snapshot])?
+    hybrid_moe_output(dst, nk * s.v_dim.to_u64(), [q, k, v, decay, beta, src, s.snapshot])?
+    let e = m.gpu.begin()?
+    e.pipeline(m.delta)
+    e.buffer(0, src, 0)?
+    e.buffer(1, dst, 0)?
+    e.buffer(2, q, 0)?
+    e.buffer(3, k, 0)?
+    e.buffer(4, v, 0)?
+    e.buffer(5, decay, 0)?
+    e.buffer(6, beta, 0)?
+    e.buffer(7, y, 0)?
+    e.u32s(8, [s.v_dim, s.k_dim])?
+    e.dispatch(s.v_dim, s.heads, 1, 32, 1, 1)?
+    e.commit()
+    let _ = e.wait()?
+    s.pending = true
+}
+
+pub fn HybridMoeDeltaNetState.commit(mut s: HybridMoeDeltaNetState) fails { MetalError } {
+    if !s.pending { fail MetalError { message: "No pending DeltaNet step" } }
+    s.active_b = !s.active_b
+    s.pending = false
+}
+
+pub fn HybridMoeDeltaNetState.rollback(mut s: HybridMoeDeltaNetState) {
+    s.pending = false
+}
+
+pub fn HybridMoeDeltaNetState.snapshot_copy(mut s: HybridMoeDeltaNetState) needs { MetalSystem } fails { MetalError } {
+    s.committed().copy_to(0, s.snapshot, 0, s.snapshot.length)?
+    s.saved = true
+}
+
+pub fn HybridMoeDeltaNetState.restore_snapshot(mut s: HybridMoeDeltaNetState) needs { MetalSystem } fails { MetalError } {
+    if !s.saved { fail MetalError { message: "No DeltaNet checkpoint" } }
+    s.snapshot.copy_to(0, s.committed(), 0, s.snapshot.length)?
+    s.rollback()
+}
+
+pub fn HybridMoeDeltaNetState.purge_privacy(mut s: HybridMoeDeltaNetState) needs { MetalSystem } fails { MetalError } {
+    s.pending = false
+    s.saved = false
+    s.active_b = false
+    s.state_a.zero()?
+    s.state_b.zero()?
+    s.snapshot.zero()?
+}
+
+pub fn HybridMoeDeltaNetState.release(mut s: HybridMoeDeltaNetState) needs { MetalSystem } {
+    // Never return an unerased allocation to the pool. A failure here would
+    // mean an owned writable buffer was replaced by a read-only mapping.
+    s.purge_privacy() ?? return
+    s.snapshot.release()
+    s.state_b.release()
+    s.state_a.release()
+}
+
+pub struct HybridMoeBenchStats {
+    pub format: str
+    pub bytes_per_call: u64
+    pub weights_per_call: u64
+    pub iterations: u32
+    pub median_ms: f64
+    pub p10_ms: f64
+    pub p90_ms: f64
+    pub gb_per_s: f64
+    pub gweights_per_s: f64
+}
+
+priv struct HybridMoeBenchArm {
+    pipe: MetalPipe
+    bytes: u64
+    matrices: Vec<MetalBuf>
+    samples: Vec<u64>
+}
+
+priv fn HybridMoeBenchArm.release(arm: HybridMoeBenchArm) needs { MetalSystem } {
+    for b in arm.matrices { b.release() }
+}
+
+// Touch every page before warmup. A fixed, irregular tile avoids lazy zero
+// pages. Limit the exponent of every possible fp16 header in both formats.
+priv fn hybrid_moe_bench_seed() -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    let seed = 12345u64
+    for _i in 0u64..32768u64 {
+        seed = (1664525 * seed + 1013904223) % 4294967296
+        bytes.push((seed / 65536 % 256).to_u8())
+        bytes.push((16 + seed / 16777216 % 40).to_u8())
+    }
+    bytes
+}
+
+priv fn HybridMoeBenchArm.new(gpu: MetalGpu, pipe: MetalPipe, bytes: u64, count: u64, seed: [u8]) -> HybridMoeBenchArm needs { MetalSystem } fails { MetalError } {
+    let arm = HybridMoeBenchArm { pipe, bytes, matrices: [], samples: [] }
+    errdefer arm.release()
+    for _i in 0..count {
+        let w = gpu.buffer(bytes)?
+        arm.matrices.push(w)
+        let pos = 0u64
+        while pos < bytes {
+            let n = std.num.min(bytes - pos, seed.len())
+            w.write(pos, seed[0..n])?
+            pos += n
+        }
+    }
+    move arm
+}
+
+// Independent destinations allow the GPU to overlap dispatches without races.
+// One timestamp pair covers the entire sweep, not the CPU's encode/wait time.
+priv fn HybridMoeBenchArm.burst(arm: HybridMoeBenchArm, gpu: MetalGpu, x: MetalBuf, y: MetalBuf, rows: u32, cols: u32) -> u64 needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let e = gpu.begin()?
+    e.pipeline(arm.pipe)
+    e.buffer(1, x, 0)?
+    e.u32s(3, [rows, cols])?
+    for i in 0..arm.matrices.len() {
+        e.buffer(0, arm.matrices[i], 0)?
+        e.buffer(2, y, i * rows.to_u64() * 4)?
+        e.dispatch((rows + 1) / 2, 1, 1, 64, 1, 1)?
+    }
+    e.commit()
+    let span = e.wait()?
+    if span.end_ns <= span.start_ns { fail MetalError { message: "No GPU timestamps for hybrid GEMV" } }
+    span.end_ns - span.start_ns
+}
+
+priv fn HybridMoeBenchArm.stats(mut arm: HybridMoeBenchArm, name: str, weights: u64) -> HybridMoeBenchStats {
+    arm.samples.sort()
+    let n = arm.samples.len()
+    let divisor = arm.matrices.len().to_f64()
+    let median_ns = (arm.samples[(n - 1) / 2].to_f64() + arm.samples[n / 2].to_f64()) / (2.0 * divisor)
+    HybridMoeBenchStats {
+        format: name.clone(), bytes_per_call: arm.bytes, weights_per_call: weights, iterations: n.to_u32(),
+        median_ms: median_ns / 1000000.0,
+        p10_ms: arm.samples[(n - 1) / 10].to_f64() / (divisor * 1000000.0),
+        p90_ms: arm.samples[n - 1 - (n - 1) / 10].to_f64() / (divisor * 1000000.0),
+        gb_per_s: arm.bytes.to_f64() / median_ns, gweights_per_s: weights.to_f64() / median_ns
+    }
+}
+
+/// Return (Q8_0, Q4_K). working_set_mb is the combined MiB budget rounded up
+/// to whole matrix pairs. Both arms process exactly the same number of weights
+/// per sample. For G1 use 2048+ MiB in release, check Q4_K >= 300 decimal GB/s
+/// and compare its Gweights/s with Q8_0, not the raw byte rates alone.
+pub fn hybrid_moe_bench_gemv(gpu: HybridMoeMetal, rows: u32, cols: u32, working_set_mb: u32, iters: u32) -> (HybridMoeBenchStats, HybridMoeBenchStats) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let bytes8 = hybrid_moe_matrix_bytes(fall.core.GGUF_TYPE_Q8_0, rows, cols)?
+    let bytes4 = hybrid_moe_matrix_bytes(fall.core.GGUF_TYPE_Q4_K, rows, cols)?
+    let budget = working_set_mb.to_u64() * 1048576
+    if budget == 0 || iters == 0 { fail MetalError { message: "Empty hybrid benchmark" } }
+    let count = 1 + (budget - 1) / (bytes8 + bytes4)
+    let g = gpu.gpu
+    let seed = hybrid_moe_bench_seed()
+    let q8 = HybridMoeBenchArm.new(g, gpu.q8, bytes8, count, seed)?
+    defer q8.release()
+    let q4 = HybridMoeBenchArm.new(g, gpu.q4, bytes4, count, seed)?
+    defer q4.release()
+    let x = g.buffer(cols.to_u64() * 4)?
+    defer x.release()
+    let input: Vec<u8> = []
+    for i in 0u64..cols.to_u64() { input.push_u32_le(((i % 127).to_f32() / 64.0f32 - 1.0f32).to_bits()) }
+    x.write(0, input)?
+    let y = g.buffer(count * rows.to_u64() * 4)?
+    defer y.release()
+    let _ = q8.burst(g, x, y, rows, cols)?
+    let _ = q4.burst(g, x, y, rows, cols)?
+    for _i in 0u32..iters {
+        let t8 = q8.burst(g, x, y, rows, cols)?
+        let t4 = q4.burst(g, x, y, rows, cols)?
+        q8.samples.push(t8)
+        q4.samples.push(t4)
+    }
+    let weights = rows.to_u64() * cols.to_u64()
+    (q8.stats("Q8_0", weights), q4.stats("Q4_K", weights))
+}
