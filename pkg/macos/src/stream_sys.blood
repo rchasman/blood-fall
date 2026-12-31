@@ -576,6 +576,10 @@ priv struct ShownFrame {
     id: u64, bounds: fall.core.Rect, rgba: Vec<u8>, w: u64, h: u64, window: str, display: u32,
 }
 
+priv fn stream_point_inside(b: fall.core.Rect, p: fall.core.Point) -> bool {
+    p.x >= b.x && p.y >= b.y && p.x < b.x + b.width && p.y < b.y + b.height
+}
+
 priv fn stream_shown_rgb(shown: Vec<ShownFrame>, frame_id: u64, at: Vec<fall.core.Point>) -> Vec<u32> {
     for frame in shown {
         if frame.id != frame_id { continue }
@@ -585,7 +589,7 @@ priv fn stream_shown_rgb(shown: Vec<ShownFrame>, frame_id: u64, at: Vec<fall.cor
         if !capture_valid_rect(b) || w == 0 || h == 0 || w > frame.rgba.len() / 4 / h { return [] }
         let colors: Vec<u32> = []
         for p in at {
-            if !(p.x >= b.x && p.y >= b.y && p.x < b.x + b.width && p.y < b.y + b.height) { return [] }
+            if !stream_point_inside(b, p) { return [] }
             let x = std.num.min(w - 1, ((p.x - b.x) * w.to_f64() / b.width).to_u64())
             let y = std.num.min(h - 1, ((p.y - b.y) * h.to_f64() / b.height).to_u64())
             let r = 0u32
@@ -630,25 +634,37 @@ priv fn vision_rgb(rt: ObjcRt, frame_id: u64, at: Vec<fall.core.Point>) -> Vec<u
     stream_with(rt) { mut state => stream_shown_rgb(state.shown, frame_id, at) }
 }
 
+// Desktop.Live has no Trace capability. Use the existing capture diagnostic
+// channel with fixed labels only, never IDs, windows, positions or colors.
+priv fn stream_sample_denied(reason: str) -> Vec<u32> needs { CaptureSystem, std.Unsafe } {
+    let line = "capture sample_shown reject=$reason\n"
+    let _ = CaptureApi.trace_write(sys_sym("write"), 2, std.bytes.of_str(line), line.len())
+    []
+}
+
 priv fn stream_sample_shown(frame_id: u64, at: Vec<fall.core.Point>) -> Vec<u32> needs { CaptureSystem, std.Unsafe } {
     let rt = ObjcRt.open()
     rt.with_pool() {
-        if !vision_access(rt) { return [] }
-        let display = stream_with(rt) { mut state =>
-            for frame in state.shown { if frame.id == frame_id { return frame.display } }
-            0u32
+        if !vision_access(rt) { return stream_sample_denied("vision_access") }
+        let shown: Option<(u32, fall.core.Rect)> = stream_with(rt) { mut state =>
+            for frame in state.shown { if frame.id == frame_id { return .Some((frame.display, frame.bounds)) } }
+            .None
         }
-        if display == 0 { return [] }
-        if !capture_motion_ready(rt, display) { vision_purge(rt); return [] }
+        let .Some((display, bounds)) = shown else { return stream_sample_denied("missing_id") }
+        if !capture_motion_ready(rt, display) { vision_purge(rt); return stream_sample_denied("motion_not_ready") }
+        for p in at { if !stream_point_inside(bounds, p) { return stream_sample_denied("bounds") } }
         // Revalidate the window, scope and exclusions after the slow draw.
         let colors = vision_rgb(rt, frame_id, at)
         let _ = stream_current_windows(rt, display)
-        if !vision_access(rt) { return [] }
-        if !capture_motion_ready(rt, display) { vision_purge(rt); return [] }
-        stream_with(rt) { mut state =>
-            for frame in state.shown { if frame.id == frame_id { return std.mem.replace(mut colors, []) } }
-            []
+        if !vision_access(rt) { return stream_sample_denied("vision_access") }
+        if !capture_motion_ready(rt, display) { vision_purge(rt); return stream_sample_denied("motion_not_ready") }
+        let retained = stream_with(rt) { mut state =>
+            for frame in state.shown { if frame.id == frame_id { return true } }
+            false
         }
+        if !retained { return stream_sample_denied("evicted") }
+        if colors.len() != at.len() { return stream_sample_denied("pixels_unavailable") }
+        move colors
     }
 }
 
@@ -736,9 +752,7 @@ priv fn stream_drop_history(rt: ObjcRt) needs { LibDl, ObjcApi, InputCgApi } {
 priv fn stream_disable_history(rt: ObjcRt) needs { LibDl, ObjcApi, InputCgApi } {
     let removed = stream_with(rt) { mut state =>
         state.history.purge()
-        state.anchor = .None
-        state.sampled_ms = 0
-        stream_clear_velocity(mut state)
+        stream_clear_temporal(mut state)
     }
     stream_release_images(removed)
 }
@@ -891,10 +905,14 @@ priv fn stream_drop(mut state: ScreenStreamState) -> Vec<u64> {
     stream_reset_anchor(mut state)
 }
 
-priv fn stream_reset_anchor(mut state: ScreenStreamState) -> Vec<u64> {
+priv fn stream_clear_temporal(mut state: ScreenStreamState) -> Vec<u64> {
     state.anchor = .None
     state.sampled_ms = 0
-    let images = stream_clear_velocity(mut state)
+    stream_clear_velocity(mut state)
+}
+
+priv fn stream_reset_anchor(mut state: ScreenStreamState) -> Vec<u64> {
+    let images = stream_clear_temporal(mut state)
     vision_clear(mut state, mut images)
     move images
 }
@@ -926,7 +944,9 @@ priv fn stream_record_in(mut state: ScreenStreamState, frame: fall.core.Frame, c
     if epoch != state.history.epoch { return [] }
     if state.sampled_ms == 0 || frame.captured_ms >= state.sampled_ms + 200 {
         if !state.history.admit(checked, frame.clone()) {
-            return stream_reset_anchor(mut state)
+            // All current privacy checks passed above. A previous secret may
+            // still prohibit temporal context, not this clean, exact frame.
+            return stream_clear_temporal(mut state)
         }
         state.sampled_ms = frame.captured_ms
     }
@@ -943,7 +963,7 @@ priv fn stream_record_in(mut state: ScreenStreamState, frame: fall.core.Frame, c
 pub fn stream_recent_frames(max_frames: u64) -> Vec<fall.core.PriorFrame> needs { CaptureSystem, std.Unsafe } {
     let rt = ObjcRt.open()
     rt.with_pool() {
-        if !stream_history_enabled(rt) { stream_purge_history(); return [] }
+        if !stream_history_enabled(rt) { stream_disable_history(rt); return [] }
         let snapshot = stream_with(rt) { mut state => state.anchor.clone() }
         let .Some(anchor) = snapshot else { return [] }
         let ctx = anchor.context.clone()
