@@ -1,0 +1,152 @@
+namespace fall.core
+
+@derive(Copy)
+priv struct ControlTiming {
+    priv started: u64
+    priv prior_exec_ms: f64
+}
+
+// agent_execute_timed already counts each attempted input. Include sensing and
+// pacing in elapsed time without adding the executor's duration a second time.
+priv fn agent_control_end(mut run: RunState, mut step: Step, timing: ControlTiming, receipt: str, move outcome: StepOutcome) -> StepOutcome needs { Clock, Trace } {
+    let elapsed = Clock.now_ms() - timing.started
+    step.event.exec_ms = std.num.max(step.event.exec_ms, timing.prior_exec_ms + elapsed.to_f64())
+    run.rollup.control_ms += elapsed
+    step.trace.controller = "route"
+    // Only controller-owned stop/reject labels enter the structured summary.
+    let fields = std.text.split_whitespace(receipt)
+    if fields.len() > 1 {
+        let pair = fields[1].split("=")
+        if pair.len() == 2 { step.trace.stop = pair[1].clone() }
+    }
+    if !step.trace.stop.is_empty() && step.trace.stop != "goal_done" { step.trace.cause = step.trace.stop.clone() }
+    Trace.line(receipt)
+    step.actions.push(.Note(receipt.clone()))
+    run.transcript.receipt_ax = .None
+    run.transcript.receipt = receipt.clone()
+    outcome
+}
+
+priv fn agent_control_samples(spec: ControlSpec, frame: Frame) -> Option<Vec<(u8, u8, u8)>> needs { Desktop } {
+    let mapper = frame.mapper()
+    let points: Vec<Point> = []
+    for point in control_sample_points(spec) {
+        let x = std.num.clamp(point.x, 0.0, frame.width.to_f64() - 1.0)
+        let y = std.num.clamp(point.y, 0.0, frame.height.to_f64() - 1.0)
+        points.push(mapper.picture_to_screen(Point { x, y }))
+    }
+    if points.is_empty() { return .Some([]) }
+    let packed = Desktop.sample_shown(frame.id, points)
+    if packed.len() != points.len() { return .None }
+    let rgb: Vec<(u8, u8, u8)> = []
+    for c in packed { rgb.push(((c / 65536).to_u8(), (c / 256 % 256).to_u8(), (c % 256).to_u8())) }
+    .Some(rgb)
+}
+
+priv fn agent_control_loop(mut run: RunState, mut step: Step, mut vm: ControlVmState, view: Rect, move initial: SenseGrid) -> (str, StepOutcome) needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
+    let first: Option<SenseGrid> = if vm.spec.start_key.is_empty() { .None } else { .Some(move initial) }
+    // Nearest-rank p95 of the measured sensing and decision work. Do not
+    // include the deliberate 33 ms pacing sleep in controller latency.
+    let durations: Vec<u64> = []
+    defer {
+        step.trace.controller_ticks = durations.len()
+        if !durations.is_empty() {
+            durations.sort_by(|a, b| if a < b { .Less } else if a > b { .Greater } else { .Equal })
+            step.trace.tick_p95_ms = durations[(durations.len() * 95 - 1) / 100]
+        }
+    }
+    let outcome: StepOutcome = .Look
+    let reason = loop {
+        let start = Clock.now_ms()
+        let ready = policy_ready(mut run, mut step)
+        if !(ready is .Continue) { outcome = move ready; break "not_ready" }
+        // The VM owns the optional start key. Give it the calibrated observation
+        // exactly once, then require a fresh sample for every steering decision.
+        let grid = if std.mem.replace(mut first, .None) is .Some(seed) { seed } else {
+            let .Some(live) = Desktop.sense(view, vm.cal.sense_cols, vm.cal.sense_rows) else { break "sensor_unavailable" }
+            live
+        }
+        let last_sent = vm.route.last_dir_sent
+        let decision = control_vm_tick(mut vm, grid, Clock.now_ms())
+        durations.push(Clock.now_ms() - start)
+        let action = match move decision {
+            .Stop { detail, .. } => return (detail, .Look),
+            .Idle => { policy_pace(run, start); continue },
+            .Emit(input) => input,
+        }
+        // A proposed action is not delivered until it passes the second focus
+        // and cancellation fence, admission, and the normal execution gate.
+        vm.inputs -= 1
+        let proposed = vm.route.last_dir_sent
+        vm.route.last_dir_sent = last_sent
+        let checked = policy_ready(mut run, mut step)
+        if !(checked is .Continue) { outcome = move checked; break "not_ready" }
+        if Clock.now_ms() - vm.start_ms >= vm.spec.ttl_ms { break "budget" }
+        if !(turn_admit(run, step, action) is .Allow) { break "not_admitted" }
+        let out = agent_execute_timed(mut run, mut step, action, .Agent)
+        let status = agent_log_action(mut run, action, out)
+        if out.delivery != .NotSent { vm.inputs += 1; vm.route.last_dir_sent = proposed }
+        if !out.ok {
+            if status == .Private || status == .MonitorLost {
+                outcome = turn_fatal(mut run, if status == .Private { .Private } else { .MonitorLost })
+                if agent_cancelled(run.auth.epochs) { outcome = .Interrupted }
+                break if status == .Private { "private" } else { "monitor_lost" }
+            }
+            outcome = agent_fault(run, out, status)
+            break if status == .Timeout { "timeout" } else { "fault" }
+        }
+        if out.delivery == .NotSent { break "not_sent" }
+        if vm.inputs == 1 && !vm.spec.start_key.is_empty() {
+            let delivered = Clock.now_ms()
+            vm.start_ms = delivered
+            vm.route.last_progress_ms = delivered
+            vm.route.last_step_ms = delivered
+            if !vm.seen_me_yet { vm.route.me_missing_since = .Some(delivered) }
+        }
+        agent_applied(mut run, action)
+        regime_note_ui_action(mut run.scene.regime)
+        policy_pace(run, start)
+    }
+    let stop = if outcome is .Interrupted { "interrupted" } else { reason.clone() }
+    (control_stop_receipt(vm, stop, Clock.now_ms() - vm.start_ms), outcome)
+}
+
+priv fn agent_run_control(mut run: RunState, mut step: Step, src: str, _config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
+    let timing = ControlTiming { started: Clock.now_ms(), prior_exec_ms: step.event.exec_ms }
+    let spec = match move control_parse(src) {
+        .Ok(parsed) => parsed,
+        .Err(detail) => return agent_control_end(mut run, mut step, timing, "control reject=parse detail=$detail inputs=0", .Look),
+    }
+    let .Some(frame) = step.frame else { return agent_control_end(mut run, mut step, timing, "control reject=no_frame inputs=0", .Look) }
+    if frame.jpeg.is_empty() || !frame.privacy_complete { return agent_control_end(mut run, mut step, timing, "control reject=no_frame inputs=0", .Look) }
+    let v = spec.view
+    if v.x < 0.0 || v.y < 0.0 || v.x + v.width > frame.width.to_f64() || v.y + v.height > frame.height.to_f64() {
+        return agent_control_end(mut run, mut step, timing, "control reject=view_oob inputs=0", .Look)
+    }
+    let ready = policy_ready(mut run, mut step)
+    if !(ready is .Continue) { return agent_control_end(mut run, mut step, timing, "control reject=not_ready inputs=0", move ready) }
+    let .Some(samples) = agent_control_samples(spec, frame) else { return agent_control_end(mut run, mut step, timing, "control reject=sample_shown inputs=0", .Look) }
+    let mapper = frame.mapper()
+    let a = mapper.picture_to_screen(Point { x: v.x, y: v.y })
+    let b = mapper.picture_to_screen(Point { x: v.x + v.width, y: v.y + v.height })
+    let view = Rect { x: a.x, y: a.y, width: b.x - a.x, height: b.y - a.y }
+    let sx = std.num.max(1u32, std.num.min(4u32, 128u32 / spec.cols))
+    let sy = std.num.max(1u32, std.num.min(4u32, 72u32 / spec.rows))
+    let cols = spec.cols * sx
+    let rows = spec.rows * sy
+    let .Some(grid) = Desktop.sense(view, cols, rows) else { return agent_control_end(mut run, mut step, timing, "control reject=sensor_unavailable inputs=0", .Look) }
+    let cal = match move control_calibrate(spec, samples, grid) {
+        .Reject { receipt, .. } => return agent_control_end(mut run, mut step, timing, receipt, .Look),
+        .Ready { cal, summary } => { Trace.line(summary); cal },
+    }
+    let plan = control_dry_run_plan(spec, cal, grid)
+    if run.mode == .DryRun || run.mode == .Guide { return agent_control_end(mut run, mut step, timing, plan, .Look) }
+    Trace.line(plan)
+    let avail = agent_remaining(run, 60_000)
+    let reserve = if avail > 3000 { avail - 3000 } else { avail }
+    spec.ttl_ms = std.num.min(spec.ttl_ms, reserve)
+    run.turn.acted_or_waited = true
+    let vm = control_vm_start(spec, cal, grid, Clock.now_ms())
+    let (receipt, outcome) = agent_control_loop(mut run, mut step, mut vm, view, move grid)
+    agent_control_end(mut run, mut step, timing, receipt, move outcome)
+}
