@@ -1,0 +1,211 @@
+namespace fall.macos
+
+pub struct QwenConfig {
+    pub n_layers: u32, pub d_model: u32, pub n_heads: u32, pub ffn_dim: u32
+    pub num_mel_bins: u32, pub downsample_hidden: u32, pub output_dim: u32, pub n_window: u32
+    pub dec_layers: u32, pub dec_hidden: u32, pub dec_intermediate: u32
+    pub dec_heads: u32, pub dec_kv_heads: u32, pub dec_head_dim: u32
+    pub dec_rms_eps: f32, pub dec_rope_theta: f32, pub dec_max_positions: u32, pub vocab_size: u32
+    pub audio_start_id: u32, pub audio_token_id: u32, pub audio_end_id: u32, pub eos_id: u32
+}
+
+pub struct QwenAffine { pub weight: fall.core.GgufTensor, pub bias: fall.core.GgufTensor }
+
+pub struct QwenEncBlockWeights {
+    pub norm_attn: QwenAffine, pub q: QwenAffine, pub k: QwenAffine, pub v: QwenAffine, pub out: QwenAffine
+    pub norm_ffn: QwenAffine, pub fc1: QwenAffine, pub fc2: QwenAffine
+}
+
+pub struct QwenEncoderWeights {
+    pub conv: [QwenAffine; 3], pub conv_out: fall.core.GgufTensor
+    pub blocks: Vec<QwenEncBlockWeights>
+    pub ln_post: QwenAffine, pub proj1: QwenAffine, pub proj2: QwenAffine
+}
+
+pub struct QwenDecBlockWeights {
+    pub norm_attn: fall.core.GgufTensor, pub norm_ffn: fall.core.GgufTensor
+    pub q: fall.core.GgufTensor, pub k: fall.core.GgufTensor, pub v: fall.core.GgufTensor, pub o: fall.core.GgufTensor
+    pub q_norm: fall.core.GgufTensor, pub k_norm: fall.core.GgufTensor
+    pub gate: fall.core.GgufTensor, pub up: fall.core.GgufTensor, pub down: fall.core.GgufTensor
+}
+
+pub struct QwenDecoderWeights {
+    pub token_embd: fall.core.GgufTensor, pub output_norm: fall.core.GgufTensor
+    pub blocks: Vec<QwenDecBlockWeights>
+}
+
+// Owns the single read-only mapping and the shared queue/library. Close all
+// consumers of the borrowed handles before closing the model.
+pub struct QwenModel {
+    pub gpu: MetalGpu, pub weights: MetalBuf, pub tensor_count: u64
+    pub config: QwenConfig, pub bpe: fall.core.QwenBpe
+    pub encoder: QwenEncoderWeights, pub decoder: QwenDecoderWeights
+    pub mel_tensor: fall.core.GgufTensor, pub window_tensor: fall.core.GgufTensor
+    pub mel_filterbank: Vec<f32>, pub window: Vec<f32>
+}
+
+priv fn qwen_check_abort(abort_id: u64) fails { MetalError } {
+    if transcribe_is_aborted(abort_id) { fail MetalError { message: "Qwen transcription cancelled" } }
+}
+
+priv fn qwen_header(weights: MetalBuf, length: u64, abort_id: u64) -> (fall.core.GgufFile, u64) needs { MetalSystem } fails { MetalError } {
+    let size = std.num.min(length, 16u64 * 1024 * 1024)
+    while size <= 128 * 1024 * 1024 {
+        qwen_check_abort(abort_id)?
+        let bytes = Vec.filled(size, 0u8)
+        weights.read(0, mut bytes)?
+        if size < 24 || std.bytes.load_u64_le(bytes, 8) != 709 { fail MetalError { message: "Expected 709 Qwen3-ASR-1.7B tensors" } }
+        match fall.core.gguf_parse_prefix(bytes, length) {
+            .Ok(file) => return (move file, std.bytes.load_u64_le(bytes, 8)),
+            .Err(message) => fail MetalError { message: move message },
+            .NeedMore(next) => { size = next },
+        }
+    }
+    fail MetalError { message: "Oversize Qwen GGUF metadata" }
+}
+
+priv fn qwen_word(file: fall.core.GgufFile, key: str) -> u32 fails { MetalError } {
+    file.kv_u32(key) ?? fail MetalError { message: "Missing Qwen parameter: $key" }
+}
+
+priv fn qwen_config(file: fall.core.GgufFile) -> QwenConfig fails { MetalError } {
+    let e = "stt.qwen3_asr.encoder"
+    let d = "stt.qwen3_asr.decoder"
+    let c = QwenConfig {
+        n_layers: qwen_word(file, "$e.n_layers")?, d_model: qwen_word(file, "$e.d_model")?,
+        n_heads: qwen_word(file, "$e.n_heads")?, ffn_dim: qwen_word(file, "$e.ffn_dim")?,
+        num_mel_bins: qwen_word(file, "$e.num_mel_bins")?, downsample_hidden: qwen_word(file, "$e.downsample_hidden")?,
+        output_dim: qwen_word(file, "$e.output_dim")?, n_window: qwen_word(file, "$e.n_window")?,
+        dec_layers: qwen_word(file, "$d.n_layers")?, dec_hidden: qwen_word(file, "$d.hidden_size")?,
+        dec_intermediate: qwen_word(file, "$d.intermediate_size")?, dec_heads: qwen_word(file, "$d.n_heads")?,
+        dec_kv_heads: qwen_word(file, "$d.n_kv_heads")?, dec_head_dim: qwen_word(file, "$d.head_dim")?,
+        dec_rms_eps: file.kv_f32("$d.rms_norm_eps") ?? 0.0f32, dec_rope_theta: file.kv_f32("$d.rope_theta") ?? 0.0f32,
+        dec_max_positions: qwen_word(file, "$d.max_position_embeddings")?, vocab_size: qwen_word(file, "$d.vocab_size")?,
+        audio_start_id: qwen_word(file, "stt.qwen3_asr.audio_start_token_id")?, audio_token_id: qwen_word(file, "stt.qwen3_asr.audio_token_id")?,
+        audio_end_id: qwen_word(file, "stt.qwen3_asr.audio_end_token_id")?, eos_id: qwen_word(file, "tokenizer.ggml.eos_token_id")?,
+    }
+    // These dimensions determine the compiled kernel layouts and scratch sizes.
+    if file.kv_str("general.architecture") != .Some("qwen3_asr") || c.n_layers != 24 || c.d_model != 1024 || c.n_heads != 16 || c.ffn_dim != 4096 ||
+       c.num_mel_bins != 128 || c.downsample_hidden != 480 || c.output_dim != 2048 || c.n_window != 50 ||
+       c.dec_layers != 28 || c.dec_hidden != 2048 || c.dec_intermediate != 6144 || c.dec_heads != 16 || c.dec_kv_heads != 8 || c.dec_head_dim != 128 ||
+       c.dec_rms_eps != 1e-6f32 || c.dec_rope_theta != 1000000.0f32 || c.dec_max_positions == 0 || c.vocab_size != 151936 ||
+       c.audio_start_id >= c.vocab_size || c.audio_token_id >= c.vocab_size || c.audio_end_id >= c.vocab_size || c.eos_id >= c.vocab_size {
+        fail MetalError { message: "Unsupported Qwen3-ASR-1.7B configuration" }
+    }
+    c
+}
+
+priv fn qwen_tensor(file: fall.core.GgufFile, name: str, dtype: u32, shape: [u64]) -> fall.core.GgufTensor fails { MetalError } {
+    let t = file.find_tensor(name) ?? fail MetalError { message: "Missing Qwen tensor: $name" }
+    let dims = [t.d0, t.d1, t.d2, t.d3]
+    if t.dtype != dtype || t.n_dims.to_u64() != shape.len() || t.offset % 4 != 0 { fail MetalError { message: "Invalid Qwen tensor type or alignment: $name" } }
+    for i in 0..shape.len() {
+        if dims[i] != shape[i] { fail MetalError { message: "Invalid Qwen tensor shape: $name" } }
+    }
+    t
+}
+
+priv fn qwen_vector(file: fall.core.GgufFile, name: str, n: u64) -> fall.core.GgufTensor fails { MetalError } {
+    qwen_tensor(file, name, fall.core.GGUF_TYPE_F32, [n])?
+}
+
+priv fn qwen_matrix(file: fall.core.GgufFile, name: str, k: u64, n: u64) -> fall.core.GgufTensor fails { MetalError } {
+    qwen_tensor(file, "$name.weight", fall.core.GGUF_TYPE_Q8_0, [k, n])?
+}
+
+priv fn qwen_norm(file: fall.core.GgufFile, name: str) -> QwenAffine fails { MetalError } {
+    QwenAffine { weight: qwen_vector(file, "$name.weight", 1024)?, bias: qwen_vector(file, "$name.bias", 1024)? }
+}
+
+priv fn qwen_linear(file: fall.core.GgufFile, name: str, k: u64, n: u64) -> QwenAffine fails { MetalError } {
+    QwenAffine { weight: qwen_matrix(file, name, k, n)?, bias: qwen_vector(file, "$name.bias", n)? }
+}
+
+priv fn qwen_conv_weights(file: fall.core.GgufFile, idx: u32, channels: u64) -> QwenAffine fails { MetalError } {
+    QwenAffine {
+        weight: qwen_tensor(file, "enc.conv.$idx.weight", fall.core.GGUF_TYPE_F32, [3, 3, channels, 480])?,
+        bias: qwen_vector(file, "enc.conv.$idx.bias", 480)?,
+    }
+}
+
+priv fn qwen_encoder_weights(file: fall.core.GgufFile, c: QwenConfig) -> QwenEncoderWeights fails { MetalError } {
+    let blocks: Vec<QwenEncBlockWeights> = []
+    for i in 0..c.n_layers {
+        let p = "enc.blocks.$i"
+        blocks.push(QwenEncBlockWeights {
+            norm_attn: qwen_norm(file, "$p.norm_attn")?, norm_ffn: qwen_norm(file, "$p.norm_ffn")?,
+            q: qwen_linear(file, "$p.attn.q", 1024, 1024)?, k: qwen_linear(file, "$p.attn.k", 1024, 1024)?,
+            v: qwen_linear(file, "$p.attn.v", 1024, 1024)?, out: qwen_linear(file, "$p.attn.out", 1024, 1024)?,
+            fc1: qwen_linear(file, "$p.ffn.fc1", 1024, 4096)?, fc2: qwen_linear(file, "$p.ffn.fc2", 4096, 1024)?,
+        })
+    }
+    QwenEncoderWeights {
+        conv: [qwen_conv_weights(file, 0, 1)?, qwen_conv_weights(file, 1, 480)?, qwen_conv_weights(file, 2, 480)?],
+        conv_out: qwen_matrix(file, "enc.conv_out", 7680, 1024)?, blocks: move blocks,
+        ln_post: qwen_norm(file, "enc.ln_post")?, proj1: qwen_linear(file, "enc.proj1", 1024, 1024)?,
+        proj2: qwen_linear(file, "enc.proj2", 1024, 2048)?,
+    }
+}
+
+priv fn qwen_decoder_weights(file: fall.core.GgufFile, c: QwenConfig) -> QwenDecoderWeights fails { MetalError } {
+    let blocks: Vec<QwenDecBlockWeights> = []
+    for i in 0..c.dec_layers {
+        let p = "dec.blocks.$i"
+        blocks.push(QwenDecBlockWeights {
+            norm_attn: qwen_vector(file, "$p.norm_attn.weight", 2048)?, norm_ffn: qwen_vector(file, "$p.norm_ffn.weight", 2048)?,
+            q: qwen_matrix(file, "$p.attn.q", 2048, 2048)?, k: qwen_matrix(file, "$p.attn.k", 2048, 1024)?,
+            v: qwen_matrix(file, "$p.attn.v", 2048, 1024)?, o: qwen_matrix(file, "$p.attn.o", 2048, 2048)?,
+            q_norm: qwen_vector(file, "$p.attn.q_norm.weight", 128)?, k_norm: qwen_vector(file, "$p.attn.k_norm.weight", 128)?,
+            gate: qwen_matrix(file, "$p.ffn.gate", 2048, 6144)?, up: qwen_matrix(file, "$p.ffn.up", 2048, 6144)?,
+            down: qwen_matrix(file, "$p.ffn.down", 6144, 2048)?,
+        })
+    }
+    QwenDecoderWeights {
+        token_embd: qwen_matrix(file, "dec.token_embd", 2048, c.vocab_size.to_u64())?,
+        output_norm: qwen_vector(file, "dec.output_norm.weight", 2048)?, blocks: move blocks,
+    }
+}
+
+priv fn qwen_frontend_data(weights: MetalBuf, tensor: fall.core.GgufTensor) -> Vec<f32> needs { MetalSystem } fails { MetalError } {
+    let bytes = Vec.filled(tensor.byte_len, 0u8)
+    weights.read(tensor.offset, mut bytes)?
+    [std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4)) for i in 0..(tensor.byte_len / 4)]
+}
+
+priv fn qwen_tokenizer(file: fall.core.GgufFile, c: QwenConfig) -> fall.core.QwenBpe fails { MetalError } {
+    let tokens = file.kv_str_arena("tokenizer.ggml.tokens") ?? fail MetalError { message: "Missing Qwen tokens" }
+    let merges = file.kv_str_arena("tokenizer.ggml.merges") ?? fail MetalError { message: "Missing Qwen merges" }
+    if tokens.len() != c.vocab_size.to_u64() || merges.len() == 0 { fail MetalError { message: "Invalid Qwen vocabulary" } }
+    match fall.core.QwenBpe.new(tokens.bytes, tokens.starts, tokens.lens, merges.bytes, merges.starts, merges.lens, c.eos_id) {
+        .Ok(bpe) => move bpe,
+        .Err(message) => fail MetalError { message: move message },
+    }
+}
+
+pub fn QwenModel.open(model_path: str, abort_id: u64) -> QwenModel needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    qwen_check_abort(abort_id)?
+    let gpu = MetalGpu.open(qwen_encoder_msl_source())?
+    errdefer gpu.close()
+    qwen_check_abort(abort_id)?
+    let (weights, length) = gpu.map_file(model_path)?
+    errdefer weights.release()
+    let (file, tensor_count) = qwen_header(weights, length, abort_id)?
+    qwen_check_abort(abort_id)?
+    let config = qwen_config(file)?
+    let encoder = qwen_encoder_weights(file, config)?
+    let decoder = qwen_decoder_weights(file, config)?
+    let mel_tensor = qwen_tensor(file, "frontend.mel_filterbank", fall.core.GGUF_TYPE_F32, [201, 128])?
+    let window_tensor = qwen_vector(file, "frontend.window", 400)?
+    let mel_filterbank = qwen_frontend_data(weights, mel_tensor)?
+    let window = qwen_frontend_data(weights, window_tensor)?
+    qwen_check_abort(abort_id)?
+    let bpe = qwen_tokenizer(file, config)?
+    qwen_check_abort(abort_id)?
+    QwenModel { gpu, weights, tensor_count, config: move config, bpe: move bpe, encoder: move encoder, decoder: move decoder,
+        mel_tensor, window_tensor, mel_filterbank: move mel_filterbank, window: move window }
+}
+
+pub fn QwenModel.close(model: QwenModel) needs { MetalSystem } {
+    model.weights.release()
+    model.gpu.close()
+}

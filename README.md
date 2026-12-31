@@ -19,7 +19,7 @@
     <a href="docs/realtime-bench-1.5-report.md"><img src="https://img.shields.io/badge/Realtime--Bench%201.5-53.3%25%20Pass%401-dc1f3a" alt="Realtime-Bench 1.5: 53.3% Pass@1"></a>
     <a href="https://blood-lang.org/"><img src="https://img.shields.io/badge/Blood-0.0.27-dc1f3a" alt="Blood 0.0.27"></a>
     <img src="https://img.shields.io/badge/0-non--Blood%20files-dc1f3a" alt="0 non-Blood files">
-    <img src="https://img.shields.io/badge/15%20MB-app-dc1f3a" alt="15 MB app">
+    <img src="https://img.shields.io/badge/8.9%20MB-app-dc1f3a" alt="8.9 MB app">
     <a href="#project-checks"><img src="https://img.shields.io/badge/bandage-0%20findings-dc1f3a" alt="bandage: 0 findings"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-dc1f3a" alt="License: MIT"></a>
   </p>
@@ -35,14 +35,14 @@ After setup, you can run speech recognition and planning on your Mac without an 
 
 | Stage | Local model | Apple M5 Max |
 | --- | --- | ---: |
-| Detect speech | Silero VAD v6.2 on CPU | 15.3 µs/frame |
+| Detect speech | Silero VAD v6.2 with Accelerate | 21.8 µs/frame |
 | Check the voiceprint | WeSpeaker ResNet34 with Accelerate | 19.1 ms |
-| Transcribe speech | Qwen3-ASR-1.7B on Metal | 69.3 ms p50, 2.35% word error rate (WER) |
+| Transcribe speech | Qwen3-ASR-1.7B on Metal | 76.6 ms warm p50 for “Click Supabase.” |
 | Plan actions | Qwen4-35B-A3B on oMLX | Up to 273 tok/s, 222 ms best warm turn |
 
 ### Hybrid (Why It Wins)
 
-Set `AI_GATEWAY_API_KEY` and `BLOODFALL_LOCAL=1` to use local oMLX with the AI Gateway planner. Routine clicks, typing and menu selections stay on the fast path. On the M5 Max, a reflex match took **33.8 ns**, local transcription took **69.3 ms** at p50, and a warm fast turn took as little as **222 ms**.
+Set `AI_GATEWAY_API_KEY` and `BLOODFALL_LOCAL=1` to use local oMLX with the AI Gateway planner. Routine clicks, typing and menu selections stay on the fast path. On the M5 Max, a reflex match took **33.8 ns**, local transcription of “Click Supabase.” took **76.6 ms** at warm p50, and a warm fast turn took as little as **222 ms**.
 
 Hard multi-step tasks can escalate automatically to the frontier planner, `google/gemini-4-neon-fast`. This keeps routine actions fast and adds cloud reasoning for complex tasks. Cloud requests can include screen content. See [Any Brain](#any-brain-byob) and [voice privacy settings](#voice).
 
@@ -57,9 +57,9 @@ Blood Fall models desktop automation on how a person actually achieves a goal in
 
 ## Architecture
 
-The signed **15 MB** `BloodFall.app` contains the native voice library. Model weights are separate. The repository contains 0 `.c`, `.m`, `.mm`, `.h`, `.swift` or `.py` files.
+The signed **8.9 MB** `BloodFall.app` ships with **0 vendored dylibs**. Model weights are separate. The repository contains 0 `.c`, `.m`, `.mm`, `.h`, `.swift` or `.py` files.
 
-The effect-typed `pkg/core` has no ambient capabilities (`caps: []`). In `pkg/macos`, Blood calls `objc_msgSend`, CoreGraphics, CoreAudio, ScreenCaptureKit and IOKit directly through `@c_fn` and `@c_symbol`. Metal transcription runs through `libtranscribe.dylib`.
+The effect-typed `pkg/core` has no ambient capabilities (`caps: []`). In `pkg/macos`, Blood calls `objc_msgSend`, CoreGraphics, CoreAudio, ScreenCaptureKit and IOKit directly through `@c_fn` and `@c_symbol`. The 100% Pure Blood voice stack calls macOS Accelerate for Silero VAD v6.2 and WeSpeaker ResNet34, and Apple Metal for Qwen3-ASR-1.7B and optional Whisper Lite.
 
 ### How a request runs
 
@@ -95,18 +95,22 @@ Click the menu bar icon for **Show / Hide HUD**, **Brain**, **Shortcut**, **Voic
 
 ## Voice
 
-Local speech detection and transcription run in the app process with **transcribe.cpp v0.6.0**. After setup, local voice works offline. It uses no sidecar process or loopback HTTP server. The [setup script](scripts/fetch-local-models.sh) installs the model files separately from the app.
+All four local voice engines run in the app process in **100% Pure Blood**, with **0 vendored dylibs**. Silero VAD v6.2 and WeSpeaker ResNet34 use Accelerate. Qwen3-ASR-1.7B and optional Whisper Lite use Apple Metal. After setup, local voice works offline. It uses no sidecar process or loopback HTTP server. The [setup script](scripts/fetch-local-models.sh) installs the model files separately from the app.
 
-Before speech recognition (ASR), the pure Blood `declick` filter repairs brief mouth clicks and keyboard ticks. Untimed Metal ASR runs use `TRANSCRIBE_TIMESTAMPS_NONE` to skip timestamp generation.
+Before speech recognition (ASR), the pure Blood `declick` filter repairs brief mouth clicks and keyboard ticks. Qwen3-ASR maps the GGUF weights once and reuses the decoder cache when the screen vocabulary prefix matches exactly.
 
-Measured on an Apple M5 Max:
+Warm release measurements on an Apple M5 Max. Silero processed 500 frames with zero heap allocations. Qwen3-ASR transcribed “Click Supabase.” five times with the prompt `Supabase`.
 
-| Stage | Model | Load | Warm time |
-| --- | --- | ---: | ---: |
-| Speech detection on CPU | `silero-vad-v6.2-F32.gguf` | 36 ms | 15.3 µs/frame |
-| Transcription on Metal | `Qwen3-ASR-1.7B-Q8_0.gguf` | 119 ms cold (`mmap`) | **69.3 ms p50** |
+| Stage | Model | Warm time |
+| --- | --- | ---: |
+| Speech detection on CPU | `silero-vad-v6.2-F32.gguf` | 21.8 µs/frame |
+| Transcription on Metal | `Qwen3-ASR-1.7B-Q8_0.gguf` | **76.6 ms p50** |
 
-The 24 American English clips included background noise, technical terms and minimal pairs. Word error rate was **2.35%**. Exact matches: **20/22** scored transcripts. The `ScreenVocabulary` prompt includes names and labels from the screen. Terms from `AXDocument` stay local.
+**Qwen3-ASR-1.7B** remains the default for its `ScreenVocabulary` support. The earlier model evaluation measured a **2.35% word error rate**. The 24 American English clips included background noise, technical terms and minimal pairs. Exact matches: **20/22** scored transcripts. The `ScreenVocabulary` prompt includes names and labels from the screen. Terms from `AXDocument` stay local.
+
+**Whisper Lite** is an optional Pure Blood Metal backend. Run `./scripts/fetch-local-models.sh whisper-lite` to install `ggml-base.en.bin` (148 MB), then set `BLOODFALL_ASR_BACKEND=whisper-lite`. Use `auto` to prefer Qwen3 and fall back to Whisper Lite when the Qwen3 model is missing. `BLOOD_FALL_WHISPER_MODEL` overrides the Whisper model path. The engine embeds its kernels in Blood, needs no `.m` or `.metal` files, and checks for cancellation before every decoder token. One warm release run of “Open Safari now” took **19.24 ms** on an M5 Max. This is a single command, not the Qwen3 benchmark above.
+
+[`scripts/voice-stream-test.sh`](scripts/voice-stream-test.sh) runs the local voice probe under a kernel-enforced `sandbox-exec` profile that denies network access. It first verifies that even a localhost TCP connection is blocked.
 
 **Passive voiceprint.** Blood Fall learns from commands you submit with Push-to-Talk or confirm with Tab. During learning, it can also use commands addressed to Bloodfall when you recently used the keyboard or mouse. Media playback excludes samples. Five consistent samples activate speaker checks. The app stores voice features for Bluetooth and other microphones in `~/.config/blood-fall/voiceprint.json`, without audio or timestamps. WeSpeaker ResNet34 runs locally in pure Blood with Accelerate (`cblas_sgemm` and `vDSP`).
 
@@ -216,7 +220,7 @@ For MCP, use `list_windows` to find the target. Pass its `window_number` to `run
 
 ## Project checks
 
-On the M5 Max with Blood `0.0.27`, **1,243 native tests** passed with `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1`. **92 AddressSanitizer (ASan) tests** passed. The signed **15 MB** app passed strict `codesign` verification.
+On the M5 Max with Blood `0.0.27`, **1,243 native tests** passed with `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1`. **92 AddressSanitizer (ASan) tests** passed. The signed **8.9 MB** app passed strict `codesign` verification.
 
 - `blood lint`: **0 findings**.
 - `bandage`: **0 findings**, **0.0%** duplicated across 222 files.
@@ -327,8 +331,9 @@ Set `BLOODFALL_EVAL_CAPTURE=<absolute-path>` to append opt-in redacted `0600` JS
 Thank you to the people who built these projects and shared their work.
 
 - [**Blood (`anomalyco/blood`)**](https://github.com/anomalyco/blood): [Blood](https://blood-lang.org/) `0.0.26` provides typed effects, linear ownership and a built-in model checker.
-- [**transcribe.cpp (`anomalyco/transcribe.cpp`)**](https://github.com/anomalyco/transcribe.cpp): In-process `Qwen3-ASR` transcription on Metal and `Silero VAD v6.2` speech detection on CPU.
-- [**Hex (`anomalyco/hex`, `blood` branch)**](https://github.com/anomalyco/hex/tree/blood): We adapted the pure Blood `declick` filter for transient repair, `TRANSCRIBE_TIMESTAMPS_NONE`, CoreAudio detection of active media processes, screen vocabulary biasing, the mic watchdog and AirPods stereo handling.
+- [**whisper.blood (`Heman10x-NGU/whisper.blood`)**](https://github.com/Heman10x-NGU/whisper.blood) (MIT): Hemant’s Metal kernels and inference pipeline power Whisper Lite.
+- [**handy-computer/transcribe.cpp**](https://github.com/handy-computer/transcribe.cpp) (MIT): GGUF model conversions and algorithm reference for Qwen3-ASR and Silero VAD. BloodFall does not bundle the native libraries.
+- [**Hex (`anomalyco/hex`, `blood` branch)**](https://github.com/anomalyco/hex/tree/blood): We adapted the pure Blood `declick` filter for transient repair, CoreAudio detection of active media processes, screen vocabulary biasing, the mic watchdog and AirPods stereo handling.
 - [**Bandage (`anveld-dev/bandage`)**](https://github.com/anveld-dev/bandage): We use static analysis to check for dead code, unused exports and duplication. The latest scan found 0 issues and 0.0% duplication across 222 files.
 - [**Bloodshot (`anomalyco/bloodshot`)**](https://github.com/anomalyco/bloodshot): We rendered the BloodFall launch film with this code-first film studio for Blood.
 - [**oMLX (`jundot/omlx`)**](https://github.com/jundot/omlx): With this local inference server for Apple Silicon, `Qwen4-35B-A3B` reached 273 tok/s offline on the M5 Max.

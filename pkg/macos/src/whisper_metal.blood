@@ -1,0 +1,876 @@
+namespace fall.macos
+
+// Adapted from whisper.blood. See whisper_kernels.blood for the MIT license.
+// One owner for all persistent Metal allocations, including partially built engines.
+priv struct WhisperResources { gpu: MetalGpu, abort_id: u64, buffers: Vec<MetalBuf>, pipes: Vec<MetalPipe> }
+
+priv fn WhisperResources.buffer(mut pool: WhisperResources, size: u64) -> MetalBuf needs { MetalSystem } fails { MetalError } {
+    let buffer = pool.gpu.buffer(size)?
+    pool.buffers.push(buffer)
+    buffer
+}
+
+priv fn transcribe_is_aborted(id: u64) -> bool { id != 0 && transcribe_abort_requested(id) != 0 }
+
+priv fn whisper_check_load(id: u64) fails { MetalError } {
+    if transcribe_is_aborted(id) { fail MetalError { message: "Whisper load cancelled" } }
+}
+
+priv fn whisper_validate_pipeline(pipe: MetalPipe, name: str, threads: u32) needs { MetalSystem } fails { MetalError } {
+    if pipe.info(0) < threads.to_u64() || pipe.info(1) != 32 {
+        fail MetalError { message: "Whisper kernel $name requires $threads threads and 32-wide SIMD groups" }
+    }
+}
+
+priv fn WhisperResources.pipeline(mut pool: WhisperResources, name: str, constants: [u32], threads: u32) -> MetalPipe needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    whisper_check_load(pool.abort_id)?
+    let pipe = pool.gpu.pipeline(name, constants)?
+    pool.pipes.push(pipe)
+    whisper_validate_pipeline(pipe, name, threads)?
+    pipe
+}
+
+priv fn WhisperResources.close(pool: WhisperResources) needs { MetalSystem } {
+    for pipe in pool.pipes { pipe.release() }
+    for buffer in pool.buffers { buffer.release() }
+    pool.gpu.close()
+}
+
+/// A buffer plus a byte offset.
+@derive(Copy)
+priv struct WhisperAt { buf: MetalBuf, off: u64 }
+
+/// One weight matrix in the weight buffer: y [N, n_out] = x [N, n_in] times its transpose.
+/// `off` and `bias` are byte offsets. FP16 rows are `row_bytes` apart.
+@derive(Copy)
+priv struct WhisperMat { mapped: bool, off: u64, n_in: u32, n_out: u32, row_bytes: u32, bias: Option<u64> }
+
+/// LayerNorm weight and bias, FP32, as byte offsets in the weight buffer.
+@derive(Copy)
+priv struct WhisperNorm { w: u64, b: u64 }
+
+/// Which lanes of a simdgroup share a row of an 8x8 tile: lanes `l`, `l ^ xa`, `l ^ xb`, and
+/// `l ^ xa ^ xb`. Metal leaves this unspecified, so `WhisperLanes.probe` measures it.
+@derive(Copy)
+priv struct WhisperLanes { xa: u32, xb: u32 }
+
+/// Function constants for a pipeline: bias, gelu, then the lane masks.
+priv fn WhisperLanes.consts(l: WhisperLanes, bias: bool, gelu: bool) -> [u32; 4] {
+    [if bias { 1u32 } else { 0u32 }, if gelu { 1u32 } else { 0u32 }, l.xa, l.xb]
+}
+
+priv fn lane_rc(v: [u32], lane: u32, which: u32) -> u32 { v[(2 * lane + which).to_u64()] }
+
+/// Runs `lane_map` and derives the two XOR masks. Fails with a clear message when each lane does
+/// not hold two neighboring columns of one row, or the four lanes of a row are not an XOR group.
+priv fn WhisperLanes.probe(mut pool: WhisperResources) -> WhisperLanes needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let g = pool.gpu
+    let p = pool.pipeline("lane_map", [0u32, 0u32, 0u32, 0u32], 32)?
+    let out = g.buffer(256)?
+    defer out.release()
+    let ramp = g.buffer(256)?
+    defer ramp.release()
+    let bytes: Vec<u8> = []
+    for i in 0u32..64u32 { bytes.push_u32_le(i.to_f32().to_bits()) }
+    ramp.write(0, bytes)?
+    let e = g.begin()?
+    e.pipeline(p)
+    e.buffer(0, out, 0)?
+    e.buffer(1, ramp, 0)?
+    e.dispatch(1u32, 1u32, 1u32, 32u32, 1u32, 1u32)?
+    e.commit()
+    let _span = e.wait()?
+    let raw: Vec<u8> = Vec.filled(256, 0u8)
+    out.read(0, mut raw)?
+    let v: Vec<u32> = []
+    for i in 0u64..64u64 { v.push(std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4)).to_u32()) }
+    lanes_from_map(v)?
+}
+
+/// `v[2 * lane + k]` is `row * 8 + col` of the k-th element that `lane` holds.
+priv fn lanes_from_map(v: [u32]) -> WhisperLanes fails { MetalError } {
+    let text: str = ""
+    for l in 0u32..32u32 { text.push(" ${lane_rc(v, l, 0)},${lane_rc(v, l, 1)}") }
+    for l in 0u32..32u32 {
+        let a = lane_rc(v, l, 0)
+        let b = lane_rc(v, l, 1)
+        if a >= 64 || b != a + 1 || a % 2 != 0 {
+            fail MetalError { message: "lane check: lane $l holds $a and $b, expected two neighboring columns of one row. Map:$text" }
+        }
+    }
+    // The other lanes that share lane 0's row.
+    let mates: Vec<u32> = []
+    for l in 1u32..32u32 {
+        if lane_rc(v, l, 0) / 8 == lane_rc(v, 0, 0) / 8 { mates.push(l) }
+    }
+    if mates.len() != 3 { fail MetalError { message: "lane check: ${mates.len() + 1} lanes share row 0, expected 4. Map:$text" } }
+    let xa = mates[0]
+    let xb = mates[1]
+    if mates[2] != (xa ^ xb) { fail MetalError { message: "lane check: row 0 lanes 0, $xa, $xb, ${mates[2]} are not an XOR group. Map:$text" } }
+    for l in 0u32..32u32 {
+        let row = lane_rc(v, l, 0) / 8
+        for m in [xa, xb, xa ^ xb] {
+            if lane_rc(v, l ^ m, 0) / 8 != row { fail MetalError { message: "lane check: lanes $l and ${l ^ m} hold different rows. Map:$text" } }
+        }
+    }
+    WhisperLanes { xa: xa, xb: xb }
+}
+@derive(Copy)
+priv struct WhisperAudioPipes { priv unfold: MetalPipe, priv mel_log: MetalPipe }
+
+priv fn WhisperAudioPipes.open(mut g: WhisperResources, l: WhisperLanes) -> WhisperAudioPipes needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    WhisperAudioPipes { unfold: g.pipeline("pcm_unfold", l.consts(false, false), 256)?, mel_log: g.pipeline("mel_log", l.consts(false, false), 128)? }
+}
+
+/// Frames `first` to `first + n` of the PCM at `pcm` into x [n, 416], and their energies into
+/// `energy` (u64 per file frame, indexed from the start of the file).
+priv fn WhisperAudioPipes.enc_unfold(p: WhisperAudioPipes, e: MetalEnc, pcm: WhisperAt, x: WhisperAt, energy: WhisperAt, first: u32, n: u32, n_samples: u32) needs { MetalSystem } fails { MetalError } {
+    e.pipeline(p.unfold)
+    e.buffer(0, pcm.buf, pcm.off)?
+    e.buffer(1, x.buf, x.off)?
+    e.buffer(2, energy.buf, energy.off)?
+    e.u32s(3, [first, n, n_samples, 416u32])?
+    e.dispatch(7u32, (n + 3) / 4, 1u32, 64u32, 4u32, 1u32)?
+}
+
+/// spec [n, 402] to logmel [file frame, 80] and the per-frame maximum `fmax`.
+priv fn WhisperAudioPipes.enc_mel_log(p: WhisperAudioPipes, e: MetalEnc, spec: WhisperAt, filters: WhisperAt, logmel: WhisperAt, fmax: WhisperAt, first: u32, n: u32) needs { MetalSystem } fails { MetalError } {
+    e.pipeline(p.mel_log)
+    e.buffer(0, spec.buf, spec.off)?
+    e.buffer(1, filters.buf, filters.off)?
+    e.buffer(2, logmel.buf, logmel.off)?
+    e.buffer(3, fmax.buf, fmax.off)?
+    e.u32s(4, [first, n, 0u32, 0u32])?
+    e.dispatch(n, 1u32, 1u32, 128u32, 1u32, 1u32)?
+}
+/// Rows and output columns per threadgroup, inputs per step, and threads. Match `matmul_enc.metal`.
+priv const ENC_R: u32 = 64
+priv const ENC_O: u32 = 64
+priv const ENC_K: u32 = 32
+priv const ENC_THREADS: u32 = 128
+
+@derive(Copy)
+priv struct WhisperEncMatmulPipes { priv plain: MetalPipe, priv bias: MetalPipe, priv bias_gelu: MetalPipe, priv f32: MetalPipe }
+
+priv fn WhisperEncMatmulPipes.open(mut g: WhisperResources, l: WhisperLanes) -> WhisperEncMatmulPipes needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    WhisperEncMatmulPipes {
+        plain: g.pipeline("mm_enc_f16", l.consts(false, false), ENC_THREADS)?,
+        bias: g.pipeline("mm_enc_f16", l.consts(true, false), ENC_THREADS)?,
+        bias_gelu: g.pipeline("mm_enc_f16", l.consts(true, true), ENC_THREADS)?,
+        f32: g.pipeline("mm_enc_f32", l.consts(false, false), ENC_THREADS)?,
+    }
+}
+
+priv fn whisper_bind_matrix(e: MetalEnc, pipe: MetalPipe, model: WhisperModel, m: WhisperMat, x: WhisperAt, y: WhisperAt, n_rows: u32) needs { MetalSystem } fails { MetalError } {
+    e.pipeline(pipe)
+    e.buffer(0, if m.mapped { model.file } else { model.weights }, m.off)?
+    e.buffer(1, x.buf, x.off)?
+    e.buffer(2, y.buf, y.off)?
+    e.u32s(3, [m.n_in, m.n_out, n_rows, m.row_bytes])?
+    e.buffer(4, model.weights, m.bias ?? 0)?
+}
+
+priv fn mm_enc_dispatch(e: MetalEnc, pipe: MetalPipe, model: WhisperModel, m: WhisperMat, x: WhisperAt, y: WhisperAt, n_rows: u32) needs { MetalSystem } fails { MetalError } {
+    if n_rows == 0 { fail MetalError { message: "mm_enc: zero rows" } }
+    if m.n_in % ENC_K != 0 { fail MetalError { message: "mm_enc: n_in ${m.n_in} is not a multiple of $ENC_K" } }
+    whisper_bind_matrix(e, pipe, model, m, x, y, n_rows)?
+    e.dispatch((m.n_out + ENC_O - 1) / ENC_O, (n_rows + ENC_R - 1) / ENC_R, 1u32, ENC_THREADS, 1u32, 1u32)?
+}
+
+/// y [n_rows, m.n_out] = x [n_rows, m.n_in] times the transpose of the FP16 weight `m`, plus its
+/// bias when it has one, then gelu when `gelu` is set.
+priv fn WhisperEncMatmulPipes.enc(p: WhisperEncMatmulPipes, e: MetalEnc, model: WhisperModel, m: WhisperMat, x: WhisperAt, y: WhisperAt, n_rows: u32, gelu: bool) needs { MetalSystem } fails { MetalError } {
+    let pipe = if m.bias is .Some(_) { if gelu { p.bias_gelu } else { p.bias } } else { p.plain }
+    mm_enc_dispatch(e, pipe, model, m, x, y, n_rows)?
+}
+
+/// The same for an FP32 weight with no bias. Used for the DFT matrix.
+priv fn WhisperEncMatmulPipes.enc_f32(p: WhisperEncMatmulPipes, e: MetalEnc, model: WhisperModel, m: WhisperMat, x: WhisperAt, y: WhisperAt, n_rows: u32) needs { MetalSystem } fails { MetalError } {
+    if m.bias is .Some(_) { fail MetalError { message: "mm_enc_f32 takes no bias" } }
+    mm_enc_dispatch(e, p.f32, model, m, x, y, n_rows)?
+}
+
+/// Output columns per threadgroup and threads, for both decoder kernels. Match `matmul_dec.metal`.
+priv const DEC_O: u32 = 16
+priv const DEC_THREADS: u32 = 128
+
+priv struct WhisperDecMatmulPipes {
+    priv r8: MetalPipe
+    priv r8_bias: MetalPipe
+    priv r8_bias_gelu: MetalPipe
+    priv r1: MetalPipe
+    priv r1_bias: MetalPipe
+    priv r1_bias_gelu: MetalPipe
+    /// r16, r24, and r32, each plain, with bias, and with bias and gelu.
+    priv wide: [MetalPipe; 9]
+}
+
+priv fn WhisperDecMatmulPipes.open(mut g: WhisperResources, l: WhisperLanes) -> WhisperDecMatmulPipes needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    WhisperDecMatmulPipes {
+        r8: g.pipeline("mm_dec_f16_r8", l.consts(false, false), DEC_THREADS)?,
+        r8_bias: g.pipeline("mm_dec_f16_r8", l.consts(true, false), DEC_THREADS)?,
+        r8_bias_gelu: g.pipeline("mm_dec_f16_r8", l.consts(true, true), DEC_THREADS)?,
+        r1: g.pipeline("mm_dec_f16_r1", l.consts(false, false), DEC_THREADS)?,
+        r1_bias: g.pipeline("mm_dec_f16_r1", l.consts(true, false), DEC_THREADS)?,
+        r1_bias_gelu: g.pipeline("mm_dec_f16_r1", l.consts(true, true), DEC_THREADS)?,
+        wide: [
+            g.pipeline("mm_dec_f16_r16", l.consts(false, false), DEC_THREADS)?, g.pipeline("mm_dec_f16_r16", l.consts(true, false), DEC_THREADS)?, g.pipeline("mm_dec_f16_r16", l.consts(true, true), DEC_THREADS)?,
+            g.pipeline("mm_dec_f16_r24", l.consts(false, false), DEC_THREADS)?, g.pipeline("mm_dec_f16_r24", l.consts(true, false), DEC_THREADS)?, g.pipeline("mm_dec_f16_r24", l.consts(true, true), DEC_THREADS)?,
+            g.pipeline("mm_dec_f16_r32", l.consts(false, false), DEC_THREADS)?, g.pipeline("mm_dec_f16_r32", l.consts(true, false), DEC_THREADS)?, g.pipeline("mm_dec_f16_r32", l.consts(true, true), DEC_THREADS)?,
+        ],
+    }
+}
+
+priv fn WhisperDecMatmulPipes.enc(p: WhisperDecMatmulPipes, e: MetalEnc, model: WhisperModel, m: WhisperMat, x: WhisperAt, y: WhisperAt, n_rows: u32, gelu: bool) needs { MetalSystem } fails { MetalError } {
+    let one = n_rows == 1
+    if n_rows == 0 || n_rows > 32 { fail MetalError { message: "mm_dec takes 1 to 32 rows, got $n_rows" } }
+    if m.n_in % 8 != 0 || m.n_out % 8 != 0 { fail MetalError { message: "mm_dec: unsupported shape ${m.n_in}x${m.n_out}" } }
+    let has_bias = m.bias is .Some(_)
+    if gelu && !has_bias { fail MetalError { message: "mm_dec: gelu needs a bias" } }
+    let eights = (n_rows + 7) / 8
+    let pipe = if eights > 1 {
+        p.wide[(3 * (eights - 2)).to_u64() + if gelu { 2u64 } else if has_bias { 1u64 } else { 0u64 }]
+    } else if has_bias {
+        if gelu { if one { p.r1_bias_gelu } else { p.r8_bias_gelu } } else { if one { p.r1_bias } else { p.r8_bias } }
+    } else { if one { p.r1 } else { p.r8 } }
+    whisper_bind_matrix(e, pipe, model, m, x, y, n_rows)?
+    if !one { e.threadgroup_mem(0, eights.to_u64() * 2048)? }
+    e.dispatch((m.n_out + DEC_O - 1) / DEC_O, 1u32, 1u32, DEC_THREADS, 1u32, 1u32)?
+}
+/// Queries per threadgroup (8 simdgroups of 16). Matches `attn_enc.metal`.
+priv const EA_QUERIES: u32 = 128
+
+@derive(Copy)
+priv struct WhisperEncAttnPipes { priv attn: MetalPipe }
+
+priv fn WhisperEncAttnPipes.open(mut g: WhisperResources, l: WhisperLanes) -> WhisperEncAttnPipes needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    WhisperEncAttnPipes { attn: g.pipeline("enc_attn", l.consts(false, false), 256)? }
+}
+
+/// out = softmax(q k / 8) v per 64-wide head, no mask. q, k, v, and out are f32
+/// [n_win][n_tok][64 * n_heads].
+priv fn WhisperEncAttnPipes.enc(p: WhisperEncAttnPipes, e: MetalEnc, q: WhisperAt, k: WhisperAt, v: WhisperAt, out: WhisperAt, n_tok: u32, n_heads: u32, n_win: u32) needs { MetalSystem } fails { MetalError } {
+    if n_tok < 16 { fail MetalError { message: "enc_attn needs at least 16 tokens, got $n_tok" } }
+    e.pipeline(p.attn)
+    e.buffer(0, q.buf, q.off)?
+    e.buffer(1, k.buf, k.off)?
+    e.buffer(2, v.buf, v.off)?
+    e.buffer(3, out.buf, out.off)?
+    e.u32s(4, [n_tok, n_heads, n_win, 0u32])?
+    e.dispatch((n_tok + EA_QUERIES - 1) / EA_QUERIES, n_heads, n_win, 256u32, 1u32, 1u32)?
+}
+
+@derive(Copy)
+priv struct WhisperDecAttnPipes { priv attn: MetalPipe }
+
+priv fn WhisperDecAttnPipes.open(mut g: WhisperResources, l: WhisperLanes) -> WhisperDecAttnPipes needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    WhisperDecAttnPipes { attn: g.pipeline("dec_attn", l.consts(false, false), CROSS_THREADS)? }
+}
+
+/// One query row per active row over a half KV cache. `k` and `v` point at one layer of a cache
+/// laid out [slot][layer][head][cap][64]; `slot_stride` is the elements per slot. Row r reads
+/// slot `slots[r]` and its first `lens[r]` tokens (1 to cap). `threads` is a multiple of 32 up
+/// to 1024: Gate 0 measured 128 for self attention and 512 for cross attention as the fastest.
+priv fn WhisperDecAttnPipes.enc(p: WhisperDecAttnPipes, e: MetalEnc, q: WhisperAt, k: WhisperAt, v: WhisperAt, out: WhisperAt, slots: WhisperAt, lens: WhisperAt, n_heads: u32, cap: u32, slot_stride: u32, n_rows: u32, threads: u32) needs { MetalSystem } fails { MetalError } {
+    if threads == 0 || threads > 1024 || threads % 32 != 0 { fail MetalError { message: "dec_attn runs 32 to 1024 threads in steps of 32, got $threads" } }
+    if n_rows == 0 { fail MetalError { message: "dec_attn: zero rows" } }
+    let groups = threads / 32
+    e.pipeline(p.attn)
+    e.buffer(0, q.buf, q.off)?
+    e.buffer(1, k.buf, k.off)?
+    e.buffer(2, v.buf, v.off)?
+    e.buffer(3, out.buf, out.off)?
+    e.u32s(4, [n_heads, cap, slot_stride, n_rows])?
+    e.buffer(5, slots.buf, slots.off)?
+    e.buffer(6, lens.buf, lens.off)?
+    e.threadgroup_mem(0, (cap.to_u64() * 4 + 15) / 16 * 16)?
+    e.threadgroup_mem(1, groups.to_u64() * 34 * 8)?
+    e.dispatch(n_heads, n_rows, 1u32, threads, 1u32, 1u32)?
+}
+priv const LN_EPS: f32 = 0.00001
+
+@derive(Copy)
+priv struct WhisperOpsPipes { priv add_ln: MetalPipe, priv kv_store: MetalPipe, priv mel_window: MetalPipe, priv unfold2: MetalPipe, priv pick: MetalPipe, priv embed_slot: MetalPipe, priv pick_text: MetalPipe }
+
+priv fn WhisperOpsPipes.open(mut g: WhisperResources, l: WhisperLanes) -> WhisperOpsPipes needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let c = l.consts(false, false)
+    WhisperOpsPipes {
+        add_ln: g.pipeline("add_ln", c, 256)?,
+        kv_store: g.pipeline("kv_store", c, 256)?,
+        mel_window: g.pipeline("mel_window", c, 256)?,
+        unfold2: g.pipeline("unfold2", c, 256)?,
+        pick: g.pipeline("pick", c, 1024)?,
+        embed_slot: g.pipeline("embed_slot", c, 256)?,
+        pick_text: g.pipeline("pick_text", c, 1024)?,
+    }
+}
+
+/// sum [n_rows, n_embd] = a + b[row % b_rows], norm = LayerNorm(sum) with `ln` from `w`.
+priv fn WhisperOpsPipes.enc_add_ln(p: WhisperOpsPipes, e: MetalEnc, a: WhisperAt, b: WhisperAt, w: MetalBuf, ln: WhisperNorm, sum: WhisperAt, norm: WhisperAt, n_rows: u32, n_embd: u32, b_rows: u32) needs { MetalSystem } fails { MetalError } {
+    if n_embd > 1024 || b_rows == 0 { fail MetalError { message: "add_ln: unsupported width $n_embd or $b_rows b rows" } }
+    e.pipeline(p.add_ln)
+    e.buffer(0, a.buf, a.off)?
+    e.buffer(1, b.buf, b.off)?
+    e.buffer(2, w, ln.w)?
+    e.buffer(3, w, ln.b)?
+    e.buffer(4, sum.buf, sum.off)?
+    e.buffer(5, norm.buf, norm.off)?
+    e.u32s(6, [n_rows, n_embd, b_rows, LN_EPS.to_bits()])?
+    e.dispatch(n_rows, 1u32, 1u32, 256u32, 1u32, 1u32)?
+}
+
+/// Writes x [n_rows, 64 * n_heads] as half into `cache` (bound at one layer). Row r goes to slot
+/// slots[r / rows_per_slot] at token pos[r / rows_per_slot] + r % rows_per_slot.
+priv fn WhisperOpsPipes.enc_kv_store(p: WhisperOpsPipes, e: MetalEnc, x: WhisperAt, cache: WhisperAt, slots: WhisperAt, pos: WhisperAt, n_rows: u32, rows_per_slot: u32, n_heads: u32, cap: u32, slot_stride: u32) needs { MetalSystem } fails { MetalError } {
+    e.pipeline(p.kv_store)
+    e.buffer(0, x.buf, x.off)?
+    e.buffer(1, cache.buf, cache.off)?
+    e.buffer(2, slots.buf, slots.off)?
+    e.buffer(3, pos.buf, pos.off)?
+    e.u32s(4, [n_rows, rows_per_slot, n_heads, cap, slot_stride])?
+    e.dispatch(n_heads, (n_rows + 3) / 4, 1u32, 64u32, 4u32, 1u32)?
+}
+
+/// x1 [3000, 256] from log-mel frames `first` to `first + n` (n <= 3000), normalized with gmax.
+priv fn WhisperOpsPipes.enc_mel_window(p: WhisperOpsPipes, e: MetalEnc, logmel: WhisperAt, x1: WhisperAt, first: u32, n: u32, gmax: f32) needs { MetalSystem } fails { MetalError } {
+    if n > 3000 { fail MetalError { message: "mel_window: $n frames, at most 3000" } }
+    e.pipeline(p.mel_window)
+    e.buffer(0, logmel.buf, logmel.off)?
+    e.buffer(1, x1.buf, x1.off)?
+    e.u32s(2, [first, n, 80u32, 256u32, (gmax - 8.0f32).to_bits()])?
+    e.dispatch(4u32, 750u32, 1u32, 64u32, 4u32, 1u32)?
+}
+
+/// x2 [n_out, 3 * n_ch] from h [n_in, n_ch] for a 3-tap convolution with step `step`.
+priv fn WhisperOpsPipes.enc_unfold2(p: WhisperOpsPipes, e: MetalEnc, h: WhisperAt, x2: WhisperAt, n_in: u32, n_out: u32, n_ch: u32, step: u32) needs { MetalSystem } fails { MetalError } {
+    e.pipeline(p.unfold2)
+    e.buffer(0, h.buf, h.off)?
+    e.buffer(1, x2.buf, x2.off)?
+    e.u32s(2, [n_in, n_out, n_ch, step])?
+    e.dispatch((3 * n_ch + 63) / 64, (n_out + 3) / 4, 1u32, 64u32, 4u32, 1u32)?
+}
+
+/// The greedy choice per row into `out` (16 bytes per row: token, logprob, no_speech, pad).
+priv fn WhisperOpsPipes.enc_pick(p: WhisperOpsPipes, e: MetalEnc, logits: WhisperAt, ranges: WhisperAt, mask: WhisperAt, out: WhisperAt, n_vocab: u32, n_rows: u32) needs { MetalSystem } fails { MetalError } {
+    e.pipeline(p.pick)
+    e.buffer(0, logits.buf, logits.off)?
+    e.buffer(1, ranges.buf, ranges.off)?
+    e.buffer(2, mask.buf, mask.off)?
+    e.buffer(3, out.buf, out.off)?
+    e.u32s(4, [n_vocab, n_rows, 1u32, fall.core.WHISPER_NO_SPEECH])?
+    e.dispatch(n_rows, 1u32, 1u32, 1024u32, 1u32, 1u32)?
+}
+
+/// enc_embed for chained steps: row r reads the token of slot slots[r].
+priv fn WhisperOpsPipes.enc_embed_slot(p: WhisperOpsPipes, e: MetalEnc, tokens: WhisperAt, pos: WhisperAt, slots: WhisperAt, model: WhisperModel, embed: WhisperMat, positions: u64, a: WhisperAt, b: WhisperAt, n_rows: u32) needs { MetalSystem } fails { MetalError } {
+    e.pipeline(p.embed_slot)
+    e.buffer(0, tokens.buf, tokens.off)?
+    e.buffer(1, pos.buf, pos.off)?
+    e.buffer(2, if embed.mapped { model.file } else { model.weights }, embed.off)?
+    e.buffer(3, model.weights, positions)?
+    e.buffer(4, a.buf, a.off)?
+    e.buffer(5, b.buf, b.off)?
+    e.u32s(6, [embed.n_in, n_rows])?
+    e.buffer(7, slots.buf, slots.off)?
+    e.dispatch((embed.n_in + 63) / 64, (n_rows + 3) / 4, 1u32, 64u32, 4u32, 1u32)?
+}
+
+/// The greedy text token per row: tokens[slot] for the next step, log[slot] (16 bytes) for the CPU.
+priv fn WhisperOpsPipes.enc_pick_text(p: WhisperOpsPipes, e: MetalEnc, logits: WhisperAt, mask: WhisperAt, tokens: WhisperAt, log: WhisperAt, slots: WhisperAt, n_vocab: u32, n_rows: u32, first: bool) needs { MetalSystem } fails { MetalError } {
+    e.pipeline(p.pick_text)
+    e.buffer(0, logits.buf, logits.off)?
+    e.buffer(1, mask.buf, mask.off)?
+    e.buffer(2, tokens.buf, tokens.off)?
+    e.buffer(3, log.buf, log.off)?
+    e.u32s(4, [n_vocab, n_rows, if first { 1u32 } else { 0u32 }, 0u32])?
+    e.buffer(5, slots.buf, slots.off)?
+    e.dispatch(n_rows, 1u32, 1u32, 1024u32, 1u32, 1u32)?
+}
+priv const WIN: u32 = 3000
+priv const CTX: u32 = 1500
+
+priv struct WhisperEncoder {
+    config: fall.core.WhisperConfig
+    n_slots: u32
+    /// Cross-attention caches, half [slot][layer][head][1500][64].
+    kc: MetalBuf
+    vc: MetalBuf
+    slot_stride: u32
+    /// x1 [3000, 256], the conv1 input.
+    x1: MetalBuf
+    /// gelu of conv2 [1500, d], before positions.
+    conv: MetalBuf
+    /// The last LayerNorm output [1500, d]: after ln_post, the encoder output.
+    y: MetalBuf
+    /// Cross K and V before half, f32 [layer][1500][d].
+    ck: MetalBuf
+    cv: MetalBuf
+    priv h1: MetalBuf
+    priv x2: MetalBuf
+    priv h: MetalBuf
+    priv q: MetalBuf
+    priv k: MetalBuf
+    priv v: MetalBuf
+    priv a: MetalBuf
+    priv o: MetalBuf
+    priv g: MetalBuf
+    priv slots: MetalBuf
+    priv zero: MetalBuf
+    priv mm: WhisperEncMatmulPipes
+    priv att: WhisperEncAttnPipes
+    priv ops: WhisperOpsPipes
+}
+
+priv fn at0(b: MetalBuf) -> WhisperAt { WhisperAt { buf: b, off: 0 } }
+
+priv fn WhisperEncoder.open(mut g: WhisperResources, m: WhisperModel, l: WhisperLanes, n_slots: u32) -> WhisperEncoder needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let c = m.config
+    let d = c.n_audio_state.to_u64()
+    let layers = c.n_text_layer.to_u64()
+    let ctx = CTX.to_u64()
+    let slot_stride = layers * c.n_audio_head.to_u64() * ctx * 64
+    let td = ctx * d * 4
+    let slot_ids: Vec<u8> = []
+    for i in 0u32..n_slots { slot_ids.push_u32_le(i) }
+    let slots = g.buffer(n_slots.to_u64() * 4)?
+    slots.write(0, slot_ids)?
+    WhisperEncoder {
+        config: c,
+        n_slots: n_slots,
+        kc: g.buffer(n_slots.to_u64() * slot_stride * 2)?,
+        vc: g.buffer(n_slots.to_u64() * slot_stride * 2)?,
+        slot_stride: slot_stride.to_u32(),
+        x1: g.buffer(WIN.to_u64() * 256 * 4)?,
+        conv: g.buffer(td)?,
+        y: g.buffer(td)?,
+        ck: g.buffer(layers * td)?,
+        cv: g.buffer(layers * td)?,
+        h1: g.buffer(WIN.to_u64() * d * 4)?,
+        x2: g.buffer(3 * td)?,
+        h: g.buffer(td)?,
+        q: g.buffer(td)?,
+        k: g.buffer(td)?,
+        v: g.buffer(td)?,
+        a: g.buffer(td)?,
+        o: g.buffer(td)?,
+        g: g.buffer(4 * td)?,
+        slots: slots,
+        zero: g.buffer(16)?,
+        mm: WhisperEncMatmulPipes.open(mut g, l)?,
+        att: WhisperEncAttnPipes.open(mut g, l)?,
+        ops: WhisperOpsPipes.open(mut g, l)?,
+    }
+}
+
+/// Convolve and encode the first `ctx` positions.
+priv fn WhisperEncoder.body(en: WhisperEncoder, e: MetalEnc, m: WhisperModel, ctx: u32) needs { MetalSystem } fails { MetalError } {
+    let w = m.weights
+    let d = en.config.n_audio_state
+    en.mm.enc(e, m, m.conv1, at0(en.x1), at0(en.h1), 2 * ctx, true)?
+    e.barrier()
+    en.ops.enc_unfold2(e, at0(en.h1), at0(en.x2), 2 * ctx, ctx, d, 2)?
+    e.barrier()
+    en.mm.enc(e, m, m.conv2, at0(en.x2), at0(en.conv), ctx, true)?
+    e.barrier()
+    en.ops.enc_add_ln(e, at0(en.conv), WhisperAt { buf: w, off: m.enc_pos }, w, m.enc[0].self_attn.ln, at0(en.h), at0(en.y), ctx, d, ctx)?
+    e.barrier()
+    let n_layers = m.enc.len()
+    for i in 0u64..n_layers {
+        let b = m.enc[i]
+        let s = b.self_attn
+        en.mm.enc(e, m, s.q, at0(en.y), at0(en.q), ctx, false)?
+        en.mm.enc(e, m, s.k, at0(en.y), at0(en.k), ctx, false)?
+        en.mm.enc(e, m, s.v, at0(en.y), at0(en.v), ctx, false)?
+        e.barrier()
+        en.att.enc(e, at0(en.q), at0(en.k), at0(en.v), at0(en.a), ctx, en.config.n_audio_head, 1)?
+        e.barrier()
+        en.mm.enc(e, m, s.out, at0(en.a), at0(en.o), ctx, false)?
+        e.barrier()
+        en.ops.enc_add_ln(e, at0(en.h), at0(en.o), w, b.mlp_ln, at0(en.h), at0(en.y), ctx, d, ctx)?
+        e.barrier()
+        en.mm.enc(e, m, b.fc1, at0(en.y), at0(en.g), ctx, true)?
+        e.barrier()
+        en.mm.enc(e, m, b.fc2, at0(en.g), at0(en.o), ctx, false)?
+        e.barrier()
+        let next = if i + 1 < n_layers { m.enc[i + 1].self_attn.ln } else { m.enc_ln }
+        en.ops.enc_add_ln(e, at0(en.h), at0(en.o), w, next, at0(en.h), at0(en.y), ctx, d, ctx)?
+        e.barrier()
+    }
+}
+
+/// Store cross-attention keys and values. Each slot reserves 1500 positions.
+priv fn WhisperEncoder.cross(en: WhisperEncoder, e: MetalEnc, m: WhisperModel, slot: u32, ctx: u32) needs { MetalSystem } fails { MetalError } {
+    if slot >= en.n_slots { fail MetalError { message: "slot $slot of ${en.n_slots}" } }
+    let td = CTX.to_u64() * en.config.n_audio_state.to_u64() * 4
+    for l in 0u64..m.dec.len() {
+        let .Some(c) = m.dec[l].cross else { fail MetalError { message: "decoder layer $l has no cross attention" } }
+        en.mm.enc(e, m, c.k, at0(en.y), WhisperAt { buf: en.ck, off: l * td }, ctx, false)?
+        en.mm.enc(e, m, c.v, at0(en.y), WhisperAt { buf: en.cv, off: l * td }, ctx, false)?
+    }
+    e.barrier()
+    let layer = en.config.n_audio_head.to_u64() * CTX.to_u64() * 64 * 2
+    for l in 0u64..m.dec.len() {
+        let sl = WhisperAt { buf: en.slots, off: 4 * slot.to_u64() }
+        en.ops.enc_kv_store(e, WhisperAt { buf: en.ck, off: l * td }, WhisperAt { buf: en.kc, off: l * layer }, sl, at0(en.zero), ctx, ctx, en.config.n_audio_head, CTX, en.slot_stride)?
+        en.ops.enc_kv_store(e, WhisperAt { buf: en.cv, off: l * td }, WhisperAt { buf: en.vc, off: l * layer }, sl, at0(en.zero), ctx, ctx, en.config.n_audio_head, CTX, en.slot_stride)?
+    }
+}
+
+/// Submits a window with `ctx` positions and returns without waiting. Metal runs command buffers
+/// that share buffers in submission order, so windows and decoder steps can be queued back to back.
+priv fn WhisperEncoder.submit(en: WhisperEncoder, g: MetalGpu, m: WhisperModel, mel: WhisperMel, first: u32, n: u32, slot: u32, ctx: u32, peak: f32) -> MetalEnc needs { MetalSystem } fails { MetalError } {
+    if ctx < 64 || ctx > CTX || n > 2 * ctx { fail MetalError { message: "context $ctx for $n frames" } }
+    let e = g.begin()?
+    en.ops.enc_mel_window(e, at0(mel.buf), at0(en.x1), first, n, peak)?
+    e.barrier()
+    en.body(e, m, ctx)?
+    en.cross(e, m, slot, ctx)?
+    e.commit()
+    e
+}
+/// Independent chunks per decoder step.
+priv const MAX_BATCH: u32 = 32
+/// Self-attention cache length: a window samples at most 224 tokens after the start token.
+priv const SELF_CAP: u32 = 256
+priv const CROSS_CAP: u32 = 1500
+priv const SELF_THREADS: u32 = 128
+priv const CROSS_THREADS: u32 = 512
+
+priv struct WhisperDecoder {
+    config: fall.core.WhisperConfig
+    /// Logits [rows of the last step][51864].
+    logits: MetalBuf
+    priv kc: MetalBuf
+    priv vc: MetalBuf
+    priv cross_stride: u32
+    priv ks: MetalBuf
+    priv vs: MetalBuf
+    priv self_stride: u32
+    priv a: MetalBuf
+    priv b: MetalBuf
+    priv h: MetalBuf
+    priv y: MetalBuf
+    priv q: MetalBuf
+    priv k: MetalBuf
+    priv v: MetalBuf
+    priv att: MetalBuf
+    priv o: MetalBuf
+    priv g: MetalBuf
+    priv start: MetalBuf
+    priv nts: MetalBuf
+    priv tok: MetalBuf
+    priv pos: MetalBuf
+    priv slots: MetalBuf
+    priv lens: MetalBuf
+    priv full: MetalBuf
+    priv ranges: MetalBuf
+    priv mask: MetalBuf
+    priv text_mask: MetalBuf
+    priv out: MetalBuf
+    priv mm: WhisperDecMatmulPipes
+    priv attn: WhisperDecAttnPipes
+    priv ops: WhisperOpsPipes
+}
+
+priv fn WhisperDecoder.open(mut g: WhisperResources, m: WhisperModel, l: WhisperLanes, en: WhisperEncoder, batch: u32) -> WhisperDecoder needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let c = m.config
+    let rows = batch.to_u64()
+    let d = c.n_audio_state.to_u64()
+    let self_stride = c.n_text_layer.to_u64() * c.n_audio_head.to_u64() * SELF_CAP.to_u64() * 64
+    let rd = rows * d * 4
+    let mask = g.buffer(fall.core.WHISPER_MASK_WORDS.to_u64() * 4)?
+    mask.write(0, fall.core.whisper_suppress_mask())?
+    let text = g.buffer(fall.core.WHISPER_MASK_WORDS.to_u64() * 4)?
+    text.write(0, fall.core.whisper_text_mask())?
+    WhisperDecoder {
+        config: c,
+        logits: g.buffer(rows * fall.core.WHISPER_N_VOCAB.to_u64() * 4)?,
+        kc: en.kc,
+        vc: en.vc,
+        cross_stride: en.slot_stride,
+        ks: g.buffer(en.n_slots.to_u64() * self_stride * 2)?,
+        vs: g.buffer(en.n_slots.to_u64() * self_stride * 2)?,
+        self_stride: self_stride.to_u32(),
+        a: g.buffer(rd)?,
+        b: g.buffer(rd)?,
+        h: g.buffer(rd)?,
+        y: g.buffer(rd)?,
+        q: g.buffer(rd)?,
+        k: g.buffer(rd)?,
+        v: g.buffer(rd)?,
+        att: g.buffer(rd)?,
+        o: g.buffer(rd)?,
+        g: g.buffer(4 * rd)?,
+        start: g.buffer(rows * 4)?,
+        nts: g.buffer(rows * 4)?,
+        tok: g.buffer(rows * 4)?,
+        pos: g.buffer(rows * 4)?,
+        slots: g.buffer(rows * 4)?,
+        lens: g.buffer(rows * 4)?,
+        full: g.buffer(rows * 4)?,
+        ranges: g.buffer(rows * 16)?,
+        mask: mask,
+        text_mask: text,
+        out: g.buffer(rows * 16)?,
+        mm: WhisperDecMatmulPipes.open(mut g, l)?,
+        attn: WhisperDecAttnPipes.open(mut g, l)?,
+        ops: en.ops,
+    }
+}
+
+/// Every decoder block for `b` rows: hidden states in `h` and `y` in, final LayerNorm in `y` out.
+/// `slots`, `pos`, `lens` (self cache), and `full` (cross cache) hold one u32 per row.
+priv fn WhisperDecoder.layers(dc: WhisperDecoder, e: MetalEnc, m: WhisperModel, b: u32, slots: WhisperAt, pos: WhisperAt, lens: WhisperAt, full: WhisperAt) needs { MetalSystem } fails { MetalError } {
+    let w = m.weights
+    let d = dc.config.n_audio_state
+    let hh = dc.config.n_audio_head
+    let self_layer = hh.to_u64() * SELF_CAP.to_u64() * 64 * 2
+    let cross_layer = hh.to_u64() * CROSS_CAP.to_u64() * 64 * 2
+    let n_layers = m.dec.len()
+    for l in 0u64..n_layers {
+        let blk = m.dec[l]
+        let s = blk.self_attn
+        let .Some(c) = blk.cross else { fail MetalError { message: "decoder layer $l has no cross attention" } }
+        let ks = WhisperAt { buf: dc.ks, off: l * self_layer }
+        let vs = WhisperAt { buf: dc.vs, off: l * self_layer }
+        dc.mm.enc(e, m, s.q, at0(dc.y), at0(dc.q), b, false)?
+        dc.mm.enc(e, m, s.k, at0(dc.y), at0(dc.k), b, false)?
+        dc.mm.enc(e, m, s.v, at0(dc.y), at0(dc.v), b, false)?
+        e.barrier()
+        dc.ops.enc_kv_store(e, at0(dc.k), ks, slots, pos, b, 1, hh, SELF_CAP, dc.self_stride)?
+        dc.ops.enc_kv_store(e, at0(dc.v), vs, slots, pos, b, 1, hh, SELF_CAP, dc.self_stride)?
+        e.barrier()
+        dc.attn.enc(e, at0(dc.q), ks, vs, at0(dc.att), slots, lens, hh, SELF_CAP, dc.self_stride, b, SELF_THREADS)?
+        e.barrier()
+        dc.mm.enc(e, m, s.out, at0(dc.att), at0(dc.o), b, false)?
+        e.barrier()
+        dc.ops.enc_add_ln(e, at0(dc.h), at0(dc.o), w, c.ln, at0(dc.h), at0(dc.y), b, d, b)?
+        e.barrier()
+        dc.mm.enc(e, m, c.q, at0(dc.y), at0(dc.q), b, false)?
+        e.barrier()
+        let kc = WhisperAt { buf: dc.kc, off: l * cross_layer }
+        let vc = WhisperAt { buf: dc.vc, off: l * cross_layer }
+        dc.attn.enc(e, at0(dc.q), kc, vc, at0(dc.att), slots, full, hh, CROSS_CAP, dc.cross_stride, b, CROSS_THREADS)?
+        e.barrier()
+        dc.mm.enc(e, m, c.out, at0(dc.att), at0(dc.o), b, false)?
+        e.barrier()
+        dc.ops.enc_add_ln(e, at0(dc.h), at0(dc.o), w, blk.mlp_ln, at0(dc.h), at0(dc.y), b, d, b)?
+        e.barrier()
+        dc.mm.enc(e, m, blk.fc1, at0(dc.y), at0(dc.g), b, true)?
+        e.barrier()
+        dc.mm.enc(e, m, blk.fc2, at0(dc.g), at0(dc.o), b, false)?
+        e.barrier()
+        let next = if l + 1 < n_layers { m.dec[l + 1].self_attn.ln } else { m.dec_ln }
+        dc.ops.enc_add_ln(e, at0(dc.h), at0(dc.o), w, next, at0(dc.h), at0(dc.y), b, d, b)?
+        e.barrier()
+    }
+}
+
+priv struct WhisperMel { buf: MetalBuf, energy: Vec<u64>, peaks: Vec<f32> }
+
+priv fn whisper_mel(g: MetalGpu, m: WhisperModel, samples: [f32], audio: WhisperAudioPipes, mm: WhisperEncMatmulPipes) -> WhisperMel needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let bytes = std.bytes.Bytes.with_capacity(samples.len() * 2)
+    for sample in samples {
+        let value = std.num.clamp(sample.to_f64() * 32768.0, -32768.0, 32767.0).to_i32()
+        bytes.push_u16_le((value & 65535).to_u16())
+    }
+    let input = g.buffer(samples.len() * 2)?
+    defer input.release()
+    input.write(0, bytes.view_of())?
+    let pcm = at0(input)
+    let n_samples = samples.len().to_u32()
+    let n = n_samples / 160
+    let n_ext = ((samples.len() + 199) / 160 + 1).to_u32()
+    let logmel = g.buffer(n_ext.to_u64() * 80 * 4)?
+    errdefer logmel.release()
+    let energy = g.buffer(n_ext.to_u64() * 8)?
+    defer energy.release()
+    let fmax = g.buffer(n_ext.to_u64() * 4)?
+    defer fmax.release()
+    let rows = if n_ext < WIN { n_ext } else { WIN }
+    let x = g.buffer(rows.to_u64() * 416 * 4)?
+    defer x.release()
+    let spec = g.buffer(rows.to_u64() * 402 * 4)?
+    defer spec.release()
+    let e = g.begin()?
+    let first: u32 = 0
+    while first < n_ext {
+        let k = if n_ext - first < WIN { n_ext - first } else { WIN }
+        audio.enc_unfold(e, pcm, WhisperAt { buf: x, off: 0 }, WhisperAt { buf: energy, off: 0 }, first, k, n_samples)?
+        e.barrier()
+        mm.enc_f32(e, m, m.dft, WhisperAt { buf: x, off: 0 }, WhisperAt { buf: spec, off: 0 }, k)?
+        e.barrier()
+        audio.enc_mel_log(e, WhisperAt { buf: spec, off: 0 }, WhisperAt { buf: m.weights, off: m.filters }, WhisperAt { buf: logmel, off: 0 }, WhisperAt { buf: fmax, off: 0 }, first, k)?
+        e.barrier()
+        first += k
+    }
+    e.commit()
+    let _span = e.wait()?
+    let fb: Vec<u8> = Vec.filled(n_ext.to_u64() * 4, 0u8)
+    fmax.read(0, mut fb)?
+    let peaks: Vec<f32> = []
+    for i in 0u64..n_ext.to_u64() {
+        let v = std.f32.from_bits(std.bytes.load_u32_le(fb, 4 * i))
+        peaks.push(v)
+    }
+    let eb: Vec<u8> = Vec.filled(n.to_u64() * 8, 0u8)
+    if n > 0 { energy.read(0, mut eb)? }
+    let en: Vec<u64> = []
+    for i in 0u64..n.to_u64() { en.push(std.bytes.load_u64_le(eb, 8 * i)) }
+    WhisperMel { buf: logmel, energy: move en, peaks: move peaks }
+}
+
+priv fn whisper_words(value: u32, n: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for _i in 0..n { bytes.push_u32_le(value) }
+    bytes
+}
+
+// One command buffer per token: never leave work in flight when an abort is observed.
+priv fn WhisperDecoder.step(dc: WhisperDecoder, g: MetalGpu, m: WhisperModel, step: u32, slots: [u8], lengths: [u8]) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let n = slots.len() / 4
+    let b = n.to_u32()
+    let d = m.config.n_audio_state
+    dc.slots.write(0, slots)?
+    dc.full.write(0, lengths)?
+    dc.pos.write(0, whisper_words(step, n))?
+    dc.lens.write(0, whisper_words(step + 1, n))?
+    let input = if step == 0 { dc.start } else if step == 1 { dc.nts } else { dc.tok }
+    let sl = at0(dc.slots)
+    let e = g.begin()?
+    dc.ops.enc_embed_slot(e, at0(input), at0(dc.pos), sl, m, m.embed, m.dec_pos, at0(dc.a), at0(dc.b), b)?
+    e.barrier()
+    dc.ops.enc_add_ln(e, at0(dc.a), at0(dc.b), m.weights, m.dec[0].self_attn.ln, at0(dc.h), at0(dc.y), b, d, b)?
+    e.barrier()
+    dc.layers(e, m, b, sl, at0(dc.pos), at0(dc.lens), at0(dc.full))?
+    dc.mm.enc(e, m, m.embed, at0(dc.y), at0(dc.logits), b, false)?
+    e.barrier()
+    if step == 0 {
+        dc.ops.enc_pick(e, at0(dc.logits), at0(dc.ranges), at0(dc.mask), at0(dc.out), fall.core.WHISPER_N_VOCAB, b)?
+    } else {
+        dc.ops.enc_pick_text(e, at0(dc.logits), at0(dc.text_mask), at0(dc.tok), at0(dc.out), sl, fall.core.WHISPER_N_VOCAB, b, step == 1)?
+    }
+    e.commit()
+    let _span = e.wait()?
+}
+
+pub fn whisper_lite_model_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("BLOOD_FALL_WHISPER_MODEL") is .Some(custom) { return custom }
+    let tuned = transcribe_model_file("ggml-base.en-acft.bin")
+    let base = transcribe_model_file("ggml-base.en.bin")
+    let stat = std.sys.Fs.stat(tuned) ?? return base
+    if stat.kind == .File && stat.len > 1000 { tuned } else { base }
+}
+
+pub struct WhisperMetalEngine {
+    priv resources: WhisperResources
+    priv model: WhisperModel
+    priv audio: WhisperAudioPipes
+    priv encoder: WhisperEncoder
+    priv decoder: WhisperDecoder
+    priv trim: bool
+    priv closed: bool
+}
+
+priv fn whisper_open(path: str, abort_id: u64) -> WhisperMetalEngine needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    whisper_check_load(abort_id)?
+    let gpu = MetalGpu.open(whisper_msl_source())?
+    let pool = WhisperResources { gpu, abort_id, buffers: [], pipes: [] }
+    errdefer pool.close()
+    whisper_check_load(abort_id)?
+    let lanes = WhisperLanes.probe(mut pool)?
+    whisper_check_load(abort_id)?
+    let model = whisper_load_model(gpu, path)?
+    pool.buffers.push(model.file)
+    pool.buffers.push(model.weights)
+    whisper_check_load(abort_id)?
+    let audio = WhisperAudioPipes.open(mut pool, lanes)?
+    // Bound cross-cache memory for larger English models. Base fits all 32 slots.
+    let fit = 640u64 * 1024 * 1024 / (model.dec.len() * model.config.n_audio_state.to_u64() * 1500 * 4)
+    let slots = if fit < MAX_BATCH.to_u64() { fit.to_u32() } else { MAX_BATCH }
+    if slots == 0 { fail MetalError { message: "Whisper cache exceeds budget" } }
+    let encoder = WhisperEncoder.open(mut pool, model, lanes, slots)?
+    let decoder = WhisperDecoder.open(mut pool, model, lanes, encoder, MAX_BATCH)?
+    whisper_check_load(abort_id)?
+    decoder.start.write(0, whisper_words(fall.core.WHISPER_SOT, slots.to_u64()))?
+    decoder.nts.write(0, whisper_words(fall.core.WHISPER_NO_TIMESTAMPS, slots.to_u64()))?
+    WhisperMetalEngine { resources: move pool, model: move model, audio, encoder: move encoder, decoder: move decoder,
+        trim: fall.core.whisper_prefers_trim(path), closed: false }
+}
+
+pub fn WhisperMetalEngine.open(model_path: str, abort_id: u64) -> Option<WhisperMetalEngine> needs { MetalSystem, std.Unsafe } {
+    .Some(whisper_open(model_path, abort_id) ?? return .None)
+}
+
+pub fn WhisperMetalEngine.close(mut e: WhisperMetalEngine) needs { MetalSystem } {
+    if e.closed { return }
+    e.closed = true
+    e.resources.close()
+}
+
+priv fn whisper_abort_id(e: WhisperMetalEngine) -> u64 { e.resources.abort_id }
+
+priv struct WhisperRow { tokens: Vec<u32>, sum: f64, no_speech: f32, done: bool }
+
+priv fn WhisperMetalEngine.decode(e: WhisperMetalEngine, chunks: [fall.core.WhisperChunk], mut text: str) -> Result<(), i32> needs { MetalSystem, std.Unsafe } {
+    let rows: Vec<WhisperRow> = []
+    for _chunk in chunks { rows.push(WhisperRow { tokens: [], sum: 0.0, no_speech: 0.0, done: false }) }
+    let raw: Vec<u8> = Vec.filled(rows.len() * 16, 0u8)
+    for step in 0u32..(fall.core.WHISPER_SAMPLE_LEN + 1) {
+        if transcribe_is_aborted(whisper_abort_id(e)) { return .Err(TRANSCRIBE_ERR_ABORTED) }
+        let slots: Vec<u8> = []
+        let lengths: Vec<u8> = []
+        for i in 0..rows.len() {
+            if rows[i].done { continue }
+            slots.push_u32_le(i.to_u32())
+            lengths.push_u32_le(chunks[i].ctx)
+        }
+        if slots.is_empty() { break }
+        e.decoder.step(e.resources.gpu, e.model, step, slots, lengths) ?? return .Err(1)
+        e.decoder.out.read(0, mut raw) ?? return .Err(1)
+        for i in 0..rows.len() {
+            if rows[i].done { continue }
+            let at = 16 * i
+            if step == 0 { rows[i].no_speech = std.f32.from_bits(whisper_word(raw, at + 8)); continue }
+            let token = whisper_word(raw, at)
+            rows[i].sum += std.f32.from_bits(whisper_word(raw, at + 4)).to_f64()
+            if token == fall.core.WHISPER_EOT { rows[i].done = true } else { rows[i].tokens.push(token) }
+        }
+    }
+    for row in rows {
+        let avg = fall.core.whisper_avg_logprob(row.sum, row.tokens.len())
+        if fall.core.whisper_is_hallucination(row.no_speech, avg) { continue }
+        let segment = fall.core.whisper_decode_tokens(e.model.vocab, row.tokens)
+        if segment.is_empty() { continue }
+        if !text.is_empty() { text.push(" ") }
+        text.push(segment)
+    }
+    .Ok(())
+}
+
+pub fn WhisperMetalEngine.run(mut e: WhisperMetalEngine, pcm: [f32]) -> Result<str, i32> needs { MetalSystem, std.Unsafe } {
+    if e.closed || pcm.len() > 4294967295 { return .Err(1) }
+    if transcribe_is_aborted(whisper_abort_id(e)) { return .Err(TRANSCRIBE_ERR_ABORTED) }
+    if pcm.len() < 160 { return .Ok("") }
+    let gpu = e.resources.gpu
+    let mel = whisper_mel(gpu, e.model, pcm, e.audio, e.encoder.mm) ?? return .Err(1)
+    defer mel.buf.release()
+    let chunks = if e.trim { fall.core.whisper_plan_chunks(mel.energy, 1200, 2000, true) } else { fall.core.whisper_plan_chunks(mel.energy, 2000, 3000, false) }
+    let text: str = ""
+    let first: u64 = 0
+    while first < chunks.len() {
+        let end = first + e.encoder.n_slots.to_u64()
+        if end > chunks.len() { end = chunks.len() }
+        for i in first..end {
+            if transcribe_is_aborted(whisper_abort_id(e)) { return .Err(TRANSCRIBE_ERR_ABORTED) }
+            let c = chunks[i]
+            let peak = mel.peaks[c.first.to_u64()]
+            for j in c.first.to_u64()..(c.first + c.n).to_u64() { if mel.peaks[j] > peak { peak = mel.peaks[j] } }
+            let cmd = e.encoder.submit(gpu, e.model, mel, c.first, c.n, (i - first).to_u32(), c.ctx, peak) ?? return .Err(1)
+            let _span = cmd.wait() ?? return .Err(1)
+        }
+        if e.decode(chunks[first..end], mut text) is .Err(code) { return .Err(code) }
+        first = end
+    }
+    .Ok(move text)
+}

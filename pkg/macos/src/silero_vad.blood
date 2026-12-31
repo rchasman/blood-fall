@@ -1,0 +1,118 @@
+namespace fall.macos
+
+priv extern service SileroBlas {
+    @indirect fn gemm(f: u64, order: i32, ta: i32, tb: i32, m: i32, n: i32, k: i32, alpha: f32, @ptr a: [f32], lda: i32, @ptr b: [f32], ldb: i32, beta: f32, @ptr mut c: [f32], ldc: i32)
+    @indirect fn gemv(f: u64, order: i32, trans: i32, m: i32, n: i32, alpha: f32, @ptr a: [f32], lda: i32, @ptr x: [f32], incx: i32, beta: f32, @ptr mut y: [f32], incy: i32)
+}
+
+pub bundle SileroVadSystem = { LibDl, SileroBlas }
+
+pub fn silero_vad_model_path() -> str needs { LibDl, ObjcApi, std.Unsafe, std.sys.Env, std.sys.Fs } {
+    transcribe_vad_model_path()
+}
+
+pub struct SileroVadEngine {
+    priv gemm: u64
+    priv gemv: u64
+    priv weights: fall.core.SileroPackedWeights
+    priv state: fall.core.SileroState
+    priv padded: Vec<f32> = Vec.filled(640, 0.0f32)
+    priv windows: Vec<f32> = Vec.filled(1024, 0.0f32)
+    priv raw: Vec<f32> = Vec.filled(1032, 0.0f32)
+    priv magnitude: Vec<f32> = Vec.filled(516, 0.0f32)
+    priv conv0: Vec<f32> = Vec.filled(512, 0.0f32)
+    priv conv1: Vec<f32> = Vec.filled(128, 0.0f32)
+    priv conv2: Vec<f32> = Vec.filled(64, 0.0f32)
+    priv conv3: Vec<f32> = Vec.filled(128, 0.0f32)
+    priv ih: Vec<f32> = Vec.filled(512, 0.0f32)
+    priv hh: Vec<f32> = Vec.filled(512, 0.0f32)
+}
+
+// GGUF dimensions are innermost first. Check the axes, not just the element
+// count, before passing these weights to BLAS without slice lengths.
+priv fn silero_tensor(file: fall.core.GgufFile, data: [u8], name: str, shape: [u64]) -> Option<Vec<f32>> {
+    let tensor = file.find_tensor(name) ?? return .None
+    if tensor.dtype != fall.core.GGUF_TYPE_F32 || tensor.n_dims.to_u64() != shape.len() { return .None }
+    let dims = [tensor.d0, tensor.d1, tensor.d2, tensor.d3]
+    for i in 0..shape.len() { if dims[i] != shape[i] { return .None } }
+    let values = Vec.filled(tensor.byte_len / 4, 0.0f32)
+    for i in 0..values.len() { values[i] = std.f32.from_bits(std.bytes.load_u32_le(data, tensor.offset + 4 * i)) }
+    .Some(move values)
+}
+
+priv fn silero_weights(data: [u8]) -> Option<fall.core.SileroPackedWeights> {
+    let .Ok(file) = fall.core.gguf_parse_prefix(data, data.len()) else { return .None }
+    if file.kv_str("general.architecture") != .Some("silero_vad") || file.kv_u32("stt.frontend.sample_rate") != .Some(16000) || file.kv_u32("stt.vad.frame_samples") != .Some(512) { return .None }
+    let basis = silero_tensor(file, data, "frontend.stft_basis", [256, 258]) ?? return .None
+    let channels = [129u64, 128, 64, 64, 128]
+    let strides = [1u64, 2, 2, 1]
+    let times = [4u64, 4, 2, 1]
+    let layers: Vec<fall.core.SileroConv> = []
+    for i in 0u64..4 {
+        let cin = channels[i]
+        let cout = channels[i + 1]
+        let kernel = silero_tensor(file, data, "enc.${i}.conv.weight", [3, cin, cout]) ?? return .None
+        let bias = silero_tensor(file, data, "enc.${i}.conv.bias", [cout]) ?? return .None
+        let dense = fall.core.silero_unroll_conv1d(kernel, cin, cout, times[i], strides[i])
+        layers.push(fall.core.SileroConv { dense: move dense, bias: move bias })
+    }
+    let head = silero_tensor(file, data, "head.bias", [1]) ?? return .None
+    let weights = fall.core.SileroPackedWeights {
+        stft_basis: move basis, encoder: move layers,
+        lstm_weight_ih: silero_tensor(file, data, "lstm.weight_ih", [128, 512]) ?? return .None,
+        lstm_weight_hh: silero_tensor(file, data, "lstm.weight_hh", [128, 512]) ?? return .None,
+        lstm_bias_ih: silero_tensor(file, data, "lstm.bias_ih", [512]) ?? return .None,
+        lstm_bias_hh: silero_tensor(file, data, "lstm.bias_hh", [512]) ?? return .None,
+        head_weight: silero_tensor(file, data, "head.weight", [128]) ?? return .None,
+        head_bias: head[0],
+    }
+    if !weights.valid() { return .None }
+    .Some(move weights)
+}
+
+pub fn SileroVadEngine.open(model_path: str) -> Option<SileroVadEngine> needs { SileroVadSystem, std.Unsafe, std.sys.Fs } {
+    let data = std.sys.Fs.read(model_path) ?? return .None
+    let weights = silero_weights(data) ?? return .None
+    let lib = dl_open("/System/Library/Frameworks/Accelerate.framework/Accelerate", false)
+    let gemm = dl_sym(lib, "cblas_sgemm")
+    let gemv = dl_sym(lib, "cblas_sgemv")
+    if gemm == 0 || gemv == 0 { return .None }
+    .Some(SileroVadEngine { gemm, gemv, weights: move weights, state: fall.core.SileroState.new() })
+}
+
+priv fn silero_project(gemv: u64, weights: [f32], x: [f32], mut y: [f32]) needs { SileroBlas } {
+    let cols = x.len().to_i32()
+    SileroBlas.gemv(gemv, 101, 111, y.len().to_i32(), cols, 1.0, weights, cols, x, 1, 0.0, mut y, 1)
+}
+
+priv fn silero_encode(gemv: u64, layer: fall.core.SileroConv, x: [f32], mut y: [f32]) needs { SileroBlas } {
+    silero_project(gemv, layer.dense, x, mut y)
+    fall.core.silero_relu_bias(mut y, layer.bias, y.len() / layer.bias.len(), layer.bias.len())
+}
+
+pub fn SileroVadEngine.feed_512(mut v: SileroVadEngine, pcm: [f32]) -> Option<f32> needs { SileroVadSystem } {
+    if pcm.len() != fall.core.SILERO_FRAME_SAMPLES { return .None }
+    for sample in pcm { if !sample.is_finite() { return .None } }
+    if !fall.core.silero_prepare_frame(mut v.state, pcm, mut v.padded) { return .None }
+    // Pack overlapping windows into distinct rows so lda is the full FFT width.
+    for t in 0u64..4 {
+        for j in 0u64..256 { v.windows[t * 256 + j] = v.padded[t * 128 + j] }
+    }
+    SileroBlas.gemm(v.gemm, 101, 111, 112, 4, 258, 256, 1.0, v.windows, 256, v.weights.stft_basis, 256, 0.0, mut v.raw, 258)
+    fall.core.silero_stft_magnitude(v.raw, mut v.magnitude)
+    silero_encode(v.gemv, v.weights.encoder[0], v.magnitude, mut v.conv0)
+    silero_encode(v.gemv, v.weights.encoder[1], v.conv0, mut v.conv1)
+    silero_encode(v.gemv, v.weights.encoder[2], v.conv1, mut v.conv2)
+    silero_encode(v.gemv, v.weights.encoder[3], v.conv2, mut v.conv3)
+    silero_project(v.gemv, v.weights.lstm_weight_ih, v.conv3, mut v.ih)
+    silero_project(v.gemv, v.weights.lstm_weight_hh, v.state.h, mut v.hh)
+    fall.core.silero_lstm_step(v.ih, v.hh, v.weights.lstm_bias_ih, v.weights.lstm_bias_hh, mut v.state.h, mut v.state.c)
+    let score = fall.core.silero_head_prob(v.state.h, v.weights.head_weight, v.weights.head_bias)
+    if !score.is_finite() { v.reset(); return .None }
+    .Some(score)
+}
+
+pub fn SileroVadEngine.reset(mut v: SileroVadEngine) { v.state.reset() }
+
+// Accelerate lives for the process lifetime. The engine owns only Blood buffers.
+pub fn SileroVadEngine.close(mut v: SileroVadEngine) { v.reset() }

@@ -1,0 +1,119 @@
+namespace fall.macos
+
+priv fn qwen_test_path() -> str needs { std.sys.Env } {
+    transcribe_model_file("Qwen3-ASR-1.7B-Q8_0.gguf")
+}
+
+test "qwen_encoder_metal_loads_real_gguf_and_bpe" {
+    provide { std.Unsafe, std.sys.Host } { provide { MetalSystem, SpeakerApi } {
+        let model = QwenModel.open(qwen_test_path(), 0)?
+        defer model.close()
+        let c: view QwenConfig = model.config
+        assert model.tensor_count == 709 && model.weights.length == 2185030624
+        assert c.n_layers == 24 && c.n_heads == 16 && c.d_model == 1024 && c.ffn_dim == 4096
+        assert c.num_mel_bins == 128 && c.n_window == 50 && c.downsample_hidden == 480 && c.output_dim == 2048
+        assert c.dec_layers == 28 && c.dec_hidden == 2048 && c.dec_intermediate == 6144
+        assert c.dec_heads == 16 && c.dec_kv_heads == 8 && c.dec_head_dim == 128
+        assert c.dec_rms_eps == 1e-6f32 && c.dec_rope_theta == 1000000.0f32 && c.vocab_size == 151936
+        assert c.audio_start_id == 151669 && c.audio_token_id == 151676 && c.audio_end_id == 151670 && c.eos_id == 151645
+        assert model.encoder.blocks.len() == 24 && model.decoder.blocks.len() == 28
+        assert model.mel_filterbank.len() == 201 * 128 && model.window.len() == 400
+        let basis = fall.core.QwenDftBasis.new()
+        let pcm = [((i * 73 + i / 7 * 37) % 521).to_f32() / 521.0f32 - 0.5f32 for i in 0u64..32000]
+        let reference = fall.core.qwen_mel_frontend(pcm, model.window, model.mel_filterbank, basis)
+        let start = std.perf.now_ns()
+        let mel = qe_mel(pcm, model.window, model.mel_filterbank, basis)?
+        std.sys.Stdio.eprintln("Qwen 2 s Mel: ${(std.perf.now_ns() - start).to_f64() / 1000000.0} ms")
+        assert mel.len() == 25600
+        for i in 0..mel.len() { assert (mel[i] - reference[i]).abs() < 0.0005f32 }
+        let text = "Click Supabase."
+        let ids = model.bpe.encode_plain(text)
+        assert ids.len() < text.len() && model.bpe.decode_tokens(ids) == text
+        assert model.bpe.encode_plain("hello world") == [14990u32, 1879]
+        let .Ok(prompt) = model.bpe.build_asr_prompt("en", text, 13, c.audio_start_id, c.audio_token_id, c.audio_end_id) else { fail NotFound {} }
+        assert prompt.ids.len() == 31 + ids.len() && prompt.audio_offset == 9 + ids.len()
+        assert prompt.ids[prompt.audio_offset] == c.audio_token_id && prompt.ids[prompt.ids.len() - 1] == 151704
+    } }
+}
+
+priv fn qe_speech() -> Vec<f32> needs { std.sys.Host } {
+    let temp = std.r#test.TempDir.new() ?? return []
+    defer std.r#test.TempDir.close(move temp) ?? ()
+    let aiff = temp.join("click.aiff") ?? return []
+    let wav = temp.join("click.wav") ?? return []
+    let say = std.sys.command("/usr/bin/say")
+    say.args = ["-v", "Samantha", "-o", aiff.clone(), "Click Supabase."]
+    let _ = std.sys.Process.run(say) ?? return []
+    let convert = std.sys.command("/usr/bin/afconvert")
+    convert.args = ["-f", "WAVE", "-d", "LEI16@16000", "-c", "1", move aiff, wav.clone()]
+    let _ = std.sys.Process.run(convert) ?? return []
+    audio_read_wav_16k(wav) ?? []
+}
+
+test "qwen_encoder_metal_encodes_real_speech" {
+    provide { std.Unsafe, std.sys.Host } { provide { MetalSystem, SpeakerApi } {
+        let pcm = qe_speech()
+        assert !pcm.is_empty()
+        let model = QwenModel.open(qwen_test_path(), 0)?
+        defer model.close()
+        let e = QwenEncoderMetal.new(model, 0)?
+        defer e.close()
+        let .Ok(first) = e.encode(pcm, 0) else { fail NotFound {} }
+        defer first.embeddings.release()
+        let start = std.perf.now_ns()
+        let .Ok(warm) = e.encode(pcm, 0) else { fail NotFound {} }
+        let elapsed = std.perf.now_ns() - start
+        defer warm.embeddings.release()
+        std.sys.Stdio.eprintln("Qwen warm encoder: ${elapsed.to_f64() / 1000000.0} ms for ${pcm.len()} samples, ${warm.t_enc} rows")
+        let timing = fall.core.qwen_encoder_timing(fall.core.qwen_mel_frame_count(pcm.len()), 50)
+        assert warm.t_enc == timing.t_enc && warm.embeddings.length == timing.t_enc * 2048 * 4
+        let bytes = Vec.filled(warm.embeddings.length, 0u8)
+        warm.embeddings.read(0, mut bytes)?
+        let sum = 0.0
+        let squares = 0.0
+        for i in 0..(warm.t_enc * 2048) {
+            let value = std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4)).to_f64()
+            assert value.is_finite()
+            sum += value
+            squares += value * value
+        }
+        assert squares * (warm.t_enc * 2048).to_f64() > sum * sum
+        let cold = Vec.filled(first.embeddings.length, 0u8)
+        first.embeddings.read(0, mut cold)?
+        assert cold == bytes
+    } }
+}
+
+test "qwen_encoder_metal_respects_abort" {
+    provide { std.Unsafe, std.sys.Host } { provide { MetalSystem, SpeakerApi } {
+        let id = std.hot.box_new_shared(true)
+        defer std.hot.box_drop<bool>(id)
+        let cancelled = try {
+            let unexpected = QwenModel.open(qwen_test_path(), id)?
+            unexpected.close()
+            false
+        } catch { MetalError { .. } => true }
+        assert cancelled
+        transcribe_set_abort(id, false)
+        let model = QwenModel.open(qwen_test_path(), id)?
+        defer model.close()
+        transcribe_set_abort(id, true)
+        let cancelled_encoder = try {
+            let unexpected = QwenEncoderMetal.new(model, id)?
+            unexpected.close()
+            false
+        } catch { MetalError { message } => message == "Qwen transcription cancelled" }
+        assert cancelled_encoder
+        transcribe_set_abort(id, false)
+        let e = QwenEncoderMetal.new(model, id)?
+        defer e.close()
+        let pcm = Vec.filled(16160, 0.0f32)
+        transcribe_set_abort(id, true)
+        let .Err(code) = e.encode(pcm, id) else { fail NotFound {} }
+        assert code == TRANSCRIBE_ERR_ABORTED
+        transcribe_set_abort(id, false)
+        let .Ok(audio) = e.encode(pcm, id) else { fail NotFound {} }
+        defer audio.embeddings.release()
+        assert audio.t_enc == 14 && audio.embeddings.length == 14 * 2048 * 4
+    } }
+}

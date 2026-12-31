@@ -1,0 +1,185 @@
+namespace fall.core
+
+priv const QWEN_FFT: u64 = 400
+priv const QWEN_PAD: u64 = QWEN_FFT / 2
+priv const QWEN_FREQ: u64 = QWEN_PAD + 1
+priv const QWEN_HOP: u64 = 160
+priv const QWEN_MELS: u64 = 128
+
+// MelFrontend::compute rejects n <= pad before reflection. Report no output
+// for that case. Otherwise the last of floor(n / hop) + 1 frames is omitted
+// from both the result and the per-utterance maximum.
+pub fn qwen_mel_frame_count(n_samples: u64) -> u64 {
+    if n_samples <= QWEN_PAD { return 0 }
+    n_samples / QWEN_HOP
+}
+
+pub fn qwen_reflect_pad(pcm: [f32]) -> Vec<f32> {
+    let n = pcm.len()
+    if n <= QWEN_PAD { return [] }
+    let padded = Vec.with_capacity<f32>(n + QWEN_FFT)
+    for i in 0..QWEN_PAD { padded.push(pcm[QWEN_PAD - i]) }
+    for sample in pcm { padded.push(sample) }
+    for i in 0..QWEN_PAD { padded.push(pcm[n - 2 - i]) }
+    padded
+}
+
+// Row-major [frequency, sample] matrices for scalar dot products or
+// frames @ basis.T. The imaginary component uses the negative sine.
+pub struct QwenDftBasis {
+    pub cosine: Vec<f32>
+    pub sine: Vec<f32>
+}
+
+pub fn QwenDftBasis.new() -> QwenDftBasis {
+    // All entries are 400th roots of unity. Round each root only once.
+    let phase = [6.283185307179586 * i.to_f64() / QWEN_FFT.to_f64() for i in 0..QWEN_FFT]
+    let cos_lut = [angle.cos().to_f32() for angle in phase]
+    let sin_lut = [angle.sin().to_f32() for angle in phase]
+    let cosine = Vec.with_capacity<f32>(QWEN_FREQ * QWEN_FFT)
+    let sine = Vec.with_capacity<f32>(QWEN_FREQ * QWEN_FFT)
+    for k in 0..QWEN_FREQ {
+        for n in 0..QWEN_FFT {
+            let idx = k * n % QWEN_FFT
+            cosine.push(cos_lut[idx])
+            sine.push(sin_lut[idx])
+        }
+    }
+    QwenDftBasis { cosine: move cosine, sine: move sine }
+}
+
+// One windowed 400-sample frame in, 201 unscaled power values out. Widen
+// the direct dot products to limit cancellation, then square in fp32.
+pub fn QwenDftBasis.power(basis: QwenDftBasis, frame: [f32], mut power: [f32]) {
+    for k in 0..QWEN_FREQ {
+        let re = 0.0
+        let im = 0.0
+        let row = k * QWEN_FFT
+        for n in 0..QWEN_FFT {
+            let sample = frame[n].to_f64()
+            re += sample * basis.cosine[row + n].to_f64()
+            im -= sample * basis.sine[row + n].to_f64()
+        }
+        let real = re.to_f32()
+        let imag = im.to_f32()
+        power[k] = real * real + imag * imag
+    }
+}
+
+// GGUF ne=[201,128] stores 128 contiguous rows of 201 weights. Match the
+// reference's groups of four fp64 products and its final Nyquist term.
+priv fn qwen_log_band(bank: [f32], row: u64, power: [f32]) -> f32 {
+    let sum = 0.0
+    let k = 0u64
+    while k + 3 < QWEN_FREQ {
+        sum += bank[row + k].to_f64() * power[k].to_f64() +
+               bank[row + k + 1].to_f64() * power[k + 1].to_f64() +
+               bank[row + k + 2].to_f64() * power[k + 2].to_f64() +
+               bank[row + k + 3].to_f64() * power[k + 3].to_f64()
+        k += 4
+    }
+    sum += bank[row + k].to_f64() * power[k].to_f64()
+    sum.max(1e-10).log10().to_f32()
+}
+
+// 16 kHz mono PCM plus the unmodified frontend.window and
+// frontend.mel_filterbank tensors. Returns [128, frames] in mel-major order,
+// or an empty vector for invalid input. Reuse the same basis across clips.
+pub fn qwen_mel_frontend(pcm: [f32], window: [f32], mel_filterbank: [f32], basis: QwenDftBasis) -> Vec<f32> {
+    let frames = qwen_mel_frame_count(pcm.len())
+    if frames == 0 || window.len() != QWEN_FFT || mel_filterbank.len() != QWEN_MELS * QWEN_FREQ { return [] }
+    let padded = qwen_reflect_pad(pcm)
+    let frame = Vec.filled(QWEN_FFT, 0.0f32)
+    let power = Vec.filled(QWEN_FREQ, 0.0f32)
+    let mel = Vec.filled(QWEN_MELS * frames, 0.0f32)
+    let peak: f64 = -10.0
+    for t in 0..frames {
+        let start = t * QWEN_HOP
+        for n in 0..QWEN_FFT { frame.items.set(n, padded[start + n] * window[n]) }
+        basis.power(frame, mut power)
+        for m in 0..QWEN_MELS {
+            let log_energy = qwen_log_band(mel_filterbank, m * QWEN_FREQ, power)
+            peak = peak.max(log_energy.to_f64())
+            mel.items.set(m * frames + t, log_energy)
+        }
+    }
+    let floor = peak - 8.0
+    for i in 0..mel.len() {
+        let value = mel[i].to_f64().max(floor)
+        mel.items.set(i, ((value + 4.0) / 4.0).to_f32())
+    }
+    mel
+}
+
+@derive(Copy)
+pub struct QwenEncoderTiming {
+    pub n_mel_frames: u64
+    pub chunk_frames: u64
+    pub n_chunks: u64 = 0
+    pub last_chunk_frames: u64 = 0
+    pub t_enc: u64 = 0
+}
+
+// Kernel 3, stride 2, padding 1. Split the ceil in two to avoid L + 1 overflow.
+priv fn qwen_conv_stride(frames: u64) -> u64 { frames / 2 + frames % 2 }
+
+pub fn qwen_aftercnn_len(frames: u64) -> u64 {
+    qwen_conv_stride(qwen_conv_stride(qwen_conv_stride(frames)))
+}
+
+pub fn qwen_encoder_timing(n_mel_frames: u64, n_window: u64) -> QwenEncoderTiming {
+    let chunk = n_window * 2
+    if n_mel_frames == 0 || chunk == 0 {
+        return QwenEncoderTiming { n_mel_frames: n_mel_frames, chunk_frames: chunk }
+    }
+    // Keep the last chunk even when it is full. Only its real rows survive PE.
+    let before = (n_mel_frames - 1) / chunk
+    let last = n_mel_frames - before * chunk
+    QwenEncoderTiming {
+        n_mel_frames: n_mel_frames, chunk_frames: chunk,
+        n_chunks: before + 1, last_chunk_frames: last,
+        t_enc: before * qwen_aftercnn_len(chunk) + qwen_aftercnn_len(last)
+    }
+}
+
+// [mel, time] -> [chunk, mel, time in chunk]. Conv2d consumes literal zeros,
+// not the normalized value of silence, beyond the last real frame.
+pub fn qwen_pack_mel_chunks(mel: [f32], n_mels: u64, n_frames: u64, chunk_frames: u64) -> Vec<f32> {
+    if n_frames == 0 || chunk_frames == 0 || n_mels == 0 { return [] }
+    if mel.len() / n_frames != n_mels || mel.len() % n_frames != 0 { return [] }
+    let chunks = (n_frames - 1) / chunk_frames + 1
+    let packed = Vec.filled(chunks * n_mels * chunk_frames, 0.0f32)
+    for c in 0..chunks {
+        let start = c * chunk_frames
+        let count = std.num.min(chunk_frames, n_frames - start)
+        for m in 0..n_mels {
+            let src = m * n_frames + start
+            let dst = (c * n_mels + m) * chunk_frames
+            for t in 0..count { packed.items.set(dst + t, mel[src + t]) }
+        }
+    }
+    packed
+}
+
+// Broadcast one [chunk_out_len, d_model] table and trim to the real rows.
+// Qwen3-ASR uses max_timescale = 10000, with both endpoints included.
+pub fn qwen_sinusoidal_pos_emb(t_enc: u64, d_model: u64, chunk_out_len: u64, max_timescale: f64) -> Vec<f32> {
+    let pe = Vec.filled(t_enc * d_model, 0.0f32)
+    if t_enc == 0 || chunk_out_len == 0 || d_model < 4 || d_model % 2 != 0 || max_timescale <= 0.0 { return pe }
+    let half = d_model / 2
+    let step = -max_timescale.ln() / (half - 1).to_f64()
+    let rows = std.num.min(t_enc, chunk_out_len)
+    for k in 0..half {
+        let inv = (step * k.to_f64()).exp()
+        for p in 0..rows {
+            let phase = p.to_f64() * inv
+            pe.items.set(p * d_model + k, phase.sin().to_f32())
+            pe.items.set(p * d_model + k + half, phase.cos().to_f32())
+        }
+    }
+    for t in rows..t_enc {
+        let src = (t % chunk_out_len) * d_model
+        for k in 0..d_model { pe.items.set(t * d_model + k, pe[src + k]) }
+    }
+    pe
+}

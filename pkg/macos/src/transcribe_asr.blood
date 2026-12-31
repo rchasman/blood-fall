@@ -122,30 +122,101 @@ fn asr_wait(ticket: u64, deadline: u64, cancelled: () -> bool) -> Option<str> ne
     .None
 }
 
-priv fn asr_decode(mut engine: TranscribeAsrEngine, mut job: fall.core.AsrJob) -> fall.core.AsrResult needs { TranscribeSystem, std.Unsafe, std.sys.Clock } {
+priv bundle LocalAsrSystem = { MetalSystem, SpeakerApi, InputCgApi }
+priv enum LocalAsrEngine { Qwen3(TranscribeAsrEngine), WhisperLite(WhisperMetalEngine) }
+
+// Both the worker and the offline probe select and open the same local implementation.
+priv fn local_asr_model() -> Option<(fall.core.AsrBackendKind, str)> needs { std.sys.Env, std.sys.Fs } {
+    let pref = fall.core.parse_asr_backend_pref(std.sys.Env.var("BLOODFALL_ASR_BACKEND") ?? "")
+    let qwen_path = transcribe_asr_model_path()
+    let whisper_path = whisper_lite_model_path()
+    let available = fall.core.AsrBackendAvailability { qwen3: dl_probe_file(qwen_path), whisper_lite: dl_probe_file(whisper_path) }
+    let kind = fall.core.resolve_asr_backend(pref, available) ?? return .None
+    .Some((kind, if kind == .WhisperLite { move whisper_path } else { move qwen_path }))
+}
+
+priv fn local_asr_open() -> Result<LocalAsrEngine, LocalAsrState> needs { LocalAsrSystem, std.Unsafe, std.sys.Env, std.sys.Fs } {
+    local_asr_open_with({ _id => () })
+}
+
+// The worker publishes a cancellable load. Standalone probes never touch its singleton.
+priv fn local_asr_open_with(publish: u64 -> ()) -> Result<LocalAsrEngine, LocalAsrState> needs { LocalAsrSystem, std.Unsafe, std.sys.Env, std.sys.Fs } {
+    let (kind, path) = local_asr_model() ?? return .Err(.MissingModel)
+    let id = std.hot.box_new_shared(false)
+    publish(id)
+    match kind {
+        .Qwen3 => {
+            if QwenMetalEngine.open(path, id) is .Some(engine) {
+                return .Ok(.Qwen3(TranscribeAsrEngine { engine: move engine, abort_id: id }))
+            }
+        },
+        .WhisperLite => {
+            if WhisperMetalEngine.open(path, id) is .Some(engine) { return .Ok(.WhisperLite(move engine)) }
+        },
+    }
+    publish(0)
+    transcribe_retire_abort_box(id)
+    .Err(.Failed)
+}
+
+priv fn local_asr_abort_id(engine: LocalAsrEngine) -> u64 {
+    match engine { .Qwen3(qwen) => qwen.abort_box_id(), .WhisperLite(whisper) => whisper_abort_id(whisper) }
+}
+
+priv fn local_asr_close(move engine: LocalAsrEngine) needs { MetalSystem } {
+    match move engine {
+        .Qwen3(qwen) => ObjcRt.open().with_pool() { qwen.close() },
+        .WhisperLite(whisper) => {
+            ObjcRt.open().with_pool() { whisper.close() }
+            transcribe_retire_abort_box(whisper_abort_id(whisper))
+        },
+    }
+}
+
+priv fn local_asr_run(mut engine: LocalAsrEngine, pcm: Vec<f32>, prompt: str) -> Result<str, i32> needs { LocalAsrSystem, std.Unsafe } {
+    match move engine {
+        .Qwen3(qwen) => {
+            let result = qwen.run(pcm, "en", prompt)
+            engine = .Qwen3(move qwen)
+            result
+        },
+        .WhisperLite(whisper) => {
+            let result = whisper.run(pcm)
+            engine = .WhisperLite(move whisper)
+            result
+        },
+    }
+}
+
+priv fn asr_decode(mut engine: LocalAsrEngine, mut job: fall.core.AsrJob) -> fall.core.AsrResult needs { LocalAsrSystem, std.Unsafe, std.sys.Clock } {
     if std.sys.Clock.now() / 1_000_000 > job.deadline_ms { return fall.core.AsrResult { status: TRANSCRIBE_ERR_ABORTED, aborted: true } }
     if job.pcm.len() >= 1000 { let _ = fall.core.declick(mut job.pcm, 16_000, .Gentle) }
-    match engine.run(job.pcm, "en", job.prompt) {
+    match local_asr_run(mut engine, job.pcm, job.prompt) {
         .Ok(text) => fall.core.AsrResult { text },
         .Err(status) => fall.core.AsrResult { status, aborted: status == TRANSCRIBE_ERR_ABORTED },
     }
 }
 
-priv fn asr_loop(wake: std.sync.Channel<bool>) needs { TranscribeSystem, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    let path = transcribe_asr_model_path()
+priv fn asr_loop(wake: std.sync.Channel<bool>) needs { LocalAsrSystem, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let rt = ObjcRt.open()
-    let .Some(engine) = rt.with_pool() { TranscribeAsrEngine.open(path) } else {
-        let state = if dl_probe_file(path) { LocalAsrState.Failed } else { LocalAsrState.MissingModel }
-        with_asr() { mut r => if !r.q.closed { r.state = state } }
-        return
+    let opened = rt.with_pool() {
+        local_asr_open_with() { id =>
+            with_asr() { mut r =>
+                if id != 0 && r.q.closed { transcribe_set_abort(id, true); return }
+                r.abort_id = id
+            }
+        }
     }
-    defer rt.with_pool() { engine.close() }
-    if !engine.lib.backend(engine.model).starts_with("MTL") {
-        with_asr() { mut r => if !r.q.closed { r.state = .Failed } }
-        return
+    let engine = match move opened {
+        .Ok(opened) => move opened,
+        .Err(state) => {
+            with_asr() { mut r => if !r.q.closed { r.state = state } }
+            return
+        },
     }
+    defer local_asr_close(move engine)
     with_asr() { mut r =>
-        if !r.q.closed { r.abort_id = engine.abort_box_id(); r.state = .Ready }
+        if !r.q.closed { r.abort_id = local_asr_abort_id(engine); r.state = .Ready }
     }
     loop {
         let next: Option<fall.core.AsrJob> = .None
@@ -160,7 +231,15 @@ priv fn asr_loop(wake: std.sync.Channel<bool>) needs { TranscribeSystem, std.Uns
         if move next is .Some(job) {
             let result = rt.with_pool() { asr_decode(mut engine, mut job) }
             with_asr() { mut r => r.q.finish(job.ticket, result) }
-        } else { let _ = wake.recv() ?? break }
+        } else {
+            let _ = wake.recv() ?? {
+                with_asr() { mut r =>
+                    r.abort_id = 0
+                    if !r.q.closed { r.state = .Failed }
+                }
+                break
+            }
+        }
     }
 }
 
@@ -170,7 +249,7 @@ shareable extern service AsrWorker {
     @indirect fn run(entry: u64, id: u64)
 }
 
-fn asr_worker(id: u64) needs { TranscribeSystem, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+fn asr_worker(id: u64) needs { LocalAsrSystem, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let wake = std.hot.box_into_inner<std.sync.Channel<bool>>(id)
     defer std.sync.Channel.release(move wake)
     asr_loop(wake)
