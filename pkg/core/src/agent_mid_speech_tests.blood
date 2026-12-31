@@ -1,0 +1,275 @@
+namespace fall.core
+
+// Unlike Clock.Fake, clock reads do not add a millisecond to the hold budget.
+priv layer Clock.MidTime: Clock {
+    let state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(1000)
+    defer fake_release_clock(move state)
+    fn now_ms() -> u64 { std.sync.Shared.with_mutex(state) { mut now => now } }
+    fn sleep_ms(ms: u64) { std.sync.Shared.with_mutex(state) { mut now => now += ms } }
+}
+
+priv fn mid_tail(mut run: RunState, mut step: Step, batch: Vec<Action>) -> StepOutcome needs { AgentExecutor, Desktop, Model, Ui, Clock, Trace } {
+    let res = ModelStreamResult { full_text: "", ttft_ms: 1.0, total_ms: 2.0, normal_stop: true, model: "fake" }
+    agent_drain(mut run, mut step, res, batch, agent_config(1))
+}
+
+priv layer Input.MidSpeech: Input needs { Input, Input.FakeControl, Ui.FakeControl } {
+    fn perform(move approval: Approval, live_fingerprint: str, x: f64, y: f64, x2: f64, y2: f64, handle: u64, background: bool) -> bool fails { ApprovalError, InputError } {
+        let ok = Input.perform(move approval, live_fingerprint, x, y, x2, y2, handle, background)?
+        if ok && Input.FakeControl.performed_count() == 1 { Ui.FakeControl.set_user_speaking(true) }
+        ok
+    }
+    ..
+}
+
+priv layer Clock.MidSpeech(utterance: str): Clock needs { Clock, Ui, Ui.FakeControl } {
+    fn sleep_ms(ms: u64) {
+        Clock.sleep_ms(ms)
+        if Ui.user_speaking() {
+            Ui.FakeControl.set_user_speaking(false)
+            if !utterance.is_empty() { Ui.FakeControl.queue_barge_in(utterance) }
+        }
+    }
+    ..
+}
+
+test "mid speech steering after the first input cancels the pending batch and replans" {
+    for tail in [false, true] {
+        provide { Desktop.Fake, Model.Fake, Ui.Fake, Input.Fake, Input.MidSpeech, Clock.Fake, Clock.MidSpeech("wait, make it an outline"), Confirm.Allow, Trace.Off } {
+            Desktop.FakeControl.set_snapshot(agent_window("Editor"))
+            let stream: Vec<str> = if tail { ["key right\ntype \"draft\""] } else { ["key right\nclick #1\ntype \"draft\"\n", "key up\n"] }
+            Model.FakeControl.set_turns([stream, ["done"]])
+            let result = run_live("Explore the document", .Drive, agent_config(3), AgentThread.new())
+            assert Input.FakeControl.performed_actions() == [.Key("right")]
+            assert result.completed && result.executed == ["key right"] && result.steered == ["wait, make it an outline"]
+            assert Model.FakeControl.cancelled_streams() == (if tail { 0 } else { 1 })
+            assert Model.FakeControl.requests()[1].text.contains("User just said: wait, make it an outline")
+        }
+    }
+}
+
+priv layer AgentExecutor.MidGate: AgentExecutor needs { Desktop, Input, Confirm, Clock, Ui } {
+    fn tap_ready() -> bool { Input.is_tap_operational() }
+    fn confirmation_change() -> Option<FocusIssue> { .None }
+    fn epoch() -> u64 { Input.current_epoch() }
+    fn stop_epoch() -> u64 { Input.stop_epoch() }
+    fn human_state() -> HumanState { Input.human_state() }
+    fn execute(action: Action, snapshot: Snapshot, frame: Option<Frame>, mode: Mode, origin: Origin, nonce: u64, expected: Option<WindowInfo>, epochs: RunEpochs, mut grants: GrantStore, run_id: u64, mut undo: UndoJournal, request_id: u64) -> ExecOutcome {
+        gate_checked(action.clone(), snapshot, frame, mode, origin, nonce, epochs, mut grants, run_id, expected, .None, mut undo, .Some(request_id))
+    }
+}
+
+priv layer Clock.MidStop: Clock needs { Clock, Input.FakeControl } {
+    fn sleep_ms(ms: u64) {
+        Clock.sleep_ms(ms)
+        Input.FakeControl.set_stop_epoch(2)
+    }
+    ..
+}
+
+test "mid speech hard stop interrupts before the pending input" {
+    provide { Desktop.Fake, Model.Fake, Ui.Fake, Input.Fake, Input.MidSpeech, Clock.MidTime, Confirm.Allow, Trace.Off, AgentExecutor.MidGate } {
+        let run = v7_run()
+        let step = v7_step(agent_window("Editor"))
+        Desktop.FakeControl.set_snapshot(step.snap)
+        let start = Clock.now_ms()
+        provide { Clock.MidStop } {
+            assert mid_tail(mut run, mut step, [.Key("right"), .Click(.Element(1))]) is .Interrupted
+        }
+        assert Input.stop_epoch() == 2 && Clock.now_ms() - start < 60
+        assert Input.FakeControl.performed_actions() == [.Key("right")]
+    }
+}
+
+// Publish the transcript inside the quiet read, after that tick's ordinary poll.
+priv layer Ui.MidQuiet: Ui needs { Ui, Ui.FakeControl, Clock } {
+    fn user_speaking() -> bool {
+        if Ui.user_speaking() && Clock.now_ms() > 1000 {
+            Ui.FakeControl.set_user_speaking(false)
+            Ui.FakeControl.queue_barge_in("Change the topic")
+        }
+        Ui.user_speaking()
+    }
+    ..
+}
+
+test "mid speech final poll catches the transcript that clears the speaking signal" {
+    provide { Desktop.Fake, Model.Fake, Clock.MidTime, Ui.Fake, Ui.MidQuiet, Input.Fake, Input.MidSpeech, Confirm.Allow, Trace.Off, AgentExecutor.MidGate } {
+        let run = v7_run()
+        let step = v7_step(agent_window("Editor"))
+        Desktop.FakeControl.set_snapshot(step.snap)
+        run.mid_speech_dry_streak = 1
+        assert mid_tail(mut run, mut step, [.Key("right"), .Type("draft")]) is .Steered
+        assert run.transcript.result.steered == ["Change the topic"] && Input.FakeControl.performed_actions() == [.Key("right")]
+        assert run.mid_speech_total_ms == 25 && run.mid_speech_dry_streak == 0 && run.mid_speech_steer_count == 1
+    }
+}
+
+priv layer Clock.MidLayout(next: Snapshot): Clock needs { Clock, Desktop.FakeControl, Ui.FakeControl } {
+    fn sleep_ms(ms: u64) {
+        Clock.sleep_ms(ms)
+        Desktop.FakeControl.set_snapshot(next)
+        Ui.FakeControl.set_user_speaking(false)
+    }
+    ..
+}
+
+priv layer Desktop.MidRevision: Desktop needs { Desktop, Clock } {
+    fn ax_change_count() -> u64 { Clock.now_ms() }
+    ..
+}
+
+test "mid speech window switch invalidates a pending click" {
+    let next = monitor_panel()
+    next.window_id += 1
+    provide { Desktop.Fake, Model.Fake, Ui.Fake, Input.Fake, Clock.MidTime, Clock.MidLayout(next), Confirm.Allow, Trace.Off, AgentExecutor.MidGate } {
+        let run = v7_run()
+        let step = v7_step(monitor_panel())
+        Desktop.FakeControl.set_snapshot(step.snap)
+        run.transcript.result.executed = ["key right"]
+        Ui.FakeControl.set_user_speaking(true)
+        assert mid_tail(mut run, mut step, [.Click(.Element(5))]) is .Look
+        assert Clock.now_ms() > 1000 && Input.FakeControl.performed_count() == 0
+    }
+}
+
+test "mid speech AX change drops point and cursor input and rebinds an element to its new ID" {
+    let next = monitor_panel()
+    next.elements[4].id = 6
+    next.elements.push(fake_button(5, "Banner"))
+    for kind in [0u32, 1u32, 2u32] {
+        provide { Desktop.Fake, Model.Fake, Ui.Fake, Input.Fake, Clock.MidTime, Clock.MidLayout(next), Desktop.MidRevision, Confirm.Allow, Trace.Off, AgentExecutor.MidGate } {
+            let run = v7_run()
+            let step = v7_step(monitor_panel())
+            step.frame = .Some(agent_frame())
+            Desktop.FakeControl.set_snapshot(step.snap)
+            run.transcript.result.executed = ["key right"]
+            Ui.FakeControl.set_user_speaking(true)
+            let target: Target = match kind {
+                0 => .Point(Point { x: 200.0, y: 300.0 }),
+                1 => .Cursor,
+                _ => .Element(5),
+            }
+            let outcome = mid_tail(mut run, mut step, [.Click(target)])
+            if kind < 2 {
+                assert outcome is .Look && Input.FakeControl.performed_count() == 0
+            } else {
+                assert outcome is .Continue && Input.FakeControl.performed_actions() == [.Click(.Element(6))]
+            }
+        }
+    }
+}
+
+test "mid speech AX change drops click when element disappears instead of clicking stale ID" {
+    let gone = monitor_panel()
+    gone.elements[4] = fake_button(5, "Different")
+    provide { Desktop.Fake, Model.Fake, Ui.Fake, Input.Fake, Clock.MidTime, Clock.MidLayout(gone), Desktop.MidRevision, Confirm.Allow, Trace.Off, AgentExecutor.MidGate } {
+        let run = v7_run()
+        let step = v7_step(monitor_panel())
+        step.frame = .Some(agent_frame())
+        Desktop.FakeControl.set_snapshot(step.snap)
+        run.transcript.result.executed = ["key right"]
+        Ui.FakeControl.set_user_speaking(true)
+        assert mid_tail(mut run, mut step, [.Click(.Element(5))]) is .Look
+        assert Input.FakeControl.performed_count() == 0
+    }
+}
+
+test "mid speech limits each turn and restores dry holds on a real steer without resetting the task budget" {
+    provide { Desktop.Fake, Ui.Fake, Clock.MidTime, Trace.Off, AgentExecutor.VisualOnly } {
+        let run = v7_run()
+        let snap = agent_window("Editor")
+        Desktop.FakeControl.set_snapshot(snap)
+        run.transcript.result.executed = ["key right"]
+        let key: Action = .Key("down")
+        provide { Clock.MidSpeech("") } {
+            for _ in 0..2 {
+                let step = v7_step(snap)
+                let start = Clock.now_ms()
+                Ui.FakeControl.set_user_speaking(true)
+                assert agent_hold_for_mid_task_speech(mut run, mut step, key) is .Continue
+                assert Clock.now_ms() - start == 25
+            }
+        }
+        Ui.FakeControl.set_user_speaking(true)
+        let disabled = v7_step(snap)
+        assert agent_hold_for_mid_task_speech(mut run, mut disabled, key) is .Continue
+        assert Clock.now_ms() == 1050
+        Ui.FakeControl.queue_barge_in("Change the topic")
+        assert agent_poll(mut run, mut disabled) is .Steered
+        let next = v7_step(snap)
+        assert agent_hold_for_mid_task_speech(mut run, mut next, key) is .Continue
+        assert Clock.now_ms() == 2550
+        assert agent_hold_for_mid_task_speech(mut run, mut next, key) is .Continue
+        assert Clock.now_ms() == 2550
+        let last = v7_step(snap)
+        assert agent_hold_for_mid_task_speech(mut run, mut last, key) is .Continue
+        assert Clock.now_ms() == 4000
+        Ui.FakeControl.queue_barge_in("Use bullet points")
+        assert agent_poll(mut run, mut last) is .Steered
+        let capped = v7_step(snap)
+        assert agent_hold_for_mid_task_speech(mut run, mut capped, key) is .Continue
+        assert Clock.now_ms() == 4000
+    }
+}
+
+test "mid speech adds no delay outside active mutating model input" {
+    provide { Desktop.Fake, Model.Fake, Ui.Fake, Clock.MidTime, Input.Fake, Confirm.Allow, Trace.Off, AgentExecutor.MidGate } {
+        let run = v7_run()
+        let step = v7_step(agent_window("Editor"))
+        Desktop.FakeControl.set_snapshot(step.snap)
+        let key: Action = .Key("down")
+        Ui.FakeControl.set_user_speaking(true)
+        assert agent_hold_for_mid_task_speech(mut run, mut step, key) is .Continue
+        run.transcript.result.executed = ["key right"]
+        Ui.FakeControl.set_user_speaking(false)
+        assert agent_hold_for_mid_task_speech(mut run, mut step, key) is .Continue
+        Ui.FakeControl.set_user_speaking(true)
+        let passive: Vec<Action> = [.Scroll { dx: 0, dy: 5, at: .None }, .Move(.Cursor), .Wait(100), .Say("ok"), .AnnotateClear]
+        for action in passive { assert agent_hold_for_mid_task_speech(mut run, mut step, action) is .Continue }
+        run.mode = .Guide
+        assert agent_hold_for_mid_task_speech(mut run, mut step, key) is .Continue
+        run.mode = .DryRun
+        assert agent_hold_for_mid_task_speech(mut run, mut step, key) is .Continue
+        run.mode = .Drive
+        run.scene.motion.active = true
+        assert agent_hold_for_mid_task_speech(mut run, mut step, key) is .Continue
+        run.scene.motion.active = false
+        run.policy.unattended = true
+        assert agent_hold_for_mid_task_speech(mut run, mut step, key) is .Continue
+        run.policy.unattended = false
+        // Watcher and trigger dispatch are not model streams; neither is reflex playback.
+        assert agent_dispatch(mut run, mut step, [key.clone()], agent_config(1)) is .Continue
+        assert agent_play(mut run, mut step, [.Key("up")]) is .Continue
+        assert Input.FakeControl.performed_actions() == [.Key("down"), .Key("up")]
+        assert Clock.now_ms() == 1000
+        assert mid_tail(mut run, mut step, [.Key("left")]) is .Continue
+        assert Clock.now_ms() == 2500
+    }
+}
+
+test "mid speech mutating action classification covers every action variant" {
+    let pt = Point { x: 10.0, y: 20.0 }
+    let mutating: Vec<Action> = [
+        .Click(.Element(1)), .DoubleClick(.Cursor), .RightClick(.Cursor), .LongPress { at: .Cursor, ms: 500 },
+        .Drag { from: .Cursor, to: .Point(pt) }, .Type("text"), .Set { element_id: 1, text: "name" },
+        .Key("left"), .HoldKey { key: "down", ms: 100 }, .Combo([]), .Hotkey("cmd+s"), .Menu("Save"),
+        .OpenApp("Editor"), .OpenUrl("https://example.org"), .Script { kind: .Sh, text: "true" },
+    ]
+    let other: Vec<Action> = [
+        .Hover(.Cursor), .Move(.Cursor), .Stroke { points: [pt], pace_ms: 5 }, .Scroll { dx: 0, dy: 5, at: .None },
+        .Wait(5), .WaitChange(10), .AwaitText { text: "ok", ms: 100 }, .AwaitValue { element_id: 1, op: .Gt, value: 2.0, ms: 10 },
+        .AwaitNews { ms: 10 }, .RequireText { text: "ok" }, .RequireValue { id: 1, op: .Eq, target: 2.0 },
+        .Watch(.Human), .OnCase(WatchCase { cond: .Text("ok"), then_do: .Look }), .Arm(100), .Policy(""), .Rejected("bad"),
+        .Arrange { layout: "left" }, .ArrangeWindow { window_id: 1, layout: "left" }, .Clipboard, .Undo,
+        .Zoom { at: pt, width: 10.0, height: 10.0 }, .Expect("ok"), .AnnotateCircle { target: .Cursor, radius: 1.0, label: "" },
+        .AnnotateBox { rect: Rect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }, label: "" },
+        .AnnotateArrow { from: .Cursor, to: .Point(pt), label: "" }, .AnnotatePath { points: [pt], label: "" },
+        .AnnotateStyle { color: "red", width_delta: 1, explicit_width: 1.0 }, .AnnotateClear, .AnnotateText { at: .Cursor, label: "" },
+        .MiniApp { title: "title", html: "" }, .MiniAppClose, .When { condition: "ok", repeat: false, then_action: "done" },
+        .Confirm { ms: 1, target: .Cursor, reason: "ok" }, .Say("ok"), .Note("ok"), .Goal(.Done(1)),
+        .Remember { key: "name", value: "test" }, .Forget("name"), .NeedVision, .Done, .Ignore,
+    ]
+    for action in mutating { assert mid_speech_mutating_action(action) }
+    for action in other { assert !mid_speech_mutating_action(action) }
+}
