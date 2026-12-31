@@ -667,8 +667,11 @@ pub fn select_endpoint(config: fall.core.AgentConfig, use_planner: bool) -> Resu
     .Ok(EndpointChoice { local: false, base_url: config.base_url.clone(), model, protocol: config.protocol.clone() })
 }
 
-priv fn model_token_limit(use_planner: bool, motion_max_tokens: u64, effort: str) -> u64 {
-    if use_planner { return 4000 }
+priv fn model_token_limit(use_planner: bool, motion_max_tokens: u64, effort: str, model: str) -> u64 {
+    if use_planner {
+        if opus_56(model) || (model.starts_with("anthropic/") && opus_56(model[10..model.len()])) { return 6000 }
+        return 4000
+    }
     if motion_max_tokens > 0 { return motion_max_tokens }
     if effort == "low" || effort == "medium" || effort == "high" { 2000 } else { 700 }
 }
@@ -686,7 +689,8 @@ priv fn gateway_fallback_models(model: str) -> Vec<str> {
     match model {
         "anthropic/claude-haiku-5.5" => ["anthropic/claude-sonnet-5.6"],
         "anthropic/claude-sonnet-5.6" => ["anthropic/claude-opus-5.5-fast"],
-        "anthropic/claude-opus-5.5-fast" => ["anthropic/claude-opus-5.5", "anthropic/claude-sonnet-5.6"],
+        "anthropic/claude-opus-5.6-fast" => ["anthropic/claude-opus-5.6", "anthropic/claude-sonnet-5.6"],
+        "anthropic/claude-opus-5.6" | "anthropic/claude-opus-5.5-fast" => ["anthropic/claude-opus-5.5", "anthropic/claude-sonnet-5.6"],
         "openai/gpt-6.2-sol-fast" => ["openai/gpt-6.3-astra-fast"],
         "openai/gpt-6.3-astra-fast" => ["openai/gpt-6.2-sol-fast"],
         "deepseek/deepseek-v4.1-flash-1214-ultrafast" => ["deepseek/deepseek-v4.1-flash-1214-fast"],
@@ -762,7 +766,7 @@ priv fn build_request_sized(config: fall.core.AgentConfig, messages: Vec<fall.co
     }
     let local = endpoint.local
     let effort = if local { "" } else { request_effort(config, use_planner) }
-    let max_tokens = explicit_limit ?? model_token_limit(use_planner, config.motion_max_tokens, effort)
+    let max_tokens = explicit_limit ?? model_token_limit(use_planner, config.motion_max_tokens, effort, endpoint.model)
     let protocol = move endpoint.protocol
     let model = move endpoint.model
     let url = move endpoint.base_url
@@ -817,6 +821,18 @@ priv fn build_request_sized(config: fall.core.AgentConfig, messages: Vec<fall.co
             url.push("messages")
             headers.push(("x-api-key", config.api_key.clone()))
             headers.push(("anthropic-version", "2023-06-01"))
+            if !effort.is_empty() && std.text.lower(model).contains("claude") {
+                if effort == "none" {
+                    body.key("thinking")
+                    body.begin_object()
+                    body.field_str("type", "disabled")
+                } else {
+                    body.key("output_config")
+                    body.begin_object()
+                    body.field_str("effort", if effort == "minimal" { "low" } else { effort })
+                }
+                body.end_object()
+            }
         } else {
             fail fall.core.ModelError { code: -1, message: "Unsupported model protocol" }
         }
@@ -841,6 +857,7 @@ priv struct StreamState {
     priv reasoning_ms: u64 = 0
     priv content_seen: bool = false
     priv full_text: str
+    priv awaiting_usage: bool = false
     priv finished_normal: bool
     priv finished: bool
     priv polling: bool
@@ -852,8 +869,7 @@ priv fn new_stream(protocol: str, model: str, started_ms: u64, use_planner: bool
         last_activity_ms: started_ms, first_token_ms: 0.0, full_text: "", finished_normal: false, finished: false, polling: false }
 }
 
-priv fn stream_model(protocol: str, data: str) -> str {
-    let root = std.json.Cursor.new(data)
+priv fn stream_model(protocol: str, root: std.json.Cursor) -> str {
     if protocol == "gemini" {
         if (root.opt_str("modelVersion") ?? .None) is .Some(version) && !version.is_empty() { return move version }
     }
@@ -864,11 +880,49 @@ priv fn stream_model(protocol: str, data: str) -> str {
     ""
 }
 
+priv fn usage_count(root: std.json.Cursor, key: str, prior: u64) -> u64 {
+    let value = root.field(key) ?? return prior
+    value.as_u64() ?? prior
+}
+
+priv fn read_usage(mut usage: fall.core.ModelUsage, root: std.json.Cursor) {
+    let counts = root.field("usage") ?? return
+    usage.input_tokens = usage_count(counts, "prompt_tokens", usage_count(counts, "input_tokens", usage.input_tokens))
+    usage.output_tokens = usage_count(counts, "completion_tokens", usage_count(counts, "output_tokens", usage.output_tokens))
+    usage.cached_tokens = usage_count(counts, "cache_read_input_tokens", usage.cached_tokens)
+    if (try counts.field("prompt_tokens_details")) is .Ok(details) {
+        usage.cached_tokens = usage_count(details, "cached_tokens", usage.cached_tokens)
+    }
+}
+
+priv fn stream_limit(protocol: str, root: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if protocol == "openai" { return root.field("choices")?.index(0)?.str_or("finish_reason", "")? == "length" }
+    if protocol == "anthropic" { return root.field("delta")?.str_or("stop_reason", "")? == "max_tokens" }
+    root.field("candidates")?.index(0)?.str_or("finishReason", "")? == "MAX_TOKENS"
+}
+
 priv fn feed_stream(mut s: StreamState, chunk: [u8], eof: bool, now: u64) -> str {
     let events = if eof { s.parser.finish() } else { s.parser.feed(chunk) }
     let text = ""
     for event in events {
-        if s.usage.served_model.is_empty() { s.usage.served_model = stream_model(s.protocol, event.data) }
+        if s.protocol == "openai" && event.data.trim() == "[DONE]" {
+            s.finished = true
+            break
+        }
+        let root = std.json.Cursor.new(event.data)
+        if s.usage.served_model.is_empty() { s.usage.served_model = stream_model(s.protocol, root) }
+        if s.protocol == "gemini" {
+            if (try root.field("usageMetadata")) is .Ok(counts) {
+                s.usage.input_tokens = usage_count(counts, "promptTokenCount", s.usage.input_tokens)
+                s.usage.cached_tokens = usage_count(counts, "cachedContentTokenCount", s.usage.cached_tokens)
+                s.usage.output_tokens = usage_count(counts, "candidatesTokenCount", s.usage.output_tokens)
+            }
+        } else if s.protocol == "anthropic" && (try root.field("message")) is .Ok(message) {
+            read_usage(mut s.usage, message)
+        } else {
+            read_usage(mut s.usage, root)
+        }
+        if s.awaiting_usage { continue }
         if !s.content_seen && fall.core.extract_reasoning_delta(s.protocol, event.data).is_some() {
             if !s.reasoning_seen {
                 s.reasoning_seen = true
@@ -884,6 +938,13 @@ priv fn feed_stream(mut s: StreamState, chunk: [u8], eof: bool, now: u64) -> str
         text.push(delta.text)
         if delta.done {
             s.finished_normal = delta.normal_stop
+            if !delta.normal_stop && (s.protocol != "openai" || !s.content_seen) {
+                s.usage.reasoning_truncated = stream_limit(s.protocol, root) ?? false
+            }
+            if s.protocol == "openai" {
+                s.awaiting_usage = true
+                continue
+            }
             s.finished = true
             break
         }
@@ -901,7 +962,7 @@ priv struct StreamStop {
 }
 
 priv fn finish_stream(s: StreamState) -> StreamStop {
-    if s.reasoning_seen && !s.content_seen {
+    if s.usage.reasoning_truncated || (s.reasoning_seen && !s.content_seen) {
         return StreamStop { abnormal_stop: true, stop_reason: "reasoning_truncated" }
     }
     StreamStop { abnormal_stop: !s.finished_normal, stop_reason: "" }
@@ -979,8 +1040,13 @@ priv fn process_chunk(mut streams: Streams, id: u64, read: NetReadResult, now: u
     // The network worker hands over its entire buffer. Deliver that batch even
     // after a long action, but never grant another full slice to a late stream.
     if !s.finished && stream_deadline_error(s.started_ms, s.last_activity_ms, now, s.content_seen, had_bytes, s.use_planner) is .Some(error) {
-        if text.is_empty() || s.deadline_drained { return .Some(.Failed(move error)) }
-        s.deadline_drained = true
+        if s.awaiting_usage {
+            if text.is_empty() { return .Some(complete_stream(move s, now)) }
+            s.finished = true
+        } else {
+            if text.is_empty() || s.deadline_drained { return .Some(.Failed(move error)) }
+            s.deadline_drained = true
+        }
     }
     if had_bytes { s.last_activity_ms = now }
     let keep_polling = !yield_now && read.code != -2 && text.is_empty() && !has_pending_decision(streams)
