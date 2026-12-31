@@ -588,7 +588,7 @@ function initPage() {
   const descriptions = {
     '#poke': '64-particle liquid ruby. Click to shatter it, hold to pull.',
     '.film': '136 BPM launch film built natively in Blood.',
-    '#fast': '47.7 ms Pure Blood Metal ASR, 9.1 µs VAD, 19.1 ms voiceprint, 273 tok/s local.',
+    '#fast': '41.6 ms Pure Blood Metal ASR, 88 µs Metal drop, 98 µs IOSurface diff, 9.1 µs VAD.',
     '#background': 'Pin a window or send a bug walkthrough to a coding agent.',
     '#draws': 'Draw a diagram or run an offline mini-app.',
     '#voice': 'Pure-Blood Accelerate voiceprint. Blocks calls, videos, and coworkers.',

@@ -38,13 +38,13 @@ After setup, you can run speech recognition and planning on your Mac without an 
 | --- | --- | ---: |
 | Detect speech | Silero VAD v6.2 with Accelerate | **9.1 µs/frame** (0 heap allocs) |
 | Check the voiceprint | WeSpeaker ResNet34 with Accelerate | 19.1 ms |
-| Transcribe speech | Qwen3-ASR-1.7B on Pure Blood Metal | **47.7 ms warm p50** (`4.43 ms/tok` decode) |
+| Transcribe speech | Qwen3-ASR-1.7B on Pure Blood Metal | **41.6 ms warm p50** (`4.21 ms/tok` decode) |
 | Transcribe speech (Lite) | Whisper `base.en` on Pure Blood Metal (opt-in) | **18.3 ms warm** (148 MB, ~307 MB RAM) |
 | Plan actions | Qwen4-35B-A3B on oMLX | Up to 273 tok/s, 222 ms best warm turn |
 
 ### Hybrid (Why It Wins)
 
-Set `AI_GATEWAY_API_KEY` and `BLOODFALL_LOCAL=1` to use local oMLX with the AI Gateway planner. Routine clicks, typing and menu selections stay on the fast path. On the M5 Max, a reflex match took **33.8 ns**, local Pure Blood Metal transcription of “Click Supabase.” took **47.7 ms** at warm p50 (1.45x faster than the previous C++/ggml dylib), and a warm fast turn took as little as **222 ms**.
+Set `AI_GATEWAY_API_KEY` and `BLOODFALL_LOCAL=1` to use local oMLX with the AI Gateway planner. Routine clicks, typing and menu selections stay on the fast path. On the M5 Max, a reflex match took **33.8 ns**, local Pure Blood Metal transcription of “Click Supabase.” took **41.6 ms** at warm p50 (1.67x faster than the previous C++/ggml dylib), and a warm fast turn took as little as **222 ms**.
 
 Hard multi-step tasks can escalate automatically to the frontier planner, `google/gemini-4-neon-fast`. This keeps routine actions fast and adds cloud reasoning for complex tasks. Cloud requests can include screen content. See [Any Brain](#any-brain-byob) and [voice privacy settings](#voice).
 
@@ -101,12 +101,12 @@ All four local voice engines run in the app process in **100% Pure Blood**, with
 
 Before speech recognition (ASR), the pure Blood `declick` filter repairs brief mouth clicks and keyboard ticks. Qwen3-ASR maps the GGUF weights once and reuses the decoder cache when the screen vocabulary prefix matches exactly.
 
-Warm release measurements on an Apple M5 Max. Silero processed 500 frames with zero heap allocations using compact convolutions and Cephes IEEE-754 polynomial math. Qwen3-ASR transcribed “Click Supabase.” five times with the prompt `Supabase` using 5-phase fused Metal decode (`4.43 ms/token`), a `6.65 ms` concurrent-QKV 24-layer Metal encoder, 8 KiB mixed-precision prefill GEMMs, and cached Metal selectors (0 heap allocations on the hot path).
+Warm release measurements on an Apple M5 Max. Silero processed 500 frames with zero heap allocations using compact convolutions and Cephes IEEE-754 polynomial math. Qwen3-ASR transcribed “Click Supabase.” five times with the prompt `Supabase` using 5-phase fused Metal decode (`4.21 ms/token`), a `6.65 ms` concurrent-QKV 24-layer Metal encoder, 3-way split-K `down` + 2-way split-K `o` 8 KiB mixed-precision prefill GEMMs (`12.4 ms`), and cached Metal selectors (0 heap allocations on the hot path).
 
 | Stage | Model | Warm time |
 | --- | --- | ---: |
 | Speech detection on CPU | `silero-vad-v6.2-F32.gguf` | **9.1 µs/frame** |
-| Transcription on Metal (default) | `Qwen3-ASR-1.7B-Q8_0.gguf` | **47.7 ms p50** |
+| Transcription on Metal (default) | `Qwen3-ASR-1.7B-Q8_0.gguf` | **41.6 ms p50** |
 | Transcription on Metal (Lite, opt-in) | `ggml-base.en.bin` (148 MB) | **18.3 ms** |
 
 **Qwen3-ASR-1.7B** remains the default for its `ScreenVocabulary` support. The earlier model evaluation measured a **2.35% word error rate**. The 24 American English clips included background noise, technical terms and minimal pairs. Exact matches: **20/22** scored transcripts. The `ScreenVocabulary` prompt includes names and labels from the screen. Terms from `AXDocument` stay local.
@@ -133,7 +133,7 @@ The liquid-ruby drop shows **12 states at 60 Hz**. It stretches into an oval dur
 
 The pure Blood 2.5D rasterizer combines a signed distance field and a heightfield at 192 × 192 pixels. Linear HDR shading uses Beer-Lambert transmission, swirling plasma veins and a separable tent filter for bloom. Shear thinning lets the drop stretch more as it moves faster. At 16 kHz, `VoiceSpectrum` uses a 256-point Hann-windowed FFT for the 12-capsule HUD waveform.
 
-On the M5 Max with `--release`, **p95 raster time ranged from 1.01 to 1.16 ms** across all 9 sustained states. Warm frames had **0 heap allocations**.
+On the M5 Max with `--release`, the Pure Blood Metal drop rasterizer (`ui_raster_metal.blood`) runs in **88 µs GPU span** (**0.33 to 0.39 ms** wall, 3 to 3.6x faster than CPU, 0.0 MAE on 14/17 moods, max 1 LSB) with **0 heap allocations** and a cached `CGImage` on unchanged frames. ScreenCaptureKit `IOSurface -> MTLTexture` GPU reduction (`capture_metal.blood`) computes bit-exact 256-tile luma/chroma and 128x72 motion luma on 1280x720 frames in **98 µs GPU span**, and pinned-window wait skips JPEG encoding on unchanged polls.
 
 ## Benchmarks
 

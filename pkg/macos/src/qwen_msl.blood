@@ -384,8 +384,8 @@ template<uint Projections> union Bank32H { Inputs32H<Projections> in; float out[
 template<uint Projections> struct Tile32H { Bank32H<Projections> bank[2]; };
 template<uint Projections>
 static inline void matmul32h(device const float *a, device const Q8Block *w, device const Q8Block *up,
-                             device float *out, constant Matrix &p, threadgroup Tile32H<Projections> &tile,
-                             uint2 tg, uint tid, uint sg) {
+                             device float *out, Matrix p, threadgroup Tile32H<Projections> &tile,
+                             uint2 tg, uint tid, uint sg, uint begin_k, uint end_k) {
     uint m = tg.y*32, n = tg.x*32, c = (tid%8)*4, z = 0;
     uint y = (sg/2)*16, x = (sg%2)*16;
     simdgroup_float8x8 acc[Projections][2][2];
@@ -393,17 +393,18 @@ static inline void matmul32h(device const float *a, device const Q8Block *w, dev
         for (uint i = 0; i < 2; ++i)
             for (uint j = 0; j < 2; ++j)
                 acc[b][i][j] = make_filled_simdgroup_matrix<float,8,8>(0.0f);
-    for (uint k = 0; k < p.K; k += 32) {
+    for (uint k = begin_k; k < end_k; k += 32) {
         threadgroup Inputs32H<Projections> &in = tile.bank[z].in;
         #pragma clang loop unroll(full)
         for (uint h = 0; h < 2; ++h) {
             uint r = tid/8 + h*16;
-            half4 av = m+r < p.M ? half4(load4(a,m+r,k+c,p.K)) : half4(0);
-            for (uint j = 0; j < 4; ++j) in.a[r][c+j] = av[j];
+            // Q8 rows and K ranges always contain whole 32-value blocks.
+            half4 av = m+r < p.M ? half4(((device const float4 *)a)[(ulong(m+r)*p.K+k+c)/4]) : half4(0);
+            *(threadgroup packed_half4 *)&in.a[r][c] = av;
             #pragma clang loop unroll(full)
             for (uint b = 0; b < Projections; ++b) {
                 half4 bv = n+r < p.N ? half4(stage4(b ? up : w,n+r,k+c,p.K)) : half4(0);
-                for (uint j = 0; j < 4; ++j) in.b[b][r][c+j] = bv[j];
+                *(threadgroup packed_half4 *)&in.b[b][r][c] = bv;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -445,14 +446,25 @@ kernel void gemm_q8_32h(device const float *a [[buffer(0)]], device const Q8Bloc
                          uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                          uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup Tile32H<1> tile;
-    matmul32h(a,w,nullptr,out,p,tile,tg,tid,sg);
+    matmul32h(a,w,nullptr,out,p,tile,tg,tid,sg,0,p.K);
+}
+// Grid Z selects a contiguous range of Q8 blocks. Both input strides stay full.
+struct SplitMatrix { uint M, N, K, k_per_part; };
+kernel void gemm_q8_32h_splitk(device const float *a [[buffer(0)]], device const Q8Block *w [[buffer(1)]],
+                                device float *out [[buffer(2)]], constant SplitMatrix &p [[buffer(3)]],
+                                uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                                uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup Tile32H<1> tile;
+    uint k0 = tg.z * p.k_per_part, k1 = min(p.K, k0 + p.k_per_part);
+    Matrix dims = {p.M, p.N, p.K * 32};
+    matmul32h(a,w,nullptr,out + ulong(tg.z)*p.M*p.N,dims,tile,tg.xy,tid,sg,k0*32,k1*32);
 }
 kernel void gemm_q8_32h_gate_up_swiglu(device const float *a [[buffer(0)]], device const Q8Block *w [[buffer(1)]],
                                        device const Q8Block *up [[buffer(2)]], device float *out [[buffer(3)]],
                                        constant Matrix &p [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
                                        uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup Tile32H<2> tile;
-    matmul32h(a,w,up,out,p,tile,tg,tid,sg);
+    matmul32h(a,w,up,out,p,tile,tg,tid,sg,0,p.K);
 }
 "#
 
@@ -529,6 +541,36 @@ kernel void rmsnorm(device const float *x [[buffer(0)]], device const float *wei
 // Grid M, 32 threads. Each lane rereads only its own updated residual.
 // Fold the first statistic into the add. LayerNorm still centers before squaring.
 struct AddNorm { uint M, D, eps_bits; };
+template<uint Parts>
+static inline void add_rms_vectors(device float4 *x, device const float4 *delta,
+                                   device const packed_float4 *weight, device float4 *out,
+                                   constant AddNorm &p, uint row, uint lane) {
+    uint width = p.D / 4;
+    ulong base = ulong(row) * width, stride = ulong(p.M) * width;
+    float ss = 0.0f;
+    for (uint i = lane; i < width; i += 32) {
+        float4 change = delta[base+i];
+        #pragma clang loop unroll(full)
+        for (uint part = 1; part < Parts; ++part) change += delta[part*stride+base+i];
+        float4 v = x[base+i] + change;
+        x[base+i] = v;
+        ss += dot(v, v);
+    }
+    float scale = rsqrt(simd_sum(ss) / float(p.D) + as_type<float>(p.eps_bits));
+    for (uint i = lane; i < width; i += 32) out[base+i] = x[base+i] * scale * weight[i];
+}
+kernel void add_rmsnorm_sum2(device float4 *x [[buffer(0)]], device const float4 *partial [[buffer(1)]],
+                             device const packed_float4 *weight [[buffer(2)]], device float4 *out [[buffer(3)]],
+                             constant AddNorm &p [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    if (row < p.M) add_rms_vectors<2>(x, partial, weight, out, p, row, lane);
+}
+kernel void add_rmsnorm_sum3(device float4 *x [[buffer(0)]], device const float4 *partial [[buffer(1)]],
+                             device const packed_float4 *weight [[buffer(2)]], device float4 *out [[buffer(3)]],
+                             constant AddNorm &p [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    if (row < p.M) add_rms_vectors<3>(x, partial, weight, out, p, row, lane);
+}
 kernel void add_rmsnorm(device float *x [[buffer(0)]], device const float *delta [[buffer(1)]],
                         device const float *weight [[buffer(2)]], device float *out [[buffer(3)]],
                         constant AddNorm &p [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
@@ -537,16 +579,8 @@ kernel void add_rmsnorm(device float *x [[buffer(0)]], device const float *delta
     ulong base = ulong(row) * p.D;
     float ss = 0.0f;
     if (p.D % 4 == 0) {
-        device float4 *residual = (device float4 *)(x + base);
-        device const float4 *change = (device const float4 *)(delta + base);
-        for (uint i = lane; i < p.D/4; i += 32) {
-            float4 v = residual[i] + change[i];
-            residual[i] = v;
-            ss += dot(v, v);
-        }
-        float scale = rsqrt(simd_sum(ss) / float(p.D) + as_type<float>(p.eps_bits));
-        for (uint i = lane; i < p.D/4; i += 32)
-            ((device float4 *)(out + base))[i] = residual[i] * scale * ((device const packed_float4 *)weight)[i];
+        add_rms_vectors<1>((device float4 *)x, (device const float4 *)delta,
+                           (device const packed_float4 *)weight, (device float4 *)out, p, row, lane);
         return;
     }
     for (uint i = lane; i < p.D; i += 32) {
