@@ -72,10 +72,7 @@ function initPage() {
       }
     }
     for (const [index, tab] of tabs.entries()) {
-      tab.onclick = () => {
-        select(tab);
-        if (list.closest('#verify')) replay();
-      };
+      tab.onclick = () => select(tab);
       tab.onkeydown = event => {
         const next = { ArrowRight: index + 1, ArrowLeft: index - 1, Home: 0, End: tabs.length - 1 }[event.key];
         if (next === undefined) return;
@@ -97,58 +94,69 @@ function initPage() {
     output.classList.toggle('alarm', alarm);
   }
 
-  let pinEnd, researchEnd, yielded = false, elapsed = 0;
+  let task = 'idle', agent;
   const desktop = stage('background', ms => {
-    elapsed = ms;
-    const pinMs = Math.max(0, (pinEnd ?? 0) - ms);
-    const researchMs = Math.max(0, (researchEnd ?? 0) - ms);
-    if (pinEnd !== undefined) {
-      const typed = 'gravity'.slice(0, Math.floor((2000 - pinMs) / 130));
-      const actions = ['AX · click', `type: ${typed}`, 'scroll', '✓ saved'];
-      report(byId('pin-action'), actions[Math.floor((3000 - pinMs) / 1000)]);
+    const card = byId('agent-status');
+    if (task === 'walkthrough') {
+      const recording = ms < 1800, compiling = ms < 3000, finished = ms >= 5000;
+      const status = finished ? `${agent} · Finished · Review changes` : `${agent} · Running · 0:42`;
+      report(card, compiling ? '' : status);
+      report(byId('window-title'), compiling ? 'VISUAL BRIEF' : 'BACKGROUND AGENT');
+      if (recording) {
+        report(byId('pin-action'), '● REC · 4 notes');
+        report(byId('drive'), '“This line saves the same file twice.”');
+        return ['record'];
+      }
+      if (compiling) {
+        report(byId('pin-action'), 'compiling visual brief');
+        report(byId('drive'), '4 notes + screenshots → visual brief');
+        return ['compile', (ms - 1800) / 1200];
+      }
+      report(byId('pin-action'), 'Fix duplicate saves');
+      report(byId('drive'), finished ? 'fix ready · review changes in your editor' : 'visual brief sent · keep typing in Editor');
+      return ['agent', (ms - 3000) / 2000];
     }
-    if (researchEnd !== undefined) report(byId('research-time'), researchMs ? `0:0${Math.ceil(researchMs / 1000)}` : 'Ready');
-    return [yielded, { pinMs, researchMs }];
+    report(card, '');
+    report(byId('window-title'), 'PINNED · --window 123');
+    if (task === 'pin') {
+      const typed = 'gravity'.slice(0, Math.floor((ms - 1000) / 130));
+      const actions = ['AX · click', `type: ${typed}`, 'scroll', '✓ saved'];
+      report(byId('pin-action'), actions[Math.floor(ms / 1000)]);
+      report(byId('drive'), 'AX · CGWindowID 123 · click, type, scroll');
+    } else {
+      report(byId('pin-action'), 'AX · CGWindowID');
+      if (task === 'yield') report(byId('drive'), 'mouse moved · foreground drive yielded');
+    }
+    return [task];
   });
-  function work(message) {
-    report(byId('drive'), message);
-    if (pinEnd !== undefined) pinEnd = Math.max(0, pinEnd - elapsed);
-    if (researchEnd !== undefined) researchEnd = Math.max(0, researchEnd - elapsed);
-    elapsed = 0;
-    desktop(Math.max(pinEnd ?? 0, researchEnd ?? 0, 550));
-  }
   byId('pin-window').onclick = () => {
-    pinEnd = elapsed + 3000;
-    yielded = false;
-    work('AX · CGWindowID 123 · click, type, scroll');
+    task = 'pin';
+    desktop(3000);
   };
   byId('yield-drive').onclick = () => {
-    yielded = true;
-    work('mouse moved · input_epoch changed · foreground drive yielded');
+    task = 'yield';
+    desktop(550);
   };
-  byId('research').onclick = () => {
-    researchEnd = elapsed + 3000;
-    work('background research · keep working in Editor');
+  byId('walkthrough').onclick = () => {
+    task = 'walkthrough';
+    agent = byId('coding-agent').value;
+    desktop(5000);
   };
 
-  const steps = ['watch the apple fall', 'follow the force arrow', 'multiply mass by gravity'];
-  let lesson = 1, drawing = 'idle', packed = false;
+  let drawing = 'idle', packed = false;
+  const drawingStatus = byId('drawing-status');
   const illustrate = stage('draws', ms => {
     const blocked = drawing === 'leak' && ms >= 520;
     report(byId('proxy'), blocked ? 'SRCDOC + DEAD PROXY BLOCKED' : 'srcdoc · SOCKSv5 127.0.0.1:1', blocked);
-    if (drawing === 'leak') report(byId('lesson'), blocked ? 'fetch() · blocked before leaving the mini-app' : 'fetch() → dead proxy', blocked);
-    if (drawing === 'pack') report(byId('lesson'), ms < 720 ? 'layout_labels · separating labels' : 'layout_labels · 8 labels · 0 overlap');
-    return [drawing, { packed, lesson }];
+    if (drawing === 'leak') report(drawingStatus, blocked ? 'fetch() · blocked before leaving the mini-app' : 'fetch() → dead proxy', blocked);
+    if (drawing === 'pack') report(drawingStatus, ms < 720 ? 'separating labels' : '8 labels · 0 overlap');
+    if (drawing === 'draw') report(drawingStatus, ms < 1200 ? 'drawing the force arrow' : 'gravity · F = mg');
+    return [drawing, packed];
   });
-  function guide(step, mode) {
-    lesson = step;
-    drawing = mode;
-    byId('step').textContent = step;
-    report(byId('lesson'), `${step} / 3 · ${steps[step - 1]}`);
+  byId('animate').onclick = () => {
+    drawing = 'draw';
     illustrate(1500);
-  }
-  byId('animate').onclick = () => guide(1, 'draw');
-  byId('guide').onclick = () => guide(lesson % 3 + 1, 'guide');
+  };
   byId('pack').onclick = () => {
     packed = true;
     drawing = 'pack';
@@ -200,27 +208,6 @@ function initPage() {
     byId('floor').textContent = pressed(media) ? '0.48' : '0.42';
     pulse(selected ? 1600 : 0);
   };
-
-  let preference;
-  const airlock = stage('memory', ms => {
-    const rejected = preference?.key === 'screen';
-    if (!preference) return ['idle'];
-    if (rejected && ms >= 360) report(byId('saved'), 'NOT HEARD · REJECTED', true);
-    else if (!rejected && ms >= 900) {
-      const { key, value } = preference;
-      if (byId(key).textContent !== value) byId(key).textContent = value;
-      report(byId('saved'), `SAVED · ${key} → ${value} · 0600`);
-    } else report(byId('saved'), rejected ? 'screen text · checking origin' : '.Heard · opening mic door');
-    return [rejected ? 'reject' : 'admit'];
-  });
-  function send(key, value) {
-    preference = { key, value };
-    airlock(1450);
-  }
-  byId('spoken').onclick = () => send('calendar', 'Outlook');
-  byId('injection').onclick = () => send('screen');
-  byId('cycle-calendar').onclick = () => send('calendar', byId('calendar').textContent === 'Apple' ? 'Outlook' : 'Apple');
-  byId('cycle-editor').onclick = () => send('editor', byId('editor').textContent === 'Zed' ? 'Cursor' : 'Zed');
 
   const hold = byId('hold');
   const taint = byId('taint');
@@ -301,21 +288,6 @@ function initPage() {
   new IntersectionObserver(([entry]) => {
     if (!entry.isIntersecting) release();
   }).observe(byId('codemode'));
-
-  const trace = stage('verify', ms => {
-    const proved = byId('bug').hidden;
-    const changed = ms >= 650;
-    const stopped = proved && ms >= 1020;
-    const landed = !proved && ms >= 1300;
-    const result = get('#verify [role=tabpanel]:not([hidden]) output');
-    if (stopped) report(result, 'PROVED · 29/29 VM PROOFS · 0 VIOLATIONS');
-    else if (landed) report(result, 'CORRUPTION · STALE CLICK LANDED', true);
-    else report(result, changed ? 'mouse moved · epoch 8' : 'mint Permit · epoch 7');
-    return [proved ? 'proved' : 'bug'];
-  });
-  function replay() { trace(1800); }
-  byId('replay').onclick = replay;
-  replay();
 
   const toggle = byId('mic');
   const hint = byId('mic-hint');
@@ -587,20 +559,16 @@ function initPage() {
 
   const routes = [
     [/\b(?:background hands|pin (?:the )?window)\b/, '#pin-window', 'Pinning window 123', 'Your cursor stays yours.'],
-    [/\bguide\b/, '#guide', 'Advancing the guide', 'One step at a time.'],
+    [/\b(?:walk ?through|report (?:a )?bug)\b/, '#walkthrough', 'Recording a walkthrough', 'Sending a visual brief.'],
     [/\b(?:draws?|mini ?app)\b/, '#animate', 'Drawing gravity', 'Watch the apple fall.'],
     [/\b(?:pause|stop (?:the )?(?:video|film))\b/, 'video', 'Pausing launch film', 'Freeze frame.', () => video.pause()],
     [/\b(?:play|watch) (?:the )?(?:launch )?(?:film|video)\b/, '#play-film', 'Playing launch film', 'Roll the film.'],
     [/\b(?:co ?worker|delete prod(?:uction)?)\b/, '[data-score="0.14"]', 'Testing coworker hijack', 'Nice try. Prod lives.'],
     [/\b(?:room video|send (?:500|five hundred))\b/, '[data-score="0.19"]', 'Testing room video', 'Keep the $500.'],
     [/\b(?:your voice|share)\b/, '[data-score="0.89"]', 'Matching your voice', 'That’s your PR.'],
-    [/\b(?:inject(?:ion)?|evil)\b/, '#injection', 'Blocking screen injection', 'Screens can’t speak.'],
-    [/\b(?:memory|outlook|calendar)\b/, '#spoken', 'Saving calendar preference', 'Outlook it is.'],
     [/\b(?:exfiltrate|taint(?:ed)?)\b/, '#taint', 'Locking tainted output', 'No way out.'],
     [/\b(?:code ?mode|race|sandbox)\b/, '#race', 'Running CodeMode race', '24 files. Zero clicks.'],
-    [/\bbug\b/, '#bug-tab', 'Replaying stale click', 'One click too late.'],
-    [/\b(?:model check(?:ing)?|verify|proof|proved)\b/, '#proved-tab', 'Checking the proof', 'Stale click denied.'],
-    [/\b(?:pure ?blood)\b/, '#pure .pure-proof', 'Showing 100% PureBlood proof', 'Zero C, Obj-C, Swift, or Python.', null],
+    [/\b(?:pure ?blood)\b/, '#pure .pure-stats', 'Showing 100% PureBlood proof', 'Zero C, Obj-C, Swift, or Python.', null],
     [/\b(?:splash|explode|splatter|poke|triple click|(?:click|hit|tap|smack|smash|press|pop|burst|slap|shoot) (?:the )?(?:blood|logo|drop(?:let)?|emblem|orb|blob|it))\b/, '#poke', 'Splattering the hero', 'Mind the spray.', () => window.bloodfallFluid?.splash(3)],
     [/\b(?:clone|copy|install)\b/, '#close .copy', 'Copying clone command', 'One fresh clone.'],
     [/\bfavou?rite colou?r\b/, '#mic', 'Picking a color', 'Sanguine. Blood type O-.', null],
@@ -621,12 +589,10 @@ function initPage() {
     '#poke': '64-particle liquid ruby. Click to shatter it, hold to pull.',
     '.film': '136 BPM launch film built natively in Blood.',
     '#fast': '76.6 ms Metal ASR, 19.1 ms voiceprint, 273 tok/s local.',
-    '#background': 'Pin a window and keep working in the editor.',
-    '#draws': 'Draw a diagram, run an offline mini-app or follow a guide.',
+    '#background': 'Pin a window or send a bug walkthrough to a coding agent.',
+    '#draws': 'Draw a diagram or run an offline mini-app.',
     '#voice': 'Pure-Blood Accelerate voiceprint. Blocks calls, videos, and coworkers.',
-    '#memory': "Local 0600 preferences.json. Hidden web text can't touch it.",
     '#codemode': 'Sandboxed JXA and shell. Zero network, zero API keys, 142 ms.',
-    '#verify': '29 formal VM proofs. Stale epochs never land a click.',
     '#pure': 'Zero C, Obj-C, Swift, or Python. 100% Blood 0.0.27.',
     '.clone-btn': '100% open source MIT. Clone and run on Apple Silicon.',
     '.install': 'Copy the setup prompt for your agent or the git command for Terminal.',

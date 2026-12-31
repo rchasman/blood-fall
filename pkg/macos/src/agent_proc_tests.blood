@@ -1,0 +1,176 @@
+namespace fall.macos
+
+priv fn agent_fixture() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("agent")
+    let dir = "/private/tmp/bloodfall-agent-$pid-$nonce"
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    std.sys.Fs.create_dir_mode("$dir/.git", 0o700)?
+    dir
+}
+
+priv fn agent_shell(dir: str, source: str) -> fall.core.JobSpec {
+    fall.core.JobSpec { title: "Test", kind: .Fx, bin: "/bin/sh", args: ["/bin/sh", "-c", source.clone()], workspace: dir.clone(), log_path: "$dir/job.log" }
+}
+
+priv fn agent_result() -> fall.core.JobView needs { AgentJobs, CoreSysApi, LibDl } {
+    let start = sys_now_ms()
+    loop {
+        let views = AgentJobs.poll(sys_now_ms())
+        assert views.len() == 1
+        if views[0].phase != .Running && views[0].phase != .Stopping { return views[0].clone() }
+        assert sys_now_ms() - start < 30_000
+        sys_sleep_ms(1)
+    }
+}
+
+test "agent runs in the canonical workspace with an allowlisted environment" {
+    provide { std.Unsafe, std.sys.Host } { provide { ScriptSystem, PrefsIdentity, ScriptTestEnv } { provide { AgentJobs.Live } {
+        let dir = agent_fixture()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let names: Vec<str> = ["AI_GATEWAY_API_KEY", "ANTHROPIC_API_KEY"]
+        let saved = [std.sys.Env.var(name) for name in names]
+        defer {
+            for i in 0..names.len() {
+                let key = nul_bytes(names[i])
+                if saved[i] is .Some(value) { let _ = ScriptTestEnv.set(sys_sym("setenv"), key.view_of(), nul_bytes(value).view_of(), 1) }
+                else { let _ = ScriptTestEnv.unset(sys_sym("unsetenv"), key.view_of()) }
+            }
+        }
+        for name in names { assert ScriptTestEnv.set(sys_sym("setenv"), nul_bytes(name).view_of(), nul_bytes("dummy").view_of(), 1) == 0 }
+        assert AgentJobs.start(agent_shell(dir, "pwd; env; env | /usr/bin/grep -q API_KEY && exit 1; exit 0")).is_ok()
+        let job = agent_result()
+        assert job.phase == .Finished && job.exit_code == 0 && job.tail.starts_with("$dir\n")
+        assert job.tail.contains("TERM=dumb") && job.tail.contains("NO_COLOR=1")
+        assert !job.tail.contains("AI_GATEWAY_API_KEY") && !job.tail.contains("ANTHROPIC_API_KEY")
+    } } }
+}
+
+test "agent drains ten MiB beyond both private log limits and keeps the last output" {
+    provide { std.Unsafe, std.sys.Host } { provide { ScriptSystem, PrefsIdentity } { provide { AgentJobs.Live } {
+        let dir = agent_fixture()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let source = "yes $$(printf '%1023s' x | tr ' ' x) | head -c 10485760 || exit 1; echo complete >&2"
+        assert AgentJobs.start(agent_shell(dir, source)).is_ok()
+        let job = agent_result()
+        assert job.phase == .Finished && job.exit_code == 0
+        assert job.tail.len() == 65536 && job.tail.ends_with("complete\n")
+        let log = std.sys.Fs.stat("$dir/job.log")?
+        assert log.len == 2097152 && (log.mode & 0o777) == 0o600
+    } } }
+}
+
+test "agent redacts a split secret before publishing the tail or private log" {
+    provide { std.Unsafe, std.sys.Host } { provide { ScriptSystem, PrefsIdentity } { provide { AgentJobs.Live } {
+        let dir = agent_fixture()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert AgentJobs.start(agent_shell(dir, "printf 'safe\\nsk-an'; sleep 0.3; printf 't-api03-secret end' >&2")).is_ok()
+        let start = sys_now_ms()
+        loop {
+            let views = AgentJobs.poll(sys_now_ms())
+            if !views[0].tail.is_empty() { assert views[0].tail == "safe\n"; break }
+            assert sys_now_ms() - start < 2000
+            sys_sleep_ms(2)
+        }
+        assert std.sys.Fs.read_text("$dir/job.log")? == "safe\n"
+        let job = agent_result()
+        assert job.tail == "safe\n[REDACTED] end"
+        assert std.sys.Fs.read_text("$dir/job.log")? == job.tail
+    } } }
+}
+
+priv fn agent_ready_pid() -> i32 needs { AgentJobs, CoreSysApi, LibDl } {
+    let start = sys_now_ms()
+    loop {
+        let jobs = AgentJobs.poll(sys_now_ms())
+        if jobs[0].tail.ends_with("\n") { return (std.num.parse_u64(jobs[0].tail.trim()) ?? 0).to_i32() }
+        assert sys_now_ms() - start < 3000
+        sys_sleep_ms(2)
+    }
+}
+
+test "agent cancellation escalates only after grace and reaps a TERM ignoring child" {
+    provide { std.Unsafe, std.sys.Host } { provide { ScriptSystem, PrefsIdentity } { provide { AgentJobs.Live } {
+        let dir = agent_fixture()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let id = match AgentJobs.start(agent_shell(dir, "trap '' TERM; echo $$$$; exec sleep 12")) { .Ok(value) => value, .Err(_) => 0u64 }
+        assert id > 0
+        let pid = agent_ready_pid()
+        assert pid > 1 && AxApi.signal(sys_sym("kill"), pid, 0) == 0
+        AgentJobs.cancel(id)
+        let now = sys_now_ms()
+        assert AgentJobs.poll(now + 2900)[0].phase == .Stopping
+        assert AxApi.signal(sys_sym("kill"), pid, 0) == 0
+        assert AgentJobs.poll(now + 3100)[0].phase == .Cancelled
+        assert AxApi.signal(sys_sym("kill"), pid, 0) != 0
+        AgentJobs.cancel(id)
+        assert AgentJobs.poll(now + 4000)[0].phase == .Cancelled
+    } } }
+}
+
+test "agent workspace ownership and Git checks reject swaps and overlapping jobs" {
+    provide { std.Unsafe, std.sys.Host } { provide { ScriptSystem, PrefsIdentity } { provide { AgentJobs.Live } {
+        let dir = agent_fixture()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert AgentJobs.validate_workspace(std.sys.Env.var("HOME") ?? "").is_err()
+        assert AgentJobs.validate_workspace(dir) == .Ok(dir.clone())
+        let nested = "$dir/nested"
+        std.sys.Fs.create_dir_mode(nested, 0o700)?
+        assert AgentJobs.validate_workspace(nested).is_err()
+        std.sys.Fs.write("$nested/.git", std.bytes.of_str("gitdir: ../.git"))?
+        assert AgentJobs.validate_workspace(nested) == .Ok(nested.clone())
+        let spec = agent_shell(nested, "exit 0")
+        std.sys.Fs.rename(nested, "$dir/other")?
+        std.sys.Fs.symlink("$dir/other", nested)?
+        assert AgentJobs.start(spec).is_err()
+        assert AgentJobs.start(agent_shell(dir, "exec sleep 12")).is_ok()
+        assert AgentJobs.start(agent_shell("$dir/other", "exit 0")).is_err()
+        AgentJobs.shutdown(100)
+    } } }
+}
+
+test "agent caps running jobs, times out and evicts the oldest finished card" {
+    provide { std.Unsafe, std.sys.Host } { provide { ScriptSystem, PrefsIdentity } { provide { AgentJobs.Live } {
+        let first = agent_fixture()?
+        defer { let _ = try std.sys.Fs.remove_tree(first) }
+        let second = agent_fixture()?
+        defer { let _ = try std.sys.Fs.remove_tree(second) }
+        let third = agent_fixture()?
+        defer { let _ = try std.sys.Fs.remove_tree(third) }
+        assert AgentJobs.start(agent_shell(first, "trap '' TERM; echo $$$$; exec sleep 12")) == .Ok(1)
+        assert agent_ready_pid() > 1
+        assert AgentJobs.start(agent_shell(second, "exec sleep 12")) == .Ok(2)
+        assert AgentJobs.start(agent_shell(third, "exit 0")).is_err()
+        let now = sys_now_ms()
+        assert AgentJobs.poll(now + 900000)[0].phase == .Stopping
+        assert AgentJobs.poll(now + 903100)[0].phase == .TimedOut
+        for id in 3..6 {
+            let spec = agent_shell(third, "exit 0")
+            spec.log_path = "$third/job-$id.log"
+            assert AgentJobs.start(spec) == .Ok(id)
+            let start = sys_now_ms()
+            loop {
+                let jobs = AgentJobs.poll(sys_now_ms())
+                if jobs[jobs.len() - 1].phase == .Finished { break }
+                assert sys_now_ms() - start < 3000
+                sys_sleep_ms(2)
+            }
+        }
+        let jobs = AgentJobs.poll(sys_now_ms())
+        assert jobs.len() == 4 && jobs[0].id == 2 && jobs[3].id == 5
+    } } }
+}
+
+test "agent shutdown reaps a sleeping child within the shared budget" {
+    provide { std.Unsafe, std.sys.Host } { provide { ScriptSystem, PrefsIdentity } { provide { AgentJobs.Live } {
+        let dir = agent_fixture()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert AgentJobs.start(agent_shell(dir, "echo $$$$; exec sleep 12")).is_ok()
+        let pid = agent_ready_pid()
+        assert pid > 1 && AxApi.signal(sys_sym("kill"), pid, 0) == 0
+        let now = sys_now_ms()
+        AgentJobs.shutdown(2500)
+        assert sys_now_ms() - now < 2500
+        assert AxApi.signal(sys_sym("kill"), pid, 0) != 0
+        assert AgentJobs.poll(sys_now_ms())[0].phase == .Cancelled
+    } } }
+}

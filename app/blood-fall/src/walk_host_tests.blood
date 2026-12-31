@@ -1,0 +1,382 @@
+namespace fall.app
+
+priv fn walk_fixture() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("walk")
+    let dir = "/tmp/bloodfall-walk-$pid-$nonce"
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    move dir
+}
+
+test "walk storage preserves binary images, private modes and atomic brief and preference replacement" {
+    provide { std.Unsafe } { provide { std.sys.Host, fall.macos.PrefsSystem } {
+        let dir = walk_fixture()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        provide { fall.macos.DataDir(dir) } {
+            let store = WalkStore.new()
+            assert store.begin(1234, [])
+            assert store.dir == "$dir/walkthroughs/${store.id}"
+            for path in ["$dir/walkthroughs", store.dir.clone()] {
+                assert (std.sys.Fs.lstat(path)?.mode & 0o777) == 0o700
+            }
+            let jpeg: Vec<u8> = [255, 216, 0, 192, 255, 217]
+            let path = store.save_image(1, jpeg) ?? ""
+            assert path == "${store.dir}/note-01.jpg" && std.sys.Fs.read(path)? == jpeg
+            assert (std.sys.Fs.lstat(path)?.mode & 0o777) == 0o600
+            assert store.save_image(25, jpeg).is_none()
+            assert store.save_brief("first") && save_walk_preferences("/repo", .Claude)
+            let brief = "${store.dir}/brief.md"
+            let prefs = "$dir/walkthrough.json"
+            let before = std.sys.Fs.lstat(brief)?
+            let old = std.sys.Fs.lstat(prefs)?
+            assert store.save_brief("second") && save_walk_preferences("/project", .Codex)
+            assert std.sys.Fs.lstat(brief)?.inode != before.inode && std.sys.Fs.read_text(brief)? == "second"
+            assert std.sys.Fs.lstat(prefs)?.inode != old.inode
+            assert load_walk_preferences() == ("/project", .Codex)
+            for file in [brief, prefs] { assert (std.sys.Fs.lstat(file)?.mode & 0o777) == 0o600 }
+            assert store.log_path(7) == .Some("${store.dir}/job-7.log")
+        }
+    } }
+}
+
+test "walk pruning retains live sessions, limits age and count and refuses symlinks and unknown files" {
+    provide { std.Unsafe } { provide { std.sys.Host, fall.macos.PrefsSystem } {
+        let dir = walk_fixture()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let root = "$dir/walkthroughs"
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        for i in 1..9 {
+            let path = "$root/walk-$i-1"
+            std.sys.Fs.create_dir_mode(path, 0o700)?
+            for file in ["brief.md", "job-14.log", "note-01.jpg", "note-24.jpg"] {
+                std.sys.Fs.write("$path/$file", [7])?
+            }
+        }
+        let outside = "$dir/brief.md"
+        std.sys.Fs.write(outside, [5])?
+        std.sys.Fs.symlink(dir, "$root/walk-0-1")?
+        let mixed = "$root/walk-3-1"
+        std.sys.Fs.symlink(outside, "$mixed/note-02.jpg")?
+        for name in ["note-25.jpg", "note-1.jpg", "job-user.log", "unknown"] {
+            std.sys.Fs.write("$mixed/$name", [3])?
+        }
+        prune_old_sessions(root, ["walk-1-1"], 8)
+        assert !std.sys.Fs.exists("$root/walk-2-1")? && !std.sys.Fs.exists("$mixed/brief.md")?
+        assert std.sys.Fs.list(mixed)?.len() == 5 && std.sys.Fs.read_link("$mixed/note-02.jpg")? == outside
+        assert std.sys.Fs.read_link("$root/walk-0-1")? == dir && std.sys.Fs.read(outside)? == [5u8]
+        for i in [1u64, 4u64, 5u64, 6u64, 7u64, 8u64] { assert std.sys.Fs.exists("$root/walk-$i-1/brief.md")? }
+        prune_old_sessions(root, ["walk-1-1"], 604_800_009)
+        assert std.sys.Fs.exists("$root/walk-1-1/brief.md")? && !std.sys.Fs.exists("$root/walk-8-1")?
+    } }
+}
+
+priv struct WalkTrace {
+    queue: Vec<fall.core.WalkCommand> = []
+    next: u64 = 0
+    view: fall.core.WalkView = fall.core.walk_view_idle()
+    mode: fall.core.WalkVoiceMode = .Unavailable
+    specs: Vec<fall.core.JobSpec> = []
+    polls: u64 = 0
+    updates: u64 = 0
+    jobs: Vec<fall.core.JobView> = []
+    folder: bool = false
+    canonical: str = "/repo"
+}
+
+priv service WalkProbe {
+    fn send(command: fall.core.WalkCommand)
+    fn trace() -> WalkTrace
+    fn redirect()
+    fn take_walk_command() -> Option<fall.core.WalkCommand>
+    fn walk_update(view: fall.core.WalkView)
+    fn set_walk_voice_mode(mode: fall.core.WalkVoiceMode, session: u64)
+    fn jobs_update(views: Vec<fall.core.JobView>)
+}
+
+priv fn release_walk_trace(move state: std.sync.Shared<std.sync.Mutex<WalkTrace>>) {
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv layer WalkHarness: fall.macos.AgentJobs, WalkProbe {
+    let state: std.sync.Shared<std.sync.Mutex<WalkTrace>> = std.sync.Shared.new_mutex(WalkTrace {})
+    defer release_walk_trace(move state)
+    fn send(command: fall.core.WalkCommand) {
+        std.sync.Shared.with_mutex(state) { mut s => s.queue.push(command.clone()) }
+    }
+    fn trace() -> WalkTrace { std.sync.Shared.with_mutex(state) { mut s => s.clone() } }
+    fn redirect() { std.sync.Shared.with_mutex(state) { mut s => s.canonical = "/different" } }
+    fn take_walk_command() -> Option<fall.core.WalkCommand> {
+        std.sync.Shared.with_mutex<WalkTrace, Option<fall.core.WalkCommand>>(state) { mut s =>
+            if s.next >= s.queue.len() { return .None }
+            s.next += 1
+            s.queue.get_cloned(s.next - 1)
+        }
+    }
+    fn walk_update(view: fall.core.WalkView) { std.sync.Shared.with_mutex(state) { mut s => s.view = view.clone() } }
+    fn set_walk_voice_mode(mode: fall.core.WalkVoiceMode, session: u64) {
+        let _ = session
+        std.sync.Shared.with_mutex(state) { mut s => s.mode = mode }
+    }
+    fn jobs_update(views: Vec<fall.core.JobView>) {
+        std.sync.Shared.with_mutex(state) { mut s => s.updates += 1; s.jobs = views.clone() }
+    }
+    fn poll(now: u64) -> Vec<fall.core.JobView> {
+        std.sync.Shared.with_mutex(state) { mut s => s.polls += 1 }
+        [fall.core.JobView { id: 8, title: "Task", kind: .Fx, phase: .Running, seconds: now / 1000, exit_code: 0, tail: "progress" }]
+    }
+    fn start(spec: fall.core.JobSpec) -> Result<u64, str> {
+        std.sync.Shared.with_mutex(state) { mut s => s.specs.push(spec.clone()) }
+        .Ok(8)
+    }
+    fn pick_folder() -> bool { std.sync.Shared.with_mutex(state) { mut s => s.folder = true }; true }
+    fn take_folder() -> Option<Result<str, str>> {
+        std.sync.Shared.with_mutex<WalkTrace, Option<Result<str, str>>>(state) { mut s =>
+            if !s.folder { return .None }
+            s.folder = false
+            .Some(.Ok("/repo/"))
+        }
+    }
+    fn validate_workspace(path: str) -> Result<str, str> {
+        if path != "/repo" && path != "/repo/" { return .Err("Invalid folder") }
+        .Ok(std.sync.Shared.with_mutex(state) { mut s => s.canonical.clone() })
+    }
+    fn discover_agents() -> Vec<(fall.core.AgentKind, str)> { [(.Fx, "/bin/fx"), (.Codex, "/bin/codex")] }
+}
+
+priv layer WalkBridge: fall.macos.HostBridge needs { fall.macos.HostBridge, WalkProbe } {
+    fn take_walk_command() -> Option<fall.core.WalkCommand> { WalkProbe.take_walk_command() }
+    fn walk_update(view: fall.core.WalkView) { WalkProbe.walk_update(view) }
+    fn set_walk_voice_mode(mode: fall.core.WalkVoiceMode, session: u64) { WalkProbe.set_walk_voice_mode(mode, session) }
+    fn jobs_update(views: Vec<fall.core.JobView>) { WalkProbe.jobs_update(views) }
+    ..
+}
+
+priv bundle WalkTest = { std.sys.Host, fall.macos.PrefsSystem, fall.core.Clock.Fake, fall.core.Model.Fake, fall.core.Desktop.Fake, fall.core.Ui.Fake, WalkHarness }
+
+priv fn walk_owner_note() -> fall.core.WalkCommand {
+    .Voice(fall.core.WalkVoiceEvent { session: 1, action: .Note, text: "Fix this button", onset_ms: 100 })
+}
+
+priv fn walk_screen() -> fall.core.Frame needs { fall.core.Desktop.FakeControl } {
+    let snap = fall.core.Snapshot.empty()
+    snap.pid = 42
+    snap.app_name = "SecretApp"
+    snap.bundle_id = "org.secret"
+    snap.window_title = "SecretWindow"
+    snap.window_id = 1
+    fall.core.Desktop.FakeControl.set_snapshot(snap)
+    fall.core.Desktop.FakeControl.set_focus_info(.Some(fall.core.FocusInfo { pid: 42, label: "SecretControl", url: "https://secret.example/" }))
+    fall.core.Desktop.FakeControl.set_pointer_state(.At(fall.core.PointerInfo { at: fall.core.Point { x: -150.0, y: 50.0 } }))
+    let rect = fall.core.Rect { x: -200.0, y: 0.0, width: 200.0, height: 100.0 }
+    fall.core.Frame { id: 1, captured_ms: 100, display: fall.core.Display { display_id: 1, bounds: rect, scale: 1.0, primary_height: 100.0 },
+        jpeg: [255, 216, 0, 255, 217], width: 200, height: 100, tiles: [], dirty_count: 0, capture_ms: 1.0 }
+}
+
+test "private walkthrough notes omit all screen context and never save a JPEG" {
+    provide { std.Unsafe } { provide { WalkTest, PromptHost(false, ""), WalkBridge } {
+        let home = walk_fixture()?
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let vars = std.sys.EnvMap.empty().set("HOME", home)?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let host = WalkHost.new()
+            defer WalkHost.release(move host)
+            WalkProbe.send(.Start)
+            let frame = walk_screen()
+            frame.redacted_count = 1
+            fall.core.Desktop.FakeControl.set_clean_frame(frame)
+            WalkProbe.send(walk_owner_note())
+            walk_pump(host, .None, 100, .Idle)
+            frame.redacted_count = 0
+            frame.privacy_complete = false
+            fall.core.Desktop.FakeControl.set_clean_frame(frame)
+            WalkProbe.send(walk_owner_note())
+            walk_pump(host, .None, 101, .Idle)
+            frame.privacy_complete = true
+            fall.core.Desktop.FakeControl.set_clean_frame(frame)
+            fall.core.Desktop.FakeControl.set_focus_info(.Some(fall.core.FocusInfo { pid: 42, secure: true }))
+            WalkProbe.send(walk_owner_note())
+            WalkProbe.send(.Finish)
+            walk_pump(host, .None, 102, .Idle)
+            let view = WalkProbe.trace().view
+            assert view.notes == 3 && view.images == 0 && view.brief.contains("Fix this button")
+            assert view.brief.split("private screen").len() == 4 && !std.text.lower(view.brief).contains("secret") && !view.brief.contains("pin:")
+            let root = "$home/.config/blood-fall/walkthroughs"
+            let entries = std.sys.Fs.list(root)?
+            assert entries.len() == 1 && std.sys.Fs.list("$root/${entries[0].name}")?.len() == 1
+        }
+    } }
+}
+
+priv layer WalkChangingFocus: fall.core.Desktop needs { fall.core.Desktop, fall.core.Desktop.FakeControl } {
+    fn focused_context() -> Option<fall.core.Snapshot> {
+        let snap = fall.core.Desktop.focused_context() ?? return .None
+        let reads = fall.core.Desktop.FakeControl.ambient_calls().len()
+        snap.window_title = "Window $reads"
+        .Some(move snap)
+    }
+    ..
+}
+
+test "walk retries one changed window and drops the second mismatched frame and pin" {
+    provide { std.Unsafe } { provide { WalkTest, PromptHost(false, ""), WalkBridge, WalkChangingFocus } {
+        let home = walk_fixture()?
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let vars = std.sys.EnvMap.empty().set("HOME", home)?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let host = WalkHost.new()
+            defer WalkHost.release(move host)
+            fall.core.Desktop.FakeControl.set_clean_frame(walk_screen())
+            WalkProbe.send(.Start)
+            WalkProbe.send(walk_owner_note())
+            WalkProbe.send(.Finish)
+            walk_pump(host, .None, 100, .Idle)
+            assert fall.core.Desktop.FakeControl.ambient_calls() == ["focus_info 250", "pointer_state", "focus_info 250", "focus_info 250", "pointer_state", "focus_info 250"]
+            let view = WalkProbe.trace().view
+            assert view.images == 0 && view.brief.contains("window changed") && !view.brief.contains("pin:")
+        }
+    } }
+}
+
+test "walk dispatch sends the displayed brief and image once, blocks simulation and clears a changed workspace" {
+    provide { std.Unsafe } { provide { WalkTest, PromptHost(false, ""), WalkBridge } {
+        let home = walk_fixture()?
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let vars = std.sys.EnvMap.empty().set("HOME", home)?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let host = WalkHost.new()
+            defer WalkHost.release(move host)
+            WalkProbe.send(.ChooseWorkspace)
+            WalkProbe.send(.SelectAgent(.Codex))
+            WalkProbe.send(.Start)
+            walk_pump(host, .None, 90, .Busy)
+            assert !walk_is_recording_or_closing(host)
+            fall.core.Desktop.FakeControl.set_clean_frame(walk_screen())
+            WalkProbe.send(.Start)
+            WalkProbe.send(walk_owner_note())
+            walk_pump(host, .None, 100, .Idle)
+            assert walk_is_recording_or_closing(host) && WalkProbe.trace().mode == .Recording
+            WalkProbe.send(.Finish)
+            walk_pump(host, .None, 101, .Idle)
+            let view = WalkProbe.trace().view
+            assert view.can_dispatch && WalkProbe.trace().mode == .Review(view.rev) && view.brief.contains("pin: (250, 500)")
+            assert load_walk_preferences() == ("/repo", .Codex)
+            WalkProbe.send(.Dispatch(view.rev))
+            WalkProbe.send(.Dispatch(view.rev))
+            walk_pump(host, .None, 102, .Idle)
+            let sent = WalkProbe.trace()
+            assert sent.specs.len() == 1 && sent.specs[0].bin == "/bin/codex" && sent.specs[0].workspace == "/repo"
+            let spec = sent.specs[0]
+            let dir = std.path.parent(spec.log_path) ?? ""
+            assert spec.log_path == "$dir/job-${view.rev}.log" && spec.args.contains("$dir/note-01.jpg")
+            assert spec.args.contains(fall.core.dispatch_prompt(view.brief, "$dir/brief.md", ["$dir/note-01.jpg"]))
+            let sim = std.sys.EnvMap.empty().set("HOME", home)?.set("BLOODFALL_SIM", "1")?
+            provide { std.sys.Env.Fixed(move sim) } {
+                WalkProbe.send(.Dispatch(sent.view.rev))
+                walk_pump(host, .None, 103, .Idle)
+                assert WalkProbe.trace().specs.len() == 1 && !WalkProbe.trace().view.can_dispatch && WalkProbe.trace().mode == .Idle
+            }
+            WalkProbe.redirect()
+            WalkProbe.send(.Dispatch(WalkProbe.trace().view.rev))
+            walk_pump(host, .None, 104, .Idle)
+            assert WalkProbe.trace().specs.len() == 1 && WalkProbe.trace().view.workspace.is_empty()
+            assert load_walk_preferences() == ("", .Codex)
+        }
+    } }
+}
+
+priv fn walk_upgrade_text() -> str { "TITLE: Upgraded\nSUMMARY: Fix the screen\nCHECKS:\n- Verify" }
+
+test "copy freezes a walkthrough before a late model completion and cancels its stream" {
+    provide { std.Unsafe } { provide { WalkTest, PromptHost(false, ""), WalkBridge } {
+        let home = walk_fixture()?
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let vars = std.sys.EnvMap.empty().set("HOME", home)?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let host = WalkHost.new()
+            defer WalkHost.release(move host)
+            fall.core.Model.FakeControl.set_script(["", walk_upgrade_text()], true)
+            WalkProbe.send(.Start)
+            WalkProbe.send(walk_owner_note())
+            WalkProbe.send(.Finish)
+            walk_pump(host, .Some(session_config()), 100, .Idle)
+            let before = WalkProbe.trace().view
+            assert before.brief.contains("Fix this button") && !before.brief.contains("Upgraded")
+            WalkProbe.send(.Freeze(before.rev))
+            walk_pump(host, .Some(session_config()), 101, .Idle)
+            assert fall.core.Model.FakeControl.cancelled_streams() == 1
+            assert WalkProbe.trace().view.brief == before.brief && WalkProbe.trace().view.rev == before.rev
+        }
+    } }
+}
+
+test "walk pump polls jobs without a Brain and publishes changes once per elapsed second" {
+    provide { std.Unsafe } { provide { WalkTest, PromptHost(false, ""), WalkBridge } {
+        let home = walk_fixture()?
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let vars = std.sys.EnvMap.empty().set("HOME", home)?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let host = WalkHost.new()
+            defer WalkHost.release(move host)
+            for now in [0u64, 100u64, 1000u64] { walk_pump(host, .None, now, .Idle) }
+            let trace = WalkProbe.trace()
+            assert trace.polls == 3 && trace.updates == 2 && trace.jobs.len() == 1
+            assert trace.jobs[0].seconds == 1 && trace.jobs[0].tail == "progress"
+        }
+    } }
+}
+
+test "foreground model polls finish a bounded walkthrough upgrade and leave screen commands queued" {
+    provide { std.Unsafe } { provide { WalkTest, PromptHost(false, ""), WalkBridge } {
+        let home = walk_fixture()?
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let vars = std.sys.EnvMap.empty().set("HOME", home)?
+        provide { std.sys.Env.Fixed(move vars) } {
+            let host = WalkHost.new()
+            defer WalkHost.release(move host)
+            fall.core.Model.FakeControl.set_script(["T", "I", "T", "L", "E", ":", " ", "Upgraded\nSUMMARY: Fixed\nCHECKS:\n- Verify"], true)
+            fall.core.Desktop.FakeControl.set_clean_frame(walk_screen())
+            WalkProbe.send(.Start)
+            for _ in 0..7 { WalkProbe.send(walk_owner_note()) }
+            WalkProbe.send(.Finish)
+            walk_pump(host, .Some(session_config()), 100, .Idle)
+            let before = WalkProbe.trace()
+            assert !before.view.brief.contains("Upgraded") && before.view.images == 7
+            let messages = fall.core.Model.FakeControl.request_messages(0)
+            assert messages.len() == 7 && !messages[5].jpeg.is_empty() && messages[6].jpeg.is_empty()
+            WalkProbe.send(.CloseReview)
+            fall.core.Clock.sleep_ms(150)
+            provide { Model.WithWalk(host, .Some(session_config())) } { assert fall.core.Model.poll_stream(99) is .Failed("Inactive stream") }
+            let after = WalkProbe.trace()
+            assert after.polls == 2 && after.next == before.next && after.view.brief.contains("Upgraded")
+            let root = "$home/.config/blood-fall/walkthroughs"
+            let entries = std.sys.Fs.list(root)?
+            assert std.sys.Fs.read_text("$root/${entries[0].name}/brief.md")? == after.view.brief
+        }
+    } }
+}
+
+test "walk upgrade times out at eight seconds without replacing the saved deterministic brief" {
+    provide { std.Unsafe } { provide { WalkTest, PromptHost(false, ""), WalkBridge } {
+        let home = walk_fixture()?
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let vars = std.sys.EnvMap.empty().set("HOME", home)?
+        provide { std.sys.Env.Fixed(move vars) } {
+            assert save_walk_preferences("/repo", .Codex)
+            let host = WalkHost.new()
+            defer WalkHost.release(move host)
+            fall.core.Model.FakeControl.set_script(["", "", walk_upgrade_text()], true)
+            WalkProbe.send(.Start)
+            WalkProbe.send(walk_owner_note())
+            WalkProbe.send(.Finish)
+            walk_pump(host, .Some(session_config()), 100, .Idle)
+            let initial = WalkProbe.trace().view
+            assert initial.can_dispatch && initial.agent == .Codex && initial.workspace == "/repo"
+            walk_pump(host, .None, 8099, .Idle)
+            assert fall.core.Model.FakeControl.cancelled_streams() == 0
+            walk_pump(host, .None, 8100, .Idle)
+            assert fall.core.Model.FakeControl.cancelled_streams() == 1 && WalkProbe.trace().view.brief == initial.brief
+            let root = "$home/.config/blood-fall/walkthroughs"
+            let entries = std.sys.Fs.list(root)?
+            assert std.sys.Fs.read_text("$root/${entries[0].name}/brief.md")? == initial.brief
+        }
+    } }
+}

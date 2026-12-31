@@ -8,9 +8,8 @@ priv struct VoiceSpecStats {
 struct VoiceMailbox {
     spec_stats: VoiceSpecStats = VoiceSpecStats {},
     spec_text: fall.core.VoiceSpecTranscript = fall.core.VoiceSpecTranscript {},
-    profile: Option<fall.core.VoiceProfile> = .None, profile_path: str = "", profile_gen: u64 = 0,
-    enroll_gen: u64 = 0, enroll_step: u64 = 0, enroll_feedback: str = "",
-    enroll_done: bool = false, enroll_cancelled: bool = false, engaged_until_ms: u64 = 0,
+    profile: fall.core.VoiceProfile = fall.core.voice_profile_empty(), profile_path: str = "", profile_gen: u64 = 0,
+    profile_rev: u64 = 0, model_available: bool = true, engaged_until_ms: u64 = 0,
     lid_ctx: u64 = 0, ptt: bool = false, lease_released: bool = true,
     pub sfx_mask: fall.core.SfxMaskWindow = fall.core.SfxMaskWindow {},
     sfx_only: bool = false, receipts: Vec<str> = [], flash: str = "",
@@ -23,13 +22,15 @@ struct VoiceMailbox {
     decoder_id: u64 = 0, speaking_gen: u64 = 0, partial_pending: bool = false, next_partial: u64 = 0,
     pub reply_until_ms: u64 = 0, dialogue_gen: u64 = 0, routing: bool = false, routing_gen: u64 = 0,
     fast_release_gen: u64 = 0, fast_release_seq: u64 = 0,
-    guide_active: bool = false, drawings_visible: bool = false,
+    drawings_visible: bool = false,
+    walk_mode: fall.core.WalkVoiceMode = .Idle, walk_session: u64 = 0,
+    walk_commands: std.VecDeque<fall.core.WalkCommand> = std.VecDeque.new(),
     panel_actions: std.VecDeque<fall.core.PanelVoice> = std.VecDeque.new(),
     commands: std.VecDeque<(u64, str, bool)>
 }
 
 priv fn VoiceMailbox.can_reuse_spec(m: VoiceMailbox) -> bool {
-    !m.stop && !m.ptt && m.enroll_gen == 0 && m.local_llm && m.loopback.is_none() && m.cloud_stt.is_none()
+    !m.stop && !m.ptt && m.local_llm && m.loopback.is_none() && m.cloud_stt.is_none()
 }
 
 pub fn voice_format_score(score: f64) -> str {
@@ -82,6 +83,17 @@ priv fn VoiceMailbox.refresh_routing(mut m: VoiceMailbox) {
 
 fn VoiceMailbox.latch_dialogue(mut m: VoiceMailbox, gen: u64, now: u64) {
     m.dialogue_gen = if now < m.reply_until_ms { gen } else { 0 }
+}
+
+@derive(Copy)
+struct VoiceOnset {
+    media: bool = false, media_commit: bool = false, bluetooth: bool = false, human_recent: bool = false, profile_gen: u64 = 0,
+    mode: fall.core.WalkVoiceMode = .Unavailable, session: u64 = 0, ms: u64 = 0, token: Option<u64> = .None
+}
+
+fn VoiceMailbox.capture_onset(mut m: VoiceMailbox, gen: u64, now: u64, token: Option<u64>) -> VoiceOnset {
+    m.latch_dialogue(gen, now)
+    VoiceOnset { profile_gen: m.profile_gen, mode: m.walk_mode, session: m.walk_session, ms: now, token }
 }
 
 fn VoiceMailbox.clear_dialogue(mut m: VoiceMailbox) {
@@ -211,10 +223,11 @@ pub fn voice_epoch_valid(captured_epoch: u64, live_stop_epoch: u64, self_aborted
     .None
 }
 
-@derive(Copy)
 struct VoiceSession {
+    onset: VoiceOnset = VoiceOnset {},
     mail: u64, epoch: u64 = 0, self_aborted_epoch: u64 = 0, stopped_gen: u64 = 0, stopped: bool = false,
-    ptt: bool = false, media_playing: bool = false, enrolled: bool = false, confirm_token: Option<u64> = .None,
+    ptt: bool = false, media_playing: bool = false, ready: bool = false, unseen: bool = false,
+    learnable: bool = false, addressed: bool = false, sfx_only: bool = false, confirm_token: Option<u64> = .None,
 }
 
 priv fn ui_human_typing() -> bool needs { UiSystem, std.Unsafe } {
@@ -263,7 +276,7 @@ fn VoiceSession.partial_text(mut v: VoiceSession, text: str, gen: u64) needs { U
     let _ = v.abort_once(gen, true)
 }
 
-priv enum VoiceDecode { Enroll(fall.core.VoiceCommit, u64, bool), Partial(u64, Vec<f32>, u64), Route(fall.core.VoiceCommit, Option<u64>, bool, Option<u64>) }
+priv enum VoiceDecode { Partial(u64, Vec<f32>, u64), Route(fall.core.VoiceCommit, Option<u64>, bool, Option<VoiceOnset>) }
 
 priv struct VoiceDecoder {
     mail: u64, done: std.sync.Sink<bool>, jobs: std.sync.Channel<(u64, VoiceDecode)>
@@ -352,7 +365,7 @@ fn VoiceSession.recognize_scored(v: VoiceSession, slice: fall.core.VoiceCommit, 
     } }
     if local is .Some(text) { return text.clone() }
     let cfg = cloud ?? return ""
-    if !v.ptt && score() is .Some(s) && s < (if v.engaged() { 0.36 } else { 0.34 }) {
+    if !v.ptt && score() is .Some(s) && s < fall.core.voice_cloud_floor(ms, v.unseen) {
         v.ignored(.Some(s), ms)
         return ""
     }
@@ -365,15 +378,17 @@ fn VoiceSession.recognize_scored(v: VoiceSession, slice: fall.core.VoiceCommit, 
 }
 
 fn VoiceSession.decode(mut v: VoiceSession, slice: fall.core.VoiceCommit, stamp: Option<u64>, sfx_only: bool = false) needs { VoiceRecognition } {
-    v.decode_scored(slice, stamp, sfx_only) { .None }
+    v.decode_scored(slice, stamp, sfx_only) { _ => .None }
 }
 
-fn VoiceSession.decode_scored(mut v: VoiceSession, slice: fall.core.VoiceCommit, stamp: Option<u64>, sfx_only: bool, score: () -> Option<f64>) needs { VoiceRecognition } {
-    let prescore = !v.ptt && slice.speech_ms >= 600 && !v.engaged() && !input_confirm_is_waiting()
+fn VoiceSession.decode_scored(mut v: VoiceSession, slice: fall.core.VoiceCommit, stamp: Option<u64>, sfx_only: bool, score: (bool) -> Option<f64>) needs { VoiceRecognition } {
+    v.learnable = false
+    v.sfx_only = sfx_only
+    let prescore = !v.ptt && slice.speech_ms >= 900 && !v.engaged() && !input_confirm_is_waiting() && v.onset.mode != .Recording
     let value: Option<f64> = .None
     if prescore {
-        value = score()
-        if !fall.core.voice_run_asr(value, fall.core.VoiceGateInput { speech_ms: slice.speech_ms, engaged: v.engaged(), media_playing: v.media_playing }) {
+        value = score(false)
+        if !fall.core.voice_run_asr(value, fall.core.VoiceGateInput { speech_ms: slice.speech_ms, engaged: v.engaged(), unseen: v.unseen, recording: v.onset.mode == .Recording }) {
             v.ignored(value, slice.speech_ms, stamp.is_none())
             return
         }
@@ -381,7 +396,7 @@ fn VoiceSession.decode_scored(mut v: VoiceSession, slice: fall.core.VoiceCommit,
     let spec = stamp.is_some()
     let text = if spec { v.local_text(slice.samples, [], stamp) ?? "" }
         else if prescore { v.recognize(slice, sfx_only, value) }
-        else { v.recognize_scored(slice, sfx_only) { score() } }
+        else { v.recognize_scored(slice, sfx_only) { score(false) } }
     if v.cancelled(stamp) || !fall.core.sfx_allow_transcript(sfx_only, text) { return }
     if !spec && !fall.core.is_trusted_local_transcript(text, slice.speech_ms) { return }
     if stamp is .Some(n) && slice.spec_clean && !v.ptt {
@@ -393,159 +408,186 @@ fn VoiceSession.decode_scored(mut v: VoiceSession, slice: fall.core.VoiceCommit,
             }
         }
     }
-    if prescore || spec { v.route_text(text, slice, spec, value) }
-    else { v.route_text_scored(text, slice, false) { score() } }
+    if spec { v.route_text(text, slice, true, value); return }
+    v.route_text_scored(text, slice, false) { approval =>
+        if prescore && !approval { value } else { score(approval) }
+    }
 }
 
 fn VoiceMailbox.forget_profile(mut m: VoiceMailbox) {
     m.profile_gen += 1
-    m.profile = .None
-    m.enroll_done = false
+    m.profile = fall.core.voice_profile_empty()
+    m.profile_rev += 1
 }
 
-fn VoiceMailbox.complete_enrollment(mut m: VoiceMailbox, generation: u64, expected: u64, profile: fall.core.VoiceProfile) needs { std.sys.Fs } {
-    if m.stop || generation == 0 || generation != m.enroll_gen || expected != m.profile_gen { return }
-    if !speaker_profile_save(m.profile_path, profile) {
-        m.enroll_feedback = "Could not save voiceprint. Try again"
-        return
-    }
-    m.profile = .Some(profile.clone())
-    m.profile_gen += 1
-    m.enroll_gen = 0
-    m.enroll_done = true
+struct VoiceCandidate {
+    onset: VoiceOnset, speech_ms: u64, epoch: u64, ptt: bool, addressed: bool, staged_ms: u64,
+    audio: Vec<f32> = [], embedding: Option<Vec<f32>> = .None
 }
 
-priv fn speaker_embedding(mut speaker: Option<SpeakerModel>, samples: Vec<f32>, cap: u64) -> Option<Vec<f32>> needs { SpeakerApi } {
+struct VoiceLearning {
+    staged: Option<VoiceCandidate> = .None, last_self: u64 = 0, last_save: u64 = 0
+}
+
+struct VoiceEmbedding {
+    gen: u64 = 0, ms: u64 = 0, value: Option<Vec<f32>> = .None
+}
+
+priv fn speaker_embedding(mut speaker: Option<SpeakerModel>, samples: Vec<f32>) -> Option<Vec<f32>> needs { SpeakerApi } {
     let .Some(model) = move std.mem.take(mut speaker) else { return .None }
-    let embedding = model.embed_pcm(samples, cap)
+    let embedding = model.embed_pcm(samples, 71_680)
     speaker = .Some(move model)
     embedding
 }
 
-priv fn score_speaker(mut speaker: Option<SpeakerModel>, profile: fall.core.VoiceProfile, samples: Vec<f32>) -> Option<f64> needs { SpeakerApi } {
-    let emb = speaker_embedding(mut speaker, samples, 48_000) ?? return .None
-    profile.score(emb)
+priv fn VoiceEmbedding.measure(mut cache: VoiceEmbedding, mut speaker: Option<SpeakerModel>, slice: fall.core.VoiceCommit,
+    profile: fall.core.VoiceProfile, approval: bool) -> Option<f64> needs { SpeakerApi } {
+    if cache.gen != slice.gen || cache.ms != slice.speech_ms {
+        cache.gen = slice.gen
+        cache.ms = slice.speech_ms
+        cache.value = speaker_embedding(mut speaker, slice.samples)
+    }
+    let emb = cache.value ?? return .None
+    if approval { profile.approval_score(emb) } else { profile.score(emb) }
 }
 
-priv fn VoiceSession.learn(v: VoiceSession, slice: fall.core.VoiceCommit, sfx_only: bool, generation: u64, expected: u64,
-    mut speaker: Option<SpeakerModel>, mut enrollment: fall.core.VoiceEnrollment) needs { VoiceRecognition, SpeakerApi, std.sys.Fs } {
-    let text = v.local_text(slice.samples, [], .None) ?? ""
-    if v.cancelled(.None) { return }
-    let action = fall.core.classify_transcript(text, fall.core.TranscriptContext { peak_milli: slice.peak_milli,
-        in_dialogue: false, task_active: false, is_live_mic: true, sim_mode: false, human_typing: false })
-    if action == .Stop || fall.core.is_early_stop_phrase(text) || speaker.is_none() {
-        voice_mailbox(v.mail) { mut m =>
-            if m.enroll_gen != generation { return }
-            m.enroll_gen = 0
-            m.enroll_cancelled = true
-            if speaker.is_none() { m.enroll_feedback = "Speaker model unavailable" }
+fn VoiceLearning.stage(mut l: VoiceLearning, v: VoiceSession, slice: fall.core.VoiceCommit, cache: VoiceEmbedding, now: u64) {
+    if !v.learnable { return }
+    let c = VoiceCandidate { onset: v.onset, speech_ms: slice.speech_ms, epoch: v.epoch, ptt: v.ptt, addressed: v.addressed, staged_ms: now }
+    if cache.gen == slice.gen && cache.ms == slice.speech_ms { c.embedding = cache.value.clone() }
+    if c.embedding.is_none() { c.audio = slice.samples.clone() }
+    l.staged = .Some(move c)
+}
+
+fn VoiceCandidate.evidence(c: VoiceCandidate, p: fall.core.VoiceProfile, now: u64, tab: u64, last_self: u64) -> Option<fall.core.VoiceEvidence> {
+    if c.ptt || (tab > c.onset.ms && c.onset.token.is_none()) { return .Some(.Physical) }
+    if !p.ready {
+        if c.addressed && c.onset.human_recent { return .Some(.Presence) }
+        return .None
+    }
+    if c.speech_ms < 1200 || (last_self != 0 && draw_age(now, last_self) < 60_000) { return .None }
+    let emb = c.embedding ?? return .None
+    if (p.score(emb) ?? -1.0) >= 0.60 { return .Some(.SelfMatch) }
+    .None
+}
+
+fn VoiceMailbox.accept_sample(mut m: VoiceMailbox, c: VoiceCandidate, p: fall.core.VoiceProfile,
+    save: bool, move prepared: Option<std.sys.AtomicFile>) -> bool needs { std.sys.Fs, UiSystem, std.Unsafe } {
+    if m.stop || c.onset.profile_gen != m.profile_gen || c.epoch != input_stop_epoch() {
+        if move prepared is .Some(file) { std.sys.AtomicFile.abort(move file) }
+        return false
+    }
+    m.profile = p.clone()
+    m.profile_rev += 1
+    let saved = false
+    if move prepared is .Some(file) { saved = speaker_commit_save(move file) }
+    if save && !saved { m.notice = "Could not save voiceprint" }
+    saved
+}
+
+priv fn publish_sample(id: u64, c: VoiceCandidate, p: fall.core.VoiceProfile, path: str, save: bool) -> bool needs { std.sys.Fs, UiSystem, std.Unsafe } {
+    let prepared: Option<std.sys.AtomicFile> = if save { speaker_prepare_save(path, p) } else { .None }
+    loop {
+        match std.hot.try_box_claim<VoiceMailbox>(id) {
+            .Claimed(m) => {
+                defer std.hot.box_put(id, move m)
+                return m.accept_sample(c, p, save, move prepared)
+            },
+            .Busy => {},
+            .Invalid => {
+                if move prepared is .Some(file) { std.sys.AtomicFile.abort(move file) }
+                return false
+            },
         }
+    }
+}
+
+fn VoiceLearning.settle(mut l: VoiceLearning, id: u64, mut speaker: Option<SpeakerModel>, now: u64) needs { std.sys.Fs, UiSystem, std.Unsafe, SpeakerApi } {
+    let c = std.mem.take(mut l.staged) ?? return
+    if c.epoch != input_stop_epoch() { return }
+    let profile: Option<fall.core.VoiceProfile> = .None
+    let path = ""
+    voice_mailbox(id) { mut m =>
+        if m.stop || c.onset.profile_gen != m.profile_gen { return }
+        profile = .Some(m.profile.clone())
+        path = m.profile_path.clone()
+    }
+    let p = profile ?? return
+    if !c.ptt && (draw_age(now, c.staged_ms) < 10_000 || input_confirm_is_waiting()) {
+        l.staged = .Some(move c)
         return
     }
-    let embedding = speaker_embedding(mut speaker, slice.samples, 71_680) ?? []
-    let result = enrollment.push(fall.core.EnrollSample { speech_ms: slice.speech_ms, sfx_only, transcript: text, embedding, now_ms: sys_now_ms() })
-    voice_mailbox(v.mail) { mut m =>
-        match result {
-            .NeedMore { step, reason } => {
-                if m.enroll_gen != generation || m.profile_gen != expected || m.stop { return }
-                m.enroll_step = step
-                m.enroll_feedback = reason.clone()
-            },
-            .Complete(profile) => m.complete_enrollment(generation, expected, profile),
-        }
-    }
+    let ev = c.evidence(p, now, input_last_physical_tab_ms(), l.last_self) ?? return
+    let emb = c.embedding ?? (speaker_embedding(mut speaker, c.audio) ?? return)
+    let change = p.learn(emb, ev, c.onset.bluetooth)
+    if change == .Ignored { return }
+    if ev == .SelfMatch { l.last_self = now }
+    let save = change == .Changed || l.last_save == 0 || draw_age(now, l.last_save) >= 600_000
+    if publish_sample(id, c, p, path, save) { l.last_save = now }
 }
 
-fn VoiceDecoder.run(move d: VoiceDecoder) needs { VoiceRecognition, DeciderNet, SpeakerApi, std.sys.Fs, std.sys.Env, MediaHal } {
-    let speaker: Option<SpeakerModel> = .None
-    let attempted = false
-    let enrollment = fall.core.VoiceEnrollment.new()
-    let active_enroll_gen = 0u64
-    let next_media_check = 0u64
-    let score_gen = 0u64
-    let score_ms = 0u64
-    let score_val: Option<f64> = .None
+priv fn VoiceSession.decode_partial(mut v: VoiceSession, samples: Vec<f32>, stamp: u64, gen: u64) needs { VoiceRecognition } {
+    let active = false
+    voice_mailbox(v.mail) { mut m => active = m.task_active && m.speaking_gen == gen }
+    if active && (!v.stopped || v.stopped_gen != gen) && v.local_text(samples, [], .Some(stamp)) is .Some(text) {
+        v.partial_text(text, gen)
+    }
+    voice_mailbox(v.mail) { mut m => m.partial_pending = false }
+}
+
+priv fn VoiceSession.decode_route(mut v: VoiceSession, slice: fall.core.VoiceCommit, stamp: Option<u64>, sfx_only: bool,
+    mut speaker: Option<SpeakerModel>, mut cache: VoiceEmbedding, mut learning: VoiceLearning) needs { VoiceRecognition, SpeakerApi } {
+    let profile = fall.core.voice_profile_empty()
+    voice_mailbox(v.mail) { mut m => profile = m.profile.clone() }
+    v.confirm_token = v.onset.token
+    v.media_playing = v.onset.media_commit || v.onset.media
+    v.ready = profile.ready
+    v.unseen = profile.ready && !profile.mic_known(v.onset.bluetooth)
+    if profile.ready {
+        v.decode_scored(slice, stamp, sfx_only) { approval => cache.measure(mut speaker, slice, profile, approval) }
+    } else { v.decode(slice, stamp, sfx_only) }
+    if stamp.is_none() && speaker.is_some() { learning.stage(v, slice, cache, sys_now_ms()) }
+}
+
+priv fn VoiceMailbox.finish_route(mut m: VoiceMailbox, gen: u64) {
+    if m.spec_stats.enabled {
+        let stats = m.spec_stats
+        m.receipt("Spec hit=${stats.hits} reuse=${stats.reused} resume=${stats.discarded} skip=${stats.skipped}")
+    }
+    if m.routing_gen == gen { m.routing_gen = 0 }
+    m.refresh_routing()
+}
+
+fn VoiceDecoder.run(move d: VoiceDecoder) needs { VoiceRecognition, DeciderNet, SpeakerApi, std.sys.Fs, std.sys.Env } {
     defer VoiceDecoder.close(move d)
+    let speaker = SpeakerModel.load(speaker_model_path()).ok()
+    let learning = VoiceLearning {}
+    let cache = VoiceEmbedding {}
     let v = VoiceSession { mail: d.mail }
-    voice_mailbox(d.mail) { mut m => v.ptt = m.ptt }
-    let generation: u64 = 0
+    voice_mailbox(d.mail) { mut m => v.ptt = m.ptt; m.model_available = speaker.is_some() }
+    let generation = 0u64
     loop {
         let received: Option<(u64, VoiceDecode)> = .None
-        if v.poll_admission() {
-            let next = d.jobs.recv_timeout(5_000_000)
-            if next is .Err(.Timeout) { continue }
+        let polling = v.poll_admission()
+        if polling || learning.staged.is_some() {
+            let next = d.jobs.recv_timeout(if polling { 5_000_000 } else { 250_000_000 })
+            if next is .Err(.Timeout) {
+                if !polling { learning.settle(d.mail, mut speaker, sys_now_ms()) }
+                continue
+            }
             received = next.ok()
         } else { received = try d.jobs.recv() }
         let (epoch, job) = received ?? break
-        let gen = match job { .Partial(g, _, _) => g, .Route(slice, _, _, _) => slice.gen, .Enroll(slice, _, _) => slice.gen }
-        if generation != gen {
-            generation = gen
-            v.begin_generation(epoch)
-        }
-        let profile: Option<fall.core.VoiceProfile> = .None
-        let enroll_gen = 0u64
-        let expected = 0u64
-        if !(job is .Partial(_, _, _)) {
-            voice_mailbox(d.mail) { mut m =>
-                enroll_gen = m.enroll_gen
-                expected = m.profile_gen
-                if enroll_gen == 0 { profile = m.profile.clone() }
-            }
-            if active_enroll_gen != enroll_gen {
-                enrollment = fall.core.VoiceEnrollment.new()
-                active_enroll_gen = enroll_gen
-            }
-            if !attempted && (profile.is_some() || enroll_gen != 0) {
-                attempted = true
-                speaker = SpeakerModel.load(speaker_model_path()).ok()
-                if speaker.is_none() { voice_mailbox(d.mail) { mut m => m.notice = "Speaker model unavailable" } }
-            }
-        }
+        let gen = match job { .Partial(g, _, _) => g, .Route(slice, _, _, _) => slice.gen }
+        if generation != gen { generation = gen; v.begin_generation(epoch) }
         match job {
-            .Partial(_, samples, stamp) => {
-                let active = false
-                voice_mailbox(d.mail) { mut m => active = m.task_active && m.speaking_gen == gen }
-                if active && (!v.stopped || v.stopped_gen != gen) && v.local_text(samples, [], .Some(stamp)) is .Some(text) {
-                    v.partial_text(text, gen)
-                }
-                voice_mailbox(d.mail) { mut m => m.partial_pending = false }
-            },
-            .Enroll(slice, token, sfx_only) => {
-                if token != 0 && token == active_enroll_gen {
-                    v.learn(slice, sfx_only, token, expected, mut speaker, mut enrollment)
-                    score_val = .None
-                }
-            },
-            .Route(slice, stamp, sfx_only, token) => {
-                v.confirm_token = token
-                if enroll_gen == 0 {
-                    let now = sys_now_ms()
-                    if (!v.ptt && now >= next_media_check) || token.is_some() {
-                        v.media_playing = media_other_app_output_active()
-                        next_media_check = now + 500
-                    }
-                    v.enrolled = profile.is_some()
-                    if profile is .Some(prof) {
-                        v.decode_scored(slice, stamp, sfx_only) {
-                            if score_val.is_none() || score_gen != gen || score_ms != slice.speech_ms {
-                                score_gen = gen
-                                score_ms = slice.speech_ms
-                                score_val = score_speaker(mut speaker, prof, slice.samples)
-                            }
-                            score_val
-                        }
-                    } else { v.decode(slice, stamp, sfx_only) }
-                }
+            .Partial(_, samples, stamp) => v.decode_partial(samples, stamp, gen),
+            .Route(slice, stamp, sfx_only, onset) => {
+                v.onset = onset ?? VoiceOnset {}
+                v.decode_route(slice, stamp, sfx_only, mut speaker, mut cache, mut learning)
+                if stamp.is_none() { voice_mailbox(d.mail) { mut m => m.finish_route(gen) } }
             },
         }
-        if job is .Enroll(_, _, _) || job is .Route(_, .None, _, _) { voice_mailbox(d.mail) { mut m =>
-            if m.spec_stats.enabled {
-                let stats = m.spec_stats
-                m.receipt("Spec hit=${stats.hits} reuse=${stats.reused} resume=${stats.discarded} skip=${stats.skipped}")
-            }
-            if m.routing_gen == gen { m.routing_gen = 0 }
-            m.refresh_routing()
-        } }
     }
 }
 
@@ -574,7 +616,7 @@ priv struct AmbientDecision {
 }
 
 priv fn VoiceMailbox.queue_voice(mut m: VoiceMailbox, epoch: u64, text: str, replace: bool) needs { LibDl, CoreSysApi } {
-    if m.stop || m.enroll_gen != 0 { return }
+    if m.stop { return }
     m.commands.push_back((epoch, text.clone(), replace))
     m.engaged_until_ms = sys_now_ms() + 3000
 }
@@ -644,27 +686,70 @@ fn VoiceSession.poll_admission(v: VoiceSession) -> bool needs { UiSystem, std.Un
     result is .Ambient
 }
 
-fn VoiceSession.route_text(mut v: VoiceSession, text: str, slice: fall.core.VoiceCommit, spec: bool, value: Option<f64> = .None) needs { UiSystem, std.Unsafe } {
-    v.route_text_scored(text, slice, spec) { value }
+priv fn VoiceSession.owner_match(v: VoiceSession, value: Option<f64>) -> bool {
+    let score = value ?? return false
+    std.f64.is_finite(score) && score >= (if v.media_playing { 0.55 } else { 0.50 })
 }
 
-fn VoiceSession.route_text_scored(mut v: VoiceSession, text: str, slice: fall.core.VoiceCommit, spec: bool, score: () -> Option<f64>) needs { UiSystem, std.Unsafe } {
+fn VoiceSession.route_text(mut v: VoiceSession, text: str, slice: fall.core.VoiceCommit, spec: bool, value: Option<f64> = .None) needs { UiSystem, std.Unsafe } {
+    v.route_text_scored(text, slice, spec) { _ => value }
+}
+
+priv fn VoiceSession.route_confirmation(v: VoiceSession, approve: bool, score: () -> Option<f64>) needs { UiSystem, std.Unsafe } {
+    if approve && !v.ptt {
+        let value = score()
+        if !v.ready || !v.owner_match(value) {
+            voice_mailbox(v.mail) { mut m => m.notice = "Press Tab to approve"; m.flash = m.notice.clone() }
+            return
+        }
+    }
+    voice_mailbox(v.mail) { mut m =>
+        if m.stop || v.epoch != input_stop_epoch() { return }
+        if approve && (v.confirm_token.is_none() || m.profile_gen != v.onset.profile_gen) { return }
+        if input_confirm_decide_voice(approve, v.confirm_token) {
+            m.receipt(if approve { "Approved by voice" } else { "Denied by voice" })
+        }
+    }
+}
+
+priv fn VoiceSession.route_walk(v: VoiceSession, command: fall.core.WalkVoice, session: u64, text: str, speech_ms: u64, score: () -> Option<f64>) needs { UiSystem, std.Unsafe } {
+    let dispatch = command is .Dispatch(_)
+    if !v.ptt {
+        let value = score()
+        if !v.ready || !v.owner_match(value) { v.ignored(value, speech_ms); return }
+    }
+    voice_mailbox(v.mail) { mut m =>
+        if m.stop || v.epoch != input_stop_epoch() { return }
+        if m.profile_gen != v.onset.profile_gen || (dispatch && input_confirm_is_waiting()) { return }
+        m.walk_commands.push_back(.Voice(fall.core.WalkVoiceEvent { session, action: command, text: text.clone(), onset_ms: v.onset.ms }))
+    }
+}
+
+priv fn VoiceSession.stop_recording(v: VoiceSession, session: u64) needs { UiSystem, std.Unsafe } {
+    voice_mailbox(v.mail) { mut m =>
+        if m.stop || v.epoch != input_stop_epoch() { return }
+        if m.walk_mode == .Recording && m.walk_session == session { m.walk_commands.push_back(.HardStop) }
+    }
+}
+
+fn VoiceSession.route_text_scored(mut v: VoiceSession, text: str, slice: fall.core.VoiceCommit, spec: bool, score: (bool) -> Option<f64>) needs { UiSystem, std.Unsafe } {
     if v.epoch != input_stop_epoch() { return }
     if v.stopped && v.stopped_gen == slice.gen && fall.core.is_early_stop_phrase(text) { return }
     let stopped = true
     let task_active = false
     let dialogue = false
-    let guide_active = false
     let drawings_visible = false
+    let walk = v.onset.mode
+    let session = v.onset.session
     let trusted = fall.core.is_trusted_local_transcript(text, slice.speech_ms)
     let reflex = trusted && fall.core.is_closed_reflex_phrase(text)
     voice_mailbox(v.mail) { mut m =>
         stopped = m.stop
         task_active = m.task_active
-        guide_active = m.guide_active
         drawings_visible = m.drawings_visible
         dialogue = m.dialogue_gen == slice.gen && slice.gen != 0
-        if !stopped && spec && reflex {
+        if walk != .Recording { walk = m.walk_mode; session = m.walk_session }
+        if !stopped && spec && reflex && walk != .Recording {
             m.fast_release_gen = slice.gen
             m.fast_release_seq = slice.spec_seq
         }
@@ -674,27 +759,25 @@ fn VoiceSession.route_text_scored(mut v: VoiceSession, text: str, slice: fall.co
     let confirming = v.confirm_token.is_some() || input_confirm_is_waiting()
     if reply != .None && confirming {
         if spec || !trusted { return }
-        let approve = reply == .Approve
-        let verify = (approve || v.ptt) && v.enrolled
-        let value: Option<f64> = if verify { score() } else { .None }
-        let threshold = if v.media_playing { 0.48 } else { 0.42 }
-        if verify && !((value ?? -1.0) >= threshold) {
-            v.ignored(value, slice.speech_ms)
-            return
-        }
-        voice_mailbox(v.mail) { mut m =>
-            if m.stop || m.enroll_gen != 0 || v.epoch != input_stop_epoch() { return }
-            if approve && (v.confirm_token.is_none() || (m.profile.is_some() && !v.enrolled)) { return }
-            if input_confirm_decide_voice(approve, v.confirm_token) {
-                m.receipt(if approve { "Approved by voice" } else { "Denied by voice" })
-            }
-        }
+        v.route_confirmation(reply == .Approve) { score(true) }
         return
     }
     let typing = !v.ptt && ui_human_typing()
     let action = fall.core.classify_transcript(text, fall.core.TranscriptContext { peak_milli: slice.peak_milli,
-        guide_active: guide_active && !confirming, drawings_visible,
+        walk, drawings_visible,
         in_dialogue: dialogue, task_active, is_live_mic: true, sim_mode: false, human_typing: typing })
+    if action is .Walk(command) {
+        if spec || !trusted { return }
+        v.route_walk(command, session, text, slice.speech_ms) { score(command is .Dispatch(_)) }
+        return
+    }
+    if walk == .Recording {
+        if action != .Stop { return }
+        if task_active { let _ = v.abort_once(slice.gen, spec); return }
+        if spec || !trusted { return }
+        v.stop_recording(session)
+        return
+    }
     let stop = action == .Stop || action == .StopAndRun
     if stop && !v.abort_once(slice.gen, false) { return }
     if spec || !trusted || action == .Stop || action == .Ignore { return }
@@ -703,25 +786,23 @@ fn VoiceSession.route_text_scored(mut v: VoiceSession, text: str, slice: fall.co
     let panel = action is .Panel(_)
     if v.epoch != input_stop_epoch() || (!v.ptt && !stop && !panel && ui_human_typing()) { return }
     if !v.ptt {
-        let value = score()
+        let value = score(false)
         let engaged = panel || dialogue || task_active || v.engaged()
-        let allowed = if stop { fall.core.voice_admit_remainder(value, fall.core.VoiceGateInput { speech_ms: slice.speech_ms, engaged, media_playing: v.media_playing }, prompt) }
-            else { fall.core.voice_admit(value, fall.core.VoiceAdmitInput { speech_ms: slice.speech_ms, engaged, action, media_playing: v.media_playing }, prompt) }
+        let allowed = fall.core.voice_admit(value, fall.core.VoiceAdmitInput { speech_ms: slice.speech_ms,
+            engaged, action, media_playing: v.media_playing, unseen: v.unseen }, prompt)
         if !allowed { v.ignored(value, slice.speech_ms); return }
         if v.epoch != input_stop_epoch() { return }
-        let require_review = v.media_playing && !v.enrolled && !engaged && slice.speech_ms >= 600 &&
+        let require_review = v.media_playing && (!v.ready || v.unseen) && !engaged && slice.speech_ms >= 600 &&
             !fall.core.has_wake_address(fall.core.normalize_voice_words(prompt))
         if !panel && (require_review || admit_voice_prompt(action, prompt, task_active, dialogue) is .Ambient) {
-            voice_mailbox(v.mail) { mut m => if !m.stop && m.enroll_gen == 0 { m.check_ambient(v.epoch, slice.gen, slice.speech_ms, prompt, require_review) } }
+            voice_mailbox(v.mail) { mut m => if !m.stop { m.check_ambient(v.epoch, slice.gen, slice.speech_ms, prompt, require_review) } }
             return
         }
     }
     if action is .Panel(cmd) {
         voice_mailbox(v.mail) { mut m =>
-            if m.stop || m.enroll_gen != 0 || v.epoch != input_stop_epoch() { return }
-            if cmd == .ClearDrawings {
-                if !m.drawings_visible { return }
-            } else if !m.guide_active || input_confirm_is_waiting() { return }
+            if m.stop || v.epoch != input_stop_epoch() { return }
+            if !m.drawings_visible { return }
             m.panel_actions.push_back(cmd)
         }
         return
@@ -729,6 +810,8 @@ fn VoiceSession.route_text_scored(mut v: VoiceSession, text: str, slice: fall.co
     let replace = stop || (v.stopped && v.stopped_gen == slice.gen)
     voice_mailbox(v.mail) { mut m =>
         if m.stop { return }
+        v.learnable = !v.sfx_only && !v.onset.media && !v.media_playing && slice.speech_ms >= 900 && m.profile_gen == v.onset.profile_gen
+        if v.learnable { v.addressed = fall.core.has_wake_address(fall.core.normalize_voice_words(prompt)) }
         m.queue_voice(v.epoch, prompt, replace)
     }
 }
@@ -860,7 +943,18 @@ priv fn queue_commit(id: u64, send: std.sync.Sink<(u64, VoiceDecode)>, mut pendi
     else if !sfx_only { voice_mailbox(id) { mut m => m.notice = "Speech queue full"; m.routing_gen = 0; m.refresh_routing() } }
 }
 
-priv fn ui_live_voice(id: u64) needs { UiSystem, AxApi, StereoHal, AudioCallbacks, SileroBlas, AsrWorker, std.sys.Threads, std.Unsafe, std.sys.Env, std.sys.Fs } {
+priv fn voice_onset(id: u64, gen: u64, now: u64, bluetooth: bool) -> VoiceOnset needs { UiSystem, std.Unsafe, MediaHal } {
+    let token = input_confirm_token()
+    let onset = VoiceOnset {}
+    voice_mailbox(id) { mut m => onset = m.capture_onset(gen, now, token) }
+    onset.media = media_other_app_output_active()
+    onset.bluetooth = bluetooth
+    let key = input_last_human_key_ms()
+    onset.human_recent = (key != 0 && draw_age(now, key) <= 10_000) || input_human_state().idle_ms <= 10_000
+    onset
+}
+
+priv fn ui_live_voice(id: u64) needs { MediaHal, UiSystem, AxApi, StereoHal, AudioCallbacks, SileroBlas, AsrWorker, std.sys.Threads, std.Unsafe, std.sys.Env, std.sys.Fs } {
     let sleep = dl_sym(DL_RTLD_DEFAULT, "usleep")
     let override = false
     let ptt = false
@@ -881,7 +975,6 @@ priv fn ui_live_voice(id: u64) needs { UiSystem, AxApi, StereoHal, AudioCallback
     let framer = fall.core.AudioFramer.new()
     let pipeline = fall.core.VoicePipeline.new()
     let hold = PttHold { audio: fall.core.PttCapture.new(), press: input_shortcut_edges().press_seq }
-    let gated = ptt
     let tap_live = false
     let spectrum = fall.core.VoiceSpectrum.new()
     let visual = fall.core.VoiceVisual {}
@@ -922,19 +1015,16 @@ priv fn ui_live_voice(id: u64) needs { UiSystem, AxApi, StereoHal, AudioCallback
         startup_retries = 3
         recovery.retry(recovery.last_frame)
     } else { voice_mailbox(id) { mut m => m.started = true } }
-    let enroll_token = 0u64
-    let confirm_token: Option<u64> = .None
+    let onset = VoiceOnset {}
     let epoch = input_stop_epoch()
     let out: Vec<f32> = []
     loop {
-        let enroll_gen = 0u64
         let rel_gen: u64 = 0
         let rel_seq: u64 = 0
         voice_mailbox(id) { mut m =>
             if pipeline.vad.generation > m.screen_gen { voice_take_screen(mut m, screen) }
             stop = m.stop
-            enroll_gen = m.enroll_gen
-            if ptt && enroll_gen == 0 {
+            if ptt {
                 m.speaking_gen = if hold.audio.active { pipeline.vad.generation } else { 0 }
                 m.sfx_only = false
             }
@@ -948,18 +1038,9 @@ priv fn ui_live_voice(id: u64) needs { UiSystem, AxApi, StereoHal, AudioCallback
         if rel_gen != 0 { let _ = pipeline.use_short_endpoint(rel_gen, rel_seq) }
         let _ = LibDl.sleep_us(sleep, 8000)
         let now = sys_now_ms()
-        if gated != (ptt && enroll_gen == 0) {
-            gated = !gated
-            hold = PttHold { audio: fall.core.PttCapture.new(), press: input_shortcut_edges().press_seq }
-            framer = fall.core.AudioFramer.new()
-            let generation = pipeline.vad.generation
-            pipeline = fall.core.VoicePipeline.new()
-            pipeline.vad.generation = generation
-            reset_detector(mut detector, mut hyst)
-        }
         out.clear()
         let frames = 0u64
-        if gated {
+        if ptt {
             let edges = input_shortcut_edges()
             let operational = input_tap_operational()
             if tap_live && !operational {
@@ -971,15 +1052,15 @@ priv fn ui_live_voice(id: u64) needs { UiSystem, AxApi, StereoHal, AudioCallback
             if operational && hold.onset(edges) {
                 pipeline.vad.generation += 1
                 epoch = input_stop_epoch()
-                confirm_token = input_confirm_token()
+                onset = voice_onset(id, pipeline.vad.generation, now, route_bt)
                 voice_screen_start(prefetching, screen, pipeline.vad.generation)
-                voice_mailbox(id) { mut m => m.latch_dialogue(pipeline.vad.generation, now) }
             }
             if capture != 0 { frames = audio_capture_drain_16k(capture, mut out) }
             // Release is independent of microphone health, including an empty drain during retry.
             if operational && hold.drain(mut framer, out, edges, pipeline.vad.generation) is .Some(slice) {
                 voice_mailbox(id) { mut m => m.routing = true; m.routing_gen = slice.gen }
-                queue_commit(id, send, mut pending, (epoch, VoiceDecode.Route(move slice, .None, false, confirm_token)), false)
+                onset.media_commit = media_other_app_output_active()
+                queue_commit(id, send, mut pending, (epoch, VoiceDecode.Route(move slice, .None, false, .Some(onset))), false)
             }
             level = hold.level
         }
@@ -995,6 +1076,7 @@ priv fn ui_live_voice(id: u64) needs { UiSystem, AxApi, StereoHal, AudioCallback
             if lid_due { lid_changed_ms = 0 }
             let (selected, uid, bluetooth) = audio_selected_input_route()
             if route_changed(health.device_id, route_uid, selected, uid) {
+                route_bt = bluetooth
                 route_id = selected
                 route_uid = move uid
                 stereo.release()
@@ -1027,7 +1109,7 @@ priv fn ui_live_voice(id: u64) needs { UiSystem, AxApi, StereoHal, AudioCallback
             recovery = VoiceRecovery { last_frame: sys_now_ms(), delay: recovery.delay }
             continue
         }
-        if !gated && !switched { frames = audio_capture_drain_16k(capture, mut out) }
+        if !ptt && !switched { frames = audio_capture_drain_16k(capture, mut out) }
         let reopen = switched || recovery.observe(now, frames, health)
         let action = watchdog.observe(now, fall.core.MicFrame { frames: out.len(), all_zero: fall.core.samples_all_zero(out), in_speech: vad_active })
         if action == .Check {
@@ -1064,7 +1146,7 @@ priv fn ui_live_voice(id: u64) needs { UiSystem, AxApi, StereoHal, AudioCallback
             continue
         }
         if frames == 0 { continue }
-        if gated { visual = spectrum.push(out, hold.audio.active); continue }
+        if ptt { visual = spectrum.push(out, hold.audio.active); continue }
         for window in framer.push(out.view_of()) {
             let (rms, milli) = fall.core.window_rms_milli(window.view_of())
             let in_speech = pipeline.vad.in_speech
@@ -1080,7 +1162,7 @@ priv fn ui_live_voice(id: u64) needs { UiSystem, AxApi, StereoHal, AudioCallback
             if !in_speech && pipeline.vad.in_speech {
                 sfx_guard.on_onset(sfx_mask, now, in_speech)
                 epoch = input_stop_epoch()
-                confirm_token = input_confirm_token()
+                onset = voice_onset(id, pipeline.vad.generation, now, route_bt)
                 voice_screen_start(prefetching, screen, pipeline.vad.generation)
             }
             if pipeline.vad.in_speech { sfx_guard.on_progress(sfx_mask, now, pipeline.vad.silence_ms) }
@@ -1089,7 +1171,6 @@ priv fn ui_live_voice(id: u64) needs { UiSystem, AxApi, StereoHal, AudioCallback
             let partial = false
             let committing = event is .Commit(_)
             voice_mailbox(id) { mut m =>
-                if !in_speech && pipeline.vad.in_speech { m.latch_dialogue(pipeline.vad.generation, now); enroll_token = enroll_gen }
                 m.sfx_only = sfx_only
                 if committing && !sfx_only {
                     m.routing = true
@@ -1114,12 +1195,12 @@ priv fn ui_live_voice(id: u64) needs { UiSystem, AxApi, StereoHal, AudioCallback
                 },
                 .Speculate(slice) => {
                     transcribe_asr_preempt()
-                    if enroll_token == 0 && pending.is_none() { let _ = send.try_send((epoch, VoiceDecode.Route(move slice, .Some(transcribe_asr_stamp()), sfx_only, confirm_token))) }
+                    if pending.is_none() { let _ = send.try_send((epoch, VoiceDecode.Route(move slice, .Some(transcribe_asr_stamp()), sfx_only, .Some(onset)))) }
                 },
                 .Commit(slice) => {
                     transcribe_asr_preempt()
-                    let job = if enroll_token != 0 { VoiceDecode.Enroll(move slice, enroll_token, sfx_only) }
-                        else { VoiceDecode.Route(move slice, .None, sfx_only, confirm_token) }
+                    onset.media_commit = media_other_app_output_active()
+                    let job = VoiceDecode.Route(move slice, .None, sfx_only, .Some(onset))
                     queue_commit(id, send, mut pending, (epoch, move job), sfx_only)
                 },
                 _ => {},
@@ -1160,12 +1241,12 @@ pub fn bf_hud_voice(id: u64) {
     let slot: u64 = 0
     voice_mailbox(id) { mut m => slot = std.mem.replace(mut m.decoder_id, 0) }
     if slot != 0 {
-        provide { std.Unsafe } { provide { UiSystem, AxApi, MediaHal.Live, SpeakerApi, std.sys.Host, std.sys.Threads.Live, http.DnsLookup, SttJobs.Live, NetWorker.Live, DeciderNet.Live } {
+        provide { std.Unsafe } { provide { UiSystem, AxApi, SpeakerApi, std.sys.Host, std.sys.Threads.Live, http.DnsLookup, SttJobs.Live, NetWorker.Live, DeciderNet.Live } {
             VoiceDecoder.run(std.hot.box_into_inner<VoiceDecoder>(slot))
         } }
         return
     }
-    provide { std.Unsafe } { provide { UiSystem, AxApi, StereoApi, StereoHal.Live, AudioCallbacks, SileroBlas, AsrWorker, std.sys.Host, std.sys.Threads.Live } {
+    provide { std.Unsafe } { provide { UiSystem, AxApi, MediaHal.Live, StereoApi, StereoHal.Live, AudioCallbacks, SileroBlas, AsrWorker, std.sys.Host, std.sys.Threads.Live } {
         voice_configure(id)
         ui_live_voice(id)
     } }
@@ -1176,22 +1257,29 @@ pub fn bf_hud_voice(id: u64) {
 
 fn UiState.start_voice(mut s: UiState) needs { UiSystem } {
     if s.voice != 0 { s.stop_voice() }
-    match std.hot.try_box_new_shared(VoiceMailbox { profile: s.voice_profile.clone(), profile_path: s.voice_profile_path.clone(), lid_ctx: s.lid_ctx, ptt: s.shortcut.mode == .PushToTalk, task_active: s.queues.task != 0, last_reply: voice_clip(s.last_reply, 240), commands: std.VecDeque.new() }) {
+    match std.hot.try_box_new_shared(VoiceMailbox { profile: s.voice_profile.clone(), profile_rev: s.profile_rev, model_available: s.model_available, profile_path: s.voice_profile_path.clone(), lid_ctx: s.lid_ctx, ptt: s.shortcut.mode == .PushToTalk, task_active: s.queues.task != 0, last_reply: voice_clip(s.last_reply, 240), commands: std.VecDeque.new() }) {
         .Ok(id) => { s.voice = id; ui_dispatch(std.ffi.CFn.raw(UiApi.voice()), id) },
         .Err(_) => { let _ = s.hud.step(.CaptureFailed(s.hud.capture_epoch)); s.status_text("Voice worker unavailable") },
     }
 }
 
+priv fn UiState.copy_voice_profile(mut s: UiState, m: VoiceMailbox) {
+    s.voice_profile = m.profile.clone()
+    s.profile_rev = m.profile_rev
+    s.model_available = m.model_available
+}
+
 fn UiState.stop_voice(mut s: UiState) needs { ObjcApi } {
-    s.cancel_voice_enrollment()
     if s.voice == 0 { return }
     let failed = false
     voice_mailbox(s.voice) { mut m =>
         failed = m.failed
         m.stop = true
+        s.copy_voice_profile(m)
         m.visual = fall.core.VoiceVisual {}
         m.clear_dialogue()
     }
+    s.sync_voice_menu()
     if failed { let _ = std.hot.try_box_into_inner<VoiceMailbox>(s.voice) }
     s.closing_voice = s.voice
     s.voice = 0
@@ -1224,6 +1312,7 @@ priv fn fade_stalled_visual(mut v: fall.core.VoiceVisual, age: u64) {
 fn UiState.poll_voice(mut s: UiState, now: u64) needs { UiSystem, std.Unsafe } {
     if s.voice == 0 { return }
     let failed = false
+    let profile_changed = false
     let failure = ""
     let started = false
     let notice = ""
@@ -1232,6 +1321,8 @@ fn UiState.poll_voice(mut s: UiState, now: u64) needs { UiSystem, std.Unsafe } {
     voice_mailbox(s.voice) { mut m =>
         failed = m.failed
         if failed { failure = m.failure.clone() }
+        profile_changed = s.profile_rev != m.profile_rev || s.model_available != m.model_available
+        if profile_changed { s.copy_voice_profile(m) }
         started = m.started
         m.started = false
         s.level = m.level
@@ -1243,6 +1334,7 @@ fn UiState.poll_voice(mut s: UiState, now: u64) needs { UiSystem, std.Unsafe } {
         for entry in m.receipts { s.record_activity(entry) }
         m.receipts.clear()
         commands = std.mem.replace(mut m.commands, std.VecDeque.new())
+        while m.walk_commands.pop_front() is .Some(command) { s.panels.walk.commands.push_back(move command) }
     }
     if s.visual.hops != s.visual_last_hops {
         s.visual_last_hops = s.visual.hops
@@ -1257,8 +1349,7 @@ fn UiState.poll_voice(mut s: UiState, now: u64) needs { UiSystem, std.Unsafe } {
         return
     }
     if started { s.event(.CaptureStarted(s.hud.capture_epoch)) }
-    s.poll_voice_enrollment(now)
-    if s.learning() { return }
+    if profile_changed { s.sync_voice_menu() }
     loop {
         let (epoch, text, replace) = commands.pop_front() ?? break
         let _ = s.submit(text, .Drive, !replace, .Some(epoch))
