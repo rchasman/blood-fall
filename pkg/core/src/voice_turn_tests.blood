@@ -1,0 +1,307 @@
+namespace fall.core
+
+priv fn turn_say(mut s: VoiceTurnState, text: str, at_ms: u64 = 1000, physical: bool = false) -> Vec<VoiceTurnEffect> {
+    voice_turn_step(mut s, .UserSpeech { onset_ms: at_ms, speech_echo: false, text: text.clone(), at_ms, physical_input: physical })
+}
+
+priv fn turn_prompt(mut s: VoiceTurnState, details: bool = true) -> Vec<VoiceTurnEffect> {
+    let prompt_id = s.next_utterance_id
+    voice_turn_step(mut s, .QueueApprovalPrompt { prompt_id, required_key_chunks: 1, text: "Send to Sam?", duration_ms: 200, has_key_details: details, at_ms: 10 })
+}
+
+priv fn turn_progress(mut s: VoiceTurnState, id: u64, ms: u64, finished: bool, at_ms: u64) -> Vec<VoiceTurnEffect> {
+    voice_turn_step(mut s, .PlaybackProgress { utterance_id: id, played_ms: ms, finished, at_ms })
+}
+
+priv fn turn_observe(mut s: VoiceTurnState, start: u64, changed: bool) -> Vec<VoiceTurnEffect> {
+    voice_turn_step(mut s, .ObservationVerified { revision_epoch: 1, action_id: 1, obs_start_ms: start, ui_changed: changed, completed_goal: "save", summary: "Done", duration_ms: 100 })
+}
+
+test "active backchannels preserve work, epoch and in-flight speech" {
+    let s = VoiceTurnState { task_active: true, pending_goals: ["send"] }
+    assert s.state == .Listen && s.revision_epoch == 1
+    assert turn_prompt(mut s) == [.SpeakPrompt { utterance_id: 1, text: "Send to Sam?" }]
+    assert s.state == .Response
+    let phrases = ["Uh-huh!", "uh huh", "mm-hmm", "mm hmm", "mhm", "okay", "ok", "yeah", "yep", "got it", "right", "sure"]
+    for text in phrases {
+        assert voice_classify_backchannel(text)
+        assert turn_say(mut s, text, 1000, true) == [.BackchannelIgnored]
+        assert s.state == .Backchannel && s.task_active && s.revision_epoch == 1
+        assert s.pending_goals == ["send"] && s.playback.active_utterance_id == 1
+    }
+    assert s.event_seq == phrases.len() + 1 && !voice_classify_backchannel("okay cancel")
+}
+
+test "voice revisions distinguish exact verbs from unrelated and uncertain words" {
+    for text in ["stop", "cancel", "abort", "never mind", "nevermind"] { assert voice_classify_revision(text) == .Cancel }
+    for text in ["instead send", "Actually, save", "change the date to Friday", "replace it"] { assert voice_classify_revision(text) == .Replace }
+    for text in ["make it green", "use this", "switch to mail", "change the color"] { assert voice_classify_revision(text) == .Amend }
+    for text in ["also send", "and then save", "plus email", "after that quit"] { assert voice_classify_revision(text) == .Append }
+    assert voice_classify_revision("useful tips") == .Unrelated
+    assert voice_classify_revision("wait what about the other one") == .Ambiguous
+    assert voice_classify_revision("hmm maybe") == .Ambiguous
+}
+
+test "all revisions invalidate real linear approvals, release input and require uncertain delivery evidence" {
+    for text in ["cancel", "instead save", "use blue", "also send"] {
+        for delivery in [ActionDeliveryState.Partial, ActionDeliveryState.Uncertain] {
+            let s = VoiceTurnState { task_active: true, verified_goals: ["open"], pending_goals: ["edit", "close"] }
+            let fp = "AXButton|Save|10,20,80,30|0"
+            let token = mint_auto_approval(.Click(.Element(3)), fp, s.revision_epoch, 100)
+            assert voice_approval_epoch_valid(s, 1)
+            let _ = voice_turn_step(mut s, .ActionReceipt { revision_epoch: 1, action_id: 1, receipt_ms: 200, delivery, held_inputs: true })
+            let _ = voice_turn_step(mut s, .QueueAck { text: "Okay", duration_ms: 200, at_ms: 250 })
+            let effects = turn_say(mut s, text, 1000, true)
+            let kind = voice_classify_revision(text)
+            assert effects.contains(.FlushAudio { utterance_id: 1 }) && effects.contains(.ReleaseHeldInputs)
+            assert effects.contains(.InvalidateApprovals { new_epoch: 2 }) && effects.contains(.ReobserveBeforeRetry)
+            assert effects.contains(.ApplyRevision { kind, text: text.clone(), revision_epoch: 2 })
+            assert !s.drag_or_chord_held && s.needs_reobserve && s.verified_goals == ["open"]
+            assert !voice_approval_epoch_valid(s, 1) && voice_approval_epoch_valid(s, 2)
+            assert s.task_active == (kind != .Cancel)
+            match kind {
+                .Cancel => assert s.pending_goals.is_empty(),
+                .Replace => assert s.pending_goals == ["instead save"],
+                .Amend => assert s.pending_goals == ["use blue", "close"],
+                .Append => assert s.pending_goals == ["edit", "close", "also send"],
+                _ => assert false,
+            }
+            let stale: bool = try {
+                let _ = Approval.consume(move token, fp, s.revision_epoch, 1100)?
+                false
+            } catch {
+                ApprovalError.Stale => true,
+                ApprovalError.Denied | ApprovalError.Blocked(_) => false,
+            }
+            assert stale
+            assert turn_observe(mut s, 1200, true).is_empty() && s.verified_goals == ["open"]
+        }
+    }
+}
+
+test "ambiguous and unrecognized interruptions pause without overwriting the pending plan" {
+    for text in ["wait what about the other one", "hmm maybe", "something different"] {
+        let s = VoiceTurnState { task_active: true, pending_goals: ["save"], verified_goals: ["open"] }
+        let effects = turn_say(mut s, text)
+        assert effects.len() == 2 && effects[0] is .PauseAtSafeBoundary { .. } && effects[1] is .AskClarification { .. }
+        assert s.paused_for_clarification && s.pending_goals == ["save"] && s.verified_goals == ["open"]
+        assert s.revision_epoch == 1 && s.task_active
+        let _ = turn_say(mut s, "use blue", 1100, true)
+        assert !s.paused_for_clarification && s.pending_goals == ["use blue"] && !s.needs_reobserve
+    }
+}
+
+test "done requires a fresh receipt, a strictly later observation, and a transition exactly once" {
+    let s = VoiceTurnState { task_active: true, pending_goals: ["save", "close"] }
+    assert turn_observe(mut s, 1, true).is_empty()
+    let _ = voice_turn_step(mut s, .ActionReceipt { revision_epoch: 1, action_id: 1, receipt_ms: 100, delivery: .Confirmed, held_inputs: false })
+    let _ = voice_turn_step(mut s, .ActionReceipt { revision_epoch: 1, action_id: 1, receipt_ms: 90, delivery: .Partial, held_inputs: true })
+    assert s.last_receipt_ms == 100 && s.last_delivery == .Confirmed && !s.drag_or_chord_held
+    assert turn_observe(mut s, 99, true).is_empty() && turn_observe(mut s, 100, true).is_empty()
+    assert turn_observe(mut s, 101, false).is_empty() && s.verified_goals.is_empty()
+    assert turn_observe(mut s, 102, true) == [.SpeakVerified { utterance_id: 1, text: "Done" }]
+    assert s.verified_goals == ["save"] && s.pending_goals == ["close"] && s.task_active
+    assert turn_observe(mut s, 103, true).is_empty() && s.verified_goals.len() == 1
+    let _ = voice_turn_step(mut s, .ActionReceipt { revision_epoch: 1, action_id: 1, receipt_ms: 100, delivery: .Confirmed, held_inputs: false })
+    assert turn_observe(mut s, 104, true).is_empty() && s.verified_goals == ["save"]
+}
+
+test "playback uses cumulative FIFO progress and a hard 400 ms cap for all speech" {
+    let s = VoiceTurnState { pending_goals: ["save"] }
+    assert turn_prompt(mut s).len() == 1
+    assert voice_turn_step(mut s, .QueueAck { text: "Okay", duration_ms: 200, at_ms: 11 }) == [.SpeakAck { utterance_id: 2, text: "Okay" }]
+    assert s.playback.queued_ahead_ms == VOICE_PLAYBACK_LOOKAHEAD_CAP_MS && s.playback.queued_ahead_ms == 400
+    assert voice_turn_step(mut s, .QueueAck { text: "No", duration_ms: 1, at_ms: 12 }).is_empty()
+    assert voice_turn_step(mut s, .QueueAck { text: "No", duration_ms: 18446744073709551615u64, at_ms: 12 }).is_empty()
+    let _ = voice_turn_step(mut s, .ActionReceipt { revision_epoch: 1, action_id: 1, receipt_ms: 12, delivery: .Confirmed, held_inputs: false })
+    assert turn_observe(mut s, 13, true).is_empty() && s.verified_goals == ["save"]
+    assert turn_prompt(mut s).is_empty() && s.next_utterance_id == 3
+    let _ = turn_progress(mut s, 2, 200, true, 30)
+    assert s.playback.played_ids.is_empty()
+    let _ = turn_progress(mut s, 1, 75, false, 85)
+    let _ = turn_progress(mut s, 1, 75, false, 86)
+    let _ = turn_progress(mut s, 1, 50, false, 87)
+    assert s.playback.queued_ahead_ms == 325 && s.playback.segments[0].played_ms == 75
+    let _ = turn_progress(mut s, 1, 200, true, 210)
+    assert s.playback.active_utterance_id == 2 && s.playback.queued_ahead_ms == 200
+    let _ = turn_progress(mut s, 2, 200, true, 410)
+    assert s.playback.played_ids == [1u64, 2u64] && s.playback.queued_ahead_ms == 0 && s.state == .Listen
+    assert !voice_prompt_key_details_heard(s)
+}
+
+test "each privacy exclusion flushes every unfinished segment, excludes speech and drops late callbacks after reopening" {
+    for privacy in [VoicePrivacyState { locked: true }, VoicePrivacyState { asleep: true }, VoicePrivacyState { secure_input: true }, VoicePrivacyState { blocked_app: true }] {
+        let s = VoiceTurnState {}
+        assert privacy.is_blocked() && !s.privacy.is_blocked()
+        let _ = turn_prompt(mut s)
+        let _ = voice_turn_step(mut s, .QueueAck { text: "Okay", duration_ms: 150, at_ms: 20 })
+        let _ = turn_progress(mut s, 1, 50, false, 60)
+        let _ = voice_turn_step(mut s, .ActionReceipt { revision_epoch: 1, action_id: 1, receipt_ms: 65, delivery: .Confirmed, held_inputs: false })
+        assert voice_turn_step(mut s, .PrivacyChanged { privacy, at_ms: 70 }) == [.FlushAudio { utterance_id: 1 }]
+        assert s.state == .Silence && s.playback.cancelled_ids == [1u64, 2u64]
+        assert s.playback.queued_ahead_ms == 0 && s.playback.active_utterance_id == 0
+        assert turn_prompt(mut s).is_empty() && turn_observe(mut s, 80, true).is_empty()
+        assert voice_turn_step(mut s, .QueueAck { text: "Okay", duration_ms: 10, at_ms: 90 }).is_empty()
+        assert turn_say(mut s, "yes", 95, true)[0] is .RejectSpokenApproval { .. }
+        let _ = voice_turn_step(mut s, .PrivacyChanged { privacy: .{}, at_ms: 100 })
+        assert turn_progress(mut s, 1, 200, true, 210).is_empty() && turn_progress(mut s, 2, 150, true, 360).is_empty()
+        assert s.playback.played_ids.is_empty() && s.verified_goals.is_empty() && !voice_prompt_key_details_heard(s)
+        for segment in s.playback.segments { assert segment.cancelled && !segment.played }
+    }
+}
+
+test "physical input cannot substitute for a complete uncancelled prompt with key details" {
+    let s = VoiceTurnState {}
+    let unheard = turn_say(mut s, "yes", 1, true)
+    assert unheard.len() == 1 && unheard[0] is .RejectSpokenApproval { .. }
+    let _ = turn_prompt(mut s, false)
+    let _ = turn_progress(mut s, 1, 200, true, 210)
+    assert turn_say(mut s, "approve")[0] is .RejectSpokenApproval { .. }
+    let _ = turn_prompt(mut s)
+    let _ = turn_progress(mut s, 2, 100, false, 1100)
+    assert turn_say(mut s, "confirm", 1101, true)[0] is .RejectSpokenApproval { .. }
+    assert voice_turn_step(mut s, .BargeIn { at_ms: 1102, physical_input: true }) == [.FlushAudio { utterance_id: 2 }]
+    let _ = turn_progress(mut s, 2, 200, true, 1200)
+    assert s.playback.played_ids == [1u64] && s.playback.cancelled_ids == [2u64]
+    let _ = turn_prompt(mut s)
+    let _ = turn_progress(mut s, 3, 100, true, 1300)
+    assert !voice_prompt_key_details_heard(s) && turn_say(mut s, "do it", 2000, true)[0] is .RejectSpokenApproval { .. }
+}
+
+test "spoken approval rejects echo, permits physical corroboration and consumes only the latest prompt" {
+    for text in ["yes", "approve", "confirm", "go ahead", "do it"] {
+        let s = VoiceTurnState {}
+        let _ = turn_prompt(mut s)
+        let _ = turn_progress(mut s, 1, 200, true, 210)
+        assert voice_prompt_key_details_heard(s) && s.playback.echo_tail_ms == 350
+        assert turn_say(mut s, text, 209)[0] is .RejectSpokenApproval { .. }
+        assert turn_say(mut s, text, 560)[0] is .RejectSpokenApproval { .. }
+        assert turn_say(mut s, text, 561) == [.AcceptApproval { revision_epoch: 1 }]
+        assert turn_say(mut s, text, 562)[0] is .RejectSpokenApproval { .. }
+    }
+    let s = VoiceTurnState {}
+    let _ = turn_prompt(mut s)
+    let _ = turn_progress(mut s, 1, 200, true, 210)
+    let _ = voice_turn_step(mut s, .QueueAck { text: "Hello", duration_ms: 100, at_ms: 1000 })
+    assert turn_say(mut s, "yes", 1001)[0] is .RejectSpokenApproval { .. }
+    assert turn_say(mut s, "yes", 1002, true) == [.AcceptApproval { revision_epoch: 1 }]
+    let _ = turn_progress(mut s, 2, 100, true, 1100)
+    let _ = turn_prompt(mut s)
+    let _ = turn_progress(mut s, 3, 200, true, 1400)
+    let _ = turn_say(mut s, "actually close", 1500, true)
+    assert turn_say(mut s, "yes", 2000, true)[0] is .RejectSpokenApproval { .. }
+}
+
+test "stale receipts release late holds without arming or replacing current evidence" {
+    let s = VoiceTurnState { revision_epoch: 2, pending_goals: ["save"] }
+    for held in [false, true] {
+        let effects = voice_turn_step(mut s, .ActionReceipt { revision_epoch: 1, action_id: 8, receipt_ms: 500, delivery: .Confirmed, held_inputs: held })
+        assert effects.contains(.ReleaseHeldInputs) == held && !s.receipt_pending && s.last_receipt_ms == 0
+    }
+    let _ = voice_turn_step(mut s, .ActionReceipt { revision_epoch: 2, action_id: 9, receipt_ms: 100, delivery: .Confirmed, held_inputs: false })
+    let _ = voice_turn_step(mut s, .ActionReceipt { revision_epoch: 1, action_id: 8, receipt_ms: 501, delivery: .Partial, held_inputs: false })
+    assert s.last_receipt_ms == 100 && s.last_receipt_epoch == 2 && s.last_receipt_action_id == 9
+    for epoch in [1u64, 2u64] {
+        let id = if epoch == 1 { 9u64 } else { 8u64 }
+        assert voice_turn_step(mut s, .ObservationVerified { revision_epoch: epoch, action_id: id, obs_start_ms: 600, ui_changed: true, completed_goal: "save", summary: "Done", duration_ms: 100 }).is_empty()
+        assert s.receipt_pending && s.verified_goals.is_empty()
+    }
+}
+
+test "unknown goal cannot consume evidence or announce success" {
+    let s = VoiceTurnState { pending_goals: ["close"] }
+    let _ = voice_turn_step(mut s, .ActionReceipt { revision_epoch: 1, action_id: 1, receipt_ms: 100, delivery: .Confirmed, held_inputs: false })
+    assert turn_observe(mut s, 200, true).is_empty()
+    assert s.receipt_pending && s.verified_goals.is_empty() && s.pending_goals == ["close"]
+}
+
+test "current recovery observation clears the retry barrier without a receipt or success speech" {
+    let s = VoiceTurnState { pending_goals: ["save"], last_delivery: .Uncertain, last_receipt_ms: 100 }
+    let _ = turn_say(mut s, "also close")
+    assert s.needs_reobserve && !s.receipt_pending
+    assert turn_observe(mut s, 1100, true).is_empty() && s.needs_reobserve
+    assert voice_turn_step(mut s, .ObservationVerified { revision_epoch: 2, action_id: 0, obs_start_ms: 1200, ui_changed: false, completed_goal: "save", summary: "Done", duration_ms: 100 }).is_empty()
+    assert !s.needs_reobserve && s.verified_goals.is_empty() && s.pending_goals == ["save", "also close"]
+}
+
+test "stop while blocked cancels silently and releases held input" {
+    for text in ["stop", "cancel"] {
+        let s = VoiceTurnState { privacy: .{ locked: true }, state: .Silence, pending_goals: ["save"], task_active: true, drag_or_chord_held: true }
+        let effects = turn_say(mut s, text)
+        assert effects == [.ReleaseHeldInputs, .InvalidateApprovals { new_epoch: 2 }, .ApplyRevision { kind: .Cancel, text: text.clone(), revision_epoch: 2 }]
+        assert s.state == .Silence && !s.task_active && s.pending_goals.is_empty() && s.revision_epoch == 2
+    }
+}
+
+test "explicit denial disarms an idle prompt before a later yes" {
+    for text in ["no", "nope", "deny", "don't", "do not", "reject"] {
+        let s = VoiceTurnState {}
+        let _ = turn_prompt(mut s)
+        let _ = turn_progress(mut s, 1, 200, true, 210)
+        assert turn_say(mut s, text) == [.RejectSpokenApproval { reason: "denied" }]
+        assert !voice_prompt_key_details_heard(s) && turn_say(mut s, "yes", 1100)[0] is .RejectSpokenApproval { .. }
+    }
+}
+
+test "prompt TTL includes the deadline but clears expired approvals" {
+    for expired in [true, false] {
+        let s = VoiceTurnState {}
+        let _ = turn_prompt(mut s)
+        let _ = turn_progress(mut s, 1, 200, true, 210)
+        if expired {
+            assert turn_say(mut s, "yes", 15011, true) == [.RejectSpokenApproval { reason: "prompt_expired" }]
+            assert !voice_prompt_key_details_heard(s)
+        } else { assert turn_say(mut s, "yes", 15010) == [.AcceptApproval { revision_epoch: 1 }] }
+    }
+}
+
+priv fn turn_chunk(mut s: VoiceTurnState, at_ms: u64) -> Vec<VoiceTurnEffect> {
+    voice_turn_step(mut s, .QueueApprovalPrompt { prompt_id: 7, required_key_chunks: 2, text: "Details", duration_ms: 300, has_key_details: true, at_ms })
+}
+
+test "two key chunks exceed lookahead in total but require both full completions" {
+    let gap = VoiceTurnState {}
+    let _ = turn_chunk(mut gap, 10)
+    let _ = turn_progress(mut gap, 1, 300, true, 310)
+    assert !voice_prompt_key_details_heard(gap) && turn_say(mut gap, "yes", 1000)[0] is .RejectSpokenApproval { .. }
+    for cancelled in [true, false] {
+        let s = VoiceTurnState {}
+        assert turn_chunk(mut s, 10).len() == 1
+        let _ = turn_progress(mut s, 1, 200, false, 210)
+        assert turn_chunk(mut s, 210).len() == 1 && s.playback.queued_ahead_ms == 400
+        let _ = turn_progress(mut s, 1, 300, true, 310)
+        assert !voice_prompt_key_details_heard(s) && turn_say(mut s, "yes", 320, true)[0] is .RejectSpokenApproval { .. }
+        if cancelled { let _ = voice_turn_step(mut s, .BargeIn { at_ms: 400, physical_input: true }) }
+        let _ = turn_progress(mut s, 2, 300, true, 610)
+        assert voice_prompt_key_details_heard(s) == !cancelled
+        assert turn_say(mut s, "yes", 1000).contains(.AcceptApproval { revision_epoch: 1 }) == !cancelled
+    }
+}
+
+test "onset and echo evidence suppress clarification, revision, denial and approval echoes" {
+    let s = VoiceTurnState { task_active: true, pending_goals: ["save"] }
+    let _ = turn_prompt(mut s)
+    assert turn_say(mut s, "something else", 100).is_empty()
+    let _ = turn_progress(mut s, 1, 200, true, 210)
+    for text in ["something else", "instead close", "no", "yes", "stop"] {
+        let effects = voice_turn_step(mut s, .UserSpeech { text: text.clone(), onset_ms: 550, at_ms: 1200, physical_input: false, speech_echo: text == "stop" })
+        if text == "yes" { assert effects[0] is .RejectSpokenApproval { .. } } else { assert effects.is_empty() }
+        assert s.revision_epoch == 1 && !s.paused_for_clarification && voice_prompt_key_details_heard(s)
+    }
+    assert turn_say(mut s, "yes", 1300) == [.AcceptApproval { revision_epoch: 1 }]
+}
+
+test "ledger retains bounded history without losing live prompt evidence" {
+    let s = VoiceTurnState {}
+    let _ = turn_chunk(mut s, 10)
+    let _ = turn_progress(mut s, 1, 300, true, 310)
+    for i in 0..140 {
+        let at_ms = 400 + i * 10
+        let _ = voice_turn_step(mut s, .QueueAck { text: "ok", duration_ms: 5, at_ms })
+        let _ = turn_progress(mut s, i + 2, if i < 70 { 0 } else { 5 }, true, at_ms + 5)
+    }
+    assert s.playback.segments.len() <= 64 && s.playback.played_ids.len() == 64 && s.playback.cancelled_ids.len() == 64
+    assert !voice_prompt_key_details_heard(s) && turn_chunk(mut s, 2000).len() == 1
+    let _ = turn_progress(mut s, 142, 300, true, 2300)
+    assert voice_prompt_key_details_heard(s)
+}

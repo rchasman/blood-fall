@@ -1,0 +1,312 @@
+namespace fall.macos
+
+pub struct SpeechPolicyEnv {
+    pub tts_env: str = "", pub testing: bool = false, pub sim: str = "",
+    pub sim_control: str = "", pub stream_dir: str = ""
+}
+
+pub fn speech_enabled_for(env: SpeechPolicyEnv) -> bool {
+    env.tts_env == "1" && !env.testing && env.sim != "1" && env.sim_control.is_empty() && env.stream_dir.is_empty()
+}
+
+// Blood 0.0.28 runs native tests in selected.bin or cohort.bin, independently
+// of the HUD simulation flags. An unidentified host is not a live session.
+priv fn speech_test_host() -> bool needs { std.sys.Env } {
+    let arg = std.sys.Env.arg0_bytes() ?? return true
+    let path = arg.into_str() ?? return true
+    path.is_empty() || path.ends_with("/selected.bin") || path.ends_with("/cohort.bin")
+}
+
+priv fn speech_enabled_live(testing: bool = false) -> bool needs { std.sys.Env } {
+    speech_enabled_for(SpeechPolicyEnv {
+        testing: testing || speech_test_host(), tts_env: std.sys.Env.var("BLOODFALL_TTS") ?? "",
+        sim: std.sys.Env.var("BLOODFALL_SIM") ?? "",
+        sim_control: std.sys.Env.var("BLOODFALL_SIM_CONTROL") ?? "",
+        stream_dir: std.sys.Env.var("BLOODFALL_STREAM_DIR") ?? "",
+    })
+}
+
+@derive(Copy)
+pub struct SpeechPrivacyGate {
+    pub locked: bool = false, pub asleep: bool = false,
+    pub secure_input: bool = false, pub excluded_app: bool = false
+}
+
+pub fn SpeechPrivacyGate.allows_speech(gate: SpeechPrivacyGate) -> bool {
+    !gate.locked && !gate.asleep && !gate.secure_input && !gate.excluded_app
+}
+
+pub const SPEECH_ECHO_TAIL_MS: u64 = 350
+
+pub const SPEECH_START_TIMEOUT_MS: u64 = 1500
+
+@derive(Copy, Eq)
+pub enum SpeechPhase { Idle, Starting, Playing }
+
+pub struct SpeechStage {
+    pub enabled: bool = false, pub epoch: u64 = 0, pub next_id: u64 = 1,
+    pub active_id: u64 = 0, pub phase: SpeechPhase = .Idle, pub started_at_ms: u64 = 0, pub speaking_end_ms: u64 = 0,
+    pub last_spoken_text: str = "", pub active_spoken_text: str = "",
+    previous_text: str = "", previous_end_ms: u64 = 0, pub pending_text: str = "", pub pending_epoch: u64 = 0
+}
+
+priv fn speech_clean(text: str) -> str {
+    let clean = ""
+    let count = 0u64
+    let space = false
+    for c in text.chars() {
+        let n: u32 = c
+        if n <= 32 || (n >= 127 && n <= 159) || n == 8232 || n == 8233 {
+            space = count > 0
+            continue
+        }
+        if space {
+            if count + 1 >= 240 { break }
+            clean.push(" ")
+            count += 1
+            space = false
+        }
+        std.text.push_char(mut clean, c)
+        count += 1
+        if count == 240 { break }
+    }
+    clean.trim().clone()
+}
+
+pub fn SpeechStage.task_begin(mut st: SpeechStage) {
+    st.last_spoken_text = ""
+    st.pending_text = ""
+}
+
+pub fn SpeechStage.stage_candidate(mut st: SpeechStage, text: str, epoch: u64, privacy: SpeechPrivacyGate) {
+    if !privacy.allows_speech() { st.pending_text = ""; return }
+    if !st.enabled || epoch != st.epoch { return }
+    let clean = speech_clean(text)
+    st.pending_text = if clean == st.last_spoken_text { "" } else { move clean }
+    st.pending_epoch = epoch
+}
+
+pub fn SpeechStage.commit_final(mut st: SpeechStage, text: str, epoch: u64, privacy: SpeechPrivacyGate, now_ms: u64) -> Option<(u64, str)> {
+    if !st.enabled || !privacy.allows_speech() {
+        let _ = st.cancel(now_ms)
+        return .None
+    }
+    if epoch != st.epoch { return .None }
+    let clean = speech_clean(text)
+    st.pending_text = ""
+    if clean.is_empty() || clean == st.last_spoken_text { return .None }
+    // A replacement can start before the previous utterance's echo has faded.
+    st.previous_text = std.mem.take(mut st.active_spoken_text)
+    st.previous_end_ms = if st.speaking() { now_ms } else { st.speaking_end_ms }
+    st.active_id = st.next_id
+    st.next_id += 1
+    st.phase = .Starting
+    st.started_at_ms = now_ms
+    st.active_spoken_text = fall.core.normalize_voice_words(clean)
+    st.last_spoken_text = clean.clone()
+    .Some((st.active_id, move clean))
+}
+
+pub fn SpeechStage.speaking(st: SpeechStage) -> bool { st.phase != .Idle }
+
+// A false isSpeaking before the first true is not a completion signal.
+// Return true only when a queued utterance needs a defensive backend stop.
+pub fn SpeechStage.poll_status(mut st: SpeechStage, is_speaking: bool, now_ms: u64) -> bool {
+    if !st.speaking() { return false }
+    if is_speaking { st.phase = .Playing; return false }
+    let timed_out = st.phase == .Starting
+    if timed_out && draw_age(now_ms, st.started_at_ms) < SPEECH_START_TIMEOUT_MS { return false }
+    st.note_finished(now_ms)
+    timed_out
+}
+
+priv fn SpeechStage.note_finished(mut st: SpeechStage, now_ms: u64) {
+    if !st.speaking() { return }
+    st.phase = .Idle
+    st.active_id = 0
+    st.speaking_end_ms = now_ms
+}
+
+pub fn SpeechStage.cancel(mut st: SpeechStage, now_ms: u64) -> bool {
+    if !st.speaking() && st.pending_text.is_empty() { return false }
+    st.pending_text = ""
+    st.note_finished(now_ms)
+    true
+}
+
+pub fn SpeechStage.sync_epoch(mut st: SpeechStage, new_epoch: u64, now_ms: u64) -> bool {
+    if st.epoch == new_epoch { return false }
+    st.epoch = new_epoch
+    st.last_spoken_text = ""
+    st.cancel(now_ms)
+}
+
+pub fn SpeechStage.is_playback_or_echo_tail(st: SpeechStage, now_ms: u64) -> bool {
+    st.speaking() || (st.next_id > 1 && draw_age(now_ms, st.speaking_end_ms) < SPEECH_ECHO_TAIL_MS)
+}
+
+priv fn speech_overlaps(spoken: str, words: str) -> bool {
+    !spoken.is_empty() && (spoken.contains(words) || words.contains(spoken))
+}
+
+pub fn SpeechStage.matches_recent_tts(st: SpeechStage, text: str, now_ms: u64) -> bool {
+    if !st.is_playback_or_echo_tail(now_ms) { return false }
+    let words = fall.core.normalize_voice_words(text)
+    if words.is_empty() { return false }
+    speech_overlaps(st.active_spoken_text, words) ||
+        (draw_age(now_ms, st.previous_end_ms) < SPEECH_ECHO_TAIL_MS && speech_overlaps(st.previous_text, words))
+}
+
+// The HUD publishes one process-lifetime slot. Only this owner sends messages
+// to the retained synthesizer. It never borrows the HUD or a voice mailbox.
+priv struct SpeechLive {
+    stage: SpeechStage, synth: u64 = 0, utterance: u64 = 0, unavailable: bool = false
+}
+
+priv fn speech_setup_live(rt: ObjcRt, testing: bool) -> bool needs { LibDl, ObjcApi, std.sys.Env } {
+    if !speech_enabled_live(testing) { return false }
+    let owner = rt.cls("BFBloodPanel")
+    if owner == 0 || rt.sync_enter(owner) != 0 { return false }
+    defer rt.sync_exit(owner)
+    let key = c"fall.macos.SpeechLive.v1".as_ptr()
+    if runtime_slot(owner, key) == 0 {
+        let live = SpeechLive { stage: SpeechStage { enabled: true } }
+        publish_runtime_slot(owner, key, std.hot.box_new_shared(move live), rt.cf_release)
+    }
+    true
+}
+
+@inline
+priv fn speech_access(work: (mut SpeechLive) -> ()) -> bool needs { LibDl } {
+    let owner = LibDl.class_named(c"BFBloodPanel")
+    if owner == 0 { return true }
+    let id = runtime_slot(owner, c"fall.macos.SpeechLive.v1".as_ptr())
+    if id == 0 { return true }
+    if LibDl.lock_class(owner) != 0 { return false }
+    defer unlock_runtime(owner)
+    let live = std.hot.try_box_take<SpeechLive>(id) ?? return false
+    defer std.hot.box_put(id, move live)
+    work(mut live)
+    true
+}
+
+@inline
+priv fn speech_with(work: (mut SpeechLive) -> ()) needs { LibDl } {
+    let _ = speech_access(work)
+}
+
+priv fn SpeechLive.prepare(mut live: SpeechLive, rt: ObjcRt) -> bool needs { LibDl, ObjcApi } {
+    if live.synth != 0 { return true }
+    if live.unavailable { return false }
+    let cls = rt.cls("AVSpeechSynthesizer")
+    live.utterance = rt.cls("AVSpeechUtterance")
+    if cls == 0 || live.utterance == 0 {
+        let _ = dl_open("/System/Library/Frameworks/AVFAudio.framework/AVFAudio", false)
+        cls = rt.cls("AVSpeechSynthesizer")
+        live.utterance = rt.cls("AVSpeechUtterance")
+    }
+    if cls != 0 && live.utterance != 0 { live.synth = rt.msg0(cls, rt.sel("new")) }
+    live.unavailable = live.synth == 0
+    !live.unavailable
+}
+
+priv fn speech_stop(synth: u64) needs { LibDl, ObjcApi } {
+    if synth == 0 { return }
+    let rt = ObjcRt.open()
+    rt.with_pool() { let _ = rt.msg1_u8(synth, rt.sel("stopSpeakingAtBoundary:"), 0) }
+}
+
+priv fn speech_sync_live(epoch: u64, now_ms: u64) needs { LibDl, ObjcApi } {
+    speech_with() { mut live =>
+        let _ = live.stage.sync_epoch(epoch, now_ms)
+        speech_stop(live.synth)
+    }
+}
+
+pub fn speech_flush_live(now_ms: u64) needs { LibDl, ObjcApi } {
+    speech_with() { mut live =>
+        let _ = live.stage.cancel(now_ms)
+        speech_stop(live.synth)
+    }
+}
+
+pub fn speech_teardown_live(now_ms: u64) needs { LibDl, ObjcApi } {
+    speech_with() { mut live =>
+        let _ = live.stage.cancel(now_ms)
+        if live.synth == 0 { return }
+        speech_stop(live.synth)
+        let rt = ObjcRt.open()
+        let synth = live.synth
+        rt.with_pool() { LibDl.call_ptr_void(rt.release, synth) }
+        live.synth = 0
+    }
+}
+
+priv fn speech_stage_live(text: str, epoch: u64, privacy: SpeechPrivacyGate, now_ms: u64) needs { LibDl, ObjcApi } {
+    speech_with() { mut live =>
+        live.stage.stage_candidate(text, epoch, privacy)
+        if !privacy.allows_speech() {
+            let _ = live.stage.cancel(now_ms)
+            speech_stop(live.synth)
+        }
+    }
+}
+
+priv fn speech_pending_live() -> str needs { LibDl } {
+    let text = ""
+    speech_with() { mut live => text = live.stage.pending_text.clone() }
+    text
+}
+
+// Only consume the candidate still owned by this epoch. PTT can cancel it
+// between the HUD's privacy check and acquisition of the speech lock.
+priv fn speech_speak_live(text: str, epoch: u64, privacy: SpeechPrivacyGate, now_ms: u64) needs { UiSystem, std.Unsafe } {
+    if !privacy.allows_speech() { speech_flush_live(now_ms); return }
+    if text.is_empty() { return }
+    let rt = ObjcRt.open()
+    rt.with_pool() {
+        speech_with() { mut live =>
+            if live.stage.pending_text != text || live.stage.pending_epoch != epoch { return }
+            if !live.prepare(rt) {
+                let _ = live.stage.cancel(now_ms)
+                return
+            }
+            let replace = live.stage.speaking()
+            let .Some((_, clean)) = live.stage.commit_final(text, epoch, privacy, now_ms) else { return }
+            if replace { speech_stop(live.synth) }
+            let value = rt.ns_string(clean)
+            let utterance = if value == 0 { 0u64 } else { rt.msg1(live.utterance, rt.sel("speechUtteranceWithString:"), value) }
+            if utterance == 0 || epoch != input_stop_epoch() || input_shortcut_edges().held || !speech_privacy_flags(rt).allows_speech() {
+                let _ = live.stage.cancel(sys_now_ms())
+                return
+            }
+            rt.msg1_void(live.synth, rt.sel("speakUtterance:"), utterance)
+        }
+    }
+}
+
+pub fn speech_poll_live(now_ms: u64) -> bool needs { LibDl, ObjcApi } {
+    let protected = false
+    speech_with() { mut live =>
+        protected = !live.stage.pending_text.is_empty()
+        if !live.stage.speaking() { return }
+        let rt = ObjcRt.open()
+        let synth = live.synth
+        let speaking = rt.with_pool() { rt.msg0_u8(synth, rt.sel("isSpeaking")) != 0 }
+        if live.stage.poll_status(speaking, now_ms) { speech_stop(synth) }
+        protected = protected || live.stage.speaking()
+    }
+    protected
+}
+
+pub fn speech_echo_active(now_ms: u64) -> bool needs { LibDl } {
+    let active = false
+    let ok = speech_access() { mut live => active = live.stage.is_playback_or_echo_tail(now_ms) }
+    !ok || active
+}
+
+pub fn speech_matches_recent_tts(text: str, now_ms: u64) -> bool needs { LibDl } {
+    let matched = false
+    let ok = speech_access() { mut live => matched = live.stage.matches_recent_tts(text, now_ms) }
+    !ok || matched
+}

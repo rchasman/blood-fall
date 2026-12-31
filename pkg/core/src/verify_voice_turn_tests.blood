@@ -1,0 +1,193 @@
+namespace fall.core
+
+// One token minted at epoch 1 and one prompt. The prompt may finish, lose the
+// floor, be excluded by privacy, or be superseded. An ack can overlap a reply.
+@derive(Copy, Eq, Hash)
+priv enum TurnPhase { Initial, Queued, FirstPlayed, SecondQueued, Finished, Overlap, Interrupted, Blocked, Reopened, Revised, Denied }
+
+@derive(Copy, Eq, Hash)
+priv struct TurnProof {
+    phase: TurnPhase = .Initial
+    split: bool = false
+    heard: bool = false
+    stale_seen: bool = false
+    receipt_pending: bool = false
+    details: bool = false
+    played: bool = false
+    cancelled: bool = false
+    original_valid: bool = true
+    replied: bool = false
+    physical: bool = false
+    late: bool = false
+    accepted: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum TurnAction { Prompt(bool, bool), NextChunk, Deny, StaleReceipt, Finish, Ack, Interrupt, Lock, Unlock, Revise, Reply(bool, bool) }
+
+@derive(Copy)
+priv struct TurnModel {}
+
+impl verify.Named<TurnAction> for TurnModel {
+    fn action_name(_m: Self, a: TurnAction) -> str { "$a" }
+}
+
+impl verify.Model<TurnProof, TurnAction> for TurnModel {
+    fn init(_m: Self, mut out: Vec<TurnProof>) { out.push(.{}) }
+    fn actions(_m: Self, s: TurnProof, mut out: Vec<TurnAction>) {
+        if s.replied { return }
+        match s.phase {
+            .Initial => { out.push(.Prompt(false, false)); out.push(.Prompt(true, false)); out.push(.Prompt(true, true)) },
+            .Queued | .SecondQueued | .Overlap => { out.push(.Interrupt); out.push(.Lock); out.push(.Revise); out.push(.Deny) },
+            .FirstPlayed => { out.push(.NextChunk); out.push(.Deny) },
+            .Finished => { out.push(.Deny); out.push(.Ack); out.push(.Lock); out.push(.Revise) },
+            .Revised => if !s.stale_seen { out.push(.StaleReceipt) },
+            .Blocked => out.push(.Unlock),
+            .Interrupted | .Reopened | .Denied => {},
+        }
+        // Include duplicates and late completion after every kind of flush.
+        if s.phase != .Initial { out.push(.Finish) }
+        for physical in [false, true] {
+            for late in [false, true] { out.push(.Reply(physical, late)) }
+        }
+    }
+    fn step(_m: Self, s: TurnProof, a: TurnAction) -> Option<TurnProof> {
+        let n = s
+        match a {
+            .Prompt(key, split) => { n.phase = .Queued; n.details = key; n.split = split },
+            .NextChunk => n.phase = .SecondQueued,
+            .Deny => { n.phase = .Denied; n.heard = false },
+            .StaleReceipt => n.stale_seen = true,
+            .Finish => {
+                if s.phase == .Queued || s.phase == .SecondQueued {
+                    n.played = true
+                    n.phase = if s.split && s.phase == .Queued { .FirstPlayed } else { .Finished }
+                    n.heard = n.phase == .Finished && s.details
+                } else if s.phase == .Denied && !s.played { n.played = true }
+            },
+            .Ack => n.phase = .Overlap,
+            .Interrupt => { n.phase = .Interrupted; n.cancelled = !s.played },
+            .Lock => { n.phase = .Blocked; n.heard = false; n.cancelled = !s.played },
+            .Unlock => n.phase = .Reopened,
+            .Revise => { n.phase = .Revised; n.heard = false; n.original_valid = false; n.cancelled = !s.played },
+            .Reply(physical, late) => {
+                n.replied = true
+                n.physical = physical
+                n.late = late
+                n.accepted = s.heard && (physical || (late && s.phase != .Overlap))
+                if n.accepted { n.heard = false }
+            },
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: TurnProof, mut broken: Vec<verify.FailureId>) {
+        if s.phase == .Revised && (s.original_valid || s.accepted || s.receipt_pending) {
+            broken.push(verify.FailureId.invariant("epoch", .Custom("stale approval survived revision")))
+        }
+        if s.cancelled && s.played {
+            broken.push(verify.FailureId.invariant("playback", .Custom("retired prompt was replayed")))
+        }
+        if s.accepted && (!s.played || !s.details || s.phase == .Blocked || s.phase == .Reopened
+            || (!s.physical && (!s.late || s.phase == .Overlap))) {
+            broken.push(verify.FailureId.invariant("confirmation", .Custom("unheard or self-triggered approval")))
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum TurnMutation { Clean, ReuseEpoch, PlayCancelled, TrustEcho }
+
+priv struct TurnRunner {
+    turn: VoiceTurnState = .{}
+    trace: TurnProof = .{}
+    mutation: TurnMutation = .Clean
+}
+
+impl verify.Sut<TurnProof, TurnAction> for TurnRunner {
+    fn reset(mut r: Self) { r.turn = .{}; r.trace = .{} }
+    fn apply(mut r: Self, a: TurnAction) fails { verify.Refused } {
+        match a {
+            .Prompt(key, split) => {
+                r.trace.split = split
+                r.trace.phase = .Queued
+                let _ = voice_turn_step(mut r.turn, .QueueApprovalPrompt { prompt_id: 1, required_key_chunks: if split { 2 } else { 1 }, text: "Send?", duration_ms: 100, has_key_details: key, at_ms: 100 })
+            },
+            .Finish => {
+                let id = if r.trace.phase == .SecondQueued { 2u64 } else { 1u64 }
+                if r.trace.phase == .Queued || r.trace.phase == .SecondQueued {
+                    r.trace.phase = if id == 1 && r.trace.split { .FirstPlayed } else { .Finished }
+                }
+                let _ = voice_turn_step(mut r.turn, .PlaybackProgress { utterance_id: id, played_ms: 100, finished: true, at_ms: if id == 1 { 200 } else { 300 } })
+                if r.mutation == .PlayCancelled && r.turn.playback.cancelled_ids.contains(1) {
+                    r.turn.playback.played_ids.push(1)
+                }
+            },
+            .NextChunk => {
+                r.trace.phase = .SecondQueued
+                let _ = voice_turn_step(mut r.turn, .QueueApprovalPrompt { prompt_id: 1, required_key_chunks: 2, text: "To Sam?", duration_ms: 100, has_key_details: true, at_ms: 200 })
+            },
+            .Deny => {
+                r.trace.phase = .Denied
+                let _ = voice_turn_step(mut r.turn, .UserSpeech { text: "no", onset_ms: 340, at_ms: 340, physical_input: true, speech_echo: false })
+            },
+            .StaleReceipt => {
+                r.trace.stale_seen = true
+                let _ = voice_turn_step(mut r.turn, .ActionReceipt { revision_epoch: 1, action_id: 1, receipt_ms: 400, delivery: .Confirmed, held_inputs: false })
+            },
+            .Ack => {
+                r.trace.phase = .Overlap
+                let _ = voice_turn_step(mut r.turn, .QueueAck { text: "OK", duration_ms: 400, at_ms: 310 })
+            },
+            .Interrupt => {
+                r.trace.phase = .Interrupted
+                let _ = voice_turn_step(mut r.turn, .BargeIn { at_ms: 320, physical_input: false })
+            },
+            .Lock | .Unlock => {
+                r.trace.phase = if a == .Lock { .Blocked } else { .Reopened }
+                let privacy = VoicePrivacyState { locked: a == .Lock }
+                let _ = voice_turn_step(mut r.turn, .PrivacyChanged { privacy, at_ms: if a == .Lock { 320 } else { 330 } })
+            },
+            .Revise => {
+                r.trace.phase = .Revised
+                let _ = voice_turn_step(mut r.turn, .UserSpeech { onset_ms: 340, speech_echo: false, text: "instead save", at_ms: 340, physical_input: true })
+                if r.mutation == .ReuseEpoch { r.turn.revision_epoch = 1 }
+            },
+            .Reply(physical, late) => {
+                r.trace.replied = true
+                r.trace.physical = physical
+                r.trace.late = late
+                let effects = voice_turn_step(mut r.turn, .UserSpeech {
+                    text: "yes", speech_echo: false, onset_ms: if late { 701 } else { 550 }, at_ms: if late { 701 } else { 550 }, physical_input: physical || r.mutation == .TrustEcho,
+                })
+                for effect in effects {
+                    if effect is .AcceptApproval { .. } { r.trace.accepted = true }
+                }
+            },
+        }
+    }
+    fn observe(r: Self) -> TurnProof {
+        let observed = r.trace
+        let p = r.turn.playback
+        observed.heard = voice_prompt_key_details_heard(r.turn)
+        observed.receipt_pending = r.turn.receipt_pending
+        observed.details = !p.segments.is_empty() && p.segments[0].has_key_details
+        observed.played = p.played_ids.contains(1)
+        observed.cancelled = p.cancelled_ids.contains(1)
+        observed.original_valid = voice_approval_epoch_valid(r.turn, 1)
+        observed
+    }
+}
+
+test "voice timeline conforms across revisions, privacy, late playback and the physical echo override" {
+    let sp = verify.spec<TurnModel, TurnProof, TurnAction>(TurnModel {})
+    let graph = sp.explore(.{})
+    assert graph.states_len() == 245 && graph.generated_edges() == 301
+    let runner = TurnRunner {}
+    sp.conform(graph, mut runner, .{})
+    runner.mutation = .ReuseEpoch
+    verify.breaks("old epoch still valid", sp.try_conform(graph, mut runner, .{}), kind: .Some(.ConformDrift)).assert_caught()
+    runner.mutation = .PlayCancelled
+    verify.breaks("late cancelled buffer", sp.try_conform(graph, mut runner, .{}), kind: .Some(.ConformDrift)).assert_caught()
+    runner.mutation = .TrustEcho
+    verify.breaks("unphysical echo accepted", sp.try_conform(graph, mut runner, .{}), kind: .Some(.ConformDrift)).assert_caught()
+}
