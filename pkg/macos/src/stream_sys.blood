@@ -42,7 +42,9 @@ pub fn stream_set_capture_scope(pid: i32) needs { LibDl, ObjcApi, InputCgApi } {
             if state.capture_scope_pid == pid { return [] }
             state.capture_scope_pid = pid
             state.retry_after = 0
-            stream_drop(mut state)
+            let removed = stream_drop(mut state)
+            vision_clear(mut state, mut removed, "scope_changed")
+            move removed
         }
         stream_release_images(images)
     }
@@ -377,7 +379,7 @@ priv fn stream_now(rt: ObjcRt, display: u32, bounds: CgRect, width: u32, deadlin
     if !acquired { return StreamNowResult {} }
     defer { stream_with(rt) { mut state => state.busy = false } }
     let budget = std.num.min(deadline, sys_now_ms() + 350)
-    if !stream_enabled(value) || !core_check("CGPreflightScreenCaptureAccess") {
+    if !vision_access(rt) || !stream_enabled(value) {
         let _ = stream_stop(rt, budget)
         return StreamNowResult {}
     }
@@ -461,6 +463,7 @@ priv struct ScreenStreamState {
     clean_fingerprint: u64 = 0
     shown: Vec<ShownFrame> = []
     vision_epoch: u64 = 0
+    last_invalidation: str = "none"
     privacy: Option<VisionPrivacy> = .None
     memo: Option<VisionMemo> = .None
     sequence: u64 = 0
@@ -519,7 +522,8 @@ priv struct VisionKey {
 
 priv struct VisionMemo { key: VisionKey, jpeg: Vec<u8>, probe: CaptureProbe }
 
-priv fn vision_clear(mut state: ScreenStreamState, mut removed: Vec<u64>) {
+priv fn vision_clear(mut state: ScreenStreamState, mut removed: Vec<u64>, reason: str = "privacy") {
+    if !state.shown.is_empty() { state.last_invalidation = reason.clone() }
     for frame in state.shown { removed.push(frame.image) }
     state.shown = []
     state.privacy = .None
@@ -528,10 +532,10 @@ priv fn vision_clear(mut state: ScreenStreamState, mut removed: Vec<u64>) {
     state.vision_epoch += 1
 }
 
-priv fn vision_purge(rt: ObjcRt) needs { LibDl, ObjcApi, InputCgApi } {
+priv fn vision_purge(rt: ObjcRt, reason: str = "privacy") needs { LibDl, ObjcApi, InputCgApi } {
     let removed = stream_with(rt) { mut state =>
         let images: Vec<u64> = []
-        vision_clear(mut state, mut images)
+        vision_clear(mut state, mut images, reason)
         move images
     }
     stream_release_images(removed)
@@ -541,25 +545,34 @@ priv fn vision_purge(rt: ObjcRt) needs { LibDl, ObjcApi, InputCgApi } {
 // mode and polls which never deliver or publish a frame.
 priv fn vision_observe(mut state: ScreenStreamState, scope: StreamScope, windows: StreamWindows, mut removed: Vec<u64>) {
     let .Some(prior) = state.privacy else { return }
-    if prior.scope != scope || prior.window != windows.key || prior.fingerprint != windows.fingerprint ||
-        !stream_motion_allowed(windows, prior.excluded) { vision_clear(mut state, mut removed) }
+    if prior.scope != scope { vision_clear(mut state, mut removed, "scope_changed") }
+    else if prior.window != windows.key { vision_clear(mut state, mut removed, "window_changed") }
+    else if !stream_motion_allowed(windows, prior.excluded) { vision_clear(mut state, mut removed, "window_privacy") }
+    else if prior.fingerprint != windows.fingerprint { vision_clear(mut state, mut removed, "geometry_changed") }
 }
 
 priv fn vision_access(rt: ObjcRt) -> bool needs { CaptureSystem } {
     if core_check("CGPreflightScreenCaptureAccess") { return true }
-    vision_purge(rt)
+    vision_purge(rt, "vision_access")
     false
 }
 
+priv fn capture_publish_skip(reason: str) needs { CaptureSystem, std.Unsafe } {
+    let line = "capture publish skip=$reason\n"
+    let _ = CaptureApi.trace_write(sys_sym("write"), 2, std.bytes.of_str(line), line.len())
+}
+
 priv fn vision_publish(rt: ObjcRt, epoch: u64, privacy: VisionPrivacy, id: u64, bounds: fall.core.Rect,
-    output: u64, move memo: Option<VisionMemo>) needs { CaptureSystem } {
+    output: u64, move memo: Option<VisionMemo>) needs { CaptureSystem, std.Unsafe } {
+    let skip = ""
     let removed = stream_with(rt) { mut state =>
         let images: Vec<u64> = []
         // Never resurrect a result after an in-flight stop or privacy purge.
-        if state.vision_epoch != epoch { return images }
-        if state.privacy is .Some(old) && old != privacy { vision_clear(mut state, mut images) }
+        if state.vision_epoch != epoch { skip = "epoch_changed"; return images }
+        if state.privacy is .Some(old) && old != privacy { vision_clear(mut state, mut images, "scope_changed") }
         if state.shown.len() == 2 {
-            let oldest = state.shown.remove(0) catch { NotFound { .. } => return images }
+            let oldest = state.shown.remove(0) catch { NotFound { .. } => { skip = "eviction"; return images } }
+            state.last_invalidation = "evicted"
             images.push(oldest.image)
         }
         let image = LibDl.call_ptr_ptr(sys_sym("CGImageRetain"), output)
@@ -569,6 +582,7 @@ priv fn vision_publish(rt: ObjcRt, epoch: u64, privacy: VisionPrivacy, id: u64, 
         move images
     }
     stream_release_images(removed)
+    if !skip.is_empty() { capture_publish_skip(skip) }
 }
 
 priv struct ShownFrame {
@@ -650,7 +664,10 @@ priv fn stream_sample_shown(frame_id: u64, at: Vec<fall.core.Point>) -> Vec<u32>
             for frame in state.shown { if frame.id == frame_id { return .Some((frame.display, frame.bounds)) } }
             .None
         }
-        let .Some((display, bounds)) = shown else { return stream_sample_denied("missing_id") }
+        let .Some((display, bounds)) = shown else {
+            let last = stream_with(rt) { mut state => state.last_invalidation.clone() }
+            return stream_sample_denied("missing_id last_clear=$last")
+        }
         if !capture_motion_ready(rt, display) { vision_purge(rt); return stream_sample_denied("motion_not_ready") }
         for p in at { if !stream_point_inside(bounds, p) { return stream_sample_denied("bounds") } }
         // Revalidate the window, scope and exclusions after the slow draw.
@@ -739,22 +756,21 @@ pub fn stream_history_epoch() -> u64 needs { LibDl, ObjcApi, InputCgApi } {
 
 pub fn stream_purge_history() needs { LibDl, ObjcApi, InputCgApi } {
     let rt = ObjcRt.open()
-    rt.with_pool() { stream_drop_history(rt) }
+    rt.with_pool() {
+        let images = stream_with(rt) { mut state =>
+            let removed = stream_drop(mut state)
+            vision_clear(mut state, mut removed, "explicit_purge")
+            move removed
+        }
+        stream_release_images(images)
+    }
 }
 
+// Temporal history and live SCK buffers are not the retained image sent to
+// the model. A failed poll forbids using that poll, not an earlier clean ID.
 priv fn stream_drop_history(rt: ObjcRt) needs { LibDl, ObjcApi, InputCgApi } {
     let images = stream_with(rt) { mut state => stream_drop(mut state) }
     stream_release_images(images)
-}
-
-// Disabling temporal history must not invalidate the current model's
-// frame-ID samples or the one-entry encode cache on every clean capture.
-priv fn stream_disable_history(rt: ObjcRt) needs { LibDl, ObjcApi, InputCgApi } {
-    let removed = stream_with(rt) { mut state =>
-        state.history.purge()
-        stream_clear_temporal(mut state)
-    }
-    stream_release_images(removed)
 }
 
 priv fn stream_locked(rt: ObjcRt) -> bool needs { LibDl, ObjcApi } {
@@ -875,6 +891,7 @@ priv fn stream_guards(rt: ObjcRt, display: u32, windows: StreamWindows, excluded
     ctx.locked = stream_locked(rt)
     ctx.asleep = StreamApi.asleep(sys_sym("CGDisplayIsAsleep"), display) != 0
     ctx.secure_input = InputCgApi.secure(sys_sym("IsSecureEventInputEnabled")) != 0
+    if ctx.locked || ctx.asleep || ctx.secure_input { vision_purge(rt, "motion_not_ready") }
     ctx.now_ms = sys_now_ms()
 }
 
@@ -888,7 +905,9 @@ priv fn stream_reject(rt: ObjcRt, window: str) needs { CaptureSystem, std.Unsafe
     let now = sys_now_ms()
     let images = stream_with(rt) { mut state =>
         state.history.purge()
-        stream_hold(mut state, now, window)
+        let removed = stream_hold(mut state, now, window)
+        vision_clear(mut state, mut removed, "privacy_rejected")
+        move removed
     }
     stream_release_images(images)
 }
@@ -905,16 +924,10 @@ priv fn stream_drop(mut state: ScreenStreamState) -> Vec<u64> {
     stream_reset_anchor(mut state)
 }
 
-priv fn stream_clear_temporal(mut state: ScreenStreamState) -> Vec<u64> {
+priv fn stream_reset_anchor(mut state: ScreenStreamState) -> Vec<u64> {
     state.anchor = .None
     state.sampled_ms = 0
     stream_clear_velocity(mut state)
-}
-
-priv fn stream_reset_anchor(mut state: ScreenStreamState) -> Vec<u64> {
-    let images = stream_clear_temporal(mut state)
-    vision_clear(mut state, mut images)
-    move images
 }
 
 priv fn stream_record(rt: ObjcRt, frame: fall.core.Frame, ctx: fall.core.HistoryAdmitContext, excluded: Vec<i32>, epoch: u64, velocity: Option<StreamFrame>) needs { LibDl, ObjcApi, InputCgApi } {
@@ -946,7 +959,7 @@ priv fn stream_record_in(mut state: ScreenStreamState, frame: fall.core.Frame, c
         if !state.history.admit(checked, frame.clone()) {
             // All current privacy checks passed above. A previous secret may
             // still prohibit temporal context, not this clean, exact frame.
-            return stream_clear_temporal(mut state)
+            return stream_reset_anchor(mut state)
         }
         state.sampled_ms = frame.captured_ms
     }
@@ -963,7 +976,7 @@ priv fn stream_record_in(mut state: ScreenStreamState, frame: fall.core.Frame, c
 pub fn stream_recent_frames(max_frames: u64) -> Vec<fall.core.PriorFrame> needs { CaptureSystem, std.Unsafe } {
     let rt = ObjcRt.open()
     rt.with_pool() {
-        if !stream_history_enabled(rt) { stream_disable_history(rt); return [] }
+        if !stream_history_enabled(rt) { stream_drop_history(rt); return [] }
         let snapshot = stream_with(rt) { mut state => state.anchor.clone() }
         let .Some(anchor) = snapshot else { return [] }
         let ctx = anchor.context.clone()
@@ -1044,7 +1057,6 @@ priv fn stream_command(rt: ObjcRt, stream: u64, command: str, deadline: u64) -> 
 
 priv fn stream_clear_state(mut state: ScreenStreamState) -> (u64, u64, Vec<u64>) {
     let images = stream_clear_velocity(mut state)
-    vision_clear(mut state, mut images)
     if state.image != 0 { images.push(state.image) }
     let old = (state.stream, state.delegate, move images)
     state.stream = 0
@@ -1063,11 +1075,12 @@ pub fn stream_stop_idle() needs { LibDl, ObjcApi, InputCgApi, StreamApi, std.Uns
     let rt = ObjcRt.open()
     rt.with_pool() {
         let (stream, delegate, images) = stream_with(rt) { mut state =>
-            let old = stream_clear_state(mut state)
+            let (active, owner, removed) = stream_clear_state(mut state)
+            vision_clear(mut state, mut removed, "explicit_stop")
             state.history.purge()
             state.anchor = .None
             state.sampled_ms = 0
-            old
+            (active, owner, move removed)
         }
         stream_release_images(images)
         if stream == 0 { return }
@@ -1108,9 +1121,7 @@ priv fn stream_start(rt: ObjcRt, key: StreamKey, filter: u64, config: u64, deadl
         state.retry_after = 0
         state.key = .Some(key.clone())
         state.failed = false
-        let images = stream_clear_velocity(mut state)
-        vision_clear(mut state, mut images)
-        move images
+        stream_clear_velocity(mut state)
     }
     stream_release_images(removed)
     if stream_command(rt, stream, "startCaptureWithCompletionHandler:", deadline) { return true }
@@ -1124,7 +1135,6 @@ priv fn stream_failed(mut state: ScreenStreamState, stream: u64, now: u64) -> Ve
     state.generation += 1
     state.retry_after = now + 5000
     let images = stream_clear_velocity(mut state)
-    vision_clear(mut state, mut images)
     if state.image != 0 { images.push(state.image) }
     state.image = 0
     images
@@ -1299,7 +1309,7 @@ priv fn stream_sample_pixels(rt: ObjcRt, stream: u64, stamp: StreamStamp, code: 
         if state.stream != stream || state.generation != generation { return [image] }
         if code == 1 { state.heartbeat = displayed; return [] }
         let images: Vec<u64> = []
-        if image == 0 { images = stream_clear_velocity(mut state); vision_clear(mut state, mut images) }
+        if image == 0 { images = stream_clear_velocity(mut state) }
         if state.image != 0 {
             let n = state.prev_frames.len()
             if state.image_fingerprint == 0 || (n > 0 && state.displayed_ms < state.prev_frames[n - 1].displayed_ms + 90) {
