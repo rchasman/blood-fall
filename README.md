@@ -82,8 +82,6 @@ Ask by voice or text. The examples below show the model commands. The CLI and MC
 
 - **Persistent desktop diagrams.** Use `annot text 240,180 "πr²"` for a label or formula. Text and grouped marks stay on screen. Calligraphy ribbons have contrast halos. Labels avoid other marks and panels, with leader lines back to their targets. Click **Clear drawings ×** or say “clear drawings”.
 - **Air-gapped mini-apps and animations.** An `app "Title"` block contains inline HTML, CSS and JavaScript and ends with `endapp`. The sealed `WKWebView` uses a sandboxed `srcdoc` frame, a dead SOCKSv5 proxy without failover, and a startup script that removes WebRTC APIs. The dark theme scales 2D canvases for HiDPI displays. Use `app close` to dismiss the window.
-- **Parallel research cards.** `research "Title" "question"` starts a background model stream. Up to two streams run concurrently while you work. Each floating pill shows progress. Click **Open** to read or copy the answer in a scrollable card. Answers come from the model without live sources.
-- **Guided tutorials.** `guide "Export" "Open File" "Choose Export"` starts a read-only walkthrough with two to eight steps. Follow the highlight, then use the floating **1/N · Back · Next · Done** bar or say “next”, “back” or “done”. You can click controls as you go. Say “stop” to end the tutorial.
 
 ## Global shortcut and menu bar
 
