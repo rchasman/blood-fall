@@ -11,9 +11,11 @@ pub struct QwenMetalEngine {
     priv closed: bool
 }
 
-priv fn qwen_metal_decoder(model: QwenModel, capacity: u64) -> QwenDecoderMetal needs { MetalSystem, std.Unsafe } fails { MetalError } {
+priv fn qwen_metal_decoder(model: QwenModel, capacity: u64, abort_id: u64) -> QwenDecoderMetal needs { MetalSystem, std.Unsafe } fails { MetalError } {
     let c: view QwenConfig = model.config
+    let endoftext_id = model.bpe.find_special_id("<|endoftext|>") ?? fail MetalError { message: "Missing Qwen end-of-text token" }
     let config = QwenDecoderConfig {
+        endoftext_id,
         n_layers: c.dec_layers, hidden: c.dec_hidden, inter: c.dec_intermediate, n_heads: c.dec_heads,
         n_kv_heads: c.dec_kv_heads, head_dim: c.dec_head_dim, vocab: c.vocab_size, max_seq: capacity.to_u32()
     }
@@ -28,7 +30,7 @@ priv fn qwen_metal_decoder(model: QwenModel, capacity: u64) -> QwenDecoderMetal 
     let offsets = QwenDecoderOffsets {
         token_embd: model.decoder.token_embd.offset, output_norm: model.decoder.output_norm.offset, layers: move layers
     }
-    QwenDecoderMetal.new(model.gpu, model.weights, config, move offsets)?
+    QwenDecoderMetal.new(model.gpu, model.weights, config, move offsets, abort_id)?
 }
 
 priv fn qwen_metal_load(path: str, abort_id: u64) -> QwenMetalEngine needs { MetalSystem, std.Unsafe } fails { MetalError } {
@@ -36,11 +38,11 @@ priv fn qwen_metal_load(path: str, abort_id: u64) -> QwenMetalEngine needs { Met
     // metadata validation and BPE construction.
     let model = QwenModel.open(path, abort_id)?
     errdefer model.close()
-    let encoder = QwenEncoderMetal.new(model)?
+    let encoder = QwenEncoderMetal.new(model, abort_id)?
     errdefer encoder.close()
     qwen_check_abort(abort_id)?
     let capacity = std.num.min(1024u64, model.config.dec_max_positions.to_u64())
-    let decoder = qwen_metal_decoder(model, capacity)?
+    let decoder = qwen_metal_decoder(model, capacity, abort_id)?
     errdefer decoder.close()
     qwen_check_abort(abort_id)?
     QwenMetalEngine { model: move model, encoder: move encoder, decoder: move decoder, capacity, abort_id, closed: false }
@@ -82,6 +84,7 @@ pub fn QwenMetalEngine.run(mut e: QwenMetalEngine, pcm: [f32], language: str, pr
     if e.closed || pcm.is_empty() || pcm.len() > 2147483647 { return .Err(1) }
     if transcribe_is_aborted(e.abort_id) { return .Err(TRANSCRIBE_ERR_ABORTED) }
     let c: view QwenConfig = e.model.config
+    let eos_id = c.eos_id
     let ceiling = c.dec_max_positions.to_u64()
     let timing = fall.core.qwen_encoder_timing(fall.core.qwen_mel_frame_count(pcm.len()), c.n_window.to_u64())
     if timing.t_enc == 0 { return .Err(1) }
@@ -92,17 +95,35 @@ pub fn QwenMetalEngine.run(mut e: QwenMetalEngine, pcm: [f32], language: str, pr
     defer audio.embeddings.release()
     if audio.t_enc != p.audio_len { return .Err(8) }
     let budget = std.num.min(fall.core.qwen_decode_budget(audio.t_enc), ceiling - p.ids.len())
-    // Grow only when needed, retaining the working decoder on allocation failure.
-    if p.ids.len() + budget > e.capacity {
-        let capacity = e.capacity
-        while capacity < p.ids.len() + budget { capacity = std.num.min(ceiling, capacity * 2) }
-        let decoder = qwen_metal_decoder(e.model, capacity) ?? return .Err(8)
-        e.decoder.close()
-        e.decoder = move decoder
-        e.capacity = capacity
+    qwen_metal_grow_decoder(mut e, p.ids.len() + budget)?
+    let ids = e.decoder.decode_greedy(p.ids, p.audio_offset, audio.embeddings, audio.t_enc, p.prefix_len, budget, eos_id, e.abort_id)?
+    // Auto-detect emits a language prefix. Locate its boundary before the
+    // tokenizer removes control IDs, including the ASR marker itself.
+    let start = 0u64
+    if e.model.bpe.find_special_id("<asr_text>") is .Some(marker) {
+        for i in 0..ids.len() { if ids[i] == marker { start = i + 1; break } }
     }
-    // Greedy decode handles EOS, repetition stops and trimming at the budget.
-    let ids = e.decoder.decode_greedy(p.ids, p.audio_offset, audio.embeddings, audio.t_enc, p.prefix_len, budget, c.eos_id, e.abort_id)?
-    let text = e.model.bpe.decode_tokens(ids)
+    let text = e.model.bpe.decode_tokens(ids[start..ids.len()])
     .Ok(fall.core.qwen_extract_asr_text(text).clone())
+}
+
+// Keep the current decoder usable if building its replacement fails or is cancelled.
+priv fn qwen_metal_grow_decoder(mut e: QwenMetalEngine, needed: u64) -> Result<(), i32> needs { MetalSystem, std.Unsafe } {
+    if needed <= e.capacity { return .Ok(()) }
+    let ceiling = e.model.config.dec_max_positions.to_u64()
+    if needed > ceiling { return .Err(17) }
+    let capacity = e.capacity
+    while capacity < needed { capacity = std.num.min(ceiling, capacity * 2) }
+    let decoder = qwen_metal_decoder(e.model, capacity, e.abort_id) ?? {
+        if transcribe_is_aborted(e.abort_id) { return .Err(TRANSCRIBE_ERR_ABORTED) }
+        return .Err(8)
+    }
+    if transcribe_is_aborted(e.abort_id) {
+        decoder.close()
+        return .Err(TRANSCRIBE_ERR_ABORTED)
+    }
+    e.decoder.close()
+    e.decoder = move decoder
+    e.capacity = capacity
+    .Ok(())
 }

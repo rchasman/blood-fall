@@ -4,6 +4,7 @@ namespace fall.macos
 pub struct QwenDecoderConfig {
     pub n_layers: u32, pub hidden: u32, pub inter: u32, pub n_heads: u32,
     pub n_kv_heads: u32, pub head_dim: u32, pub vocab: u32, pub max_seq: u32
+    pub endoftext_id: u32 = 151643
 }
 
 // All offsets are absolute bytes in the borrowed GGUF Metal buffer.
@@ -64,15 +65,17 @@ pub fn qwen_decoder_msl_source(head_dim: u32) -> str {
     source
 }
 
-priv struct QdPool { gpu: MetalGpu, buffers: Vec<MetalBuf>, pipes: Vec<MetalPipe> }
+priv struct QdPool { gpu: MetalGpu, abort_id: u64, buffers: Vec<MetalBuf>, pipes: Vec<MetalPipe> }
 
 priv fn QdPool.buffer(mut p: QdPool, bytes: u64) -> MetalBuf needs { MetalSystem } fails { MetalError } {
+    qwen_check_abort(p.abort_id)?
     let b = p.gpu.buffer(bytes)?
     p.buffers.push(b)
     b
 }
 
 priv fn QdPool.pipe(mut p: QdPool, name: str, constants: [u32], threads: u64) -> MetalPipe needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    qwen_check_abort(p.abort_id)?
     let kernel = p.gpu.pipeline(name, constants)?
     p.pipes.push(kernel)
     if kernel.info(0) < threads || kernel.info(1) != 32 { fail MetalError { message: "Unsupported SIMD width or group size for $name" } }
@@ -124,9 +127,9 @@ priv fn qd_validate(c: QwenDecoderConfig, w: MetalBuf, offsets: QwenDecoderOffse
 
 /// Borrow the GPU and weight allocation until close. Compile the GPU with
 /// qwen_msl_source() for Qwen3, or qwen_decoder_msl_source(32) for small heads.
-pub fn QwenDecoderMetal.new(gpu: MetalGpu, weights: MetalBuf, config: QwenDecoderConfig, move offsets: QwenDecoderOffsets) -> QwenDecoderMetal needs { MetalSystem, std.Unsafe } fails { MetalError } {
+pub fn QwenDecoderMetal.new(gpu: MetalGpu, weights: MetalBuf, config: QwenDecoderConfig, move offsets: QwenDecoderOffsets, abort_id: u64) -> QwenDecoderMetal needs { MetalSystem, std.Unsafe } fails { MetalError } {
     qd_validate(config, weights, offsets)?
-    let pool = QdPool { gpu, buffers: [], pipes: [] }
+    let pool = QdPool { gpu, abort_id, buffers: [], pipes: [] }
     errdefer pool.close()
     let small = config.head_dim == 32
     let rows = config.max_seq.to_u64()
@@ -349,21 +352,22 @@ pub fn QwenDecoderMetal.step(mut d: QwenDecoderMetal, token_id: u32, pos: u64, a
     d.forward([token_id], pos, 0, placeholder, 0, chunk, abort_id)?
 }
 
+priv const QWEN_OUTPUT_TRUNCATED: i32 = 18
+
 pub fn QwenDecoderMetal.decode_greedy(mut d: QwenDecoderMetal, prompt_ids: [u32], audio_offset: u64, audio_buf: MetalBuf, audio_len: u64, prefix_len: u64, max_new_tokens: u64, eos_id: u32, abort_id: u64) -> Result<Vec<u32>, i32> needs { MetalSystem, std.Unsafe } {
-    if max_new_tokens == 0 { return .Ok([]) }
+    if max_new_tokens == 0 { return .Err(QWEN_OUTPUT_TRUNCATED) }
     let guard = fall.core.QwenRepetitionGuard.new()
     let token = d.prefill_and_first_token(prompt_ids, audio_offset, audio_buf, audio_len, prefix_len, abort_id) catch {
-        QwenDecodeAborted {} => return .Err(TRANSCRIBE_ERR_ABORTED), MetalError { .. } => return .Err(1)
+        QwenDecodeAborted {} => return .Err(TRANSCRIBE_ERR_ABORTED), MetalError { .. } => return .Err(8)
     }
     let pos = prompt_ids.len()
-    while token != eos_id {
-        if guard.push(token) { break }
-        if guard.ids.len() >= max_new_tokens || pos == d.config.max_seq.to_u64() {
-            guard.trim_at_budget_stop()
-            break
+    while token != eos_id && token != d.config.endoftext_id {
+        // Never dispatch a partial voice command, even when it looks well formed.
+        if guard.push(token) || guard.ids.len() >= max_new_tokens || pos == d.config.max_seq.to_u64() {
+            return .Err(QWEN_OUTPUT_TRUNCATED)
         }
         token = d.step(token, pos, abort_id) catch {
-            QwenDecodeAborted {} => return .Err(TRANSCRIBE_ERR_ABORTED), MetalError { .. } => return .Err(1)
+            QwenDecodeAborted {} => return .Err(TRANSCRIBE_ERR_ABORTED), MetalError { .. } => return .Err(8)
         }
         pos += 1
     }

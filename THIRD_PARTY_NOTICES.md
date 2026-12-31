@@ -2,16 +2,9 @@
 
 The [BloodFall MIT License](LICENSE) covers BloodFall's own code. The following licenses apply to third-party work.
 
-## Local speech libraries and models
+## Local speech models
 
 See [scripts/local-models.lock](scripts/local-models.lock) for the download URLs, file names and SHA-256 checksums.
-
-### transcribe.cpp and ggml
-
-The [handy-computer/transcribe.cpp v0.6.0 archive](https://github.com/handy-computer/transcribe.cpp/releases/download/v0.6.0/transcribe-native-0.6.0-macos-arm64-metal.tar.gz) contains `libtranscribe.dylib`, `libggml.dylib`, `libggml-base.dylib`, `libggml-cpu.dylib` and `libggml-metal.dylib`.
-
-- [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp/blob/v0.6.0/LICENSE): MIT License. Copyright (c) 2026 The transcribe.cpp authors.
-- [ggml](https://github.com/handy-computer/transcribe.cpp/blob/v0.6.0/ggml/LICENSE): MIT License. Copyright (c) 2023-2026 The ggml authors.
 
 ### Qwen3-ASR-1.7B-Q8_0
 
@@ -43,6 +36,7 @@ Each package has version `0.1.0`: `audio`, `audio.sfx`, `color`, `html`, `http`,
 
 ## Ported algorithms and design references
 
+- [handy-computer/transcribe.cpp](https://github.com/handy-computer/transcribe.cpp): GGUF model conversions and algorithm reference for the Pure Blood Qwen3-ASR and Silero VAD implementations. [MIT License](https://github.com/handy-computer/transcribe.cpp/blob/v0.6.0/LICENSE). Copyright (c) 2026 The transcribe.cpp authors.
 - [Heman10x-NGU/whisper.blood](https://github.com/Heman10x-NGU/whisper.blood): Whisper Apple Metal kernels, GGML layout, silence-cut chunking, short-context trimming, and the `sandbox-exec` offline verification pattern. [MIT License](https://github.com/Heman10x-NGU/whisper.blood/blob/HEAD/LICENSE). Copyright (c) 2026 Hemant.
 - [anomalyco/hex](https://github.com/anomalyco/hex): `declick`, screen vocabulary, AirPods Stereo and Hands-Free Profile (HFP) handling, the watchdog for digital silence and lid changes, and CoreAudio media process detection. [MIT License](https://github.com/anomalyco/hex/blob/main/LICENSE). Copyright (c) 2026 Christopher Langton.
 - [skydivelight/SkydiveLight](https://github.com/skydivelight/SkydiveLight): causal feedback, delivery receipts, drag routing across multiple monitors and timed key combinations. [Apache-2.0](https://github.com/skydivelight/SkydiveLight/blob/main/LICENSE).

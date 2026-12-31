@@ -6,7 +6,7 @@ models=${BLOOD_FALL_MODELS:-"$HOME/Library/Application Support/blood-fall/models
 lock="$root/scripts/local-models.lock"
 
 usage() {
-    echo "Usage: $0 {dylib|vad|asr|speaker|whisper-lite|all} ..." >&2
+    echo "Usage: $0 {vad|asr|speaker|whisper-lite|all} ..." >&2
     exit 2
 }
 
@@ -51,52 +51,27 @@ fetch_model() {
 }
 
 fetch_group() {
-    local wanted=$1 dir=$models group archive_sha output_sha url member dest target archive
+    local wanted=$1 group output_sha url dest target
     case $wanted in
-        dylib) dir="$root/build/vendor" ;;
         vad|asr|speaker|whisper-lite) ;;
-        all) fetch_group dylib; fetch_group vad; fetch_group asr; fetch_group speaker; return ;;
+        all) fetch_group vad; fetch_group asr; fetch_group speaker; return ;;
         *) usage ;;
     esac
-    mkdir -p "$dir"
-    stage=$(mktemp -d "$dir/.fetch.XXXXXXXX")
-    while IFS=$'\t' read -r group archive_sha output_sha url member dest; do
+    mkdir -p "$models"
+    stage=$(mktemp -d "$models/.fetch.XXXXXXXX")
+    while IFS=$'\t' read -r group output_sha url dest; do
         [[ $group == "$wanted" ]] || continue
-        target="$dir/$dest"
+        target="$models/$dest"
         if verified "$target" "$output_sha"; then
             echo "Verified $dest"
             continue
         fi
-        if [[ $member == - ]]; then
-            if [[ $archive_sha != "$output_sha" ]]; then
-                echo "Inconsistent SHA-256 pins: $dest" >&2
-                exit 1
-            fi
-            fetch_model "$target" "$output_sha" "$url" "$group"
-        else
-            archive="$stage/$archive_sha"
-            if [[ ! -f $archive ]]; then
-                curl --proto '=https' -fL --retry 3 --output "$archive" "$url"
-                if ! verified "$archive" "$archive_sha"; then
-                    echo "Archive SHA-256 mismatch: $url" >&2
-                    exit 1
-                fi
-            fi
-            tar -xOf "$archive" "$member" > "$stage/output"
-            if ! verified "$stage/output" "$output_sha"; then
-                echo "Member SHA-256 mismatch: $member" >&2
-                exit 1
-            fi
-        fi
-        mkdir -p "$(dirname "$target")"
+        fetch_model "$target" "$output_sha" "$url" "$group"
         mv -f "$stage/output" "$target"
         echo "Installed $dest"
     done < "$lock"
     rm -rf "$stage"
     stage=''
-    if [[ $wanted == dylib ]]; then
-        "$root/scripts/relocate-dylibs.sh"
-    fi
 }
 
 (($#)) || usage

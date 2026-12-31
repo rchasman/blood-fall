@@ -9,7 +9,7 @@ stage=$(mktemp -d dist/.bundle.XXXXXXXX)
 trap 'rm -rf "$stage"' EXIT
 app="$stage/BloodFall.app"
 contents="$app/Contents"
-mkdir -p "$contents/MacOS" "$contents/Resources" "$contents/Frameworks"
+mkdir -p "$contents/MacOS" "$contents/Resources"
 
 plist="$contents/Info.plist"
 cat > "$plist" <<'PLIST'
@@ -84,17 +84,19 @@ sign_args=(--force --sign "$SIGN_ID")
 codesign "${sign_args[@]}" dist/blood-fall
 cp dist/blood-fall "$contents/MacOS/BloodFall"
 
-frameworks="$contents/Frameworks"
-for name in libggml-base.dylib libggml-cpu.dylib libggml-metal.dylib libggml.dylib libtranscribe.dylib; do
-    if [[ ! -f build/vendor/$name ]]; then
-        echo "Missing build/vendor/$name. Run scripts/fetch-local-models.sh dylib." >&2
-        exit 1
-    fi
-    cp "build/vendor/$name" "$frameworks/$name"
-    codesign "${sign_args[@]}" "$frameworks/$name"
-done
 codesign "${sign_args[@]}" "$app"
 codesign --verify --deep --strict "$app"
+
+dylibs=$(find "$app" -name '*.dylib')
+if [[ -n $dylibs ]]; then
+    printf 'Unexpected bundled dylibs:\n%s\n' "$dylibs" >&2
+    exit 1
+fi
+links=$(otool -L "$contents/MacOS/BloodFall")
+if grep -E 'libtranscribe|libggml' <<<"$links" >&2; then
+    echo 'Unexpected speech library dependency in BloodFall' >&2
+    exit 1
+fi
 
 if [[ -e dist/BloodFall.app ]]; then
     # mv nests a directory inside an existing bundle. Swap both paths in one rename instead.
