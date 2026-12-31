@@ -1,0 +1,395 @@
+namespace fall.core
+
+pub const VOICE_PLAYBACK_LOOKAHEAD_CAP_MS: u64 = 400
+pub const VOICE_PROMPT_TTL_MS: u64 = 15_000
+priv const VOICE_HISTORY_LIMIT: u64 = 64
+
+@derive(Copy, Eq)
+pub enum VoiceInteractionState { Listen, Silence, Response, Backchannel }
+
+@derive(Copy, Eq)
+pub enum GoalRevisionKind { Cancel, Replace, Amend, Append, Unrelated, Ambiguous }
+
+@derive(Copy, Eq)
+pub enum ActionDeliveryState { None, Confirmed, Partial, Uncertain }
+
+@derive(Copy, Eq)
+pub struct VoicePrivacyState {
+    pub locked: bool = false
+    pub asleep: bool = false
+    pub secure_input: bool = false
+    pub blocked_app: bool = false
+}
+
+pub fn VoicePrivacyState.is_blocked(p: VoicePrivacyState) -> bool needs {} {
+    p.locked || p.asleep || p.secure_input || p.blocked_app
+}
+
+@derive(Copy, Eq)
+pub struct PlaybackSegment {
+    pub utterance_id: u64
+    pub start_ms: u64
+    pub duration_ms: u64
+    pub prompt_id: u64 = 0
+    pub has_key_details: bool
+    pub played_ms: u64 = 0
+    pub played: bool = false
+    pub cancelled: bool = false
+}
+
+pub struct PlaybackLedger {
+    pub queued_ahead_ms: u64 = 0
+    pub active_utterance_id: u64 = 0
+    pub last_playback_end_ms: u64 = 0
+    pub echo_tail_ms: u64 = 350
+    pub segments: Vec<PlaybackSegment> = []
+    pub played_ids: Vec<u64> = []
+    pub cancelled_ids: Vec<u64> = []
+    // The unretired suffix is FIFO. Progress never searches playback history.
+    pub head: u64 = 0
+    // Prompt IDs increase monotonically. Keep the high-water mark after
+    // retirement so a delayed chunk cannot resurrect a denied prompt.
+    pub prompt_id: u64 = 0
+    pub prompt_started_ms: u64 = 0
+    pub required_key_chunks: u64 = 0
+    pub queued_key_chunks: u64 = 0
+    pub played_key_chunks: u64 = 0
+}
+
+pub struct VoiceTurnState {
+    pub state: VoiceInteractionState = .Listen
+    pub revision_epoch: u64 = 1
+    pub task_active: bool = false
+    pub drag_or_chord_held: bool = false
+    pub last_delivery: ActionDeliveryState = .None
+    pub needs_reobserve: bool = false
+    pub paused_for_clarification: bool = false
+    pub last_receipt_ms: u64 = 0
+    pub last_receipt_epoch: u64 = 0
+    pub last_receipt_action_id: u64 = 0
+    pub receipt_pending: bool = false
+    pub verified_goals: Vec<str> = []
+    pub pending_goals: Vec<str> = []
+    pub privacy: VoicePrivacyState = .{}
+    pub playback: PlaybackLedger = .{}
+    pub next_utterance_id: u64 = 1
+    pub event_seq: u64 = 0
+}
+
+pub enum VoiceTurnEvent {
+    UserSpeech { onset_ms: u64, speech_echo: bool, text: str, at_ms: u64, physical_input: bool }
+    QueueAck { text: str, duration_ms: u64, at_ms: u64 }
+    QueueApprovalPrompt { prompt_id: u64, required_key_chunks: u64, text: str, duration_ms: u64, has_key_details: bool, at_ms: u64 }
+    PlaybackProgress { utterance_id: u64, played_ms: u64, finished: bool, at_ms: u64 }
+    ActionReceipt { revision_epoch: u64, action_id: u64, receipt_ms: u64, delivery: ActionDeliveryState, held_inputs: bool }
+    ObservationVerified { revision_epoch: u64, action_id: u64, obs_start_ms: u64, ui_changed: bool, completed_goal: str, summary: str, duration_ms: u64 }
+    PrivacyChanged { privacy: VoicePrivacyState, at_ms: u64 }
+    BargeIn { at_ms: u64, physical_input: bool }
+}
+
+@derive(Eq)
+pub enum VoiceTurnEffect {
+    SpeakAck { utterance_id: u64, text: str }
+    SpeakPrompt { utterance_id: u64, text: str }
+    SpeakVerified { utterance_id: u64, text: str }
+    FlushAudio { utterance_id: u64 }
+    InvalidateApprovals { new_epoch: u64 }
+    ApplyRevision { kind: GoalRevisionKind, text: str, revision_epoch: u64 }
+    PauseAtSafeBoundary { reason: str }
+    AskClarification { utterance_id: u64, prompt: str }
+    ReobserveBeforeRetry
+    ReleaseHeldInputs
+    RejectSpokenApproval { reason: str }
+    AcceptApproval { revision_epoch: u64 }
+    BackchannelIgnored
+}
+
+pub fn voice_approval_epoch_valid(s: VoiceTurnState, approval_epoch: u64) -> bool needs {} {
+    approval_epoch == s.revision_epoch
+}
+
+priv fn voice_backchannel_words(words: str) -> bool needs {} {
+    match words {
+        "uh huh" | "mm hmm" | "mmhmm" | "mhm" | "okay" | "ok" | "yeah" | "yep"
+        | "got it" | "right" | "sure" => true,
+        _ => false,
+    }
+}
+
+pub fn voice_classify_backchannel(text: str) -> bool needs {} {
+    voice_backchannel_words(normalize_voice_words(text))
+}
+
+priv fn voice_revision_words(words: str) -> GoalRevisionKind needs {} {
+    if is_stop_phrase(words, false) { return .Cancel }
+    if words.starts_with("instead ") || words.starts_with("actually ") || words.starts_with("replace ")
+        || (words.starts_with("change ") && words.contains(" to ")) { return .Replace }
+    if words.starts_with("also ") || words.starts_with("and then ") || words.starts_with("plus ")
+        || words.starts_with("after that ") { return .Append }
+    if words.starts_with("make it ") || words.starts_with("use ") || words.starts_with("switch to ")
+        || words.starts_with("change the ") { return .Amend }
+    if words.starts_with("wait ") || words.starts_with("hmm ") || words.starts_with("maybe ") { return .Ambiguous }
+    .Unrelated
+}
+
+pub fn voice_classify_revision(text: str) -> GoalRevisionKind needs {} {
+    voice_revision_words(normalize_voice_words(text))
+}
+
+pub fn voice_prompt_key_details_heard(s: VoiceTurnState) -> bool needs {} {
+    s.playback.required_key_chunks != 0 && s.playback.played_key_chunks == s.playback.required_key_chunks
+}
+
+priv fn voice_disarm(mut p: PlaybackLedger) needs {} {
+    p.prompt_started_ms = 0
+    p.required_key_chunks = 0
+    p.queued_key_chunks = 0
+    p.played_key_chunks = 0
+}
+
+priv fn voice_record(mut ids: Vec<u64>, id: u64) needs {} {
+    if ids.len() == VOICE_HISTORY_LIMIT { let _ = ids.remove(0) catch { NotFound { .. } => return } }
+    ids.push(id)
+}
+
+// Keep the FIFO suffix intact, even for many tiny buffers. Retired key
+// chunks contribute to the prompt counters independently of history.
+priv fn voice_prune(mut p: PlaybackLedger) needs {} {
+    if p.head == 0 || p.segments.len() <= VOICE_HISTORY_LIMIT { return }
+    let drop = std.num.min(p.head, p.segments.len() - VOICE_HISTORY_LIMIT)
+    if drop == 1 {
+        let _ = p.segments.remove(0) catch { NotFound { .. } => return }
+    } else {
+        let retained: Vec<PlaybackSegment> = []
+        for i in drop..p.segments.len() { retained.push(p.segments[i]) }
+        p.segments = retained
+    }
+    p.head -= drop
+}
+
+priv fn voice_queue(mut s: VoiceTurnState, at_ms: u64, duration_ms: u64, details: bool, prompt_id: u64 = 0) -> Option<u64> needs {} {
+    if s.privacy.is_blocked() || duration_ms == 0
+        || duration_ms > VOICE_PLAYBACK_LOOKAHEAD_CAP_MS - s.playback.queued_ahead_ms { return .None }
+    let id = s.next_utterance_id
+    s.next_utterance_id += 1
+    s.playback.segments.push(PlaybackSegment { prompt_id, utterance_id: id, start_ms: at_ms, duration_ms, has_key_details: details })
+    voice_prune(mut s.playback)
+    if s.playback.active_utterance_id == 0 { s.playback.active_utterance_id = id }
+    s.playback.queued_ahead_ms += duration_ms
+    s.state = .Response
+    .Some(id)
+}
+
+priv fn voice_flush(mut p: PlaybackLedger, at_ms: u64, mut out: Vec<VoiceTurnEffect>) needs {} {
+    if p.active_utterance_id == 0 { return }
+    out.push(.FlushAudio { utterance_id: p.active_utterance_id })
+    for i in p.head..p.segments.len() {
+        p.segments[i].cancelled = true
+        if p.segments[i].prompt_id == p.prompt_id && p.segments[i].has_key_details { voice_disarm(mut p) }
+        let id = p.segments[i].utterance_id
+        voice_record(mut p.cancelled_ids, id)
+    }
+    p.head = p.segments.len()
+    voice_prune(mut p)
+    p.active_utterance_id = 0
+    p.queued_ahead_ms = 0
+    p.last_playback_end_ms = std.num.max(at_ms, p.last_playback_end_ms)
+}
+
+// played_ms is cumulative. A short final buffer is not proof of key details.
+priv fn voice_progress(mut p: PlaybackLedger, id: u64, played_ms: u64, finished: bool, at_ms: u64) needs {} {
+    let i = p.head
+    let prior = p.segments[i].played_ms
+    let duration = p.segments[i].duration_ms
+    if at_ms < p.segments[i].start_ms || played_ms < prior { return }
+    let progress = std.num.min(duration, played_ms)
+    p.segments[i].played_ms = progress
+    p.queued_ahead_ms -= progress - prior
+    if !finished { return }
+    let key = p.required_key_chunks != 0 && p.segments[i].prompt_id == p.prompt_id && p.segments[i].has_key_details
+    if progress == duration {
+        p.segments[i].played = true
+        if key { p.played_key_chunks += 1 }
+        voice_record(mut p.played_ids, id)
+    } else {
+        p.queued_ahead_ms -= duration - progress
+        p.segments[i].cancelled = true
+        if key { voice_disarm(mut p) }
+        voice_record(mut p.cancelled_ids, id)
+    }
+    p.last_playback_end_ms = std.num.max(at_ms, p.last_playback_end_ms)
+    p.head += 1
+    voice_prune(mut p)
+    p.active_utterance_id = if p.head < p.segments.len() { p.segments[p.head].utterance_id } else { 0 }
+}
+
+// This is a reply to one prompt, not an executable Permit. The live gate still
+// owns the linear Approval and must validate its epoch and target at dispatch.
+priv fn voice_reply(mut s: VoiceTurnState, at_ms: u64, onset_ms: u64, echo: bool, mut out: Vec<VoiceTurnEffect>) needs {} {
+    let started = s.playback.prompt_started_ms
+    if s.playback.required_key_chunks != 0 && at_ms > started && at_ms - started > VOICE_PROMPT_TTL_MS {
+        voice_disarm(mut s.playback)
+        out.push(.RejectSpokenApproval { reason: "prompt_expired" })
+    } else if s.privacy.is_blocked() || !voice_prompt_key_details_heard(s) {
+        out.push(.RejectSpokenApproval { reason: "Approval details not heard" })
+    } else if echo || onset_ms < s.playback.last_playback_end_ms || onset_ms > at_ms {
+        out.push(.RejectSpokenApproval { reason: "Possible playback echo" })
+    } else {
+        voice_disarm(mut s.playback)
+        out.push(.AcceptApproval { revision_epoch: s.revision_epoch })
+    }
+}
+
+priv fn voice_release(mut s: VoiceTurnState, mut out: Vec<VoiceTurnEffect>) needs {} {
+    if s.drag_or_chord_held {
+        s.drag_or_chord_held = false
+        out.push(.ReleaseHeldInputs)
+    }
+}
+
+priv fn voice_speech(mut s: VoiceTurnState, text: str, at_ms: u64, onset_ms: u64, physical: bool, speech_echo: bool, mut out: Vec<VoiceTurnEffect>) needs {} {
+    let words = normalize_voice_words(text)
+    let end = s.playback.last_playback_end_ms
+    let echo = !physical && (speech_echo || s.playback.active_utterance_id != 0
+        || (end != 0 && (onset_ms <= end || onset_ms - end <= s.playback.echo_tail_ms)))
+    match words {
+        "yes" | "approve" | "confirm" | "go ahead" | "do it" => {
+            voice_reply(mut s, at_ms, onset_ms, echo, mut out)
+            return
+        },
+        _ => {},
+    }
+    let kind = voice_revision_words(words)
+    // Only a stop verified not to match TTS may interrupt the echo window.
+    if echo && (kind != .Cancel || speech_echo) { return }
+    if (s.privacy.is_blocked() && kind != .Cancel) || words.is_empty() { return }
+    if s.playback.required_key_chunks != 0 {
+        match words {
+            "no" | "nope" | "deny" | "don t" | "dont" | "do not" | "reject" => {
+                voice_disarm(mut s.playback)
+                out.push(.RejectSpokenApproval { reason: "denied" })
+                return
+            },
+            _ => {},
+        }
+    }
+    if s.task_active && voice_backchannel_words(words) {
+        s.state = .Backchannel
+        out.push(.BackchannelIgnored)
+        return
+    }
+    if !s.task_active && (kind == .Ambiguous || kind == .Unrelated) { return }
+    voice_flush(mut s.playback, at_ms, mut out)
+    voice_release(mut s, mut out)
+    voice_disarm(mut s.playback)
+    s.receipt_pending = false
+    if kind == .Ambiguous || kind == .Unrelated {
+        s.paused_for_clarification = true
+        out.push(.PauseAtSafeBoundary { reason: "Unclear task revision" })
+        if voice_queue(mut s, at_ms, VOICE_PLAYBACK_LOOKAHEAD_CAP_MS, false) is .Some(id) {
+            out.push(.AskClarification { utterance_id: id, prompt: "What should I change?" })
+        }
+        return
+    }
+    s.revision_epoch += 1
+    out.push(.InvalidateApprovals { new_epoch: s.revision_epoch })
+    if s.last_delivery == .Partial || s.last_delivery == .Uncertain {
+        s.needs_reobserve = true
+        out.push(.ReobserveBeforeRetry)
+    }
+    s.state = if s.privacy.is_blocked() { .Silence } else { .Listen }
+    s.paused_for_clarification = false
+    s.task_active = kind != .Cancel
+    if kind == .Cancel || kind == .Replace { s.pending_goals = [] }
+    if kind == .Amend && !s.pending_goals.is_empty() {
+        s.pending_goals[0] = text.clone()
+    } else if kind != .Cancel { s.pending_goals.push(text.clone()) }
+    out.push(.ApplyRevision { kind, text: text.clone(), revision_epoch: s.revision_epoch })
+}
+
+pub fn voice_turn_step(mut s: VoiceTurnState, ev: VoiceTurnEvent) -> Vec<VoiceTurnEffect> needs {} {
+    let out: Vec<VoiceTurnEffect> = []
+    s.event_seq += 1
+    match ev {
+        .UserSpeech { onset_ms, speech_echo, text, at_ms, physical_input } => voice_speech(mut s, text, at_ms, onset_ms, physical_input, speech_echo, mut out),
+        .QueueAck { text, duration_ms, at_ms } => {
+            if voice_queue(mut s, at_ms, duration_ms, false) is .Some(id) {
+                out.push(.SpeakAck { utterance_id: id, text: text.clone() })
+            }
+        },
+        .QueueApprovalPrompt { prompt_id, required_key_chunks, text, duration_ms, has_key_details, at_ms } => {
+            if prompt_id < s.playback.prompt_id { return out }
+            if prompt_id > s.playback.prompt_id {
+                voice_disarm(mut s.playback)
+                s.playback.prompt_id = prompt_id
+                s.playback.prompt_started_ms = at_ms
+                s.playback.required_key_chunks = required_key_chunks
+            }
+            if required_key_chunks == 0 || required_key_chunks != s.playback.required_key_chunks
+                || (has_key_details && s.playback.queued_key_chunks >= required_key_chunks) {
+                voice_disarm(mut s.playback)
+                return out
+            }
+            if voice_queue(mut s, at_ms, duration_ms, has_key_details, prompt_id) is .Some(id) {
+                if has_key_details { s.playback.queued_key_chunks += 1 }
+                out.push(.SpeakPrompt { utterance_id: id, text: text.clone() })
+            } else { voice_disarm(mut s.playback) }
+        },
+        .PlaybackProgress { utterance_id, played_ms, finished, at_ms } => {
+            if !s.privacy.is_blocked() && utterance_id != 0 && utterance_id == s.playback.active_utterance_id {
+                voice_progress(mut s.playback, utterance_id, played_ms, finished, at_ms)
+                if s.playback.active_utterance_id == 0 { s.state = .Listen }
+            }
+        },
+        .ActionReceipt { revision_epoch, action_id, receipt_ms, delivery, held_inputs } => {
+            if revision_epoch != s.revision_epoch {
+                if held_inputs { out.push(.ReleaseHeldInputs) }
+                return out
+            }
+            // A duplicate callback must not rearm a consumed or invalidated receipt.
+            if receipt_ms > s.last_receipt_ms || (receipt_ms == s.last_receipt_ms && s.last_receipt_epoch == 0) {
+                s.last_receipt_epoch = revision_epoch
+                s.last_receipt_action_id = action_id
+                s.last_receipt_ms = receipt_ms
+                s.last_delivery = delivery
+                s.drag_or_chord_held = held_inputs
+                s.receipt_pending = delivery != .None && !s.privacy.is_blocked()
+                if s.privacy.is_blocked() { voice_release(mut s, mut out) }
+            }
+        },
+        .ObservationVerified { revision_epoch, action_id, obs_start_ms, ui_changed, completed_goal, summary, duration_ms } => {
+            if s.privacy.is_blocked() || revision_epoch != s.revision_epoch || obs_start_ms <= s.last_receipt_ms { return out }
+            if s.needs_reobserve {
+                s.needs_reobserve = false
+                if !s.receipt_pending { s.last_delivery = .None }
+            }
+            if !s.receipt_pending || revision_epoch != s.last_receipt_epoch || action_id != s.last_receipt_action_id || !ui_changed { return out }
+            for i in 0..s.pending_goals.len() {
+                if s.pending_goals[i] != completed_goal { continue }
+                let _ = s.pending_goals.remove(i) catch { NotFound { .. } => return out }
+                s.receipt_pending = false
+                s.verified_goals.push(completed_goal.clone())
+                s.task_active = !s.pending_goals.is_empty()
+                if voice_queue(mut s, obs_start_ms, duration_ms, false) is .Some(id) {
+                    out.push(.SpeakVerified { utterance_id: id, text: summary.clone() })
+                }
+                break
+            }
+        },
+        .PrivacyChanged { privacy, at_ms } => {
+            s.privacy = privacy
+            if privacy.is_blocked() {
+                voice_disarm(mut s.playback)
+                s.receipt_pending = false
+                voice_flush(mut s.playback, at_ms, mut out)
+                voice_release(mut s, mut out)
+                s.state = .Silence
+            } else { s.state = .Listen }
+        },
+        .BargeIn { at_ms, physical_input: _ } => {
+            voice_flush(mut s.playback, at_ms, mut out)
+            if !s.privacy.is_blocked() { s.state = .Listen }
+        },
+    }
+    out
+}
