@@ -230,6 +230,7 @@ priv struct AxState {
     observer: u64 = 0
     generation: u64 = 0
     handles: u64 = 0
+    tables: Vec<(u64, u64)> = []
     cache: Option<fall.core.Snapshot> = .None
     revision: u64 = 0
     limit: u64 = 0
@@ -922,18 +923,37 @@ priv fn ax_single(rt: ObjcRt, s: AxSyms, el: u64, generation: u64, index: u64) -
     ax_describe(rt, s, el, generation, index, values, move role, false, fall.core.Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }) ?? .None
 }
 
+priv fn ax_clear_tables(rt: ObjcRt, mut state: AxState) needs { LibDl } {
+    for (_, table) in state.tables { LibDl.call_ptr_void(rt.release, table) }
+    state.tables = []
+    state.handles = 0
+    state.cache = .None
+}
+
+// Explicit invalidation (not a normal snapshot) retires all generations on a policy change.
 priv fn ax_new_table(rt: ObjcRt, mut state: AxState) needs { ObjcApi, LibDl } {
-    let s = state.syms
-    if state.handles != 0 { LibDl.call_ptr_void(rt.release, state.handles) }
-    state.handles = rt.msg0(s.array_class, s.new_object)
+    ax_clear_tables(rt, mut state)
+    ax_rotate_table(rt, mut state)
+}
+
+priv fn ax_rotate_table(rt: ObjcRt, mut state: AxState) needs { ObjcApi, LibDl } {
+    state.handles = rt.msg0(state.syms.array_class, state.syms.new_object)
     state.generation += 1
+    state.tables.push((state.generation, state.handles))
+    if state.tables.len() > 16 {
+        let (_, oldest) = state.tables[0]
+        LibDl.call_ptr_void(rt.release, oldest)
+        state.tables = state.tables.slice(1, state.tables.len())
+    }
     state.cache = .None
 }
 
 priv fn ax_lookup(rt: ObjcRt, state: AxState, generation: u64, index: u64) -> u64 needs { ObjcApi } {
-    let s = state.syms
-    if generation == 0 || state.generation != generation || index == 0 || index > AX_MASK || index > rt.msg0(state.handles, s.count) { return 0 }
-    rt.msg1(state.handles, s.at, index - 1)
+    if generation == 0 || index == 0 || index > AX_MASK { return 0 }
+    for (id, table) in state.tables {
+        if id == generation && index <= rt.msg0(table, state.syms.count) { return rt.msg1(table, state.syms.at, index - 1) }
+    }
+    0
 }
 
 priv fn ax_blocked_element(rt: ObjcRt, s: AxSyms, el: u64, blocked: Vec<str>) -> bool needs { AxSystem, std.Unsafe } fails { AxTimeout } {
@@ -948,10 +968,11 @@ priv fn ax_blocked_element(rt: ObjcRt, s: AxSyms, el: u64, blocked: Vec<str>) ->
 }
 
 pub fn ax_full_value(handle: u64) -> Option<str> needs { AxSystem, std.Unsafe } {
-    ax_with() { rt, mut state =>
-        let s = state.syms
-        let el = ax_lookup(rt, state, handle >> 20, handle & AX_MASK)
-        if ax_owner(rt, s, el) == 0 || (ax_blocked_element(rt, s, el, state.blocked) ?? true) { return .None }
+    let (s, el, blocked) = ax_retain_handle(handle)
+    let rt = ObjcRt.open()
+    defer rt.cf_release_safe(el)
+    rt.with_pool() {
+        if ax_owner(rt, s, el) == 0 || (ax_blocked_element(rt, s, el, blocked) ?? true) { return .None }
         let .Some(values) = ax_metadata(rt, s, el, s.single_keys) ?? .None else { return .None }
         let role = ax_string(rt, s, rt.msg1(values, s.at, 0))
         if role != "AXTextField" || !ax_enabled(rt, s, rt.msg1(values, s.at, 6)) { return .None }
@@ -971,10 +992,12 @@ pub fn ax_full_value(handle: u64) -> Option<str> needs { AxSystem, std.Unsafe } 
 }
 
 pub fn ax_revalidate(snapshot_id: u64, element_id: u64) -> Option<fall.core.Element> needs { AxSystem, std.Unsafe } {
-    ax_with() { rt, mut state =>
-        let s = state.syms
-        let el = ax_lookup(rt, state, snapshot_id, element_id)
-        if (ax_blocked_element(rt, s, el, state.blocked) ?? true) { return .None }
+    if element_id == 0 || element_id > AX_MASK || snapshot_id > (0xffffffffffffffffu64 >> 20) { return .None }
+    let (s, el, blocked) = ax_retain_handle((snapshot_id << 20) | element_id)
+    let rt = ObjcRt.open()
+    defer rt.cf_release_safe(el)
+    rt.with_pool() {
+        if (ax_blocked_element(rt, s, el, blocked) ?? true) { return .None }
         ax_single(rt, s, el, snapshot_id, element_id)
     }
 }
@@ -1131,6 +1154,10 @@ priv fn ax_identity_window(rt: ObjcRt, s: AxSyms, app: u64, budget: u64, mut sna
     let window = ax_window(rt, s, app, mut snap)?
     if window == 0 { return (0, 0) }
     let deadline = snap.captured_ms + budget
+    ax_identify_root(rt, s, window, deadline, mut snap)?
+}
+
+priv fn ax_identify_root(rt: ObjcRt, s: AxSyms, window: u64, deadline: u64, mut snap: fall.core.Snapshot) -> (u64, u64) needs { AxSystem, std.Unsafe } fails { AxTimeout } {
     let role = ax_string(rt, s, ax_deadline_attr(rt, s, window, "AXRole", deadline)?)
     let focused = ax_identity_facts(rt, s, window, role, snap.window_title, 0, deadline)?
     let host = if role == "AXSheet" { ax_sheet_host(rt, s, window, snap.pid, deadline)? } else { window }
@@ -1819,22 +1846,8 @@ priv fn ax_secret_rects_in(windows: u64, display_bounds: fall.core.Rect, deadlin
         else if sys_now_ms() >= deadline { ax_secret_miss(mut scan, "deadline") }
         else {
             let pending = rt.msg0(s.array_class, s.array)
-            let seen = rt.msg0(s.set_class, s.set)
             ax_secret_roots(rt, s, windows, display_bounds, deadline, pending, mut state.manual, mut scan)
-            let i = 0u64
-            while i < rt.msg0(pending, s.count) && sys_now_ms() < deadline {
-                let el = rt.msg1(pending, s.at, i)
-                scan.owner = scan.root_pids[i]
-                i += 1
-                if !ax_is(s, el, s.ax_element_type) { ax_secret_miss(mut scan, "bad_node"); continue }
-                if rt.msg1_u8(seen, s.contains, el) != 0 { continue }
-                rt.msg1_void(seen, s.add, el)
-                let node_deadline = std.num.min(deadline, sys_now_ms() + 10)
-                ax_secret_node(rt, s, el, display_bounds, node_deadline, pending, mut scan) catch {
-                    AxTimeout { .. } => ax_secret_timeout(mut scan, sys_now_ms(), node_deadline, deadline),
-                }
-                ax_track_roots(mut scan, rt.msg0(pending, s.count))
-            }
+            ax_scan_pending(rt, s, pending, display_bounds, deadline, mut scan)
             scan.owner = 0
         }
         ax_finish_secret_walk(mut scan, sys_now_ms(), deadline)
@@ -1902,14 +1915,14 @@ pub fn ax_capture_snapshot(max_elements: u64, time_budget_ms: u64) -> Option<fal
                 defer rt.cf_release_safe(app)
                 let (window, _) = ax_identity_window(rt, s, app, time_budget_ms, mut live) catch {
                     AxTimeout { .. } => {
-                        ax_new_table(rt, mut state)
+                        ax_rotate_table(rt, mut state)
                         return .None
                     },
                 }
                 if window != 0 && ax_cache_matches(hit, live, state.blocked) { return .Some(ax_cache_hit(move hit, hit_start)) }
             }
         }
-        ax_new_table(rt, mut state)
+        ax_rotate_table(rt, mut state)
         let handles = state.handles
         let generation = state.generation
         ax_fresh_snapshot(rt, mut state, front, handles, generation, count, max_elements, time_budget_ms)
@@ -2048,7 +2061,7 @@ pub fn ax_hit_test(pt: fall.core.Point) -> Option<fall.core.Element> needs { AxS
         let s = state.syms
         let el = ax_hit(rt, s, pt)
         if ax_owner(rt, s, el) == 0 || (ax_blocked_element(rt, s, el, state.blocked) ?? true) { return .None }
-        if state.handles == 0 { ax_new_table(rt, mut state) }
+        if state.handles == 0 { ax_rotate_table(rt, mut state) }
         let n = rt.msg0(state.handles, s.count)
         let index = rt.msg1(state.handles, rt.sel("indexOfObject:"), el)
         if index >= n {
@@ -2130,48 +2143,70 @@ priv fn ax_action_status(status: i32) -> i32 {
     -2
 }
 
-priv fn ax_press_element(rt: ObjcRt, mut state: AxState, el: u64, epoch: u64) -> i32 needs { AxSystem, std.Unsafe } {
-    let s = state.syms
-    if input_epoch() != epoch { return -3 }
+priv fn ax_action_epoch(background: bool) -> u64 needs { InputSystem, std.Unsafe } {
+    if background { input_stop_epoch() } else { input_epoch() }
+}
+
+priv fn ax_press_element(rt: ObjcRt, s: AxSyms, el: u64, epoch: u64, background: bool) -> i32 needs { AxSystem, std.Unsafe } {
+    if ax_action_epoch(background) != epoch { return -3 }
     if ax_owner(rt, s, el) == 0 { return -2 }
     let timeout = s.timeout
     let status = AxApi.timeout(timeout, el, 1.2f32)
     if status != 0 { return ax_action_status(status) }
     defer ax_restore_timeout(timeout, el)
-    let press = s.press
-    if input_epoch() != epoch { return -3 }
-    state.cache = .None
-    let result = LibDl.call_2ptr_i32(s.perform, el, press)
-    ax_action_status(result)
+    if ax_action_epoch(background) != epoch { return -3 }
+    ax_action_status(LibDl.call_2ptr_i32(s.perform, el, s.press))
+}
+
+// Retain while protected, then release the registry before any application IPC.
+priv fn ax_retain_handle(handle: u64) -> (AxSyms, u64, Vec<str>) needs { AxSystem, std.Unsafe } {
+    ax_with() { rt, mut state =>
+        let item = ax_lookup(rt, state, handle >> 20, handle & AX_MASK)
+        if item != 0 { let _ = LibDl.call_ptr_ptr(state.syms.retain, item) }
+        (state.syms.clone(), item, state.blocked.clone())
+    }
+}
+
+priv fn ax_mutate(handle: u64, text: Option<str>, epoch: u64, background: bool) -> i32 needs { AxSystem, std.Unsafe } {
+    if ax_action_epoch(background) != epoch { return -3 }
+    let (s, el, blocked) = ax_retain_handle(handle)
+    let rt = ObjcRt.open()
+    defer rt.cf_release_safe(el)
+    rt.with_pool() {
+        if ax_owner(rt, s, el) == 0 { return -2 }
+        if (ax_blocked_element(rt, s, el, blocked) ?? return -4) { return -2 }
+        ax_invalidate_cache()
+        let .Some(raw) = text else { return ax_press_element(rt, s, el, epoch, background) }
+        let value = rt.cf_string(raw)
+        defer rt.cf_release_safe(value)
+        if value == 0 { return -1 }
+        if !background {
+            if input_epoch() != epoch { return -3 }
+            let focused = ax_action_status(ax_set(rt, s, el, "AXFocused", core_constant("kCFBooleanTrue")))
+            if focused != 0 && focused != -6 { return focused }
+        }
+        if ax_action_epoch(background) != epoch { return -3 }
+        let status = ax_action_status(ax_set(rt, s, el, "AXValue", value))
+        if !background || status != -6 { return status }
+        if input_stop_epoch() != epoch { return -3 }
+        ax_action_status(ax_set(rt, s, el, "AXSelectedText", value))
+    }
 }
 
 pub fn ax_press(handle: u64, expected_epoch: u64) -> i32 needs { AxSystem, std.Unsafe } {
-    ax_with() { rt, mut state =>
-        let s = state.syms
-        if input_epoch() != expected_epoch { return -3 }
-        let el = ax_lookup(rt, state, handle >> 20, handle & AX_MASK)
-        if (ax_blocked_element(rt, s, el, state.blocked) ?? return -4) { return -2 }
-        ax_press_element(rt, mut state, el, expected_epoch)
-    }
+    ax_mutate(handle, .None, expected_epoch, false)
+}
+
+pub fn ax_press_bg(handle: u64, expected_stop_epoch: u64) -> i32 needs { AxSystem, std.Unsafe } {
+    ax_mutate(handle, .None, expected_stop_epoch, true)
 }
 
 pub fn ax_set_value(handle: u64, text: str, expected_epoch: u64) -> i32 needs { AxSystem, std.Unsafe } {
-    ax_with() { rt, mut state =>
-        let s = state.syms
-        if input_epoch() != expected_epoch { return -3 }
-        let el = ax_lookup(rt, state, handle >> 20, handle & AX_MASK)
-        if ax_owner(rt, s, el) == 0 { return -2 }
-        if (ax_blocked_element(rt, s, el, state.blocked) ?? return -4) { return -2 }
-        let value = rt.cf_string(text)
-        defer rt.cf_release_safe(value)
-        if value == 0 { return -1 }
-        if input_epoch() != expected_epoch { return -3 }
-        state.cache = .None
-        let focused = ax_action_status(ax_set(rt, s, el, "AXFocused", core_constant("kCFBooleanTrue")))
-        if focused != 0 && focused != -6 { return focused }
-        if input_epoch() != expected_epoch { return -3 }
-        ax_action_status(ax_set(rt, s, el, "AXValue", value))
-    }
+    ax_mutate(handle, .Some(text.clone()), expected_epoch, false)
+}
+
+pub fn ax_set_value_bg(handle: u64, text: str, expected_stop_epoch: u64) -> i32 needs { AxSystem, std.Unsafe } {
+    ax_mutate(handle, .Some(text.clone()), expected_stop_epoch, true)
 }
 
 priv fn ax_enabled(rt: ObjcRt, s: AxSyms, enabled: u64) -> bool needs { LibDl, ObjcApi } {
@@ -2262,26 +2297,278 @@ priv fn ax_menu_item(rt: ObjcRt, s: AxSyms, root: u64, title: str, depth: u64, e
     0
 }
 
-pub fn ax_invoke_menu(title: str, expected_epoch: u64) -> i32 needs { AxSystem, std.Unsafe } {
+pub fn ax_invoke_menu(title: str, epoch: u64) -> i32 needs { AxSystem, std.Unsafe } {
     let name = std.text.lower(ax_menu_title(title))
     if name.is_empty() { return -1 }
-    ax_with() { rt, mut state =>
-        let s = state.syms
-        if input_epoch() != expected_epoch { return -3 }
-        let front = ax_front(rt)
-        let app = ax_app(rt, s, front, 0.25)
+    let (s, blocked) = ax_with() { _rt, mut state => (state.syms.clone(), state.blocked.clone()) }
+    let rt = ObjcRt.open()
+    rt.with_pool() {
+        if input_epoch() != epoch { return -3 }
+        let owner = ax_front(rt)
+        let app = ax_app(rt, s, owner, 0.25)
         if app == 0 { return -2 }
         defer rt.cf_release_safe(app)
-        if !state.blocked.is_empty() {
-            let snap = ax_context(rt, front)
-            if fall.core.is_user_blocked(snap.bundle_id, "", state.blocked) { return -2 }
+        if !blocked.is_empty() {
+            let snap = ax_context(rt, owner)
+            if fall.core.is_user_blocked(snap.bundle_id, "", blocked) { return -2 }
             let _ = ax_window(rt, s, app, mut snap) ?? return -4
-            if fall.core.is_user_blocked(snap.bundle_id, snap.window_title, state.blocked) { return -2 }
+            if fall.core.is_user_blocked(snap.bundle_id, snap.window_title, blocked) { return -2 }
         }
         let deadline = sys_now_ms() + 300
         let bar = ax_deadline_attr(rt, s, app, "AXMenuBar", deadline) ?? return -4
-        let item = ax_menu_item(rt, s, bar, name, 4, expected_epoch, deadline) ?? return -4
-        if (ax_blocked_element(rt, s, item, state.blocked) ?? return -4) { return -2 }
-        ax_press_element(rt, mut state, item, expected_epoch)
+        let item = ax_menu_item(rt, s, bar, name, 4, epoch, deadline) ?? return -4
+        if (ax_blocked_element(rt, s, item, blocked) ?? return -4) { return -2 }
+        ax_invalidate_cache()
+        ax_press_element(rt, s, item, epoch, false)
     }
+}
+
+priv fn ax_pinned_symbols() -> AxSyms needs { AxSystem } {
+    ax_with() { _rt, mut state => state.syms.clone() }
+}
+
+priv fn ax_matches_window(rt: ObjcRt, s: AxSyms, el: u64, pid: i32, wid: u32) -> bool needs { AxSystem, std.Unsafe } {
+    if wid == 0 || pid <= 0 || s.get_window == 0 || rt.msg0_i32(ax_owner(rt, s, el), s.pid) != pid { return false }
+    let number = 0u32
+    AxApi.window_number(s.get_window, el, mut number) == 0 && number == wid
+}
+
+// The surrounding autorelease pool keeps the app and its AXWindows array alive.
+priv fn ax_find_window(rt: ObjcRt, s: AxSyms, pid: i32, wid: u32, deadline: u64) -> Option<(u64, u64, fall.core.Snapshot)> needs { AxSystem, std.Unsafe } {
+    if pid <= 0 || wid == 0 || s.get_window == 0 || !s.trusted { return .None }
+    let owner = rt.msg1_i32(s.app_class, s.running_app, pid)
+    let app = ax_autorelease(s, ax_app(rt, s, owner, 0.08))
+    if app == 0 { return .None }
+    let snap = ax_context(rt, owner)
+    let list = ax_deadline_attr(rt, s, app, "AXWindows", deadline) ?? return .None
+    if !ax_is(s, list, s.cf_array_type) { return .None }
+    for i in 0..rt.msg0(list, s.count) {
+        if sys_now_ms() >= deadline { return .None }
+        let win = rt.msg1(list, s.at, i)
+        if !ax_matches_window(rt, s, win, pid, wid) { continue }
+        let minimized = ax_deadline_attr(rt, s, win, "AXMinimized", deadline) ?? return .None
+        if minimized == core_constant("kCFBooleanTrue") { return .None }
+        let title = ax_deadline_attr(rt, s, win, "AXTitle", deadline) ?? return .None
+        snap.window_title = ax_string(rt, s, title)
+        snap.window_id = wid.to_u64()
+        if roster_place(snap.bundle_id, snap.app_name, snap.window_title, ax_blocked_entries()).is_none() { return .None }
+        return .Some((app, win, move snap))
+    }
+    .None
+}
+
+// Returns a retained element. No activation, unhide or focus writes.
+pub fn ax_window_element_for(pid: i32, window_number: u32) -> u64 needs { AxSystem, std.Unsafe } {
+    let s = ax_pinned_symbols()
+    let rt = ObjcRt.open()
+    rt.with_pool() {
+        let (_, win, _) = ax_find_window(rt, s, pid, window_number, sys_now_ms() + 100) ?? return 0u64
+        LibDl.call_ptr_ptr(s.retain, win)
+    }
+}
+
+priv fn ax_pinned_focus(rt: ObjcRt, s: AxSyms, app: u64, pid: i32, wid: u32, deadline: u64) -> Option<u64> needs { AxSystem, std.Unsafe } {
+    let el = ax_deadline_attr(rt, s, app, "AXFocusedUIElement", deadline) ?? return .None
+    if !ax_is(s, el, s.ax_element_type) { return .None }
+    let win = ax_deadline_attr(rt, s, el, "AXWindow", deadline) ?? return .None
+    if !ax_matches_window(rt, s, win, pid, wid) { return .None }
+    .Some(el)
+}
+
+priv fn ax_focused_window_number(pid: i32) -> Option<u32> needs { AxSystem, std.Unsafe } {
+    if pid <= 0 { return .None }
+    let s = ax_pinned_symbols()
+    if !s.trusted || s.get_window == 0 { return .None }
+    let rt = ObjcRt.open()
+    rt.with_pool() {
+        let app = AxApi.application(s.application, pid)
+        if app == 0 { return .None }
+        defer rt.cf_release_safe(app)
+        if AxApi.timeout(s.timeout, app, 0.3f32) != 0 { return .None }
+        let win = ax_checked_attr(rt, s, app, "AXFocusedWindow") ?? return .None
+        if win == 0 { win = ax_checked_attr(rt, s, app, "AXMainWindow") ?? return .None }
+        if !ax_is(s, win, s.ax_element_type) || rt.msg0_i32(ax_owner(rt, s, win), s.pid) != pid { return .None }
+        let number = 0u32
+        if AxApi.window_number(s.get_window, win, mut number) != 0 || number == 0 { return .None }
+        .Some(number)
+    }
+}
+
+priv fn ax_safe_field(item: fall.core.Element) -> bool {
+    item.enabled && !ax_label_is_secret(item.role, item.subrole, item.title) &&
+        !ax_label_is_secret(item.role, item.subrole, item.placeholder)
+}
+
+priv fn ax_focused_is_writable_in(pid: i32, window_number: u32, expected_handle: u64) -> bool needs { AxSystem, std.Unsafe } {
+    let s = ax_pinned_symbols()
+    let rt = ObjcRt.open()
+    rt.with_pool() {
+        let deadline = sys_now_ms() + 300
+        let (app, _, _) = ax_find_window(rt, s, pid, window_number, deadline) ?? return false
+        let el = ax_pinned_focus(rt, s, app, pid, window_number, deadline) ?? return false
+        let item = ax_single(rt, s, el, 0, 0) ?? return false
+        if !ax_safe_field(item) || item.role.is_empty() { return false }
+        let (err, sub) = ax_read(s, el, s.subrole) ?? return false
+        if err == 0 && !ax_is(s, sub, s.cf_string_type) { return false }
+        if !ax_subrole_allows_value(item.role, err, ax_string(rt, s, sub)) { return false }
+        if expected_handle != 0 {
+            let (_, expected, _) = ax_retain_handle(expected_handle)
+            defer rt.cf_release_safe(expected)
+            if expected != 0 && AxApi.equal(s.equal, expected, el) != 0 { return true }
+        }
+        match item.role {
+            "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox" | "AXWebArea" => true,
+            _ => false,
+        }
+    }
+}
+
+priv fn ax_handle_for(handle: u64, pid: i32, wid: u32) -> bool needs { AxSystem, std.Unsafe } {
+    let (s, el, _) = ax_retain_handle(handle)
+    if el == 0 { return false }
+    let rt = ObjcRt.open()
+    defer rt.cf_release_safe(el)
+    rt.with_pool() { ax_matches_window(rt, s, ax_attr(rt, s, el, "AXWindow"), pid, wid) }
+}
+
+// The gate fingerprints the exact handle before and after confirmation. A point
+// query must not rotate all handles or consume a generation on every poll.
+priv fn ax_register_hit(rt: ObjcRt, mut state: AxState, el: u64) -> Option<u64> needs { ObjcApi, LibDl } {
+    if el == 0 { return .None }
+    if state.handles == 0 { ax_rotate_table(rt, mut state) }
+    let s = state.syms
+    let index_of = rt.sel("indexOfObject:")
+    for i in 0..state.tables.len() {
+        let (id, table) = state.tables[state.tables.len() - 1 - i]
+        let index = rt.msg1(table, index_of, el)
+        if index < rt.msg0(table, s.count) { return .Some((id << 20) | (index + 1)) }
+    }
+    let count = rt.msg0(state.handles, s.count)
+    if count >= AX_MASK { return .None }
+    rt.msg1_void(state.handles, s.add, el)
+    .Some((state.generation << 20) | (count + 1))
+}
+
+@derive(Copy)
+priv enum AxPinnedQuery { Capture, Peek, Context, Hit(fall.core.Point) }
+
+priv fn ax_snapshot_for(pid: i32, wid: u32, limit: u64, budget: u64, query: AxPinnedQuery) -> Option<fall.core.Snapshot> needs { AxSystem, std.Unsafe } {
+    let start = sys_now_ms()
+    let deadline = start + std.num.min(budget, 9223372036854u64)
+    let s = ax_pinned_symbols()
+    let rt = ObjcRt.open()
+    rt.with_pool() {
+        let (app, win, snap) = ax_find_window(rt, s, pid, wid, deadline) ?? return .None
+        snap.captured_ms = start
+        let (host, dialog) = ax_identify_root(rt, s, win, deadline, mut snap) ?? return .None
+        if host != win || snap.window_id != wid.to_u64() { return .None }
+        let handles = rt.msg0(s.array_class, s.array)
+        if query is .Context {
+            if ax_pinned_focus(rt, s, app, pid, wid, deadline) is .Some(el) && ax_single(rt, s, el, 0, 0) is .Some(item) {
+                snap.elements.push(move item)
+            }
+        } else {
+            ax_walk(rt, s, win, dialog, app, handles, limit, deadline - start, mut snap) catch {
+                AxTimeout { .. } => snap.truncated = true,
+            }
+        }
+        if query is .Hit(pt) {
+            let item = ax_best_hit(snap, pt) ?? return .None
+            let el = rt.msg1(handles, s.at, item.id - 1)
+            let registered: Option<u64> = ax_with_state() { runtime, mut state =>
+                if roster_place(snap.bundle_id, snap.app_name, snap.window_title, state.blocked).is_none() { return .None }
+                ax_register_hit(runtime, mut state, el)
+            }
+            let handle = registered ?? return .None
+            item.handle = handle
+            item.id = handle & AX_MASK
+            snap.id = handle >> 20
+            snap.elements = [move item]
+        } else if query is .Capture {
+            // Publish the finished table atomically, never hold the registry while walking.
+            let id = ax_with_state() { runtime, mut state =>
+                if roster_place(snap.bundle_id, snap.app_name, snap.window_title, state.blocked).is_none() { return 0u64 }
+                ax_rotate_table(runtime, mut state)
+                runtime.msg1_void(state.handles, s.append, handles)
+                state.generation
+            }
+            if id == 0 { return .None }
+            snap.id = id
+            for i in 0..snap.elements.len() { snap.elements[i].handle = (id << 20) | (i + 1) }
+        }
+        snap.capture_ms = (sys_now_ms() - start).to_f64()
+        .Some(move snap)
+    }
+}
+
+pub fn ax_capture_snapshot_for(pid: i32, window_number: u32, max_elements: u64, time_budget_ms: u64) -> Option<fall.core.Snapshot> needs { AxSystem, std.Unsafe } {
+    ax_snapshot_for(pid, window_number, max_elements, time_budget_ms, .Capture)
+}
+
+pub fn ax_peek_snapshot_for(pid: i32, window_number: u32, max_elements: u64, time_budget_ms: u64) -> Option<fall.core.Snapshot> needs { AxSystem, std.Unsafe } {
+    ax_snapshot_for(pid, window_number, max_elements, time_budget_ms, .Peek)
+}
+
+pub fn ax_focused_context_for(pid: i32, window_number: u32) -> Option<fall.core.Snapshot> needs { AxSystem, std.Unsafe } {
+    ax_snapshot_for(pid, window_number, 0, 100, .Context)
+}
+
+pub fn ax_surface_key_for(pid: i32, window_number: u32) -> Option<str> needs { AxSystem, std.Unsafe } {
+    let snap = ax_focused_context_for(pid, window_number)?
+    .Some("$pid|$window_number|${snap.modal_id}|${snap.modal_label}")
+}
+
+pub fn ax_hit_test_for(pid: i32, window_number: u32, pt: fall.core.Point) -> Option<fall.core.Element> needs { AxSystem, std.Unsafe } {
+    if !bg_contains(bg_window_frame(pid, window_number)?, pt) { return .None }
+    let snap = ax_snapshot_for(pid, window_number, 4096, 250, .Hit(pt))?
+    .Some(snap.elements[0].clone())
+}
+
+priv fn ax_best_hit(snap: fall.core.Snapshot, pt: fall.core.Point) -> Option<fall.core.Element> {
+    let best: Option<fall.core.Element> = .None
+    let interactive = false
+    let area = 0.0
+    // AX traversal is breadth first, so prefer the later (deeper) control on ties.
+    for item in snap.elements {
+        if !bg_contains(item.frame, pt) { continue }
+        let action = item.enabled && (item.has_press || ax_text_input(item.role) || item.role == "AXSlider")
+        let size = item.frame.width * item.frame.height
+        if best.is_some() && ((interactive && !action) || (interactive == action && size > area)) { continue }
+        interactive = action
+        area = size
+        best = .Some(item.clone())
+    }
+    best
+}
+
+priv fn ax_scan_pending(rt: ObjcRt, s: AxSyms, pending: u64, display_bounds: fall.core.Rect, deadline: u64, mut scan: AxSecretScan) needs { AxSystem, std.Unsafe } {
+    let seen = rt.msg0(s.set_class, s.set)
+    let i = 0u64
+    while i < rt.msg0(pending, s.count) && sys_now_ms() < deadline {
+        let el = rt.msg1(pending, s.at, i)
+        scan.owner = scan.root_pids[i]
+        i += 1
+        if !ax_is(s, el, s.ax_element_type) { ax_secret_miss(mut scan, "bad_node"); continue }
+        if rt.msg1_u8(seen, s.contains, el) != 0 { continue }
+        rt.msg1_void(seen, s.add, el)
+        let node_deadline = std.num.min(deadline, sys_now_ms() + 10)
+        ax_secret_node(rt, s, el, display_bounds, node_deadline, pending, mut scan) catch {
+            AxTimeout { .. } => ax_secret_timeout(mut scan, sys_now_ms(), node_deadline, deadline),
+        }
+        ax_track_roots(mut scan, rt.msg0(pending, s.count))
+    }
+}
+
+priv fn ax_window_masks(rt: ObjcRt, pid: i32, wid: u32, bounds: fall.core.Rect) -> Option<Vec<fall.core.Rect>> needs { AxSystem, std.Unsafe } {
+    let deadline = sys_now_ms() + 120
+    let s = ax_pinned_symbols()
+    let (_, win, snap) = ax_find_window(rt, s, pid, wid, deadline) ?? return .None
+    let pending = rt.msg0(s.array_class, s.array)
+    rt.msg1_void(pending, s.add, win)
+    let scan = AxSecretScan { owner: pid, only_pid: pid, root_pids: [pid] }
+    ax_require_web(mut scan, pid, snap.bundle_id, 0)
+    ax_scan_pending(rt, s, pending, bounds, deadline, mut scan)
+    ax_finish_secret_walk(mut scan, sys_now_ms(), deadline)
+    if !scan.miss.is_empty() { return .None }
+    .Some(move scan.rects)
 }

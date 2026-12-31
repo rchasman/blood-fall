@@ -1,0 +1,233 @@
+namespace fall.macos
+
+test "SkyLight state records encode wake and sleep with a little endian window ID" {
+    for active in [true, false] {
+        let bytes = bg_build_state_record(0x89abcdef, active)
+        assert bytes.len() == 248
+        assert bytes[4] == 248 && bytes[8] == 13
+        assert bytes[138] == (if active { 1u8 } else { 2u8 })
+        assert bytes[60] == 239 && bytes[61] == 205 && bytes[62] == 171 && bytes[63] == 137
+        for i in 0..248 {
+            if i != 4 && i != 8 && i != 138 && (i < 60 || i >= 64) { assert bytes[i] == 0 }
+        }
+    }
+}
+
+test "SkyLight pick records encode both kinds, the mask and only the specified bytes" {
+    for kind in [1u8, 2u8] {
+        let bytes = bg_build_pick_record(0x12345678, kind)
+        assert bytes.len() == 248 && bytes[4] == 248 && bytes[8] == kind
+        assert bytes[58] == 16
+        assert bytes[60] == 120 && bytes[61] == 86 && bytes[62] == 52 && bytes[63] == 18
+        for i in 0..248 {
+            if i >= 32 && i < 48 { assert bytes[i] == 255 }
+            else if i != 4 && i != 8 && i != 58 && (i < 60 || i >= 64) { assert bytes[i] == 0 }
+        }
+    }
+}
+
+test "background typing keeps surrogate pairs intact and isolates Return and Tab" {
+    let groups = bg_utf16_units_grouped("A\n🌍\t界Z")
+    assert groups.len() == 6
+    assert groups[0] == [65u16] && groups[1] == [10u16]
+    assert groups[2] == [0xd83cu16, 0xdf0du16]
+    assert groups[3] == [9u16] && groups[4] == [0x754cu16] && groups[5] == [90u16]
+    assert bg_utf16_units_grouped("").is_empty()
+}
+
+priv fn bg_contender(id: u64, pid: i32, move ready: std.sync.Sink<bool>) -> bool needs { std.sys.Clock } {
+    defer std.sync.Sink.release(move ready)
+    if bg_try_lock(id, pid) { bg_unlock(id, pid); return false }
+    if !bg_try_lock(id, pid + 1) { return false }
+    defer bg_unlock(id, pid + 1)
+    if !ready.try_send(true).is_ok() { return false }
+    for _ in 0..500 {
+        if bg_try_lock(id, pid) { bg_unlock(id, pid); return true }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    false
+}
+
+test "PID turns exclude a second worker but permit other applications concurrently" {
+    provide { std.Unsafe } { provide { InputSystem, std.sys.Host, std.sys.Threads.Live } {
+        let id = bg_registry_id()
+        let pid = 1234567i32
+        let ready = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move ready)
+        assert bg_try_lock(id, pid)
+        let worker = match std.sys.Thread.spawn((id, pid, ready.sink()), { move args =>
+            let (slot, p, sink) = move args
+            bg_contender(slot, p, move sink)
+        }) {
+            .Ok(thread) => move thread,
+            .Err(err) => {
+                let (_, _, sink) = move err.arg
+                std.sync.Sink.release(move sink)
+                bg_unlock(id, pid)
+                assert false
+                return
+            },
+        }
+        let concurrent = ready.recv_timeout(1_000_000_000).is_ok()
+        bg_unlock(id, pid)
+        let serialized = std.sys.Thread.join(move worker)
+        assert concurrent && serialized
+        assert bg_try_lock(id, pid)
+        bg_unlock(id, pid)
+    } }
+}
+
+test "AX snapshot generations retain sixteen live tables and evict only the oldest" {
+    provide { std.Unsafe } { provide { AxSystem } {
+        let rt = ObjcRt.open()
+        let state = AxState { syms: ax_test_syms(), events: 0 }
+        rt.with_pool() {
+            defer ax_clear_tables(rt, mut state)
+            for i in 1..=17 {
+                ax_rotate_table(rt, mut state)
+                rt.msg1_void(state.handles, state.syms.add, rt.ns_string("control$i"))
+                for j in 1..=i {
+                    let item = ax_lookup(rt, state, j, 1)
+                    if i == 17 && j == 1 { assert item == 0 }
+                    else { assert rt.from_ns_string(item) == "control$j" }
+                }
+            }
+            assert state.tables.len() == 16 && ax_lookup(rt, state, 1, 1) == 0
+        }
+        assert state.generation == 17 && state.tables.is_empty()
+    } }
+}
+
+test "pinned worker exposes only its target and routes gesture feedback without a HUD" {
+    provide { std.Unsafe } { provide { CaptureSystem, FocusRangeApi, std.sys.Host } {
+        let target = fall.core.TargetWindow { pid: -1, window_number: 0, bundle: "com.example.test", app: "Test" }
+        let badge = fall.core.AgentBadge { agent_id: 35, name: "Worker", color_rgb: 0x335599 }
+        let slot = std.hot.box_new_shared(AgentCursorQueue {})
+        defer std.hot.box_drop<AgentCursorQueue>(slot)
+        provide { Desktop.Pinned(target), Clock.Worker, AgentMailbox.Live(slot), Ui.Worker(badge) } {
+            assert fall.core.Desktop.target_window() == .Some(target.clone())
+            assert fall.core.Desktop.window_list().is_empty() && fall.core.Desktop.cursor_element().is_none()
+            assert fall.core.Desktop.pointed_info().is_none() && fall.core.Desktop.motion_luma().is_empty()
+            assert fall.core.Desktop.recent_frames(3).is_empty() && fall.core.Desktop.ocr_window(50).is_empty()
+            assert fall.core.Ui.cancel_epoch() == input_stop_epoch() && !fall.core.Ui.user_speaking()
+            let pt = fall.core.Point { x: 18.0, y: 42.0 }
+            PinnedFeedback.pointer(pt, "Click", true, target.app, true, false)
+            let batch = AgentCursorQueue {}
+            with_agent_queue(slot) { mut queue => batch = queue.drain() }
+            assert batch.updates.len() == 1 && batch.ripples.len() == 1
+            assert batch.updates[0].agent_id == 35 && batch.updates[0].covered && batch.updates[0].app_name == "Test"
+            assert batch.updates[0].color_rgb == 0x335599 && batch.ripples[0].color_rgb == 0x335599
+            assert batch.ripples[0].x == 18.0 && batch.ripples[0].y == 42.0
+        }
+    } }
+}
+
+test "pinned hits reuse the same approval handle across unrelated snapshots" {
+    provide { std.Unsafe } { provide { AxSystem } {
+        let rt = ObjcRt.open()
+        let state = AxState { syms: ax_test_syms(), events: 0 }
+        let stable = rt.with_pool() {
+            defer ax_clear_tables(rt, mut state)
+            let item = rt.ns_string("save")
+            let first = ax_register_hit(rt, mut state, item) ?? return false
+            ax_rotate_table(rt, mut state)
+            let other = ax_register_hit(rt, mut state, rt.ns_string("other")) ?? return false
+            let second = ax_register_hit(rt, mut state, item) ?? return false
+            first == second && other != first && state.generation == 2
+        }
+        assert stable
+    } }
+}
+
+test "background drag abort releases at the last delivered midpoint, not the destination" {
+    let from = fall.core.Point { x: -20.0, y: 80.0 }
+    let to = fall.core.Point { x: 100.0, y: 20.0 }
+    let last = bg_drag_step_point(from, to, 6, 12)
+    assert last.x == 40.0 && last.y == 50.0 && last != to
+    let release = to
+    let report = bg_drag_path(from, to, { kind, pt => if kind == 6 && pt.x > 40.0 { -3 } else { 0 } }) { pt => release = pt }
+    assert report.code == -3 && report.delivery == .Uncertain && release == last
+    release = to
+    let failed = bg_drag_path(from, to, { kind, _pt => if kind == 6 { -1 } else { 0 } }) { pt => release = pt }
+    assert failed.code == -1 && release == from
+    let refused = bg_drag_path(from, to, { _kind, _pt => -1 }) { _pt => assert false }
+    assert refused.code == -1 && refused.delivery == .NotSent
+    assert bg_drag_step_point(from, to, 0, 12) == from && bg_drag_step_point(from, to, 12, 12) == to
+}
+
+test "background frame guard tolerates one point but rejects moves and resizes" {
+    let before = fall.core.Rect { x: -120.0, y: 66.0, width: 420.0, height: 500.0 }
+    assert bg_same_frame(before, fall.core.Rect { x: -121.0, y: 67.0, width: 421.0, height: 499.0 })
+    assert !bg_same_frame(before, fall.core.Rect { x: -70.0, y: 66.0, width: 420.0, height: 500.0 })
+    assert !bg_same_frame(before, fall.core.Rect { x: -120.0, y: 16.0, width: 420.0, height: 500.0 })
+    assert !bg_same_frame(before, fall.core.Rect { x: -120.0, y: 66.0, width: 470.0, height: 500.0 })
+    assert !bg_same_frame(before, fall.core.Rect { x: -120.0, y: 66.0, width: 420.0, height: 450.0 })
+}
+
+test "background front classification never treats an unknown owner as background" {
+    assert bg_classify_front(.Some(80), 80) == .Frontmost
+    assert bg_classify_front(.Some(90), 80) == .Background
+    assert bg_classify_front(.None, 80) == .Unknown
+    assert bg_classify_front(.Some(0), 80) == .Unknown
+}
+
+test "background combo flags follow overlapping modifiers and reject duplicate or missing edges" {
+    let cmd = bg_edge_flags(0, 55, false, 0) ?? 0u64
+    assert cmd == 0x100000
+    let shift = bg_edge_flags(cmd, 56, false, 0) ?? 0u64
+    assert shift == 0x120000
+    let alt = bg_edge_flags(shift, 58, false, 0) ?? 0u64
+    assert alt == 0x1a0000
+    let all = bg_edge_flags(alt, 59, false, 0) ?? 0u64
+    assert all == 0x1e0000 && bg_edge_flags(all, 0, false, 0) == .Some(all)
+    assert bg_edge_flags(all, 56, true, 100) == .Some(0x1c0000)
+    assert bg_edge_flags(all, 55, false, 100).is_none()
+    assert bg_edge_flags(all, 0, true, 0).is_none()
+    let edges = bg_edges([fall.core.KeySpan { key: "cmd", start_ms: 0, end_ms: 100 },
+        fall.core.KeySpan { key: "a", start_ms: 5, end_ms: 60 }]) ?? []
+    assert edges.len() == 4 && edges[0].code == 55 && edges[3].up && edges[3].code == 55
+    assert bg_edges([fall.core.KeySpan { key: "cmd", start_ms: 0, end_ms: 100 },
+        fall.core.KeySpan { key: "command", start_ms: 50, end_ms: 130 }]).is_none()
+}
+
+test "safety tap leases start once and only stop after the final release" {
+    let leases = TapLeases {}
+    let starts = 0u64
+    let stops = 0u64
+    assert tap_lease_acquire(mut leases, false, { => starts += 1; true })
+    assert tap_lease_acquire(mut leases, false, { => starts += 1; true })
+    assert starts == 1 && leases.count == 2
+    tap_lease_release(mut leases, false) { stops += 1 }
+    assert stops == 0 && leases.count == 1
+    tap_lease_release(mut leases, false) { stops += 1 }
+    tap_lease_release(mut leases, false) { stops += 1 }
+    assert stops == 1 && leases.count == 0
+    assert !tap_lease_acquire(mut leases, false, { => false }) && leases.count == 0
+}
+
+test "HUD retry and CLI overlap preserve independent safety tap ownership" {
+    let leases = TapLeases {}
+    let stops = 0u64
+    assert tap_lease_acquire(mut leases, true, { => true })
+    assert tap_lease_acquire(mut leases, true, { => true })
+    assert leases.count == 1
+    assert tap_lease_acquire(mut leases, false, { => false })
+    tap_lease_release(mut leases, true) { stops += 1 }
+    assert stops == 0 && leases.count == 1
+    tap_lease_release(mut leases, false) { stops += 1 }
+    assert stops == 1 && leases.count == 0
+}
+
+test "pinned menu actions fail closed without looking up an application menu" {
+    provide { std.Unsafe } { provide { AxSystem, std.sys.Host } {
+        let target = fall.core.TargetWindow { pid: -1, window_number: 0, bundle: "com.example.test", app: "Test" }
+        let pt = fall.core.Point { x: 0.0, y: 0.0 }
+        let denied = try {
+            let _ = pinned_perform(target, .Menu("Save"), pt, pt, 0, 0)?
+            false
+        } catch {
+            fall.core.InputError { code, message, delivery } => code == -1 && delivery == .NotSent && message == "Action is not allowed in pinned background mode",
+        }
+        assert denied
+    } }
+}

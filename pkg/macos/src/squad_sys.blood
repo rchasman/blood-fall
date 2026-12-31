@@ -1,0 +1,161 @@
+namespace fall.macos
+
+priv layer DenyWorkerConfirm: fall.core.Confirm {
+    fn ask(req: fall.core.ConfirmationRequest, expected_epoch: u64) -> fall.core.Receipt {
+        fall.core.Receipt { nonce: req.nonce, epoch: expected_epoch, decided_ms: 0, accepted: false, standing: false }
+    }
+}
+
+pub enum PinnedRequest {
+    Live { prompt: str, config: fall.core.AgentConfig, allow_confirm: bool }
+    Dsl { lines: str, origin: fall.core.Origin }
+    Ax(u64)
+    Screenshot { width: u32, quality: f64 }
+}
+
+pub enum PinnedResult {
+    Live(fall.core.RunResult)
+    Dsl(Vec<fall.core.ExecOutcome>)
+    Ax(fall.core.Snapshot)
+    Screenshot(fall.core.Frame)
+    Error(str)
+}
+
+priv struct SquadWork {
+    target: fall.core.TargetWindow
+    badge: fall.core.AgentBadge
+    request: PinnedRequest
+    mailbox: u64
+    epoch: u64
+}
+
+priv fn pinned_execute(work: SquadWork) -> PinnedResult needs { fall.core.Clock, fall.core.Desktop, fall.core.Ui, fall.core.Input, fall.core.Model, fall.core.Confirm, fall.core.Trace, AgentMailbox } {
+    defer ui_remove_agent_cursor(work.badge.agent_id)
+    if fall.core.Input.stop_epoch() != work.epoch { return .Error("Stopped") }
+    match work.request {
+        .Live { prompt, config, .. } => {
+            let cfg = config.clone()
+            cfg.target_window = .Some(work.target.clone())
+            cfg.agent_badge = .Some(work.badge.clone())
+            .Live(fall.core.run_live(prompt, .Background, cfg, fall.core.AgentThread.new()))
+        },
+        .Dsl { lines, origin } => .Dsl(fall.core.run_dsl_live(lines, .Background, origin)),
+        .Ax(limit) => {
+            let snap = fall.core.Desktop.capture_snapshot(limit, 25) catch { fall.core.DesktopError { message, .. } => return .Error(message) }
+            .Ax(move snap)
+        },
+        .Screenshot { width, quality } => {
+            let frame = fall.core.Desktop.capture_frame(width, quality) catch { fall.core.DesktopError { message, .. } => return .Error(message) }
+            .Screenshot(move frame)
+        },
+    }
+}
+
+priv fn squad_failure(job: fall.core.AdmittedSquadJob, reason: str) -> fall.core.SquadJobOutcome {
+    fall.core.SquadJobOutcome { agent_id: job.agent_id, name: job.badge.name.clone(), app: job.target.app.clone(), window_number: job.target.window_number,
+        ok: false, reply: "", turns: 0, elapsed_ms: 0, error: reason.clone() }
+}
+
+// A callback root installs fresh non-shareable host services on each OS thread.
+pub shareable extern service SquadEntry {
+    @c_symbol("bf_squad_worker") fn entry() -> std.ffi.CFn<fn(u64) -> u64>
+    @indirect fn run(entry: u64, id: u64) -> u64
+}
+
+@c_fn("bf_squad_worker")
+pub fn bf_squad_worker(id: u64) -> u64 {
+    let work = std.hot.box_into_inner<SquadWork>(id)
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.sys.Threads.Live, Worker, AgentMailbox.Live(work.mailbox), Ui.Worker(work.badge.clone()), Desktop.Pinned(work.target.clone()), Input.Live, Model.Worker, DenyWorkerConfirm, fall.core.Trace.Off } {
+            let rt = ObjcRt.open()
+            // Only an interactive, synchronous CLI call may open a confirmation panel.
+            if work.request is .Live { allow_confirm, .. } && allow_confirm && rt.msg0_u8(rt.cls("NSThread"), rt.sel("isMainThread")) != 0 {
+                provide { UiAudio, Confirm.Live } { return rt.with_pool() { pinned_output(work) } }
+            }
+            rt.with_pool() { pinned_output(work) }
+        }
+    }
+}
+
+priv fn pinned_output(work: SquadWork) -> u64 needs { fall.core.Clock, fall.core.Desktop, fall.core.Ui, fall.core.Input, fall.core.Model, fall.core.Confirm, fall.core.Trace, AgentMailbox } {
+    let start = fall.core.Clock.now_ms()
+    let result = pinned_execute(work)
+    let output = (move result, fall.core.Clock.now_ms() - start)
+    match std.hot.try_box_new_shared(move output) { .Ok(slot) => slot, .Err(_) => 0 }
+}
+
+priv fn collect_pinned(slot: u64) -> (PinnedResult, u64) {
+    if slot == 0 { return (.Error("Cannot return the worker result"), 0) }
+    std.hot.box_into_inner<(PinnedResult, u64)>(slot)
+}
+
+pub fn run_pinned(target: fall.core.TargetWindow, badge: fall.core.AgentBadge, move request: PinnedRequest, mailbox: u64, epoch: u64) -> PinnedResult needs { SquadEntry } {
+    let work = SquadWork { target: target.clone(), badge: badge.clone(), request, mailbox, epoch }
+    let .Ok(slot) = std.hot.try_box_new_shared(move work) else { return .Error("Cannot allocate a pinned task") }
+    let (result, _) = collect_pinned(SquadEntry.run(std.ffi.CFn.raw(SquadEntry.entry()), slot))
+    move result
+}
+
+pub fn squad_run_parallel(jobs: Vec<fall.core.AdmittedSquadJob>, config: fall.core.AgentConfig, mailbox: u64, epoch: u64) -> Vec<fall.core.SquadJobOutcome> needs { SquadEntry, std.sys.Threads } {
+    let threads = std.Vec.new_linear<(u64, std.sys.Thread<u64>)>()
+    let rows: Vec<fall.core.SquadJobOutcome> = []
+    for job in jobs {
+        rows.push(squad_failure(job, "Cannot start worker"))
+        let request = PinnedRequest.Live { prompt: job.prompt.clone(), config: config.clone(), allow_confirm: false }
+        let work = SquadWork { target: job.target.clone(), badge: job.badge.clone(), request, mailbox, epoch }
+        let .Ok(slot) = std.hot.try_box_new_shared(move work) else { continue }
+        match std.sys.Thread.spawn(slot, { move input => SquadEntry.run(std.ffi.CFn.raw(SquadEntry.entry()), input) }) {
+            .Ok(handle) => threads.push((rows.len() - 1, move handle)),
+            .Err(_) => { let _ = std.hot.box_into_inner<SquadWork>(slot) },
+        }
+    }
+    std.Vec.drain_with(move threads) { move pair =>
+        let (index, handle) = move pair
+        let (result, elapsed) = collect_pinned(std.sys.Thread.join(move handle))
+        rows[index].elapsed_ms = elapsed
+        match result {
+            .Live(run) => {
+                rows[index].ok = run.completed
+                rows[index].reply = if run.reply.is_empty() { run.summary.clone() } else { run.reply.clone() }
+                rows[index].turns = run.turns.len()
+                rows[index].error = if run.completed { "" } else { run.summary.clone() }
+            },
+            .Error(reason) => rows[index].error = reason.clone(),
+            _ => rows[index].error = "Unexpected worker result",
+        }
+    }
+    move rows
+}
+
+pub struct SquadHandle {
+    done: std.sync.Shared<std.sync.Atomic<bool>>
+    handle: std.sys.Thread<Vec<fall.core.SquadJobOutcome>>
+}
+
+pub fn squad_start_async(jobs: Vec<fall.core.AdmittedSquadJob>, config: fall.core.AgentConfig, mailbox: u64, epoch: u64) -> Result<SquadHandle, str> needs { std.sys.Threads, SquadEntry } {
+    let done = std.sync.Shared.new_atomic<bool>(false)
+    let args = (jobs.clone(), config.clone(), mailbox, epoch, done.share())
+    match std.sys.Thread.spawn(move args, { move input =>
+        let (batch, settings, slot, start_epoch, ready) = move input
+        let rows = squad_run_parallel(batch, settings, slot, start_epoch)
+        std.sync.Shared.with(ready) { flag => flag.store(true, .Release) }
+        std.sync.Shared.release_atomic(move ready)
+        move rows
+    }) {
+        .Ok(handle) => .Ok(SquadHandle { done, handle }),
+        .Err(err) => {
+            std.sync.Shared.release_atomic(move err.arg.4)
+            std.sync.Shared.release_atomic(move done)
+            .Err("Cannot start the squad coordinator")
+        },
+    }
+}
+
+pub fn squad_poll_async(handle: SquadHandle) -> bool {
+    std.sync.Shared.with(handle.done) { flag => flag.load(.Acquire) }
+}
+
+pub fn squad_join_async(move handle: SquadHandle) -> Vec<fall.core.SquadJobOutcome> {
+    std.sync.Shared.release_atomic(move handle.done)
+    std.sys.Thread.join(move handle.handle)
+}
