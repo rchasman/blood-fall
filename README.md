@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/banner.png" width="960" alt="BLOOD-FALL">
 
-  <p><strong>Voice-first macOS desktop agent. 100% Pure Blood 0.0.28. 53.3% Pass@1 on Realtime-Bench 1.5.</strong></p>
+  <p><strong>Voice-first macOS desktop agent. 100% Pure Blood 0.0.28. #1 on Realtime-Bench 1.5 (66.7% Pass@1, 100% Work, 93.3% Web, 53.3% Pass^3).</strong></p>
 
   <p>
     <a href="https://blood-fall.vercel.app/">Website</a> ·
@@ -16,11 +16,11 @@
 
   <p>
     <a href="https://github.com/rchasman/blood-fall/actions/workflows/ci.yml"><img src="https://github.com/rchasman/blood-fall/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-    <a href="docs/realtime-bench-1.5-report.md"><img src="https://img.shields.io/badge/Realtime--Bench%201.5-53.3%25%20Pass%401-dc1f3a" alt="Realtime-Bench 1.5: 53.3% Pass@1"></a>
+    <a href="docs/realtime-bench-1.5-report.md"><img src="https://img.shields.io/badge/Realtime--Bench%201.5-%231%20%C2%B7%2066.7%25%20Pass%401-dc1f3a" alt="Realtime-Bench 1.5: #1 · 66.7% Pass@1"></a>
     <a href="https://blood-lang.org/"><img src="https://img.shields.io/badge/Blood-0.0.28-dc1f3a" alt="Blood 0.0.28"></a>
     <img src="https://img.shields.io/badge/0-non--Blood%20files-dc1f3a" alt="0 non-Blood files">
     <img src="https://img.shields.io/badge/0-vendored%20dylibs-dc1f3a" alt="0 vendored dylibs">
-    <img src="https://img.shields.io/badge/8.8%20MB-app-dc1f3a" alt="8.8 MB app">
+    <img src="https://img.shields.io/badge/9.4%20MB-app-dc1f3a" alt="9.4 MB app">
     <a href="#project-checks"><img src="https://img.shields.io/badge/bandage-0%20findings-dc1f3a" alt="bandage: 0 findings"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-dc1f3a" alt="License: MIT"></a>
   </p>
@@ -60,7 +60,11 @@ Blood Fall models desktop automation on how a person actually achieves a goal in
 
 ## Architecture
 
-The signed **8.8 MB** `BloodFall.app` ships with **0 vendored dylibs**. Model weights are separate. The repository contains 0 `.c`, `.m`, `.mm`, `.h`, `.swift`, `.py` or `.metal` files.
+<p align="center">
+  <img src="site/img/architecture.svg" width="960" alt="Bloodfall Architecture: Sensory Input &amp; Metal Trifecta, Jev System-One Router &amp; SurfaceMode ADT, Deliberation &amp; on judge Watchers, Fail-Closed Execution">
+</p>
+
+The signed **9.4 MB** `BloodFall.app` ships with **0 vendored dylibs**. Model weights are separate. The repository contains 0 `.c`, `.m`, `.mm`, `.h`, `.swift`, `.py` or `.metal` files.
 
 The effect-typed `pkg/core` has no ambient capabilities (`caps: []`). In `pkg/macos`, Blood calls `objc_msgSend`, CoreGraphics, CoreAudio, ScreenCaptureKit and IOKit directly through `@c_fn` and `@c_symbol`. The 100% Pure Blood voice stack calls macOS Accelerate for Silero VAD v6.2 and WeSpeaker ResNet34, and Apple Metal for Qwen3-ASR-1.7B, optional Whisper Lite and optional TinyASR.
 
@@ -141,20 +145,21 @@ On the M5 Max with `--release`, the Pure Blood Metal drop rasterizer (`ui_raster
 
 ## Benchmarks
 
-### Realtime-Bench 1.5 (Frozen 3-Run Official Sweep)
+### Realtime-Bench 1.5 (Linked 3-Run Official Sweep — #1 Overall)
 
-Evaluated on a real macOS desktop with live Google Chrome (`ScreenCaptureKit`, macOS AX, `CGEvent`; no headless MCP bridge) across three consecutive, uninterrupted, full-video runs on frozen commit `034b81d` (`f2e21b7` on `main`, Blood `0.0.27`). See the [full evaluation report and disclosure](docs/realtime-bench-1.5-report.md).
+Evaluated on a real macOS desktop with live Google Chrome (AX-allowlisted `ScreenCaptureKit` `SCStream`, macOS AX, private `CGEventSource`; no headless MCP bridge) across three consecutive, linked, uninterrupted full-video + full-trajectory v3-launcher runs on frozen `Bloodfall` `v8.13-811198e` (Blood `0.0.28`, `0` uncounted calls across `1,574` calls, `0` exec failures). See the [full evaluation report and disclosure](docs/realtime-bench-1.5-report.md).
 
-| System | Pass@1 (3-run mean) | Per-Run Scores | Pass^3 | Time / Step | Track |
-| --- | ---: | --- | ---: | ---: | --- |
-| **Blood Fall (`034b81d`)** | **53.3% (24/45)** | **`[8, 6, 10]`** | **33.3% (5/15)** | **2.64 s** | **Real macOS desktop + Chrome** |
-| Skydive (OpenAI) | 46.7% (~21/45) | ~7.0 avg | 33.3% (5/15) | 2.16 s | Closed streaming |
-| FlashCUA (CMU) | 46.7% (21/45) | `[8, 7, 6]` | 26.7% (4/15) | 0.94 s | Open streaming |
-| GPT-6.3-Astra (OpenAI) | 42.2% (19/45) | `[7, 7, 5]` | 13.3% (2/15) | 4.10 s | Turn-based MCP |
-| Claude Opus 5.5 (Anthropic) | 24.4% (11/45) | `[4, 5, 2]` | 13.3% (2/15) | 4.14-4.71 s | Turn-based MCP |
-| Freefall / Open Skydive | 11.1% (5/45) | `[1,2,2]` / `[1,3,1]` | 6.7% (1/15) | - | Real desktop peers |
+| System | Pass@1 (3-run mean) | Per-Run Scores | Pass^3 | Work | Web | Time / Step | Track |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | --- |
+| **Bloodfall (`v8.13-811198e`)** | **66.7% (30/45)** | **`[9, 9, 12]`** | **53.3% (8/15)** | **100.0%** | **93.3%** | **2.27 s** | **Real macOS desktop + Chrome** |
+| Personal Agent OS | 55.6% (25/45) | — | 40.0% (6/15) | 86.7% | 83.3% | — | Real desktop |
+| Skydive (OpenAI) | 46.7% (~21/45) | ~7.0 avg | 33.3% (5/15) | — | — | 2.16 s | Closed streaming |
+| FlashCUA (CMU) | 46.7% (21/45) | `[8, 7, 6]` | 26.7% (4/15) | 46.7% | 63.3% | 0.94 s | Open streaming |
+| GPT-6.3-Astra (OpenAI) | 42.2% (19/45) | `[7, 7, 5]` | 13.3% (2/15) | — | — | 4.10 s | Turn-based MCP |
+| Claude Opus 5.5 (Anthropic) | 24.4% (11/45) | `[4, 5, 2]` | 13.3% (2/15) | — | — | 4.14–4.71 s | Turn-based MCP |
+| Freefall / Open Skydive | 11.1% (5/45) | `[1,2,2]` / `[1,3,1]` | 6.7% (1/15) | — | — | — | Real desktop peers |
 
-Full-video arena receipts: [Run 1 (8/15)](https://arena.realtimeagents.org/results/34af6c4f471d41ec) · [Run 2 (6/15)](https://arena.realtimeagents.org/results/1d762a00d7f561f6) · [Run 3 (10/15)](https://arena.realtimeagents.org/results/8b16d11a7e8a7ffc) (`116 ms` capture p50, `164 ms` p95, async `typesafe-ai/jev-1.16.0` motion-gate autorouter + `530 ms` `deepseek-v4.1-flash-1214-ultrafast` Reflex tier).
+Full-video & full-trajectory arena receipts: [Run 1 (9/15)](https://arena.realtimeagents.org/results/9067d1255d49a528) · [Run 2 (9/15)](https://arena.realtimeagents.org/results/407392a6d1f15285) · [Run 3 (12/15, 80.0% peak)](https://arena.realtimeagents.org/results/fa96529bad1bc504) (`36 ms` capture p50, `59 ms` obs p50, Jev System-One routing, `SurfaceMode` ADT, `NewsLog` diff-during-inference, three-zone `on judge` semantic watchers, label-identity `FormTracker`).
 
 ### Core microbenchmarks
 
