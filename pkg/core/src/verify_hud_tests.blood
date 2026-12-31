@@ -9,14 +9,19 @@ priv struct HudObservation {
 @derive(Copy)
 priv struct HudModel { sim: bool = false }
 
-priv fn blocked(s: HudState) -> bool {
-    !s.panel_visible || s.screen_locked || s.typing || s.idle_paused || s.user_stopped || s.sim_mode || s.permission_denied
+priv fn privacy_clear(s: HudState) -> bool {
+    !s.screen_locked && !s.asleep && !s.secure_input && !s.blocked_app
 }
 
-// Keep the first two epochs, then rename later epochs before each edge.
-// Compare the full result, including increments, before the next renaming.
+priv fn blocked(s: HudState) -> bool {
+    !s.panel_visible || !privacy_clear(s) || s.typing || s.idle_paused || s.user_stopped || s.sim_mode || s.permission_denied
+}
+
+// Only capture callbacks compare epochs. Normalize privacy on every edge,
+// after checking the full increment on the preceding edge.
 priv fn representative(s: HudState) -> HudState {
     let n = s
+    n.privacy_epoch = 1
     if n.capture_epoch > 2 { n.capture_epoch = 2 }
     n
 }
@@ -31,6 +36,12 @@ priv fn hud_reference(before: HudState, a: HudEvent) -> HudObservation {
         .HideHud => { n.typing = false; n.panel_visible = false },
         .ScreenLock => { n.screen_locked = true; fx = 12 },
         .ScreenUnlock => n.screen_locked = false,
+        .PrivacyChanged { locked, asleep, secure_input, blocked_app } => {
+            n.screen_locked = locked
+            n.asleep = asleep
+            n.secure_input = secure_input
+            n.blocked_app = blocked_app
+        },
         .IdleTimeout => { n.idle_paused = true; fx = 12 },
         .ManualStop => { n.user_stopped = true; fx = 12 },
         .ManualMicOn => {
@@ -65,7 +76,12 @@ priv fn hud_reference(before: HudState, a: HudEvent) -> HudObservation {
         .PermissionDenied => n.permission_denied = true,
         .DeviceChanged => {},
     }
-    if fx == 12 && n.task == .Pending { n.task = .Idle }
+    if (!before.screen_locked && n.screen_locked) || (!before.asleep && n.asleep)
+        || (!before.secure_input && n.secure_input) || (!before.blocked_app && n.blocked_app) {
+        n.privacy_epoch += 1
+        fx = 128 | 12
+    }
+    if (fx & 8) != 0 && n.task == .Pending { n.task = .Idle }
     if blocked(n) {
         if before.capture == .On || before.capture == .Starting { fx += 2 }
         n.capture = .Off
@@ -79,7 +95,7 @@ priv fn hud_reference(before: HudState, a: HudEvent) -> HudObservation {
         n.capture_epoch += 1
         n.capture = .Starting
     }
-    if status && n.panel_visible && !n.screen_locked && !n.typing && n.task == .Idle {
+    if status && n.panel_visible && privacy_clear(n) && !n.typing && n.task == .Idle {
         fx += if n.capture == .On { 16u32 } else { 32u32 }
     }
     HudObservation { state: n, effects: fx }
@@ -99,6 +115,8 @@ impl verify.Model<HudObservation, HudEvent> for HudModel {
             .CaptureStarted(0), .CaptureStarted(1), .CaptureStarted(2), .CaptureStarted(3),
             .CaptureFailed(0), .CaptureFailed(1), .CaptureFailed(2), .CaptureFailed(3), .PermissionDenied, .DeviceChanged]
         for a in all { out.push(a) }
+        for block in hud_privacy_blocks() { out.push(block) }
+        out.push(.PrivacyChanged { locked: false, asleep: false, secure_input: false, blocked_app: false })
     }
     fn step(_m: Self, s: HudObservation, a: HudEvent) -> Option<HudObservation> {
         let before = representative(s.state)
@@ -130,6 +148,7 @@ impl verify.Temporal<HudObservation, HudEvent, HudGoal, HudEvent> for HudModel {
     fn holds(_m: Self, p: HudGoal, obs: HudObservation) -> bool {
         let s = obs.state
         let eligible = s.panel_visible && !s.typing && !s.user_stopped && !s.idle_paused && !s.permission_denied && !s.sim_mode
+            && !s.asleep && !s.secure_input && !s.blocked_app
         match p {
             .LockedEligible => s.screen_locked && eligible,
             .ResumedOrCanceled => !eligible || (!s.screen_locked && (s.capture == .Starting || s.capture == .On)),
@@ -196,6 +215,58 @@ test "HUD state and effects conform on all edges including stale acknowledgments
     sim.conform(graph, mut simulated, .{})
 }
 
+priv fn hud_privacy_blocks() -> Vec<HudEvent> {
+    [
+        .PrivacyChanged { locked: true, asleep: false, secure_input: false, blocked_app: false },
+        .PrivacyChanged { locked: false, asleep: true, secure_input: false, blocked_app: false },
+        .PrivacyChanged { locked: false, asleep: false, secure_input: true, blocked_app: false },
+        .PrivacyChanged { locked: false, asleep: false, secure_input: false, blocked_app: true },
+    ]
+}
+
+test "HUD privacy blocks stop capture, resist manual resume and invalidate old callbacks" {
+    for block in hud_privacy_blocks() {
+        let s = HudState {}
+        assert s.privacy_epoch == 1 && !s.privacy_blocked()
+        assert s.step(.ShowHud) == HUD_FX_START_CAPTURE
+        assert s.step(.CaptureStarted(1)) == HUD_FX_SHOW_LISTENING
+        let fx = s.step(block)
+        assert (fx & HUD_FX_PURGE_PRIVACY) != 0 && (fx & HUD_FX_STOP_CAPTURE) != 0
+        assert (fx & (HUD_FX_SHOW_READY | HUD_FX_SHOW_LISTENING)) == 0
+        assert s.privacy_epoch == 2 && s.privacy_blocked() && !s.capture_wanted() && s.capture == .Off
+        assert s.step(block) == 0 && s.privacy_epoch == 2
+        let _ = s.step(.ManualStop)
+        assert s.step(.ManualMicOn) == 0 && s.step(.ShowHud) == 0
+        assert s.step(.TaskBegin(1)) == 0 && s.step(.TaskEnd(1)) == 0
+        assert s.privacy_blocked() && !s.capture_wanted() && s.capture == .Off
+        assert s.step(.PrivacyChanged { locked: false, asleep: false, secure_input: false, blocked_app: false }) == HUD_FX_START_CAPTURE
+        assert s.privacy_epoch == 2 && s.capture_wanted() && s.capture == .Starting
+        assert s.step(.CaptureStarted(1)) == 0 && s.capture == .Starting
+        assert s.step(.CaptureStarted(2)) == HUD_FX_SHOW_LISTENING
+    }
+}
+
+test "HUD privacy epoch advances for new overlapping blocks but not duplicates or releases" {
+    let s = HudState { privacy_epoch: 4_294_967_297 }
+    assert s.step(.ShowHud) == HUD_FX_START_CAPTURE
+    assert s.step(.SubmitPrompt) == 0
+    let purge = HUD_FX_PURGE_PRIVACY | HUD_FX_ABORT_INPUT | HUD_FX_CLEAR_PROMPTS
+    assert s.step(.ScreenLock) == (purge | HUD_FX_STOP_CAPTURE)
+    assert s.task == .Idle && s.privacy_epoch == 4_294_967_298
+    assert (s.step(.ScreenLock) & HUD_FX_PURGE_PRIVACY) == 0 && s.privacy_epoch == 4_294_967_298
+    assert s.step(.PrivacyChanged { locked: true, asleep: true, secure_input: false, blocked_app: false }) == purge
+    assert s.privacy_epoch == 4_294_967_299 && s.asleep && s.screen_locked
+    assert s.step(.ScreenUnlock) == 0 && !s.screen_locked && s.asleep && !s.capture_wanted()
+    assert s.step(.PrivacyChanged { locked: false, asleep: false, secure_input: true, blocked_app: false }) == purge
+    assert s.privacy_epoch == 4_294_967_300 && !s.asleep && s.secure_input
+    assert s.step(.PrivacyChanged { locked: false, asleep: false, secure_input: true, blocked_app: true }) == purge
+    assert s.privacy_epoch == 4_294_967_301 && s.secure_input && s.blocked_app
+    assert s.step(.PrivacyChanged { locked: false, asleep: false, secure_input: false, blocked_app: true }) == 0
+    assert !s.capture_wanted() && s.privacy_epoch == 4_294_967_301
+    assert s.step(.PrivacyChanged { locked: false, asleep: false, secure_input: false, blocked_app: false }) == HUD_FX_START_CAPTURE
+    assert s.capture_wanted() && s.privacy_epoch == 4_294_967_301
+}
+
 test "reopening during a task resumes capture before task completion" {
     let s = HudState {}
     assert s.step(.ShowHud) == HUD_FX_START_CAPTURE
@@ -218,7 +289,7 @@ test "HUD ignores stale capture and task callbacks with full width identifiers" 
     assert s.step(.CaptureFailed(id + 1)) == 0 && s.capture == .Starting
     assert s.step(.TaskBegin(id)) == 0
     assert s.step(.TaskEnd(1)) == 0 && s.active_task_id == id
-    assert s.step(.ScreenLock) == 14
+    assert s.step(.ScreenLock) == (14 | HUD_FX_PURGE_PRIVACY)
     assert s.step(.ScreenUnlock) == 1 && s.capture_epoch == id + 3
     assert s.step(.TypingOpen) == 2 && s.step(.TypingClose) == 1
 }

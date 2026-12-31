@@ -12,6 +12,7 @@ priv extern service MetalPosix {
     @indirect fn load_commands(f: u64, mut dst: MetalCommands, src: u64, n: u64) -> u64
     @indirect fn memcpy(f: u64, dst: u64, src: u64, n: u64) -> u64
     @indirect fn memmove(f: u64, dst: u64, src: u64, n: u64) -> u64
+    @indirect fn memset(f: u64, dst: u64, value: i32, n: u64) -> u64
 }
 
 @repr(C) @derive(Copy)
@@ -195,24 +196,80 @@ priv fn MetalBuf.from_raw(sel: MetalSel, raw: u64, length: u64, map_ptr: u64, ma
     MetalBuf { raw, length, map_ptr, map_len, contents, memcpy_fn: sel.memcpy_fn, memmove_fn: sel.memmove_fn }
 }
 
-/// The Metal allocation spans whole pages. Only the file's actual bytes are readable.
-/// Keep the backing file intact and never bind this read-only allocation for GPU writes.
-pub fn MetalGpu.map_file(g: MetalGpu, path: str) -> (MetalBuf, u64) needs { MetalSystem } fails { MetalError } {
+priv fn metal_open_file(path: str) -> (i32, u64) needs { MetalSystem } fails { MetalError } {
     if path.contains("\0") { fail MetalError { message: "Invalid Metal file path" } }
     let name = nul_bytes(path)
     let fd = MetalPosix.open(sys_sym("open"), name.view_of(), 0x1000000) // O_RDONLY | O_CLOEXEC
     if fd < 0 { fail MetalError { message: "Cannot open Metal buffer file" } }
-    defer { let _ = MetalPosix.close(sys_sym("close"), fd) }
+    errdefer { let _ = MetalPosix.close(sys_sym("close"), fd) }
     let seek = sys_sym("lseek")
     let end = MetalPosix.lseek(seek, fd, 0, 2)
     if end <= 0 || MetalPosix.lseek(seek, fd, 0, 0) != 0 {
         fail MetalError { message: "Empty or unseekable Metal buffer file" }
     }
-    let length = end.to_u64()
+    (fd, end.to_u64())
+}
+
+/// The Metal allocation spans whole pages. Only the file's actual bytes are readable.
+/// Keep the backing file intact and never bind this read-only allocation for GPU writes.
+pub fn MetalGpu.map_file(g: MetalGpu, path: str) -> (MetalBuf, u64) needs { MetalSystem } fails { MetalError } {
+    let (fd, length) = metal_open_file(path)?
+    defer { let _ = MetalPosix.close(sys_sym("close"), fd) }
     let page = g.info(5)
+    if length > g.info(0) / page * page { fail MetalError { message: "File exceeds Metal maxBufferLength" } }
+    (g.map_segment(fd, 0, length, page)?, length)
+}
+
+pub struct MetalMappedFile {
+    priv length: u64
+    priv segments: Vec<MetalBuf>
+    priv segment_bytes: u64
+}
+
+pub fn MetalMappedFile.len(m: MetalMappedFile) -> u64 { m.length }
+
+/// Borrow the handles for binding or residency. Release the whole file, not individual buffers.
+pub fn MetalMappedFile.buffers(m: MetalMappedFile) -> [MetalBuf] from { m } {
+    m.segments[0..m.segments.len()]
+}
+
+/// Round the smaller of the caller and device limits down to a whole number of pages.
+/// As with map_file, keep the file intact and bind the buffers only for GPU reads.
+pub fn MetalGpu.map_file_segmented(g: MetalGpu, path: str, max_segment_bytes: u64) -> MetalMappedFile needs { MetalSystem } fails { MetalError } {
+    let page = g.info(5)
+    let segment_bytes = std.num.min(max_segment_bytes, g.info(0)) / page * page
+    if segment_bytes == 0 { fail MetalError { message: "Metal segment limit below page size" } }
+    let (fd, length) = metal_open_file(path)?
+    defer { let _ = MetalPosix.close(sys_sym("close"), fd) }
+    let mapped = MetalMappedFile { length, segments: [], segment_bytes }
+    errdefer mapped.release()
+    let offset = 0u64
+    while offset < length {
+        let len = std.num.min(segment_bytes, length - offset)
+        let buf = g.map_segment(fd, offset, len, page)?
+        mapped.segments.push(buf)
+        offset += len
+    }
+    mapped
+}
+
+/// Resolve a nonempty span to one buffer and a byte offset. Never expose final page padding.
+pub fn MetalMappedFile.resolve_range(m: MetalMappedFile, offset: u64, len: u64) -> Option<(u64, u64)> {
+    if offset >= m.length || len == 0 { return .None }
+    let index = offset / m.segment_bytes
+    let local = offset % m.segment_bytes
+    if len > m.segments[index].length - local { return .None }
+    .Some((index, local))
+}
+
+pub fn MetalMappedFile.release(m: MetalMappedFile) needs { MetalSystem } {
+    for buf in m.segments { buf.release() }
+}
+
+priv fn MetalGpu.map_segment(g: MetalGpu, fd: i32, offset: u64, length: u64, page: u64) -> MetalBuf needs { MetalSystem } fails { MetalError } {
+    // The file length came from signed off_t, leaving room for page rounding in u64.
     let map_len = ((length + page - 1) / page) * page
-    if map_len > g.info(0) { fail MetalError { message: "File exceeds Metal maxBufferLength" } }
-    let map_ptr = MetalPosix.mmap(sys_sym("mmap"), 0, map_len, 1, 1, fd, 0) // PROT_READ, MAP_SHARED
+    let map_ptr = MetalPosix.mmap(sys_sym("mmap"), 0, map_len, 1, 1, fd, offset.to_i64()) // PROT_READ, MAP_SHARED
     if map_ptr == 18446744073709551615u64 { fail MetalError { message: "Metal buffer mmap failed" } }
     errdefer { let _ = MetalPosix.munmap(sys_sym("munmap"), map_ptr, map_len) }
     let rt = ObjcRt.open()
@@ -222,7 +279,7 @@ pub fn MetalGpu.map_file(g: MetalGpu, path: str) -> (MetalBuf, u64) needs { Meta
         MetalBuf.from_raw(g.sel, raw, length, map_ptr, map_len)
     }
     if buf.raw == 0 { fail MetalError { message: "Metal newBufferWithBytesNoCopy failed" } }
-    (buf, length)
+    buf
 }
 
 pub fn MetalGpu.buffer(g: MetalGpu, len: u64) -> MetalBuf needs { MetalSystem } fails { MetalError } {
@@ -239,6 +296,12 @@ pub fn MetalGpu.buffer(g: MetalGpu, len: u64) -> MetalBuf needs { MetalSystem } 
 priv fn MetalBuf.check_range(b: MetalBuf, off: u64, len: u64, writing: bool) fails { MetalError } {
     if off > b.length || len > b.length - off { fail MetalError { message: "Metal buffer range out of bounds" } }
     if writing && b.map_ptr != 0 { fail MetalError { message: "Mapped Metal buffer is read-only" } }
+}
+
+/// Clear the entire writable allocation only after all GPU users have finished.
+pub fn MetalBuf.zero(b: MetalBuf) needs { MetalSystem } fails { MetalError } {
+    b.check_range(0, b.length, true)?
+    let _ = MetalPosix.memset(sys_sym("memset"), b.contents, 0, b.length)
 }
 
 pub fn MetalBuf.write(b: MetalBuf, off: u64, src: [u8]) needs { MetalSystem } fails { MetalError } {
@@ -339,6 +402,7 @@ priv const MTL_DISPATCH_SERIAL: u64 = 0
 priv const MTL_DISPATCH_CONCURRENT: u64 = 1
 priv const MTL_BARRIER_BUFFERS: u64 = 1
 priv const MTL_COMMAND_COMPLETED: u64 = 4
+priv const MTL_COMMAND_ERROR: u64 = 5
 priv const MTL_LAST_BUFFER_INDEX: u32 = 30
 
 /// Commands do not retain their resources. Keep buffers and pipelines alive through wait.
@@ -412,9 +476,51 @@ priv fn MetalEnc.finish(e: MetalEnc, submit: bool) needs { MetalSystem } {
     }
 }
 
-/// Finish encoding once. Only wait may use the handle after commit.
+/// Finish encoding once. Only wait or wait_timeout may use the handle after commit.
 pub fn MetalEnc.commit(e: MetalEnc) needs { MetalSystem } {
     e.finish(true)
+}
+
+@derive(Copy, Eq)
+pub enum MetalWaitOutcome { Completed, TimedOutQuarantined }
+
+/// Pending command with the retained command buffer, but no encoder or resource ownership.
+pub struct MetalCmd { priv cb: u64, priv sel: MetalCommands }
+
+/// Alternative to commit. Transfer the retained command to the timed wait handle.
+pub fn MetalEnc.commit_timed(move e: MetalEnc) -> MetalCmd needs { MetalSystem } {
+    e.commit()
+    MetalCmd { cb: e.cb, sel: move e.sel }
+}
+
+/// After commit, only a timeout keeps the handle live for another timed or blocking wait.
+/// Quarantine resources exactly as for MetalCmd.wait_timeout.
+pub fn MetalEnc.wait_timeout(e: MetalEnc, timeout_ms: u64) -> MetalWaitOutcome needs { MetalSystem, std.sys.Clock } fails { MetalError } {
+    metal_wait_timeout(e.cb, e.sel, timeout_ms)?
+}
+
+/// A timeout is not cancellation. Quarantine all referenced buffers, mappings and pipelines:
+/// do not clear, reuse or release them until a later wait sees completion or terminal error.
+/// Both terminal outcomes release the command. Never wait on it again after either one.
+pub fn MetalCmd.wait_timeout(c: MetalCmd, timeout_ms: u64) -> MetalWaitOutcome needs { MetalSystem, std.sys.Clock } fails { MetalError } {
+    metal_wait_timeout(c.cb, c.sel, timeout_ms)?
+}
+
+priv fn metal_wait_timeout(cb: u64, sel: MetalCommands, timeout_ms: u64) -> MetalWaitOutcome needs { MetalSystem, std.sys.Clock } fails { MetalError } {
+    let start = std.sys.Clock.now()
+    loop {
+        let status = ObjcApi.msg0(sel.msg_send, cb, sel.sel_status)
+        if status == 0 { fail MetalError { message: "Metal command not committed" } }
+        if status == MTL_COMMAND_COMPLETED || status == MTL_COMMAND_ERROR {
+            LibDl.call_ptr_void(sel.release, cb)
+            if status == MTL_COMMAND_ERROR { fail MetalError { message: "Metal command buffer failed" } }
+            return .Completed
+        }
+        // Compare elapsed milliseconds instead of multiplying an untrusted timeout.
+        let elapsed = std.sys.Clock.now() - start
+        if elapsed / 1_000_000 >= timeout_ms { return .TimedOutQuarantined }
+        std.sys.Clock.sleep(std.time.nanos(1_000_000 - elapsed % 1_000_000))
+    }
 }
 
 pub fn MetalEnc.wait(e: MetalEnc) -> MetalSpan needs { MetalSystem, std.Unsafe } fails { MetalError } {
