@@ -468,6 +468,15 @@ priv fn VoiceSession.learn(v: VoiceSession, slice: fall.core.VoiceCommit, sfx_on
     }
 }
 
+priv fn VoiceSession.decode_partial(mut v: VoiceSession, samples: Vec<f32>, stamp: u64, gen: u64) needs { VoiceRecognition } {
+    let active = false
+    voice_mailbox(v.mail) { mut m => active = m.task_active && m.speaking_gen == gen }
+    if active && (!v.stopped || v.stopped_gen != gen) && v.local_text(samples, [], .Some(stamp)) is .Some(text) {
+        v.partial_text(text, gen)
+    }
+    voice_mailbox(v.mail) { mut m => m.partial_pending = false }
+}
+
 fn VoiceDecoder.run(move d: VoiceDecoder) needs { VoiceRecognition, DeciderNet, SpeakerApi, std.sys.Fs, std.sys.Env, MediaHal } {
     let speaker: Option<SpeakerModel> = .None
     let attempted = false
@@ -514,14 +523,7 @@ fn VoiceDecoder.run(move d: VoiceDecoder) needs { VoiceRecognition, DeciderNet, 
             }
         }
         match job {
-            .Partial(_, samples, stamp) => {
-                let active = false
-                voice_mailbox(d.mail) { mut m => active = m.task_active && m.speaking_gen == gen }
-                if active && (!v.stopped || v.stopped_gen != gen) && v.local_text(samples, [], .Some(stamp)) is .Some(text) {
-                    v.partial_text(text, gen)
-                }
-                voice_mailbox(d.mail) { mut m => m.partial_pending = false }
-            },
+            .Partial(_, samples, stamp) => v.decode_partial(samples, stamp, gen),
             .Enroll(slice, token, sfx_only) => {
                 if token != 0 && token == active_enroll_gen {
                     v.learn(slice, sfx_only, token, expected, mut speaker, mut enrollment)
@@ -666,6 +668,43 @@ fn VoiceSession.route_text(mut v: VoiceSession, text: str, slice: fall.core.Voic
     v.route_text_scored(text, slice, spec) { value }
 }
 
+priv fn VoiceSession.route_confirmation(v: VoiceSession, approve: bool, speech_ms: u64, score: () -> Option<f64>) needs { UiSystem, std.Unsafe } {
+    let verify = (approve || v.ptt) && v.enrolled
+    let value: Option<f64> = if verify { score() } else { .None }
+    if verify && !v.owner_match(value) {
+        v.ignored(value, speech_ms)
+        return
+    }
+    voice_mailbox(v.mail) { mut m =>
+        if m.stop || m.enroll_gen != 0 || v.epoch != input_stop_epoch() { return }
+        if approve && (v.confirm_token.is_none() || (m.profile.is_some() && !v.enrolled)) { return }
+        if input_confirm_decide_voice(approve, v.confirm_token) {
+            m.receipt(if approve { "Approved by voice" } else { "Denied by voice" })
+        }
+    }
+}
+
+priv fn VoiceSession.route_walk(v: VoiceSession, command: fall.core.WalkVoice, session: u64, text: str, speech_ms: u64, score: () -> Option<f64>) needs { UiSystem, std.Unsafe } {
+    let dispatch = command is .Dispatch(_)
+    let verify = !v.ptt || (dispatch && v.enrolled)
+    if verify {
+        let value = score()
+        if !v.enrolled || !v.owner_match(value) { v.ignored(value, speech_ms); return }
+    }
+    voice_mailbox(v.mail) { mut m =>
+        if m.stop || m.enroll_gen != 0 || v.epoch != input_stop_epoch() { return }
+        if dispatch && (input_confirm_is_waiting() || (m.profile.is_some() && !v.enrolled)) { return }
+        m.walk_commands.push_back(.Voice(fall.core.WalkVoiceEvent { session, action: command, text: text.clone(), onset_ms: v.onset.ms }))
+    }
+}
+
+priv fn VoiceSession.stop_recording(v: VoiceSession, session: u64) needs { UiSystem, std.Unsafe } {
+    voice_mailbox(v.mail) { mut m =>
+        if m.stop || m.enroll_gen != 0 || v.epoch != input_stop_epoch() { return }
+        if m.walk_mode == .Recording && m.walk_session == session { m.walk_commands.push_back(.HardStop) }
+    }
+}
+
 fn VoiceSession.route_text_scored(mut v: VoiceSession, text: str, slice: fall.core.VoiceCommit, spec: bool, score: () -> Option<f64>) needs { UiSystem, std.Unsafe } {
     if v.epoch != input_stop_epoch() { return }
     if v.stopped && v.stopped_gen == slice.gen && fall.core.is_early_stop_phrase(text) { return }
@@ -695,20 +734,7 @@ fn VoiceSession.route_text_scored(mut v: VoiceSession, text: str, slice: fall.co
     let confirming = v.confirm_token.is_some() || input_confirm_is_waiting()
     if reply != .None && confirming {
         if spec || !trusted { return }
-        let approve = reply == .Approve
-        let verify = (approve || v.ptt) && v.enrolled
-        let value: Option<f64> = if verify { score() } else { .None }
-        if verify && !v.owner_match(value) {
-            v.ignored(value, slice.speech_ms)
-            return
-        }
-        voice_mailbox(v.mail) { mut m =>
-            if m.stop || m.enroll_gen != 0 || v.epoch != input_stop_epoch() { return }
-            if approve && (v.confirm_token.is_none() || (m.profile.is_some() && !v.enrolled)) { return }
-            if input_confirm_decide_voice(approve, v.confirm_token) {
-                m.receipt(if approve { "Approved by voice" } else { "Denied by voice" })
-            }
-        }
+        v.route_confirmation(reply == .Approve, slice.speech_ms) { score() }
         return
     }
     let typing = !v.ptt && ui_human_typing()
@@ -717,27 +743,14 @@ fn VoiceSession.route_text_scored(mut v: VoiceSession, text: str, slice: fall.co
         in_dialogue: dialogue, task_active, is_live_mic: true, sim_mode: false, human_typing: typing })
     if action is .Walk(command) {
         if spec || !trusted { return }
-        let dispatch = command is .Dispatch(_)
-        let verify = !v.ptt || (dispatch && v.enrolled)
-        if verify {
-            let value = score()
-            if !v.enrolled || !v.owner_match(value) { v.ignored(value, slice.speech_ms); return }
-        }
-        voice_mailbox(v.mail) { mut m =>
-            if m.stop || m.enroll_gen != 0 || v.epoch != input_stop_epoch() { return }
-            if dispatch && (input_confirm_is_waiting() || (m.profile.is_some() && !v.enrolled)) { return }
-            m.walk_commands.push_back(.Voice(fall.core.WalkVoiceEvent { session, action: command, text: text.clone(), onset_ms: v.onset.ms }))
-        }
+        v.route_walk(command, session, text, slice.speech_ms) { score() }
         return
     }
     if walk == .Recording {
         if action != .Stop { return }
         if task_active { let _ = v.abort_once(slice.gen, spec); return }
         if spec || !trusted { return }
-        voice_mailbox(v.mail) { mut m =>
-            if m.stop || m.enroll_gen != 0 || v.epoch != input_stop_epoch() { return }
-            if m.walk_mode == .Recording && m.walk_session == session { m.walk_commands.push_back(.HardStop) }
-        }
+        v.stop_recording(session)
         return
     }
     let stop = action == .Stop || action == .StopAndRun
