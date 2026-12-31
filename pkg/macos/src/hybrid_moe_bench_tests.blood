@@ -1,0 +1,101 @@
+namespace fall.macos
+
+// Throughput is reciprocal latency: the p90 duration gives the p10 rate.
+priv fn hybrid_moe_g1_rates(s: HybridMoeBenchStats) needs { std.sys.Stdio } {
+    let bytes = s.bytes_per_call.to_f64() / 1000000.0
+    let weights = s.weights_per_call.to_f64() / 1000000.0
+    std.sys.Stdio.eprintln("${s.format} GB/s median=${s.gb_per_s} p10=${bytes / s.p90_ms} p90=${bytes / s.p10_ms}")
+    std.sys.Stdio.eprintln("${s.format} Gweights/s median=${s.gweights_per_s} p10=${weights / s.p90_ms} p90=${weights / s.p10_ms}")
+}
+
+priv fn hybrid_moe_g1_matrix(m: HybridMoeMetal, rows: u32, cols: u32) needs { MetalSystem, std.Unsafe, std.sys.Stdio } fails { MetalError } {
+    // At 144 vs 272 bytes per 256 weights, even the smaller Q4 sweep
+    // reads >2 GiB of distinct allocations from this 6 GiB combined set.
+    let (q8, v1, v2) = hybrid_moe_bench_interleaved(m, rows, cols, 6144, 30, 1000000000)?
+    std.sys.Stdio.eprintln("G1 ${rows}x${cols} 6144+ MiB, 30 interleaved GPU sweeps per arm after >=1 s GPU warmup")
+    hybrid_moe_g1_rates(q8)
+    hybrid_moe_g1_rates(v1)
+    hybrid_moe_g1_rates(v2)
+    std.sys.Stdio.eprintln("Q4_K_v2/Q8_0 Gweights/s speedup=${v2.gweights_per_s / q8.gweights_per_s}x")
+}
+
+priv fn hybrid_moe_g1_fill(g: MetalGpu, count: u64, value: f32) -> MetalBuf needs { MetalSystem } fails { MetalError } {
+    let data: Vec<u8> = []
+    for _i in 0..count { data.push_u32_le(value.to_bits()) }
+    let b = g.buffer(data.len())?
+    errdefer b.release()
+    b.write(0, data)?
+    b
+}
+
+priv fn hybrid_moe_g1_delta(m: HybridMoeMetal) needs { MetalSystem, std.Unsafe, std.sys.Stdio } fails { MetalError } {
+    let g = m.gpu
+    let state = HybridMoeDeltaNetState.new(g, 32, 128, 128)?
+    defer state.release()
+    let q = hybrid_moe_g1_fill(g, 4096, 0.03125f32)?
+    defer q.release()
+    let k = hybrid_moe_g1_fill(g, 4096, 0.0625f32)?
+    defer k.release()
+    let v = hybrid_moe_g1_fill(g, 4096, 0.125f32)?
+    defer v.release()
+    let decay = hybrid_moe_g1_fill(g, 32, 0.875f32)?
+    defer decay.release()
+    let beta = hybrid_moe_g1_fill(g, 32, 0.5f32)?
+    defer beta.release()
+    let y = g.buffer(4096 * 4)?
+    defer y.release()
+    let samples: Vec<u64> = []
+    // Serial dependencies model a token stream. Each burst returns to state_a.
+    for trial in 0u32..32u32 {
+        let e = g.begin_serial()?
+        for _pair in 0u32..32u32 {
+            m.encode_deltanet_step(e, state.state_a, state.state_b, q, k, v, decay, beta, y, 32, 128, 128)?
+            m.encode_deltanet_step(e, state.state_b, state.state_a, q, k, v, decay, beta, y, 32, 128, 128)?
+        }
+        e.commit()
+        let span = e.wait()?
+        if span.end_ns <= span.start_ns { fail MetalError { message: "No GPU timestamps for Gated DeltaNet" } }
+        if trial != 0 { samples.push(span.end_ns - span.start_ns) }
+    }
+    samples.sort()
+    let scale = 64000.0f64
+    std.sys.Stdio.eprintln("Gated DeltaNet step [32,128,128] GPU µs median=${samples[15].to_f64() / scale} p10=${samples[3].to_f64() / scale} p90=${samples[27].to_f64() / scale}")
+}
+
+priv fn hybrid_moe_g1_restore(g: MetalGpu) needs { MetalSystem, std.sys.Clock, std.sys.Stdio } fails { MetalError } {
+    let state = HybridMoeDeltaNetState.new(g, 960, 128, 128)?
+    defer state.release()
+    assert state.snapshot.length == 60 * 1048576
+    let tile = hybrid_moe_g1_fill(g, 16384, 0.125f32)?
+    defer tile.release()
+    for i in 0u64..960u64 { tile.copy_to(0, state.committed(), i * tile.length, tile.length)? }
+    state.snapshot_copy()?
+    state.committed().zero()?
+    state.restore_snapshot()?
+    let samples: Vec<u64> = []
+    for _trial in 0u32..31u32 {
+        let start = std.sys.Clock.now()
+        state.restore_snapshot()?
+        samples.push(std.sys.Clock.now() - start)
+    }
+    samples.sort()
+    std.sys.Stdio.eprintln("60 MiB checkpoint restore ms median=${samples[15].to_f64() / 1000000.0} p10=${samples[3].to_f64() / 1000000.0} p90=${samples[27].to_f64() / 1000000.0}")
+}
+
+test "hybrid_moe_g1_bench" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("BLOODFALL_BENCH_METAL") != .Some("1") {
+            std.sys.Stdio.eprintln("SKIP hybrid_moe_g1_bench (set BLOODFALL_BENCH_METAL=1 with --release)")
+            return
+        }
+        provide { std.Unsafe } { provide { MetalSystem } {
+            let m = HybridMoeMetal.open()?
+            defer m.close()
+            hybrid_moe_g1_matrix(m, 4096, 4096)?
+            hybrid_moe_g1_matrix(m, 2048, 2048)?
+            hybrid_moe_g1_matrix(m, 512, 2048)?
+            hybrid_moe_g1_delta(m)?
+            hybrid_moe_g1_restore(m.gpu)?
+        } }
+    }
+}

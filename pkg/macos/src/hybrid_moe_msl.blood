@@ -1,7 +1,7 @@
 namespace fall.macos
 
-// Each 64-thread group computes two rows. A lane consumes 16 weights per
-// tile in every format. No threadgroup scratch or cross-SIMD reduction.
+// Two SIMD groups per threadgroup. Each lane consumes 16 weights per row
+// per tile. No threadgroup scratch or cross-SIMD reduction.
 pub fn hybrid_moe_msl_source() -> str {
     r#"
 #include <metal_stdlib>
@@ -40,7 +40,7 @@ static inline float hybrid_moe_q4_dot(device const HybridMoeQ4 *w, device const 
     return acc;
 }
 
-kernel void hybrid_moe_q4_k_gemv(device const HybridMoeQ4 *w [[buffer(0)]],
+kernel void hybrid_moe_q4_k_gemv_v1(device const HybridMoeQ4 *w [[buffer(0)]],
     device const float4 *x [[buffer(1)]], device float *y [[buffer(2)]],
     constant HybridMoeRows &p [[buffer(3)]], uint tid [[thread_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
@@ -48,6 +48,51 @@ kernel void hybrid_moe_q4_k_gemv(device const HybridMoeQ4 *w [[buffer(0)]],
     if (row >= p.rows) return;
     float sum = simd_sum(hybrid_moe_q4_dot(w + ulong(row)*(p.cols/256), x, p.cols, lane));
     if (!lane) y[row] = sum;
+}
+
+// Two 16-lane halves handle adjacent super-blocks. Each lane reads eight
+// packed bytes per row, reusing the same sixteen activations for four rows.
+struct HybridMoeQ4Vec { uint4 header; uint2 weights[16]; };
+static_assert(sizeof(HybridMoeQ4Vec) == 144 && alignof(HybridMoeQ4Vec) == 16,
+              "incorrect vectorized Q4_K layout");
+
+kernel void hybrid_moe_q4_k_gemv_v2(device const HybridMoeQ4Vec *w [[buffer(0)]],
+    device const float4 *x [[buffer(1)]], device float *y [[buffer(2)]],
+    constant HybridMoeRows &p [[buffer(3)]], uint tid [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    uint first = (tid / 32) * 4;
+    if (first >= p.rows) return;
+    uint blocks = p.cols / 256, group = (lane / 4) % 4;
+    uint2 shift = uint2(0, 8) + (group % 2) * 16;
+    float4 acc = 0;
+    for (uint i = lane / 16; i < blocks; i += 2) {
+        uint xi = i * 64 + group * 16 + (lane % 4) * 2;
+        float4 lo0 = x[xi], lo1 = x[xi+1], hi0 = x[xi+8], hi1 = x[xi+9];
+        #pragma clang loop unroll(full)
+        for (uint r = 0; r < 4; ++r) {
+            if (first + r < p.rows) {
+                device const HybridMoeQ4Vec &b = w[ulong(first + r) * blocks + i];
+                uint4 h = b.header;
+                uint2 packed = b.weights[lane % 16];
+                float2 dm = float2(as_type<half2>(h.x));
+                uint2 a = uint2(h.y) >> shift, m = uint2(h.z) >> shift;
+                uint2 ext = uint2(h.w) >> shift;
+                uint2 sc = group < 2 ? a & 63u : (ext & 15u) | ((a & 192u) >> 2);
+                uint2 mn = group < 2 ? m & 63u : ((ext >> 4) & 15u) | ((m & 192u) >> 2);
+                float2 d = dm.x * float2(sc), bias = dm.y * float2(mn);
+                uchar4 q0 = as_type<uchar4>(packed.x), q1 = as_type<uchar4>(packed.y);
+                acc[r] += dot(lo0, float4(q0 & uchar(15)) * d.x - bias.x);
+                acc[r] += dot(hi0, float4(q0 >> 4) * d.y - bias.y);
+                acc[r] += dot(lo1, float4(q1 & uchar(15)) * d.x - bias.x);
+                acc[r] += dot(hi1, float4(q1 >> 4) * d.y - bias.y);
+            }
+        }
+    }
+    float4 sum = simd_sum(acc);
+    if (!lane) {
+        #pragma clang loop unroll(full)
+        for (uint r = 0; r < 4; ++r) if (first + r < p.rows) y[first + r] = sum[r];
+    }
 }
 
 kernel void hybrid_moe_q6_k_gemv(device const HybridMoeQ6 *w [[buffer(0)]],
@@ -142,7 +187,7 @@ kernel void hybrid_moe_q4_k_expert_gemv(device const HybridMoeQ4 *w [[buffer(0)]
 }
 
 // [head, value, key]. One SIMD group owns a value row. Both projections
-// reduce across keys; the prediction uses the original, undecayed state.
+// reduce across keys. Predict from decay * S before the rank-one update.
 kernel void hybrid_moe_deltanet_recurrent_step(device const float *src [[buffer(0)]],
     device float *dst [[buffer(1)]], device const float *q [[buffer(2)]],
     device const float *k [[buffer(3)]], device const float *v [[buffer(4)]],
@@ -152,7 +197,7 @@ kernel void hybrid_moe_deltanet_recurrent_step(device const float *src [[buffer(
     ulong row = ulong(tg.y)*dims.x + tg.x, base = row*dims.y, head = ulong(tg.y)*dims.y;
     float pred = 0;
     for (uint j = lane; j < dims.y; j += 32) pred += src[base+j] * k[head+j];
-    float delta = beta[tg.y] * (v[row] - simd_sum(pred));
+    float delta = beta[tg.y] * (v[row] - decay[tg.y] * simd_sum(pred));
     float out = 0;
     for (uint j = lane; j < dims.y; j += 32) {
         float next = decay[tg.y] * src[base+j] + delta * k[head+j];

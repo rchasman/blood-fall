@@ -6,6 +6,7 @@ priv struct VoiceSpecStats {
 }
 
 struct VoiceMailbox {
+    privacy_epoch: u64 = 1, capture_id: u64 = 0, duplex: Option<DuplexAudioStatus> = .None,
     spec_stats: VoiceSpecStats = VoiceSpecStats {},
     spec_text: fall.core.VoiceSpecTranscript = fall.core.VoiceSpecTranscript {},
     profile: fall.core.VoiceProfile = fall.core.voice_profile_empty(), profile_path: str = "", profile_gen: u64 = 0,
@@ -56,7 +57,7 @@ priv fn VoiceMailbox.receipt(mut m: VoiceMailbox, text: str) {
 
 priv fn VoiceSession.ignored(v: VoiceSession, score: Option<f64>, speech_ms: u64, committed: bool = true) {
     voice_mailbox(v.mail) { mut m =>
-        if m.stop { return }
+        if !m.accepts(v.onset) { return }
         let detail = match score { .Some(s) => "Ignored (other voice, ${voice_format_score(s)})", .None => "Ignored (other voice)" }
         if !committed { return }
         m.receipt(detail)
@@ -87,8 +88,8 @@ fn VoiceMailbox.latch_dialogue(mut m: VoiceMailbox, gen: u64, now: u64) {
     m.dialogue_progress = now < m.reply_until_ms && m.reply_progress
 }
 
-@derive(Copy)
 struct VoiceOnset {
+    privacy_epoch: u64 = 1,
     // Latched through commit so queued ASR cannot outlive the echo exclusion.
     speech_echo: bool = false,
     awaiting_reply: bool = false,
@@ -109,7 +110,28 @@ priv fn capture_echo(mut remaining: u64, samples: u64, now: u64) -> bool needs {
 
 fn VoiceMailbox.capture_onset(mut m: VoiceMailbox, gen: u64, now: u64, token: Option<u64>) -> VoiceOnset {
     m.latch_dialogue(gen, now)
-    VoiceOnset { awaiting_reply: m.awaiting_reply, profile_gen: m.profile_gen, mode: m.walk_mode, session: m.walk_session, ms: now, token }
+    VoiceOnset { privacy_epoch: m.privacy_epoch, awaiting_reply: m.awaiting_reply, profile_gen: m.profile_gen, mode: m.walk_mode, session: m.walk_session, ms: now, token }
+}
+
+fn VoiceMailbox.accepts(m: VoiceMailbox, onset: VoiceOnset) -> bool {
+    !m.stop && m.privacy_epoch == onset.privacy_epoch
+}
+
+// A capture and its decoder never migrate to a new privacy epoch. Retiring
+// the mailbox also discards the worker's local VAD, PTT and pending buffers.
+fn VoiceMailbox.purge_privacy(mut m: VoiceMailbox, epoch: u64) {
+    m.stop = true
+    m.privacy_epoch = epoch
+    m.clear_dialogue()
+    m.commands = std.VecDeque.new()
+    m.walk_commands = std.VecDeque.new()
+    m.panel_actions = std.VecDeque.new()
+    m.spec_text = fall.core.VoiceSpecTranscript {}
+    m.partial_pending = false
+    m.speaking_gen = 0
+    m.receipts.clear()
+    m.notice = ""
+    m.flash = ""
 }
 
 fn VoiceMailbox.clear_dialogue(mut m: VoiceMailbox) {
@@ -268,7 +290,7 @@ priv fn VoiceSession.abort_once(mut v: VoiceSession, gen: u64, partial: bool) ->
     let aborted = false
     voice_mailbox(v.mail) { mut m =>
         if partial && (!m.task_active || m.speaking_gen != gen) { return }
-        if !m.stop && v.epoch == input_stop_epoch() {
+        if m.accepts(v.onset) && v.epoch == input_stop_epoch() {
             let _ = input_abort_all()
             m.clear_dialogue()
             m.panel_actions = std.VecDeque.new()
@@ -290,7 +312,7 @@ fn VoiceSession.begin_generation(mut v: VoiceSession, captured_epoch: u64) needs
 }
 
 fn VoiceSession.partial_text(mut v: VoiceSession, text: str, gen: u64) needs { UiSystem, std.Unsafe } {
-    if !fall.core.is_early_stop_phrase(text) { return }
+    if v.cancelled(.None) || !fall.core.is_early_stop_phrase(text) { return }
     if input_confirm_is_waiting() && fall.core.voice_confirm_reply(text) == .Deny { return }
     if !v.ptt && v.onset.speech_echo {
         if !v.echo_admits(.Stop, speech_matches_recent_tts(text, v.onset.ms), .None) { return }
@@ -300,7 +322,7 @@ fn VoiceSession.partial_text(mut v: VoiceSession, text: str, gen: u64) needs { U
 }
 
 priv enum VoiceDecode {
-    Partial(u64, Vec<f32>, u64), EchoPartial(u64, Vec<f32>, u64, VoiceOnset),
+    Partial(u64, Vec<f32>, u64, VoiceOnset),
     Route(fall.core.VoiceCommit, Option<u64>, bool, Option<VoiceOnset>)
 }
 
@@ -318,7 +340,7 @@ priv bundle VoiceRecognition = { UiSystem, std.Unsafe, SttJobs, std.sys.Clock }
 priv fn VoiceSession.cancelled(v: VoiceSession, stamp: Option<u64>) -> bool needs { UiSystem, std.Unsafe } {
     if v.epoch != input_stop_epoch() || (stamp is .Some(n) && transcribe_asr_stamp() != n) { return true }
     let stopped = true
-    voice_mailbox(v.mail) { mut m => stopped = m.stop }
+    voice_mailbox(v.mail) { mut m => stopped = !m.accepts(v.onset) }
     stopped
 }
 
@@ -351,11 +373,21 @@ priv fn VoiceSession.local_text(v: VoiceSession, samples: Vec<f32>, vocab: Vec<s
     if override is .Some(cfg) {
         if v.ptt { cfg.timeout_ms = std.num.max(cfg.timeout_ms, budget) }
         let deadline = now + cfg.timeout_ms
-        return v.http_text(start_local_stt_job(cfg, samples, vocab, deadline), deadline, stamp, false)
+        let handle = CloudSttHandle { id: 0 }
+        voice_mailbox(v.mail) { mut m =>
+            if m.accepts(v.onset) { handle = start_local_stt_job(cfg, samples, vocab, deadline) }
+        }
+        return v.http_text(handle, deadline, stamp, false)
     }
     let deadline = now + (if stamp.is_some() { 250u64 } else { budget })
-    let ticket = if stamp is .Some(n) { transcribe_asr_submit_partial(n, samples, deadline) }
-        else { transcribe_asr_submit_commit(samples, prompt, deadline) }
+    // Submit under the same mailbox lock as privacy invalidation, but never
+    // hold it while waiting for the decoder or the network.
+    let ticket: Option<u64> = .None
+    voice_mailbox(v.mail) { mut m =>
+        if !m.accepts(v.onset) { return }
+        ticket = if stamp is .Some(n) { transcribe_asr_submit_partial(n, samples, deadline) }
+            else { transcribe_asr_submit_commit(samples, prompt, deadline) }
+    }
     asr_wait(ticket ?? return .None, deadline) { v.cancelled(stamp) }
 }
 
@@ -374,7 +406,7 @@ fn VoiceSession.recognize_scored(v: VoiceSession, slice: fall.core.VoiceCommit, 
         vocab_cloud = if m.screen_gen == slice.gen { m.screen_vocab_cloud.clone() } else { m.user_vocab.clone() }
         cloud = m.cloud_stt.clone()
         native = m.loopback.is_none()
-        if !v.ptt && m.can_reuse_spec() {
+        if !v.ptt && m.accepts(v.onset) && m.can_reuse_spec() {
             cached = m.spec_text.take_for(slice)
         }
     }
@@ -397,7 +429,10 @@ fn VoiceSession.recognize_scored(v: VoiceSession, slice: fall.core.VoiceCommit, 
     }
     if ms < 150 || slice.samples.is_empty() || v.cancelled(.None) || (!v.ptt && ui_human_typing()) { return "" }
     let deadline = std.sys.Clock.now() / 1_000_000 + cfg.timeout_ms
-    let handle = start_stt_job(cfg, slice.samples, vocab_cloud, deadline)
+    let handle = CloudSttHandle { id: 0 }
+    voice_mailbox(v.mail) { mut m =>
+        if m.accepts(v.onset) { handle = start_stt_job(cfg, slice.samples, vocab_cloud, deadline) }
+    }
     let text = v.http_text(handle, deadline, .None, true, sfx_only) ?? return ""
     let sent = if cfg.model.starts_with("mistral/voxtral-") { fall.core.build_voxtral_context_bias(vocab_cloud) } else { vocab_cloud }
     fall.core.accept_stt_result(text, ms, true, sent) ?? ""
@@ -428,7 +463,7 @@ fn VoiceSession.decode_scored(mut v: VoiceSession, slice: fall.core.VoiceCommit,
     if stamp is .Some(n) && slice.spec_clean && !v.ptt {
         voice_mailbox(v.mail) { mut m =>
             // Capture closes speaking_gen under this same lock before preempting at commit.
-            if !m.can_reuse_spec() || m.speaking_gen != slice.gen || transcribe_asr_stamp() != n { return }
+            if !m.accepts(v.onset) || !m.can_reuse_spec() || m.speaking_gen != slice.gen || transcribe_asr_stamp() != n { return }
             if m.spec_text.complete(slice.gen, slice.spec_seq, text, slice.speech_ms) && m.spec_stats.enabled {
                 m.spec_stats.hits += 1
             }
@@ -479,7 +514,7 @@ priv fn VoiceEmbedding.measure(mut cache: VoiceEmbedding, mut speaker: Option<Sp
 
 fn VoiceLearning.stage(mut l: VoiceLearning, v: VoiceSession, slice: fall.core.VoiceCommit, cache: VoiceEmbedding, now: u64) {
     if !v.learnable { return }
-    let c = VoiceCandidate { onset: v.onset, speech_ms: slice.speech_ms, epoch: v.epoch, ptt: v.ptt, addressed: v.addressed, staged_ms: now }
+    let c = VoiceCandidate { onset: v.onset.clone(), speech_ms: slice.speech_ms, epoch: v.epoch, ptt: v.ptt, addressed: v.addressed, staged_ms: now }
     if cache.gen == slice.gen && cache.ms == slice.speech_ms { c.embedding = cache.value.clone() }
     if c.embedding.is_none() { c.audio = slice.samples.clone() }
     l.staged = .Some(move c)
@@ -499,7 +534,7 @@ fn VoiceCandidate.evidence(c: VoiceCandidate, p: fall.core.VoiceProfile, now: u6
 
 fn VoiceMailbox.accept_sample(mut m: VoiceMailbox, c: VoiceCandidate, p: fall.core.VoiceProfile,
     save: bool, move prepared: Option<std.sys.AtomicFile>) -> bool needs { std.sys.Fs, UiSystem, std.Unsafe } {
-    if m.stop || c.onset.profile_gen != m.profile_gen || c.epoch != input_stop_epoch() {
+    if !m.accepts(c.onset) || c.onset.profile_gen != m.profile_gen || c.epoch != input_stop_epoch() {
         if move prepared is .Some(file) { std.sys.AtomicFile.abort(move file) }
         return false
     }
@@ -534,7 +569,7 @@ fn VoiceLearning.settle(mut l: VoiceLearning, id: u64, mut speaker: Option<Speak
     let profile: Option<fall.core.VoiceProfile> = .None
     let path = ""
     voice_mailbox(id) { mut m =>
-        if m.stop || c.onset.profile_gen != m.profile_gen { return }
+        if !m.accepts(c.onset) || c.onset.profile_gen != m.profile_gen { return }
         profile = .Some(m.profile.clone())
         path = m.profile_path.clone()
     }
@@ -604,19 +639,20 @@ fn VoiceDecoder.run(move d: VoiceDecoder) needs { VoiceRecognition, DeciderNet, 
             received = next.ok()
         } else { received = try d.jobs.recv() }
         let (epoch, job) = received ?? break
-        let gen = match job { .Partial(g, _, _) => g, .EchoPartial(g, _, _, _) => g, .Route(slice, _, _, _) => slice.gen }
+        let (gen, onset) = match job {
+            .Partial(g, _, _, captured) => (g, captured),
+            .Route(slice, _, _, captured) => (slice.gen, captured ?? VoiceOnset {}),
+        }
+        // Check the independent privacy stamp before considering the single
+        // self-abort exception for stop epochs, including same-generation jobs.
+        let admitted = false
+        voice_mailbox(d.mail) { mut m => admitted = m.accepts(onset) }
+        if !admitted { continue }
+        v.onset = onset
         if generation != gen { generation = gen; v.begin_generation(epoch) }
         match job {
-            .Partial(_, samples, stamp) => {
-                v.onset = VoiceOnset {}
-                v.decode_partial(samples, stamp, gen)
-            },
-            .EchoPartial(_, samples, stamp, onset) => {
-                v.onset = onset
-                v.decode_partial(samples, stamp, gen)
-            },
-            .Route(slice, stamp, sfx_only, onset) => {
-                v.onset = onset ?? VoiceOnset {}
+            .Partial(_, samples, stamp, _) => v.decode_partial(samples, stamp, gen),
+            .Route(slice, stamp, sfx_only, _) => {
                 v.decode_route(slice, stamp, sfx_only, mut speaker, mut cache, mut learning)
                 if stamp.is_none() { voice_mailbox(d.mail) { mut m => m.finish_route(gen) } }
             },
@@ -752,7 +788,7 @@ priv fn VoiceSession.route_confirmation(v: VoiceSession, approve: bool, score: (
     let decided = false
     let denied: Option<u64> = .None
     voice_mailbox(v.mail) { mut m =>
-        if m.stop || v.epoch != input_stop_epoch() { return }
+        if !m.accepts(v.onset) || v.epoch != input_stop_epoch() { return }
         if approve && (v.confirm_token.is_none() || m.profile_gen != v.onset.profile_gen) { return }
         if m.speech_enabled {
             let token = v.confirm_token ?? input_confirm_token() ?? return
@@ -782,7 +818,7 @@ priv fn VoiceSession.route_walk(v: VoiceSession, command: fall.core.WalkVoice, s
         if dispatch && speech_echo_active(sys_now_ms()) { return }
     }
     voice_mailbox(v.mail) { mut m =>
-        if m.stop || v.epoch != input_stop_epoch() { return }
+        if !m.accepts(v.onset) || v.epoch != input_stop_epoch() { return }
         if m.profile_gen != v.onset.profile_gen || (dispatch && input_confirm_is_waiting()) { return }
         m.walk_commands.push_back(.Voice(fall.core.WalkVoiceEvent { session, action: command, text: text.clone(), onset_ms: v.onset.ms }))
     }
@@ -790,7 +826,7 @@ priv fn VoiceSession.route_walk(v: VoiceSession, command: fall.core.WalkVoice, s
 
 priv fn VoiceSession.stop_recording(v: VoiceSession, session: u64) needs { UiSystem, std.Unsafe } {
     voice_mailbox(v.mail) { mut m =>
-        if m.stop || v.epoch != input_stop_epoch() { return }
+        if !m.accepts(v.onset) || v.epoch != input_stop_epoch() { return }
         if m.walk_mode == .Recording && m.walk_session == session { m.walk_commands.push_back(.HardStop) }
     }
 }
@@ -807,7 +843,7 @@ fn VoiceSession.route_text_scored(mut v: VoiceSession, text: str, slice: fall.co
     let trusted = fall.core.is_trusted_local_transcript(text, slice.speech_ms)
     let reflex = trusted && fall.core.is_closed_reflex_phrase(text)
     voice_mailbox(v.mail) { mut m =>
-        stopped = m.stop
+        stopped = !m.accepts(v.onset)
         task_active = m.task_active
         drawings_visible = m.drawings_visible
         dialogue = m.dialogue_gen == slice.gen && slice.gen != 0
@@ -828,12 +864,12 @@ fn VoiceSession.route_text_scored(mut v: VoiceSession, text: str, slice: fall.co
         let matches_tts = speech_matches_recent_tts(text, v.onset.ms)
         let (gate_action, interrupts) = voice_echo_policy(action, if confirmation { reply } else { .None })
         let value: Option<f64> = if gate_action == .Stop || !v.ready || matches_tts { .None } else { score(confirmation) }
-        if !v.echo_admits(gate_action, matches_tts, value) || v.epoch != input_stop_epoch() { return }
+        if !v.echo_admits(gate_action, matches_tts, value) || v.cancelled(.None) { return }
         if action == .Stop || (trusted && !spec && interrupts) { speech_flush_live(sys_now_ms()) }
     }
     if spec && reflex && walk != .Recording {
         voice_mailbox(v.mail) { mut m =>
-            if m.stop { return }
+            if !m.accepts(v.onset) { return }
             m.fast_release_gen = slice.gen
             m.fast_release_seq = slice.spec_seq
         }
@@ -872,13 +908,13 @@ fn VoiceSession.route_text_scored(mut v: VoiceSession, text: str, slice: fall.co
         let require_review = v.media_playing && (!v.ready || v.unseen) && !engaged && slice.speech_ms >= 600 &&
             !fall.core.has_wake_address(fall.core.normalize_voice_words(prompt))
         if !panel && (require_review || admit_voice_prompt(action, prompt, task_active, dialogue) is .Ambient) {
-            voice_mailbox(v.mail) { mut m => if !m.stop { m.check_ambient(v.epoch, slice.gen, slice.speech_ms, prompt, require_review) } }
+            voice_mailbox(v.mail) { mut m => if m.accepts(v.onset) && v.epoch == input_stop_epoch() { m.check_ambient(v.epoch, slice.gen, slice.speech_ms, prompt, require_review) } }
             return
         }
     }
     if action is .Panel(cmd) {
         voice_mailbox(v.mail) { mut m =>
-            if m.stop || v.epoch != input_stop_epoch() { return }
+            if !m.accepts(v.onset) || v.epoch != input_stop_epoch() { return }
             if !m.drawings_visible { return }
             m.panel_actions.push_back(cmd)
         }
@@ -888,7 +924,7 @@ fn VoiceSession.route_text_scored(mut v: VoiceSession, text: str, slice: fall.co
     let clean = !v.sfx_only && !v.onset.media && !v.media_playing && slice.speech_ms >= 900
         && !v.onset.speech_echo && !speech_echo_active(sys_now_ms())
     voice_mailbox(v.mail) { mut m =>
-        if m.stop { return }
+        if !m.accepts(v.onset) || v.epoch != input_stop_epoch() { return }
         v.learnable = clean && m.profile_gen == v.onset.profile_gen
         if v.learnable { v.addressed = fall.core.has_wake_address(fall.core.normalize_voice_words(prompt)) }
         m.queue_voice(v.epoch, prompt, replace)
@@ -897,6 +933,44 @@ fn VoiceSession.route_text_scored(mut v: VoiceSession, text: str, slice: fall.co
 
 fn route_changed(current_id: u32, current_uid: str, next_id: u32, next_uid: str) -> bool {
     (next_id != 0 && next_id != current_id) || (!next_uid.is_empty() && next_uid != current_uid)
+}
+
+fn VoiceMailbox.observe_duplex(mut m: VoiceMailbox, health: AudioHealth) {
+    // No input callback yet is startup, not evidence of a degraded route.
+    if m.stop || (health.vpio && health.callbacks == 0 && health.last_status == 0) { return }
+    if m.duplex == .Some(health.duplex_status) { return }
+    m.duplex = .Some(health.duplex_status)
+    if health.duplex_status is .RawNoAec(_) {
+        m.flash = if m.ptt { "Half-duplex: PTT active" } else { "Half-duplex: no echo cancellation. PTT recommended" }
+    }
+}
+
+priv fn voice_open_capture(id: u64, mode: MicMode, stereo_raw: bool, requested: MicMode) -> u64 needs { UiSystem, std.Unsafe, AudioCallbacks, std.sys.Env } {
+    let reason = if stereo_raw { AudioFallbackReason.AirpodsStereo }
+        else if requested == .Raw { AudioFallbackReason.RequestedRaw } else { AudioFallbackReason.VpioUnhealthy }
+    let capture = audio_capture_open_duplex(mode, 16000, 0, reason) ?? return 0
+    let accepted = false
+    voice_mailbox(id) { mut m =>
+        if m.stop { return }
+        m.capture_id = capture
+        if m.speech_enabled { speech_set_capture_live(capture) }
+        m.started = true
+        accepted = true
+    }
+    if accepted { return capture }
+    // A privacy transition may have won the race with AudioUnitStart.
+    audio_capture_close(capture)
+    0
+}
+
+priv fn voice_close_capture(id: u64, capture: u64) needs { UiSystem, std.Unsafe } {
+    if capture == 0 { return }
+    voice_mailbox(id) { mut m =>
+        m.capture_id = 0
+        // A stopped mailbox may already have a successor with its own ring.
+        if !m.stop && m.speech_enabled { speech_set_capture_live(0) }
+    }
+    audio_capture_close(capture)
 }
 
 @derive(Copy)
@@ -1086,25 +1160,27 @@ priv fn ui_live_voice(id: u64) needs { MediaHal, UiSystem, AxApi, StereoHal, Aud
         voice_mailbox(id) { mut m => m.lease_released = true }
     }
     let mode = if stereo.requires_raw_hal() { MicMode.Raw } else { configured_mode }
-    let capture = audio_capture_open_mode(mode) ?? 0
-    defer { if capture != 0 { audio_capture_close(capture) } }
+    let capture = voice_open_capture(id, mode, stereo.requires_raw_hal(), configured_mode)
+    defer voice_close_capture(id, capture)
     let route_check_ms: u64 = sys_now_ms()
     let recovery = VoiceRecovery { last_frame: route_check_ms }
     let startup_retries: u64 = 0
     if capture == 0 {
         startup_retries = 3
         recovery.retry(recovery.last_frame)
-    } else { voice_mailbox(id) { mut m => m.started = true } }
+    }
     let onset = VoiceOnset {}
     let echo_samples = 0u64
     let epoch = input_stop_epoch()
     let out: Vec<f32> = []
     loop {
+        let _ = LibDl.sleep_us(sleep, 8000)
         let rel_gen: u64 = 0
         let rel_seq: u64 = 0
         voice_mailbox(id) { mut m =>
-            if pipeline.vad.generation > m.screen_gen { voice_take_screen(mut m, screen) }
             stop = m.stop
+            if stop { return }
+            if pipeline.vad.generation > m.screen_gen { voice_take_screen(mut m, screen) }
             if ptt {
                 m.speaking_gen = if hold.audio.active { pipeline.vad.generation } else { 0 }
                 m.sfx_only = false
@@ -1117,7 +1193,6 @@ priv fn ui_live_voice(id: u64) needs { MediaHal, UiSystem, AxApi, StereoHal, Aud
         if stop { return }
         if move std.mem.take(mut pending) is .Some(job) { pending = send_commit(send, move job) }
         if rel_gen != 0 { let _ = pipeline.use_short_endpoint(rel_gen, rel_seq) }
-        let _ = LibDl.sleep_us(sleep, 8000)
         let now = sys_now_ms()
         out.clear()
         let frames = 0u64
@@ -1154,7 +1229,7 @@ priv fn ui_live_voice(id: u64) needs { MediaHal, UiSystem, AxApi, StereoHal, Aud
             if operational && hold.drain(mut framer, out, edges, pipeline.vad.generation) is .Some(slice) {
                 voice_mailbox(id) { mut m => m.routing = true; m.routing_gen = slice.gen }
                 onset.media_commit = media_other_app_output_active()
-                queue_commit(id, send, mut pending, (epoch, VoiceDecode.Route(move slice, .None, false, .Some(onset))), false)
+                queue_commit(id, send, mut pending, (epoch, VoiceDecode.Route(move slice, .None, false, .Some(onset.clone()))), false)
             }
             level = hold.level
         }
@@ -1163,7 +1238,19 @@ priv fn ui_live_voice(id: u64) needs { MediaHal, UiSystem, AxApi, StereoHal, Aud
         let gen = lid_watch_generation(lid_ctx)
         if gen != last_lid_gen { last_lid_gen = gen; lid_changed_ms = now }
         let lid_due = lid_changed_ms != 0 && now - lid_changed_ms >= 400
-        let health = if capture == 0 { AudioHealth { device_id: route_id } } else { audio_capture_health(capture) }
+        let health = AudioHealth { device_id: route_id }
+        if capture != 0 {
+            match audio_capture_health_poll(capture) {
+                // Do not advance the watchdog or replace the last known duplex
+                // status on contention. Retry on the next capture tick.
+                .Busy => continue,
+                .Closed => { voice_close_capture(id, capture); capture = 0; recovery.retry(now); continue },
+                .Ready(snapshot) => {
+                    health = snapshot
+                    voice_mailbox(id) { mut m => m.observe_duplex(health) }
+                },
+            }
+        }
         let switched = false
         if capture == 0 || (!vad_active && (lid_due || now - route_check_ms >= 1000)) {
             route_check_ms = now
@@ -1183,7 +1270,7 @@ priv fn ui_live_voice(id: u64) needs { MediaHal, UiSystem, AxApi, StereoHal, Aud
         }
         if capture == 0 {
             let retry_mode = recovery.retry_mode(mode)
-            capture = audio_capture_open_mode(retry_mode) ?? 0
+            capture = voice_open_capture(id, retry_mode, stereo.requires_raw_hal(), configured_mode)
             if capture == 0 {
                 if startup_retries > 0 {
                     startup_retries -= 1
@@ -1196,10 +1283,7 @@ priv fn ui_live_voice(id: u64) needs { MediaHal, UiSystem, AxApi, StereoHal, Aud
                 recovery.retry(sys_now_ms())
                 continue
             }
-            if startup_retries > 0 {
-                startup_retries = 0
-                voice_mailbox(id) { mut m => m.started = true }
-            }
+            startup_retries = 0
             recovery = VoiceRecovery { last_frame: sys_now_ms(), delay: recovery.delay }
             continue
         }
@@ -1221,7 +1305,7 @@ priv fn ui_live_voice(id: u64) needs { MediaHal, UiSystem, AxApi, StereoHal, Aud
             }
         }
         if reopen {
-            audio_capture_close(capture)
+            voice_close_capture(id, capture)
             capture = 0
             if !switched { recovery.retry(sys_now_ms()) }
             level = 0
@@ -1277,8 +1361,7 @@ priv fn ui_live_voice(id: u64) needs { MediaHal, UiSystem, AxApi, StereoHal, Aud
             if partial {
                 let samples = partial_samples(pipeline)
                 let stamp = transcribe_asr_stamp()
-                let job = if onset.speech_echo { VoiceDecode.EchoPartial(pipeline.vad.generation, move samples, stamp, onset) }
-                    else { VoiceDecode.Partial(pipeline.vad.generation, move samples, stamp) }
+                let job = VoiceDecode.Partial(pipeline.vad.generation, move samples, stamp, onset.clone())
                 if send.try_send((epoch, move job)) is .Err(_) {
                     voice_mailbox(id) { mut m => m.partial_pending = false }
                 }
@@ -1294,12 +1377,12 @@ priv fn ui_live_voice(id: u64) needs { MediaHal, UiSystem, AxApi, StereoHal, Aud
                 },
                 .Speculate(slice) => {
                     transcribe_asr_preempt()
-                    if pending.is_none() { let _ = send.try_send((epoch, VoiceDecode.Route(move slice, .Some(transcribe_asr_stamp()), sfx_only, .Some(onset)))) }
+                    if pending.is_none() { let _ = send.try_send((epoch, VoiceDecode.Route(move slice, .Some(transcribe_asr_stamp()), sfx_only, .Some(onset.clone())))) }
                 },
                 .Commit(slice) => {
                     transcribe_asr_preempt()
                     onset.media_commit = media_other_app_output_active()
-                    let job = VoiceDecode.Route(move slice, .None, sfx_only, .Some(onset))
+                    let job = VoiceDecode.Route(move slice, .None, sfx_only, .Some(onset.clone()))
                     queue_commit(id, send, mut pending, (epoch, move job), sfx_only)
                 },
                 _ => {},
@@ -1354,9 +1437,9 @@ pub fn bf_hud_voice(id: u64) {
     if stopped { let _ = std.hot.try_box_into_inner<VoiceMailbox>(id) }
 }
 
-fn UiState.start_voice(mut s: UiState) needs { UiSystem } {
+fn UiState.start_voice(mut s: UiState) needs { UiSystem, std.Unsafe } {
     if s.voice != 0 { s.stop_voice() }
-    match std.hot.try_box_new_shared(VoiceMailbox { profile: s.voice_profile.clone(), profile_rev: s.profile_rev, model_available: s.model_available, profile_path: s.voice_profile_path.clone(), lid_ctx: s.lid_ctx, speech_enabled: s.speech_enabled, ptt: s.shortcut.mode == .PushToTalk, task_active: s.queues.task != 0,
+    match std.hot.try_box_new_shared(VoiceMailbox { privacy_epoch: s.hud.privacy_epoch, profile: s.voice_profile.clone(), profile_rev: s.profile_rev, model_available: s.model_available, profile_path: s.voice_profile_path.clone(), lid_ctx: s.lid_ctx, speech_enabled: s.speech_enabled, ptt: s.shortcut.mode == .PushToTalk, task_active: s.queues.task != 0,
         awaiting_reply: s.awaiting_reply, last_reply: voice_clip(s.last_reply, 240), commands: std.VecDeque.new() }) {
         .Ok(id) => { s.voice = id; ui_dispatch(std.ffi.CFn.raw(UiApi.voice()), id) },
         .Err(_) => { let _ = s.hud.step(.CaptureFailed(s.hud.capture_epoch)); s.status_text("Voice worker unavailable") },
@@ -1369,7 +1452,7 @@ priv fn UiState.copy_voice_profile(mut s: UiState, m: VoiceMailbox) {
     s.model_available = m.model_available
 }
 
-fn UiState.stop_voice(mut s: UiState) needs { UiSystem } {
+fn UiState.stop_voice(mut s: UiState) needs { UiSystem, std.Unsafe } {
     if s.speech_enabled { speech_teardown_live(sys_now_ms()) }
     if s.voice == 0 { return }
     let failed = false
@@ -1380,6 +1463,7 @@ fn UiState.stop_voice(mut s: UiState) needs { UiSystem } {
         m.visual = fall.core.VoiceVisual {}
         m.clear_dialogue()
     }
+    if s.speech_enabled { speech_set_capture_live(0) }
     s.sync_voice_menu()
     if failed { let _ = std.hot.try_box_into_inner<VoiceMailbox>(s.voice) }
     s.closing_voice = s.voice
@@ -1419,7 +1503,10 @@ fn UiState.poll_voice(mut s: UiState, now: u64) needs { UiSystem, std.Unsafe } {
     let notice = ""
     let flash = ""
     let commands: std.VecDeque<(u64, str, bool)> = std.VecDeque.new()
-    voice_mailbox(s.voice) { mut m =>
+    let walk: std.VecDeque<fall.core.WalkCommand> = std.VecDeque.new()
+    let voice = s.voice
+    voice_mailbox(voice) { mut m =>
+        if m.stop || m.privacy_epoch != s.hud.privacy_epoch { return }
         failed = m.failed
         if failed { failure = m.failure.clone() }
         profile_changed = s.profile_rev != m.profile_rev || s.model_available != m.model_available
@@ -1435,7 +1522,14 @@ fn UiState.poll_voice(mut s: UiState, now: u64) needs { UiSystem, std.Unsafe } {
         for entry in m.receipts { s.record_activity(entry) }
         m.receipts.clear()
         commands = std.mem.replace(mut m.commands, std.VecDeque.new())
-        while m.walk_commands.pop_front() is .Some(command) { s.panels.walk.commands.push_back(move command) }
+        walk = std.mem.replace(mut m.walk_commands, std.VecDeque.new())
+    }
+    // Prompt/barge polling can run between HUD ticks. Recheck before handing
+    // off a command, without polling the window server on every empty poll.
+    if !commands.is_empty() || !walk.is_empty() {
+        s.poll_privacy()
+        if s.voice != voice || s.hud.privacy_blocked() { return }
+        while walk.pop_front() is .Some(command) { s.panels.walk.commands.push_back(move command) }
     }
     if s.visual.hops != s.visual_last_hops {
         s.visual_last_hops = s.visual.hops

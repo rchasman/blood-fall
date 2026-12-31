@@ -138,7 +138,10 @@ priv const AUDIO_CALLBACKS: u64 = 16
 priv const AUDIO_STATUS: u64 = 24
 priv const AUDIO_DROPPED: u64 = 32
 priv const AUDIO_CLOSING: u64 = 40
-priv const AUDIO_HEADER: u64 = 48
+priv const AUDIO_EPOCH: u64 = 48
+priv const AUDIO_ACK: u64 = 56
+priv const AUDIO_EPOCH_START: u64 = 64
+priv const AUDIO_HEADER: u64 = 72
 
 // One allocation: SPSC cursors, atomic health and closing fields, immutable render state,
 // 9-plane AudioBufferList, ring, then one scratch plane per possible channel.
@@ -200,6 +203,10 @@ pub fn AudioPlaybackSnapshot.heard_ms(s: AudioPlaybackSnapshot) -> u64 {
     if rendered > s.device_latency_ms { rendered - s.device_latency_ms } else { 0 }
 }
 
+pub fn AudioPlaybackSnapshot.heard_complete_at_ms(s: AudioPlaybackSnapshot, terminal_ms: u64) -> u64 {
+    terminal_ms + s.device_latency_ms
+}
+
 pub fn AudioPlaybackSnapshot.played_ms_for_ledger(s: AudioPlaybackSnapshot, duration_ms: u64) -> u64 {
     if !s.flushed && s.total_frames != 0 && s.rendered_frames >= s.total_frames { return duration_ms }
     std.num.min(s.rendered_ms(), duration_ms)
@@ -215,6 +222,7 @@ pub struct AudioPlaybackRing {
     ctx: u64, sample_rate: u32, device_latency_ms: u64,
     generation: u64 = 1, write: u64 = 0, discard: u64 = 0,
     pending: Vec<AudioPlaybackSpan> = [],
+    watch: AudioDuplexWatch = AudioDuplexWatch {},
 }
 
 priv fn AudioPlaybackRing.read_cursor(r: AudioPlaybackRing) -> u64 needs { std.Unsafe, AudioApi } {
@@ -270,6 +278,7 @@ fn AudioPlaybackRing.flush(mut r: AudioPlaybackRing) needs { std.Unsafe, AudioAp
     let read = r.read_cursor()
     r.generation += 1
     r.discard = r.write
+    r.watch.queued = false
     AudioApi.store(api.store, audio_playback_base(r.ctx) + PLAYBACK_DISCARD, r.discard, AUDIO_RELEASE)
     for i in 0..r.pending.len() {
         let s = r.pending[i].at_cursor(read)
@@ -301,6 +310,18 @@ fn audio_playback_render(ctx: u64, output: u64, frames: u64) needs { std.Unsafe,
     AudioApi.store(api.store, base + PLAYBACK_READ, read + count, AUDIO_RELEASE)
 }
 
+// Only the first render that STARTS in the new epoch can certify its boundary.
+// A render already in flight at purge may still publish, but the next callback
+// samples the write cursor after that publication and before rendering fresh PCM.
+fn audio_input_begin(ctx: u64) needs { std.Unsafe, AudioApi } {
+    let api = std.ffi.MutPtr.read(audio_header(ctx))
+    let epoch = AudioApi.load(api.load, ctx + AUDIO_EPOCH, AUDIO_ACQUIRE)
+    if AudioApi.load(api.load, ctx + AUDIO_ACK, 0) == epoch { return }
+    let start = AudioApi.load(api.load, ctx, 0)
+    AudioApi.store(api.store, ctx + AUDIO_EPOCH_START, start, 0)
+    AudioApi.store(api.store, ctx + AUDIO_ACK, epoch, AUDIO_RELEASE)
+}
+
 // Never overwrite unread frames. Only the producer publishes the write cursor.
 fn audio_publish(ctx: u64, frames: u64) needs { std.Unsafe, AudioApi } {
     let api = std.ffi.MutPtr.read(audio_header(ctx))
@@ -329,7 +350,9 @@ fn audio_publish(ctx: u64, frames: u64) needs { std.Unsafe, AudioApi } {
 
 fn audio_consume(ctx: u64, mut state: AudioResampler, mut out: Vec<f32>) -> u64 needs { std.Unsafe, AudioApi } {
     let api = std.ffi.MutPtr.read(audio_header(ctx))
-    let read = AudioApi.load(api.load, ctx + 8, 0)
+    let epoch = AudioApi.load(api.load, ctx + AUDIO_EPOCH, AUDIO_ACQUIRE)
+    if AudioApi.load(api.load, ctx + AUDIO_ACK, AUDIO_ACQUIRE) != epoch { return 0 }
+    let read = std.num.max(AudioApi.load(api.load, ctx + 8, 0), AudioApi.load(api.load, ctx + AUDIO_EPOCH_START, 0))
     let write = AudioApi.load(api.load, ctx, AUDIO_ACQUIRE)
     let src: std.ffi.Ptr<f32> = std.ffi.Ptr.from_raw(audio_ring(ctx))
     let before = out.len()
@@ -369,6 +392,7 @@ pub fn bf_audio_vpio_cb(ctx: u64, flags: u64, time: u64, bus: u32, frames: u32, 
                 AudioApi.store_status(api.store_status, audio_playback_base(input) + PLAYBACK_STATUS, status, AUDIO_RELEASE)
                 return status
             }
+            audio_input_begin(ctx)
             let api = std.ffi.MutPtr.read(audio_header(ctx))
             if AudioApi.load(api.load, ctx + AUDIO_CLOSING, AUDIO_ACQUIRE) != 0 { return 0 }
             let status: i32 = if frames.to_u64() > AUDIO_SLICE { -10874 } else {
@@ -393,7 +417,7 @@ priv struct AudioFunctions {
 }
 
 @derive(Copy)
-priv struct AudioCleanup {
+struct AudioCleanup {
     stop: u64, uninitialize: u64, dispose: u64,
 }
 
@@ -755,12 +779,27 @@ pub fn audio_playback_queued_ms(id: u64) -> Option<u64> needs { std.Unsafe, Audi
     .Some(capture.playback.queued_ms())
 }
 
+@derive(Copy, Eq)
+pub enum AudioFlushResult { Flushed, Busy, Invalid, NoOutput }
+
+pub fn audio_playback_flush_checked(id: u64) -> AudioFlushResult needs { std.Unsafe, AudioApi } {
+    for _ in 0..32 {
+        match std.hot.try_box_claim<AudioCapture>(id) {
+            .Invalid => return .Invalid,
+            .Busy => continue,
+            .Claimed(capture) => {
+                defer std.hot.box_put(id, move capture)
+                if capture.playback.sample_rate == 0 { return .NoOutput }
+                capture.playback.flush()
+                return .Flushed
+            },
+        }
+    }
+    .Busy
+}
+
 pub fn audio_playback_flush(id: u64) -> bool needs { std.Unsafe, AudioApi } {
-    let capture = std.hot.try_box_take<AudioCapture>(id) ?? return false
-    defer std.hot.box_put(id, move capture)
-    if capture.playback.sample_rate == 0 { return false }
-    capture.playback.flush()
-    true
+    audio_playback_flush_checked(id) == .Flushed
 }
 
 @derive(Copy)
@@ -778,19 +817,53 @@ fn audio_health(ctx: u64, voice: bool) -> AudioHealth needs { AudioApi, std.Unsa
     }
 }
 
-pub fn audio_capture_health(id: u64) -> AudioHealth needs { AudioApi, std.Unsafe } {
-    let capture = std.hot.try_box_take<AudioCapture>(id) ?? return AudioHealth {}
+@derive(Copy)
+struct AudioDuplexWatch {
+    callbacks: u64 = 0, input_since: u64 = 0,
+    queued: bool = false, read: u64 = 0, output_since: u64 = 0,
+}
+
+fn AudioDuplexWatch.stalled(mut w: AudioDuplexWatch, now: u64, callbacks: u64, status: i32, read: u64, queued: bool) -> bool {
+    if callbacks != w.callbacks { w.input_since = now }
+    let input_stalled = audio_is_stalled(w.callbacks, callbacks, now - w.input_since, status)
+    w.callbacks = callbacks
+    if !w.queued || read != w.read { w.output_since = now }
+    w.queued = queued
+    w.read = read
+    input_stalled || (queued && now - w.output_since >= 600)
+}
+
+@derive(Copy)
+pub enum AudioHealthPoll { Ready(AudioHealth), Busy, Closed }
+
+pub fn audio_capture_health_poll(id: u64) -> AudioHealthPoll needs { AudioApi, std.Unsafe, LibDl, CoreSysApi } {
+    let capture = match std.hot.try_box_claim<AudioCapture>(id) {
+        .Invalid => return .Closed,
+        .Busy => return .Busy,
+        .Claimed(value) => move value,
+    }
     defer std.hot.box_put(id, move capture)
     let health = audio_health(capture.ctx, capture.vpio)
     health.device_id = capture.device_id
     if !capture.vpio { health.duplex_status = capture.duplex_status }
-    else if capture.playback.sample_rate != 0 && health.callbacks != 0 && health.last_status == 0 {
+    else if capture.playback.sample_rate != 0 {
         let api = std.ffi.MutPtr.read(audio_header(capture.ctx))
-        if AudioApi.load_status(api.load_status, audio_playback_base(capture.ctx) + PLAYBACK_STATUS, AUDIO_ACQUIRE) == 0 {
+        let now = sys_now_ms()
+        let read = capture.playback.read_cursor()
+        let queued = capture.playback.write > std.num.max(capture.playback.discard, read)
+        let stalled = capture.playback.watch.stalled(now, health.callbacks, health.last_status, read, queued)
+        if !stalled && health.callbacks != 0 && health.last_status == 0 &&
+            AudioApi.load_status(api.load_status, audio_playback_base(capture.ctx) + PLAYBACK_STATUS, AUDIO_ACQUIRE) == 0 {
             health.duplex_status = capture.duplex_status
         }
     }
-    health
+    .Ready(health)
+}
+
+// Compatibility snapshot. Stateful callers must retain their last sample on Busy.
+pub fn audio_capture_health(id: u64) -> AudioHealth needs { AudioApi, std.Unsafe, LibDl, CoreSysApi } {
+    if audio_capture_health_poll(id) is .Ready(health) { return health }
+    AudioHealth {}
 }
 
 pub fn audio_is_stalled(callbacks_before: u64, callbacks_now: u64, elapsed_ms: u64, last_status: i32) -> bool {
@@ -806,6 +879,36 @@ fn audio_drain_reader(id: u64, consume: (mut AudioReader) -> u64) -> u64 {
     std.sync.Shared.with_mutex(reader) { mut r =>
         if r.ctx == 0 { 0u64 } else { consume(mut r) }
     }
+}
+
+// Hold the producer handle and reader mutex together: neither a new enqueue
+// nor an already claimed drain can straddle the reset.
+priv fn AudioCapture.purge(mut capture: AudioCapture) needs { AudioApi, std.Unsafe } {
+    if capture.playback.sample_rate != 0 { capture.playback.flush() }
+    std.sync.Shared.with_mutex(capture.reader) { mut r =>
+        let api = std.ffi.MutPtr.read(audio_header(r.ctx))
+        let write = AudioApi.load(api.load, r.ctx, AUDIO_ACQUIRE)
+        AudioApi.store(api.store, r.ctx + 8, write, AUDIO_RELEASE)
+        r.state = AudioResampler { rate: r.state.rate }
+        let epoch = AudioApi.load(api.load, r.ctx + AUDIO_EPOCH, 0)
+        AudioApi.store(api.store, r.ctx + AUDIO_EPOCH, epoch + 1, AUDIO_RELEASE)
+    }
+}
+
+// On contention the caller must keep admission closed until retry or close.
+pub fn audio_capture_purge_privacy(id: u64) -> bool needs { AudioApi, std.Unsafe } {
+    for _ in 0..32 {
+        match std.hot.try_box_claim<AudioCapture>(id) {
+            .Invalid => return false,
+            .Busy => continue,
+            .Claimed(capture) => {
+                defer std.hot.box_put(id, move capture)
+                capture.purge()
+                return true
+            },
+        }
+    }
+    false
 }
 
 pub fn audio_capture_drain_16k(id: u64, mut out: Vec<f32>) -> u64 needs { AudioApi, std.Unsafe } {
@@ -829,6 +932,9 @@ pub fn audio_capture_close(id: u64) needs { LibDl, AudioApi, std.Unsafe } {
                 let (lease, capture) = move pair
                 let api = std.ffi.MutPtr.read(audio_header(capture.ctx))
                 AudioApi.store(api.store, capture.ctx + AUDIO_CLOSING, 1, AUDIO_RELEASE)
+                // A privacy purge may have raced a lease. Finish the barrier
+                // here with exclusive ownership, even on a contended close.
+                capture.purge()
                 std.hot.box_retire(move lease)
                 audio_finish(move capture)
                 return

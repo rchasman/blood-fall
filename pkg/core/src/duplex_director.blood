@@ -3,7 +3,7 @@ namespace fall.core
 @derive(Copy, Eq)
 pub enum DuplexIntent {
     Backchannel, StatusQuery, SideConversation, StartTask, QueueTask, Correction,
-    StopSpeaking, StopWorking, EmergencyStop, BoundConfirmation, DenyConfirmation, Ambiguous
+    StopSpeaking, StopWorking, EmergencyStop, BoundConfirmation, DenyConfirmation, Ambiguous, Resume
 }
 
 pub struct DuplexUtterance {
@@ -123,10 +123,54 @@ priv fn duplex_sync_task(mut d: DuplexDirector) needs {} {
     if d.voice.task_active { d.voice.pending_goals.push(d.bus.active_goal.clone()) }
 }
 
+pub fn DuplexDirector.resume(mut d: DuplexDirector, task_id: u64, expected_revision: u64) -> bool needs {} {
+    if d.voice.privacy.is_blocked() || !d.bus.resume(task_id, expected_revision) { return false }
+    d.voice.paused_for_clarification = false
+    true
+}
+
+pub fn DuplexDirector.promote_next_queued(mut d: DuplexDirector, at_ms: u64) -> Option<u64> needs {} {
+    if d.voice.privacy.is_blocked() { return .None }
+    let task_id = d.bus.promote_next_queued(at_ms)
+    if task_id == 0 { return .None }
+    duplex_sync_task(mut d)
+    .Some(task_id)
+}
+
+// Check immediately before execution, not only when reserving the call.
+pub fn DuplexDirector.binding_authorized(d: DuplexDirector, binding: CallBinding) -> bool needs {} {
+    d.bus.binding_authorized(binding) && !d.voice.privacy.is_blocked()
+}
+
+// A revoked reservation may have no delivery in the current revision's ledger.
+// Recovery releases the retry barrier without attributing any UI transition.
+pub fn DuplexDirector.reobserve(mut d: DuplexDirector, task_id: u64, revision: u64, obs_start_ms: u64, conflicting_human_input: bool) -> bool needs {} {
+    if d.voice.privacy.is_blocked() || conflicting_human_input
+        || !d.bus.reobserve(task_id, revision, obs_start_ms, false) { return false }
+    d.voice.needs_reobserve = false
+    // The ledger retains delivery evidence. Do not rearm a resolved retry on amendment.
+    d.voice.last_delivery = .None
+    true
+}
+
+priv fn duplex_resume_phrase(words: str) -> bool needs {} {
+    match words {
+        "go ahead" | "continue" | "keep going" | "never mind" | "nevermind" | "resume" => true,
+        _ => false,
+    }
+}
+
+priv fn duplex_barge_in(mut d: DuplexDirector, u: DuplexUtterance, mut result: DuplexDecision) needs {} {
+    result.effects = voice_turn_step(mut d.voice, .BargeIn { at_ms: u.at_ms, physical_input: u.physical_input })
+    if d.voice.playback.required_key_chunks == 0 { d.pending_challenge = .None }
+}
+
 pub fn duplex_director_step(mut d: DuplexDirector, u: DuplexUtterance) -> DuplexDecision needs {} {
     let echo = !u.physical_input && voice_is_probable_echo(d.voice, u.onset_ms, u.speech_echo)
     let words = normalize_voice_words(u.text)
-    let stop = duplex_stop(words)
+    let resume = d.bus.paused && d.voice.paused_for_clarification && d.pending_challenge is .None
+        && u.prompt_id == 0 && duplex_resume_phrase(words)
+    let stop: Option<DuplexIntent> = if resume { .None } else { duplex_stop(words) }
     // Non-matching stop speech may cut through playback, never a TTS match.
     if (echo && (u.speech_echo || stop == .None)) || words.is_empty() {
         return .{ intent: .Ambiguous, ignored: true }
@@ -136,17 +180,31 @@ pub fn duplex_director_step(mut d: DuplexDirector, u: DuplexUtterance) -> Duplex
         return .{ intent: .Ambiguous, ignored: true }
     }
     let task_id = d.bus.active_task_id
-    let intent = duplex_classify(words, task_id != 0)
+    let intent = if resume { DuplexIntent.Resume } else { duplex_classify(words, task_id != 0) }
     let result = DuplexDecision { intent, task_id }
+    let local = u.task_id == 0 && u.expected_revision == 0
+    let stale = !local && intent != .EmergencyStop && (u.task_id != task_id || u.expected_revision != d.bus.revision)
+    if stale && intent != .StatusQuery && intent != .SideConversation && intent != .Backchannel {
+        result.conflict = true
+        return result
+    }
     match intent {
         .BoundConfirmation | .DenyConfirmation => duplex_reply(mut d, u, mut result),
-        .StopSpeaking => {
-            result.effects = voice_turn_step(mut d.voice, .BargeIn { at_ms: u.at_ms, physical_input: u.physical_input })
-            if d.voice.playback.required_key_chunks == 0 { d.pending_challenge = .None }
+        .Resume => {
+            if !d.resume(task_id, d.bus.revision) { result.conflict = true; return result }
+            if d.voice.playback.active_utterance_id != 0 { duplex_barge_in(mut d, u, mut result) }
         },
+        .StopSpeaking => duplex_barge_in(mut d, u, mut result),
         .EmergencyStop | .StopWorking => {
-            if intent == .EmergencyStop { d.bus.emergency_stop_all(u.at_ms) }
-            else if !d.bus.cancel_task(task_id, u.at_ms) { result.ignored = true; return result }
+            if intent == .EmergencyStop {
+                d.bus.emergency_stop_all(u.at_ms)
+                d.voice.last_delivery = .None
+                d.voice.needs_reobserve = false
+            } else if task_id == 0 {
+                duplex_barge_in(mut d, u, mut result)
+                result.ignored = result.effects.is_empty()
+                return result
+            } else if !d.bus.cancel_task(task_id, u.at_ms) { result.ignored = true; return result }
             d.pending_challenge = .None
             duplex_apply_voice_revision(mut d.voice, .Cancel, "cancel", u.at_ms, d.bus.revision, mut result.effects)
         },
@@ -165,11 +223,9 @@ pub fn duplex_director_step(mut d: DuplexDirector, u: DuplexUtterance) -> Duplex
             result.effects.push(.BackchannelIgnored)
         },
         .Correction => {
-            let local = u.task_id == 0 && u.expected_revision == 0
-            let target = if local { task_id } else { u.task_id }
             let expected = if local { d.voice.revision_epoch } else { u.expected_revision }
             let kind = voice_revision_words(words)
-            if d.bus.revise_task(target, expected, kind, u.text, u.at_ms) == .Conflict {
+            if d.bus.revise_task(task_id, expected, kind, u.text, u.at_ms) == .Conflict {
                 result.conflict = true
                 return result
             }
@@ -183,7 +239,7 @@ pub fn duplex_director_step(mut d: DuplexDirector, u: DuplexUtterance) -> Duplex
             duplex_apply_voice_revision(mut d.voice, .Ambiguous, u.text, u.at_ms, d.bus.revision, mut result.effects)
         },
     }
-    if !blocked && !result.ignored {
+    if !blocked && !stale && !result.ignored {
         let _ = d.ledger.record(.UserAudioCaptured { task_id: result.task_id, at_ms: u.onset_ms })
         let _ = d.ledger.record(.UtteranceCommitted { task_id: result.task_id, revision: d.bus.revision })
     }
@@ -193,6 +249,11 @@ pub fn duplex_director_step(mut d: DuplexDirector, u: DuplexUtterance) -> Duplex
 pub fn DuplexDirector.change_privacy(mut d: DuplexDirector, privacy: VoicePrivacyState, at_ms: u64) -> Vec<VoiceTurnEffect> needs {} {
     if privacy.is_blocked() {
         d.pending_challenge = .None
+        // Keep the slot for a late receipt, but never revive purged authority on unlock.
+        if d.bus.pending is .Some(_) {
+            d.bus.needs_reobserve = true
+            d.voice.needs_reobserve = true
+        }
         let epoch = d.ledger.privacy_epoch + 1
         d.ledger.purge_privacy(epoch)
     }
@@ -236,9 +297,7 @@ pub fn DuplexDirector.observe(mut d: DuplexDirector, binding: CallBinding, obs: 
     if !d.ledger.record(.ObservationRecorded { binding, obs_start_ms: obs.obs_start_ms,
         ui_changed: obs.ui_changed, conflicting_human_input: obs.conflicting_human_input,
         verdict: obs.verdict }) { return .Unknown }
-    if !obs.conflicting_human_input && d.bus.reobserve(binding.task_id, binding.revision, obs.obs_start_ms, obs.ui_changed) {
-        d.voice.needs_reobserve = false
-    }
+    let _ = d.reobserve(binding.task_id, binding.revision, obs.obs_start_ms, obs.conflicting_human_input)
     let status = duplex_ledger_honest_status(d.ledger, binding.task_id)
     if status.verdict == .Verified { d.voice.receipt_pending = false }
     status.verdict

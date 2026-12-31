@@ -125,6 +125,7 @@ test "audio playback reports only rendered PCM and gives a drained prompt its ex
         assert done.rendered_frames == 319 && !done.flushed
         assert done.rendered_ms() == 19 && done.heard_ms() == 11
         assert done.played_ms_for_ledger(20) == 20
+        assert done.heard_complete_at_ms(1200) == 1208
         assert std.ffi.MutPtr.read_at(dst, 238) == 0.25f32 && std.ffi.MutPtr.read_at(dst, 239) == 0.0f32
         assert ring.progress().is_none() && ring.queued_ms() == 0
     } }
@@ -193,6 +194,113 @@ test "audio playback bounds aggregate PCM across utterances to 400 ms including 
     } }
 }
 
+priv fn audio_test_release(move capture: AudioCapture) {
+    std.sync.Shared.release_mutex(move capture.reader)
+}
+
+fn audio_test_capture(ctx: u64, duplex: bool) -> u64 {
+    let reader = std.sync.Shared.new_mutex(AudioReader { ctx, state: AudioResampler { rate: 48000.0 } })
+    let playback = AudioPlaybackRing { ctx, sample_rate: if duplex { 16000u32 } else { 0u32 }, device_latency_ms: 8 }
+    let capture = AudioCapture { ctx, unit: 0, device_id: 7, vpio: duplex, playback, reader,
+        duplex_status: if duplex { DuplexAudioStatus.FullDuplexVpio } else { DuplexAudioStatus.RawNoAec(.RequestedRaw) },
+        cleanup: AudioCleanup { stop: 0, uninitialize: 0, dispose: 0 } }
+    match std.hot.try_box_new_shared(move capture) {
+        .Ok(id) => id,
+        .Err(unused) => { audio_test_release(move unused); 0 },
+    }
+}
+
+fn audio_test_retire(id: u64) {
+    match std.hot.try_box_lease<AudioCapture>(id, std.hot.box_key<AudioCapture>()) {
+        .Claimed(pair) => {
+            let (lease, capture) = move pair
+            std.hot.box_retire(move lease)
+            audio_test_release(move capture)
+        },
+        .Busy => { assert false },
+        .Invalid => { assert false },
+    }
+}
+
+test "audio checked flush separates contention, no output, success and retirement" {
+    provide { std.Unsafe } { provide { LibDl, CoreSysApi, AudioApi } {
+        let ctx = audio_allocate(true)
+        assert ctx != 0
+        defer audio_free(ctx)
+        let raw = audio_test_capture(ctx, false)
+        assert audio_playback_flush_checked(raw) == .NoOutput
+        if audio_capture_health_poll(raw) is .Ready(health) {
+            assert health.device_id == 7 && health.duplex_status == .RawNoAec(.RequestedRaw)
+        } else { assert false }
+        audio_test_retire(raw)
+        let id = audio_test_capture(ctx, true)
+        let pcm = Vec.filled(160, 0.5f32)
+        assert audio_playback_enqueue(id, 1, pcm.view_of())
+        let held = std.hot.try_box_take<AudioCapture>(id) ?? { assert false; return }
+        assert audio_playback_flush_checked(id) == .Busy
+        assert audio_capture_health_poll(id) is .Busy
+        assert !audio_capture_purge_privacy(id)
+        std.hot.box_put(id, move held)
+        assert audio_playback_flush_checked(id) == .Flushed
+        assert (audio_playback_queued_ms(id) ?? 99) == 0
+        assert audio_playback_flush(id)
+        audio_test_retire(id)
+        assert audio_playback_flush_checked(id) == .Invalid
+        assert audio_capture_health_poll(id) is .Closed
+        assert !audio_capture_purge_privacy(id)
+    } }
+}
+
+test "audio duplex health tracks input and queued output stalls independently" {
+    let watch = AudioDuplexWatch {}
+    assert !watch.stalled(10, 1, 0, 0, false)
+    assert !watch.stalled(610, 2, 0, 0, false)
+    assert watch.stalled(1210, 2, 0, 0, false)
+    assert !watch.stalled(1220, 3, 0, 0, true)
+    assert !watch.stalled(1819, 4, 0, 0, true)
+    assert watch.stalled(1820, 5, 0, 0, true)
+    assert !watch.stalled(1830, 6, 0, 1, true)
+    assert !watch.stalled(2430, 7, 0, 1, false)
+}
+
+test "audio privacy purge rejects queued and in-flight capture, filter history and playback" {
+    provide { std.Unsafe } { provide { LibDl, AudioApi } {
+        for duplex in [true, false] {
+            let ctx = audio_allocate(duplex)
+            assert ctx != 0
+            defer audio_free(ctx)
+            let id = audio_test_capture(ctx, duplex)
+            defer audio_test_retire(id)
+            let src: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw(audio_scratch(ctx))
+            for i in 0..12 { std.ffi.MutPtr.write_at(src, i, 1.0f32) }
+            let out: Vec<f32> = []
+            audio_input_begin(ctx)
+            audio_publish(ctx, 8)
+            assert audio_capture_drain_16k(id, mut out) == 3
+            audio_input_begin(ctx)
+            audio_publish(ctx, 12)
+            if duplex {
+                let pcm = Vec.filled(160, 0.5f32)
+                assert audio_playback_enqueue(id, 1, pcm.view_of())
+            }
+            // The render started before purge, but publishes only after it returns.
+            audio_input_begin(ctx)
+            assert audio_capture_purge_privacy(id)
+            audio_publish(ctx, 12)
+            assert audio_capture_drain_16k(id, mut out) == 0
+            if duplex {
+                audio_playback_render(ctx, audio_scratch(ctx), 160)
+                for i in 0..160 { assert std.ffi.MutPtr.read_at(src, i) == 0.0f32 }
+            }
+            audio_input_begin(ctx)
+            for i in 0..4 { std.ffi.MutPtr.write_at(src, i, 0.0f32) }
+            audio_publish(ctx, 4)
+            assert audio_capture_drain_16k(id, mut out) == 2
+            assert out[3] == 0.0f32 && out[4] == 0.0f32
+        }
+    } }
+}
+
 test "capture preserves 100000 contiguous samples across ring wrap" {
     provide { std.Unsafe } {
         provide { LibDl, AudioApi } {
@@ -248,7 +356,7 @@ test "capture converts 44100 and 48000 Hz sine waves to exactly 16000 samples" {
 
 test "live AudioUnit reports the selected device and delivers frames within the stall deadline" {
     provide { std.Unsafe } {
-        provide { LibDl, AudioApi, AudioCallbacks, ObjcApi, std.sys.Host } {
+        provide { LibDl, CoreSysApi, AudioApi, AudioCallbacks, ObjcApi, std.sys.Host } {
             let id = audio_capture_open_mode(audio_mic_mode_from_env()) ?? audio_capture_open_mode(.Raw) ?? 0
             assert id != 0
             defer audio_capture_close(id)
@@ -338,7 +446,7 @@ priv fn audio_test_drain(id: u64) needs { std.sys.Clock } {
 }
 
 test "close retires a contended capture while a worker drains" {
-    provide { std.Unsafe } { provide { LibDl, AudioApi, AudioCallbacks, ObjcApi, std.sys.Host, std.sys.Threads.Live } {
+    provide { std.Unsafe } { provide { LibDl, CoreSysApi, AudioApi, AudioCallbacks, ObjcApi, std.sys.Host, std.sys.Threads.Live } {
         let id = audio_capture_open_mode(audio_mic_mode_from_env()) ?? 0
         assert id != 0
         defer audio_capture_close(id)
@@ -351,7 +459,7 @@ test "close retires a contended capture while a worker drains" {
         for _ in 0..100 {
             let _ = audio_capture_drain_16k(id, mut out)
             let _ = LibDl.sleep_us(sleep, 1000)
-            if audio_capture_health(id).device_id == 0 { break }
+            if audio_capture_health_poll(id) is .Busy { break }
         }
         audio_capture_close(id)
         std.sys.Thread.join(move worker)

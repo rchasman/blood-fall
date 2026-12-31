@@ -130,6 +130,45 @@ test "hybrid_moe_gemv_matches_scalar_ggml" {
     } }
 }
 
+test "hybrid_moe_q4_k_v2_batched_aligned_and_tail_rows_match_v1_and_scalar" {
+    provide { std.Unsafe } { provide { MetalSystem } {
+        let m = HybridMoeMetal.open()?
+        defer m.close()
+        for rows in [4096u32, 13u32] {
+            let cols = if rows == 13 { 512u32 } else { 2048u32 }
+            let n = rows.to_u64()
+            let input = hybrid_moe_values(cols.to_u64(), 7)
+            let raw = hybrid_moe_blocks(4, n * input.len() / 256)
+            let w = hybrid_moe_upload(m.gpu, raw)?
+            defer w.release()
+            let x = hybrid_moe_floats(m.gpu, input)?
+            defer x.release()
+            // Guard the end of each output slice, including rows 13..15.
+            let stride = n + 3
+            let y = hybrid_moe_floats(m.gpu, Vec.filled(2 * stride, -999.0f32))?
+            defer y.release()
+            let e = m.gpu.begin()?
+            m.encode_q4_k_gemv_v1(e, w, x, y, rows, cols, 0)?
+            m.encode_q4_k_gemv(e, w, x, y, rows, cols, stride * 4)?
+            e.commit()
+            let _ = e.wait()?
+            let output = hybrid_moe_read(y)?
+            for row in 0..n {
+                let expected = hybrid_moe_dot(raw, 4, row, input)
+                let v1 = hybrid_moe_at(output, row)
+                let v2 = hybrid_moe_at(output, stride + row)
+                assert hybrid_moe_matches(v1, expected)
+                assert hybrid_moe_matches(v2, expected)
+                assert hybrid_moe_matches(v2, v1)
+            }
+            for row in n..stride {
+                assert hybrid_moe_at(output, row) == -999.0
+                assert hybrid_moe_at(output, stride + row) == -999.0
+            }
+        }
+    } }
+}
+
 test "hybrid_moe_top8_selected_softmax_ties_and_q4_k_mixture" {
     provide { std.Unsafe } { provide { MetalSystem } {
         let m = HybridMoeMetal.open()?
@@ -181,8 +220,48 @@ test "hybrid_moe_top8_selected_softmax_ties_and_q4_k_mixture" {
     } }
 }
 
-// Reference matrix [head, value, key]. Predict from the original matrix,
-// then apply decay and the rank-one correction before querying the new state.
+test "hybrid_moe_deltanet_predicts_from_decayed_nonzero_state" {
+    provide { std.Unsafe } { provide { MetalSystem } {
+        let m = HybridMoeMetal.open()?
+        defer m.close()
+        let s = HybridMoeDeltaNetState.new(m.gpu, 1, 1, 1)?
+        defer s.release()
+        let initial = hybrid_moe_floats(m.gpu, [4.0f32])?
+        defer initial.release()
+        initial.copy_to(0, s.committed(), 0, 4)?
+        let q = hybrid_moe_floats(m.gpu, [2.0f32])?
+        defer q.release()
+        let k = hybrid_moe_floats(m.gpu, [1.0f32])?
+        defer k.release()
+        let v = hybrid_moe_floats(m.gpu, [5.0f32])?
+        defer v.release()
+        let decay = hybrid_moe_floats(m.gpu, [0.75f32])?
+        defer decay.release()
+        let beta = hybrid_moe_floats(m.gpu, [0.5f32])?
+        defer beta.release()
+        let y = m.gpu.buffer(4)?
+        defer y.release()
+        s.step(m, q, k, v, decay, beta, y)?
+        s.commit()?
+        // S' = 3 + 0.5 * (5 - 3) = 4. Undecayed prediction gives 3.5 and y = 7.
+        assert hybrid_moe_at(hybrid_moe_read(y)?, 0) == 8.0
+        assert hybrid_moe_at(hybrid_moe_read(s.committed())?, 0) == 4.0
+
+        // Two dependent steps in one command buffer, starting at S=2.
+        q.copy_to(0, s.state_a, 0, 4)?
+        let e = m.gpu.begin_serial()?
+        m.encode_deltanet_step(e, s.state_a, s.state_b, q, k, v, decay, beta, y, 1, 1, 1)?
+        m.encode_deltanet_step(e, s.state_b, s.state_a, q, k, v, decay, beta, y, 1, 1, 1)?
+        e.commit()
+        let _ = e.wait()?
+        assert hybrid_moe_at(hybrid_moe_read(s.state_b)?, 0) == 3.25
+        assert hybrid_moe_at(hybrid_moe_read(s.state_a)?, 0) == 3.71875
+        assert hybrid_moe_at(hybrid_moe_read(y)?, 0) == 7.4375
+    } }
+}
+
+// Reference matrix [head, value, key]. Predict from the decayed state,
+// then apply the rank-one correction before querying the new state.
 priv fn hybrid_moe_delta_reference(mut state: Vec<f64>, q: [f32], k: [f32], v: [f32], decay: [f32], beta: [f32]) -> Vec<f64> {
     let keys = q.len() / decay.len()
     let values = v.len() / decay.len()
@@ -191,7 +270,7 @@ priv fn hybrid_moe_delta_reference(mut state: Vec<f64>, q: [f32], k: [f32], v: [
         let head = row / values
         let predicted = 0.0f64
         for j in 0..keys { predicted += state[row * keys + j] * k[head * keys + j].to_f64() }
-        let correction = beta[head].to_f64() * (v[row].to_f64() - predicted)
+        let correction = beta[head].to_f64() * (v[row].to_f64() - decay[head].to_f64() * predicted)
         for j in 0..keys {
             let index = row * keys + j
             let column = head * keys + j
