@@ -227,7 +227,7 @@ For MCP, use `list_windows` to find the target. Pass its `window_number` to `run
 
 ## Project checks
 
-On the M5 Max with Blood `0.0.27`, **1,243 native tests** passed with `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1`. **92 AddressSanitizer (ASan) tests** passed. The signed **8.9 MB** app passed strict `codesign` verification.
+On the M5 Max with Blood `0.0.28`, **1,795 native tests** passed with `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1`. The signed **9.4 MB** app (`8.9 MB` binary, 0 vendored dylibs) passed strict `codesign` verification. On a fresh machine, run `blood pkg fetch` once before building.
 
 - `blood lint`: **0 findings**.
 - `bandage`: **0 findings**, **0.0%** duplicated across 222 files.

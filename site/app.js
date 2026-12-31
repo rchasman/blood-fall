@@ -593,7 +593,7 @@ function initPage() {
     '#draws': 'Draw a diagram or run an offline mini-app.',
     '#voice': 'Pure-Blood Accelerate voiceprint. Blocks calls, videos, and coworkers.',
     '#codemode': 'Sandboxed JXA and shell. Zero network, zero API keys, 142 ms.',
-    '#pure': 'Zero C, Obj-C, Swift, Python, or vendored dylibs. 100% Blood 0.0.27.',
+    '#pure': 'Zero C, Obj-C, Swift, Python, or vendored dylibs. 100% Blood 0.0.28.',
     '.clone-btn': '100% open source MIT. Clone and run on Apple Silicon.',
     '.install': 'Copy the setup prompt for your agent or the git command for Terminal.',
   };
@@ -602,8 +602,8 @@ function initPage() {
     [/\b(?:internet|offline|local)\b/, 'Runs 100% offline on Apple Metal. Hybrid only if you want it.'],
     [/\b(?:garlic|daylight|vampire)\b/, 'Keep garlic and daylight away. Strictly O-negative.'],
     [/\bblood type\b/, 'O-negative. Universal giver, runs every Mac app.'],
-    [/\b(?:how big|size)\b/, '8.8 MB signed app, zero vendored dylibs. Models download separately.'],
-    [/\bwho made\b/, 'Built by Roey in 100% pure Blood 0.0.27.'],
+    [/\b(?:how big|size)\b/, '9.4 MB signed app, zero vendored dylibs. Models download separately.'],
+    [/\bwho made\b/, 'Built by Roey in 100% pure Blood 0.0.28.'],
     [/\b(?:hello|hi|hey)\b/, 'Listening. Point at anything and ask, or smash the blood.'],
   ];
   function pointAndAsk(command, asking) {
