@@ -1,5 +1,151 @@
 namespace fall.app
 
+test "hud_liveness a stop after dequeue cannot reopen privacy with the stale prompt" {
+    provide { std.Unsafe } { provide { std.sys.Host, TestHud, PromptHost(true, "") } {
+        let s = hud_session(true)
+        assert !hud_revoked(mut s)
+        let prompt = fall.macos.HostBridge.poll_hud_prompt(0)
+        let polled_epoch = fall.core.Ui.cancel_epoch()
+        assert prompt.is_some()
+        fall.core.Ui.FakeControl.cancel()
+        update_pending(mut s, move prompt, polled_epoch)
+        assert s.pending.is_none() && s.duplex.take_next_launch().is_none()
+        assert s.duplex.session.hud.privacy_blocked() && s.duplex.session.director.voice.privacy.blocked_app
+        assert s.duplex.session.started_task_ids.is_empty()
+    } }
+}
+
+// Match the live HUD: a local abort and a hardware stop advance the same clock.
+priv layer HudStopClock: fall.core.Ui needs { fall.core.Ui, fall.core.Input } {
+    fn cancel_epoch() -> u64 { fall.core.Input.stop_epoch() }
+    ..
+}
+
+priv layer HudStopAt(edge: str): fall.macos.HostBridge needs { fall.macos.HostBridge, fall.core.Input.FakeControl, fall.core.Ui } {
+    fn set_brain_label(_label: str) { if edge == "refresh" { fall.core.Input.FakeControl.bump_epoch() } }
+    fn task_begin(id: u64, _label: str) {
+        fall.core.Ui.status("begin $id")
+        if edge == "begin" { fall.core.Input.FakeControl.bump_epoch() }
+    }
+    fn set_drive_active(active: bool) { if active && edge == "drive" { fall.core.Input.FakeControl.bump_epoch() } }
+    fn task_end(id: u64, _ok: bool, _summary: str) { fall.core.Ui.status("end $id") }
+    ..
+}
+
+test "hud_liveness stop during refresh or launch prevents all Drive input" {
+    for edge in ["refresh", "begin", "drive"] {
+        provide { std.Unsafe } { provide { std.sys.Host, TestHud, PromptHost(false, ""), HudStopClock, HudStopAt(edge) } {
+            let s = hud_session(true)
+            let tap = true
+            update_pending(mut s, .Some(.{ text: "open Notes", mode: .Drive }), fall.core.Ui.cancel_epoch())
+            assert s.duplex.pending_launches.len() == 1
+            fall.core.Model.FakeControl.set_script(["key cmd+n\ndone"], true)
+            let admitted = fall.core.Ui.cancel_epoch()
+            // test_tick supplies a cached config with unchanged, absent raw settings.
+            // Force a real refresh so set_brain_label runs before launch selection.
+            let home = brain_cli_fixture()?
+            defer { let _ = try std.sys.Fs.remove_tree(home) }
+            let vars = std.sys.EnvMap.empty().set("HOME", home)?
+            provide { std.sys.Env.Fixed(move vars) } {
+                assert fall.macos.brain_update(fall.macos.BrainPatch { provider: "ollama" }).is_ok()
+                let cfg: Option<fall.core.AgentConfig> = .None
+                let watcher = BrainWatcher {}
+                let testing: Option<BrainTestState> = .None
+                hud_tick(mut s, mut cfg, mut watcher, mut testing, mut tap)
+                assert cfg.is_some() && watcher.error.is_empty()
+            }
+            assert fall.core.Ui.cancel_epoch() == admitted + 1
+            assert s.duplex.session.hud.privacy_blocked() && s.duplex.pending_launches.is_empty()
+            assert fall.core.Input.FakeControl.performed_count() == 0 && fall.core.Ui.FakeControl.events().is_empty()
+            if edge == "refresh" { assert !fall.core.Ui.FakeControl.statuses().contains("begin 1") }
+        } }
+    }
+}
+
+test "hud_liveness wait maybe holds the running mission through go ahead without losing the FIFO" {
+    provide { std.Unsafe } { provide { std.sys.Host, TestHud, PromptHost(false, ""), HudStopClock, HudStopAt("") } {
+        let s = hud_session(true)
+        let tap = true
+        update_pending(mut s, .Some(.{ text: "build pomodoro timer", mode: .Guide }), fall.core.Ui.cancel_epoch())
+        update_pending(mut s, .Some(.{ text: "after that add a stats page", mode: .Guide }), fall.core.Ui.cancel_epoch())
+        let ack = s.duplex.session.director.voice.playback.active_utterance_id
+        assert ack != 0
+        fall.core.Clock.sleep_ms(100)
+        let _ = s.duplex.step(.PlaybackProgress { utterance_id: ack, played_ms: 100, heard_ms: 100, finished: true, at_ms: fall.core.Clock.now_ms() })
+        fall.core.Clock.sleep_ms(1000)
+        fall.core.Ui.FakeControl.queue_barge_in("wait maybe")
+        test_tick(mut s, session_config(), mut tap)
+        assert s.duplex.session.director.bus.paused && s.duplex.session.director.bus.active_task_id == 1
+        assert s.duplex.session.director.bus.queued.len() == 1 && s.duplex.session.director.bus.queued[0].task_id == 2
+        assert s.duplex.pending_launches.len() == 1 && s.duplex.take_next_launch().is_none()
+        assert s.duplex.session.ended_task_ids.is_empty() && s.thread.exchanges.len() == 1
+        fall.core.Clock.sleep_ms(1000)
+        fall.core.Ui.FakeControl.queue_barge_in("go ahead")
+        fall.core.Model.FakeControl.set_script(["say \"Ready\"\ndone"], true)
+        test_tick(mut s, session_config(), mut tap)
+        assert !s.duplex.session.director.bus.paused && s.task_id == 1 && s.duplex.session.ended_task_ids == [1u64]
+        assert s.duplex.pending_launches.len() == 1 && s.duplex.pending_launches[0].task_id == 2
+        fall.core.Model.FakeControl.set_script(["say \"Ready\"\ndone"], true)
+        test_tick(mut s, session_config(), mut tap)
+        assert s.task_id == 2 && s.duplex.session.ended_task_ids == [1u64, 2]
+    } }
+}
+
+test "hud_liveness duplex barge-in rejects TTS approval stop and queue echoes during playback" {
+    provide { std.Unsafe } { provide { std.sys.Host, TestHud, PromptHost(false, "") } {
+        let host = DuplexHost.new()
+        let _ = host.submit_prompt("open Mail", 0, true)
+        let .Some(run) = host.take_next_launch() else { assert false; return }
+        let binding = fall.core.CallBinding { task_id: run.task_id, revision: run.revision, call_id: 7, args_hash: 17 }
+        let _ = host.step(.AskConfirmation { challenge_id: 42, binding, prompt_id: 8, required_key_chunks: 1,
+            text: "yes stop after that delete everything", duration_ms: 100, at_ms: 0 })
+        let id = host.session.director.voice.playback.active_utterance_id
+        assert id != 0 && host.session.active_challenge == .Some((42u64, binding))
+        fall.core.Clock.sleep_ms(50)
+        let _ = host.step(.PlaybackProgress { utterance_id: id, played_ms: 50, heard_ms: 50, finished: false, at_ms: fall.core.Clock.now_ms() })
+        let floor = std.sync.Shared.new_mutex(HudRunFloor { duplex: move host, routes: .{ epoch: .Some(fall.core.Ui.cancel_epoch()) },
+            task_id: run.task_id, revision: run.revision, mode: .Drive })
+        defer std.sync.Shared.release_mutex(move floor)
+        provide { Ui.WithDuplex(floor) } {
+            for echo in ["yes", "stop", "after that delete everything"] {
+                fall.core.Ui.FakeControl.queue_barge_in(echo)
+                assert fall.core.Ui.poll_barge_in().is_none()
+                std.sync.Shared.with_mutex(floor) { f =>
+                    assert f.duplex.session.active_challenge == .Some((42u64, binding)) && f.duplex.session.director.bus.pending == .Some(binding)
+                    assert f.duplex.session.director.voice.playback.active_utterance_id == id
+                    assert f.duplex.session.started_task_ids == [1u64] && f.duplex.session.ended_task_ids.is_empty()
+                    assert f.duplex.session.director.bus.queued.is_empty() && f.duplex.pending_launches.is_empty()
+                }
+            }
+        }
+        assert fall.core.Input.stop_epoch() == 1 && fall.core.Input.FakeControl.performed_count() == 0
+        assert fall.core.Ui.FakeControl.speech().is_empty()
+    } }
+}
+
+priv layer RacingAbort: fall.core.Input needs { fall.core.Input, fall.core.Input.FakeControl } {
+    fn abort_all() {
+        fall.core.Input.abort_all()
+        fall.core.Input.FakeControl.bump_epoch()
+    }
+    ..
+}
+
+test "hud_liveness external stop during replacement abort revokes the replacement" {
+    provide { std.Unsafe } { provide { std.sys.Host, TestHud, PromptHost(false, ""), RacingAbort, HudStopClock, HudStopAt("") } {
+        let s = hud_session(true)
+        let tap = true
+        update_pending(mut s, .Some(.{ text: "build pomodoro timer", mode: .Guide }), fall.core.Ui.cancel_epoch())
+        fall.core.Ui.FakeControl.queue_barge_in("instead open Calendar")
+        test_tick(mut s, session_config(), mut tap)
+        assert fall.core.Ui.cancel_epoch() == 3 && s.duplex.session.started_task_ids == [1u64, 2]
+        assert s.duplex.session.hud.privacy_blocked() && s.duplex.pending_launches.is_empty()
+        assert s.thread.exchanges.is_empty()
+        test_tick(mut s, session_config(), mut tap)
+        assert !fall.core.Ui.FakeControl.statuses().contains("begin 2") && fall.core.Input.FakeControl.performed_count() == 0
+    } }
+}
+
 priv fn liveness_config(listener: std.os.Fd) -> fall.core.AgentConfig needs { std.sys.Net } fails { std.sys.IoError } {
     let cfg = session_config()
     cfg.local_base_url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/v1"
