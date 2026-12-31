@@ -1,0 +1,246 @@
+namespace fall.app
+
+priv fn liveness_config(listener: std.os.Fd) -> fall.core.AgentConfig needs { std.sys.Net } fails { std.sys.IoError } {
+    let cfg = session_config()
+    cfg.local_base_url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/v1"
+    cfg
+}
+
+priv fn compact_fixture() -> HudSession needs { std.sys.Env, std.sys.Fs, std.sys.Clock, fall.core.Clock } {
+    let s = hud_session(true)
+    for _ in 0..10 {
+        s.thread.exchanges.push(fall.core.Exchange { user: "Review", reply: "Ready", actions: "", place: "", completed: true })
+    }
+    s
+}
+
+test "hud_liveness stalled SSE yields immediately and expires on the monotonic clock" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.sys.Threads.Live, fall.macos.DataDir(""), fall.macos.Lifecycle.Live, fall.macos.LifecycleInput, fall.macos.UiAudio, fall.macos.Live, fall.macos.PowerApi } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close(move listener) ?? ()
+        let cfg = liveness_config(listener)?
+        let s = compact_fixture()
+        let tick = fall.core.Clock.now_ms()
+        hud_compact(mut s, cfg, tick)
+        assert s.compact.is_some()
+        let peer = liveness_peer(listener)?
+        defer std.sys.Net.close(move peer) ?? ()
+        read_request(peer, "Review")?
+        std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 4096\r\n\r\n"))?
+        let times: Vec<u64> = []
+        for _ in 0..40 {
+            let start = std.sys.Clock.now()
+            hud_compact(mut s, cfg, tick)
+            times.push(std.sys.Clock.now() - start)
+            assert s.compact.is_some() && s.thread.exchanges.len() == 10
+        }
+        times.sort()
+        print_line("hud_liveness stalled tick median ${times[20]}ns p95 ${times[37]}ns")?
+        assert times[37] < 1_000_000
+        let .Some(job) = s.compact else { assert false; return }
+        s.compact = .Some(CompactJob { stream_id: job.stream_id, count: job.count, started_ms: fall.core.Clock.now_ms() - 20_000 })
+        hud_compact(mut s, cfg, tick)
+        assert s.compact.is_none() && s.thread.exchanges.len() == 6
+    } }
+}
+
+priv fn liveness_peer(listener: std.os.Fd) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, NotFound } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let end = std.sys.Clock.now() + 2_000_000_000
+    while std.sys.Clock.now() < end {
+        let accepted = try std.sys.Net.accept_nonblocking(listener)
+        if move accepted is .Ok(peer) { return peer }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    fail NotFound {}
+}
+
+priv fn read_request(peer: std.os.Fd, marker: str) needs { std.sys.Net, std.sys.Clock } fails { NotFound } {
+    let wire = std.bytes.Bytes.new()
+    let end = std.sys.Clock.now() + 2_000_000_000
+    while std.sys.Clock.now() < end {
+        let n = std.sys.Net.recv_upto(peer, mut wire, 8192) ?? 0
+        if n > 0 && (wire.to_str() ?? "").contains(marker) { return }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    fail NotFound {}
+}
+
+@derive(Copy)
+priv enum BriefEnd { Complete, Dropped, MissingDone }
+
+priv fn trickle_compaction(ending: BriefEnd) needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs, fall.core.Model, fall.core.Clock } fails { std.sys.IoError, NotFound } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close(move listener) ?? ()
+    let cfg = liveness_config(listener)?
+    let s = compact_fixture()
+    hud_compact(mut s, cfg, fall.core.Clock.now_ms())
+    let peer = liveness_peer(listener)?
+    defer std.sys.Net.close(move peer) ?? ()
+    read_request(peer, "Review")?
+    let first = "data: {\"choices\":[{\"delta\":{\"content\":\"WORKING: \"}}]}\n\n"
+    let last = "data: {\"choices\":[{\"delta\":{\"content\":\"Draft\"}}]}\n\n"
+    if !(ending is .MissingDone) {
+        last.push("data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+    }
+    std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${first.len() + last.len()}\r\n\r\n"))?
+    for part in [first[0..9].clone(), first[9..first.len()].clone()] {
+        std.sys.Net.send(peer, std.bytes.of_str(part))?
+        std.sys.Clock.sleep(std.time.millis(12))
+        let start = std.sys.Clock.now()
+        hud_compact(mut s, cfg, fall.core.Clock.now_ms())
+        assert std.sys.Clock.now() - start < 20_000_000 && s.compact.is_some()
+    }
+    if ending is .Dropped { std.sys.Net.shutdown_write(peer)? } else { std.sys.Net.send(peer, std.bytes.of_str(last))? }
+    let end = std.sys.Clock.now() + 2_000_000_000
+    while s.compact.is_some() && std.sys.Clock.now() < end {
+        hud_compact(mut s, cfg, fall.core.Clock.now_ms())
+        if s.compact.is_some() { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+    assert s.compact.is_none() && s.thread.exchanges.len() == 6
+    assert (s.thread.brief.working == "Draft") == (ending is .Complete)
+}
+
+test "hud_liveness trickling SSE folds dropped bodies and briefs missing DONE" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.sys.Threads.Live, fall.macos.DataDir(""), fall.macos.Lifecycle.Live, fall.macos.LifecycleInput, fall.macos.UiAudio, fall.macos.Live, fall.macos.PowerApi } {
+        trickle_compaction(.Complete)?
+        trickle_compaction(.Dropped)?
+        trickle_compaction(.MissingDone)?
+    } }
+}
+
+priv fn assert_reaped() needs { std.sys.ProcSys } {
+    // Each native test runs in its own process. 0 means live, a PID means zombie.
+    let status = std.sys.SpawnStatus { value: 0 }
+    let result = try std.sys.ProcSys.wait(-1, mut status, std.sys.WNOHANG)
+    assert result == .Err(std.os.Errno { code: std.os.ECHILD })
+}
+
+priv fn stop_measured(move worker: OmlxWarmup, phase: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.ProcSys } {
+    let start = std.sys.Clock.now()
+    stop_omlx_warmup(move worker)
+    let elapsed = std.sys.Clock.now() - start
+    std.sys.Stdio.eprintln("hud_liveness shutdown $phase ${elapsed}ns")
+    assert elapsed < 250_000_000
+    assert_reaped()
+}
+
+priv fn hung_warmup(second: bool) needs { std.sys.Net, std.sys.Clock, std.sys.Threads, std.sys.Process, std.sys.Stdio, std.sys.ProcSys } fails { std.sys.IoError, NotFound } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close(move listener) ?? ()
+    let cfg = liveness_config(listener)?
+    let worker = start_omlx_warmup(cfg) ?? fail NotFound {}
+    let first = liveness_peer(listener) ?? { stop_omlx_warmup(move worker); fail NotFound {} }
+    defer std.sys.Net.close(move first) ?? ()
+    if !second {
+        defer stop_measured(move worker, "Alpha")
+        read_request(first, "Alpha")?
+        return
+    }
+    let peer = next_warm_peer(listener, first) ?? { stop_omlx_warmup(move worker); fail NotFound {} }
+    defer std.sys.Net.close(move peer) ?? ()
+    defer stop_measured(move worker, "Zulu")
+    read_request(peer, "Zulu")?
+}
+
+priv fn next_warm_peer(listener: std.os.Fd, first: std.os.Fd) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, NotFound } {
+    read_request(first, "Alpha")?
+    std.sys.Net.send(first, std.bytes.of_str("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"))?
+    liveness_peer(listener)?
+}
+
+test "hud_liveness warmup stops and reaps stalled Alpha and Zulu" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.sys.Threads.Live, std.sys.ProcSys } {
+        hung_warmup(false)?
+        hung_warmup(true)?
+    } }
+}
+
+test "hud_liveness cancellation before Alpha or between requests prevents the next send" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.sys.ProcSys } {
+        for before in [true, false] {
+            let stop = std.sync.Shared.new_atomic<bool>(before)
+            defer std.sync.Shared.release_atomic(move stop)
+            let sends = 0u64
+            let deadline = std.sys.Clock.now() + 1_000_000_000
+            let start = std.sys.Clock.now()
+            let result = warm_until(session_config(), stop, deadline, { _, _, body =>
+                assert body.contains("Alpha")
+                sends += 1
+                std.sync.Shared.with(stop) { flag => flag.store(true, .Release) }
+                200
+            })
+            assert result == "failed" && sends == (if before { 0 } else { 1 })
+            assert std.sys.Clock.now() - start < 250_000_000
+            assert_reaped()
+        }
+    } }
+}
+
+test "hud_liveness curl deadline and connection refusal reap without waiting for shutdown" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.sys.ProcSys } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let cfg = liveness_config(listener) ?? { std.sys.Net.close(move listener)?; fail NotFound {} }
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        let start = std.sys.Clock.now()
+        let deadline = start + 100_000_000
+        let code = warm_post(cfg.local_base_url, "", "{}", stop, deadline)
+        let elapsed = std.sys.Clock.now() - start
+        std.sys.Net.close(move listener)?
+        assert code == 0 && elapsed >= 100_000_000 && elapsed < 250_000_000
+        assert_reaped()
+        let refused = std.sys.Clock.now()
+        assert warm_post(cfg.local_base_url, "", "{}", stop, refused + 1_000_000_000) == 0
+        assert std.sys.Clock.now() - refused < 250_000_000
+        assert_reaped()
+    } }
+}
+
+test "hud_liveness TERM-ignoring curl is killed and reaped after TERM grace" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.sys.ProcSys } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close(move listener) ?? ()
+        let cfg = liveness_config(listener)?
+        // exec preserves SIG_IGN, so this is one curl process, not a shell tree.
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = ["-c", "trap '' TERM; exec /usr/bin/curl -q --silent --noproxy '*' --max-time 2 --url \"$1\"", "sh", cfg.local_base_url.clone()]
+        let options = std.sys.SpawnOptions.piped()
+        options.own_group = false
+        let child = std.sys.spawn_io(cmd, options)?
+        let peer = liveness_peer(listener) ?? { child.abort(); fail NotFound {} }
+        defer std.sys.Net.close(move peer) ?? ()
+        let start = std.sys.Clock.now()
+        stop_warm_child(move child)
+        let elapsed = std.sys.Clock.now() - start
+        std.sys.Stdio.eprintln("hud_liveness forced kill ${elapsed}ns")
+        assert elapsed >= 90_000_000 && elapsed < 250_000_000
+        assert_reaped()
+    } }
+}
+
+test "hud_liveness config read and parse errors both cancel a pending brief" {
+    provide { std.Unsafe } { provide { std.sys.Host, TestHud, PromptHost(false, "") } {
+        let home = brain_cli_fixture()?
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let vars = std.sys.EnvMap.empty().set("HOME", home)?
+        provide { std.sys.Env.Fixed(move vars) } {
+            assert fall.macos.brain_update(fall.macos.BrainPatch { provider: "ollama" }).is_ok()
+            write_private("$home/.config/blood-fall/brain.json", "{")?
+        }
+        for missing in [false, true] {
+            let env = if missing { std.sys.EnvMap.empty() } else { std.sys.EnvMap.empty().set("HOME", home)? }
+            provide { std.sys.Env.Fixed(move env) } {
+                let s = busy_session()
+                let watcher = BrainWatcher {}
+                let cfg: Option<fall.core.AgentConfig> = .Some(session_config())
+                hud_idle(mut s, session_config())
+                assert s.compact.is_some()
+                let cancelled = fall.core.Model.FakeControl.cancelled_streams()
+                refresh_brain(mut watcher, mut s, mut cfg, true)
+                assert !watcher.error.is_empty() && cfg.is_some()
+                assert s.compact.is_none() && fall.core.Model.FakeControl.cancelled_streams() == cancelled + 1
+            }
+        }
+    } }
+}
