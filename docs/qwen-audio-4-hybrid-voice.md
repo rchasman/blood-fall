@@ -16,24 +16,35 @@ Sources:
 
 | Model | Endpoint | Auth | Audio Format | Pricing (Dec 2026) |
 | --- | --- | --- | --- | --- |
-| `qwen-audio-4-live` | `wss://ap-southeast-1.maas.qwencloudapi.com/api-ws/v1/live?model=qwen-audio-4-live` (or workspace-scoped `wss://{WorkspaceId}.ap-southeast-1.maas.aliyuncs.com/api-ws/v1/live?model=qwen-audio-4-live`) | `Authorization: Bearer $DASHSCOPE_API_KEY` | In: 16 kHz, 16-bit LE mono PCM (base64 640-byte / 20 ms frames). Out: 24 kHz, 16-bit LE mono PCM + transcript deltas. | ~0.18 RMB/min (~$0.027/min; Singapore: 0.004740 CNY/active s, 0.002370 CNY/standby s) |
+| `qwen-audio-4-live` | `wss://ap-southeast-1.maas.qwencloudapi.com/api-ws/v1/live?model=qwen-audio-4-live` (or workspace-scoped `wss://{WorkspaceId}.ap-southeast-1.maas.aliyuncs.com/api-ws/v1/live?model=qwen-audio-4-live`) | `Authorization: Bearer $DASHSCOPE_API_KEY` | In: 16 kHz, 16-bit LE mono PCM (base64 640-byte / 20 ms frames). Out: 24 kHz, 16-bit LE mono PCM + transcript deltas. | [Singapore](https://help.aliyun.com/en/model-studio/model-pricing): active 0.004740 CNY/s (0.2844 CNY/min, ~$0.04/min); standby 0.002370 CNY/s (0.1422 CNY/min). |
 | `qwen-audio-4-tts` | `wss://{WorkspaceId}.ap-southeast-1.maas.aliyuncs.com/api-ws/v1/inference` | `Authorization: Bearer $DASHSCOPE_API_KEY` | Streaming text (`run-task` -> `continue-task` -> `finish-task`) to binary audio chunks. | ~1.46 CNY / 10,000 chars |
 | `qwen-audio-4-asr-streaming` | `wss://{WorkspaceId}.ap-southeast-1.maas.aliyuncs.com/api-ws/v1/inference` | `Authorization: Bearer $DASHSCOPE_API_KEY` | Binary 16 kHz, 16-bit LE mono PCM -> `result-generated` events. | $1.68 / 1,000 min (non-streaming AA-WER #1 at 1.58%) |
 
-## Why Two Distinct Integration Tiers Make Sense
+## Speech tiers
 
-### Tier 1 (Lowest Risk, Highest Near-Term Value): Opt-In Streaming TTS (`qwen-audio-4-tts`)
+### Tier 0 (Local Offline System Voice)
 
-BloodFall today communicates responses through HUD callouts and desktop annotations with zero spoken output. Adding an opt-in streaming TTS client lets BloodFall speak short confirmations, clarifying questions (`await human`), and walkthrough summaries without changing the local-first ASR or planner loop.
+Speech is off by default. Set `BLOODFALL_TTS=1` to enable the default local backend, `AVSpeechSynthesizer` in `pkg/macos/src/speech_sys.blood`. It requires 0 extra model weights, 0 extra dylibs and 0 network access. Keep the standalone LLaDA3.0-Live Talker (`2.14-2.83 GB` GGUF) as a long-term probe only if it beats Tier 0 during live oMLX decode.
+
+### Playback rules for all tiers
+
+- Keep the microphone open for user commands such as `stop`. Use VPIO echo cancellation with TTS output as the reference signal. Never apply own-cue masking (`sfx_mask`) to multi-second speech. Track playback separately from turn state. Keep the echo-tail state for `350 ms` after output stops.
+- On local Silero VAD barge-in or Push-to-Talk, stop synthesis locally and flush the audio queue immediately (`< 100 ms`). Retire the `task_id` / `utterance_id` and discard late chunks locally. `finish-task` ends remote input. Do not rely on it to abort playback.
+- TTS saying `stop` or `yes` must never trigger a reflex or approve an action. During playback and its echo tail, require a physical Tab or Push-to-Talk press for approval. `pkg/core/src/voice_turn.blood` implements the playback ledger with a `400 ms` lookahead cap. Its model-checked `voice_prompt_key_details_heard` check rejects approval unless the key prompt details actually played. Wiring this check into live `VoiceSession.route_confirmation` is planned, not implemented.
+- Do not classify our TTS as external media. Pause voiceprint learning throughout playback and the echo tail.
+
+### Tier 1 (Opt-In Cloud Streaming TTS): `qwen-audio-4-tts`
+
+Use cloud speech for short confirmations, clarifying questions and walkthrough summaries without changing local ASR or planning.
 
 - **Activation:** Opt-in only (`BLOODFALL_TTS_BACKEND=qwen4` + `DASHSCOPE_API_KEY` + `DASHSCOPE_WORKSPACE` / `BLOODFALL_QWEN_AUDIO_URL`). Never runs when `BLOODFALL_CLOUD_STT=0` or in All-Local mode.
 - **Transport:** Pure Blood RFC 6455 WebSocket client built directly on Blood's standard `tls.io` package (zero external dylibs, zero non-Blood files). Reuse one persistent WebSocket per session across tasks, with a fresh UUID `task_id` per utterance.
 - **Audio playback & echo safety:**
   - Play decoded 24 kHz PCM via CoreAudio (`AudioUnit` / `AudioQueue` in `pkg/macos/src/audio_sys.blood`).
-  - Gate mic input through BloodFall's existing own-cue masking and VPIO echo cancellation, and immediately abort playback (`finish-task` + flush audio queue) on local Silero VAD barge-in or Push-to-Talk press.
+  - Apply the shared playback rules before accepting any response to a spoken prompt.
 - **Privacy invariant:** Never send text from blocked/private apps, Secure Input fields, lock/sleep states, or raw `AXDocument` buffers to TTS. Only speak sanitized agent callout text after privacy filtering.
 
-### Tier 2 (Full-Duplex Conversational Agent): `qwen-audio-4-live` in Client Delegation Mode
+### Tier 2 (Deferred Full-Duplex Conversational Agent): `qwen-audio-4-live` in Client Delegation Mode
 
 `qwen-audio-4-live` natively supports full-duplex dialogue (`turn_detection.type = "duplex"`) with **Client delegation mode** (`session.delegation.type = "client"`). This aligns directly with BloodFall's real-time agent invariants:
 
@@ -42,14 +53,41 @@ BloodFall today communicates responses through HUD callouts and desktop annotati
    - `qwen-audio-4-live` NEVER receives raw desktop control authority. Every delegated tool request enters BloodFall's existing planner/policy gate and requires a fresh single-use linear `Approval` token checked against live `(bundle, PID, window_id, modal_id)`.
    - Deterministic reflex commands (`stop`, `cancel`, `left`, `down`, `undo`) stay local: local Silero VAD + reflex/barge-in cancels active desktop actions in milliseconds without waiting for a cloud round-trip.
    - Mid-turn desktop shifts (focus change, modal open, AX invalidation) notify the live session as structured progress/cancellation updates so the voice layer tells the user what changed instead of narrating an obsolete plan.
-3. **Standby & cost control:** Transition the WebSocket to standby mode after 10 s of silence (halving per-second billing) and close cleanly on HUD hide, screen lock, sleep, Secure Input, or blocked app focus (fail-closed privacy).
+3. **Standby & cost control:** Request standby after 10 s of silence. The half rate starts at `session.paused`, not when audio stops. Close the connection on HUD hide, screen lock, sleep, Secure Input, or blocked app focus.
+
+## Alternative Tier-2 Comparator: MOSS-Live 1.1 (Dec 31, 2026)
+
+The [MOSS-Live WebSocket API Reference](https://platform.moss.cn/en/docs/reference/moss-live) (accessed Dec 31, 2026) specifies `wss://api.moss.cn/v1/realtime?model=moss-live-1.1`.
+
+- **Developer API pricing:** The [BlockBeats / MOSI API disclosure](https://en.theblockbeats.news/flash/385429) (Dec 30, 2026) lists 0.25 RMB/min for active voice only, 0.40 RMB/min for active audiovisual input (screen or camera), and 0.08 RMB/min for audiovisual standby. The [MOSS rate card](https://platform.moss.cn/en/pricing) lists voice standby separately at 0.05 RMB/min.
+- **Public full-duplex benchmark:** [AV-DuplexBench](https://arxiv.org/abs/2612.11004) (Dec 7, 2026, Table 4) reports an overall interaction score (OIS) of 51.8 for `Moss-live`, 50.9 for Gemini-4-Live, and 28.7 for Qwen3.8-Omni-Flash. All systems struggled with visual cues while speaking. `Moss-live` scored 13.3 on `Spk x Vis`.
+- **Vendor benchmarks:** [OpenMOSS/MOSS-Live](https://github.com/OpenMOSS/MOSS-Live) (accessed Dec 31, 2026) reports FDB v1.5 response rates of 0.00% for user backchannels, 2.00% for speech directed at someone else, and 10.00% for background speech. On FDB v3, tool-use success was 51.00% and response latency was 2.36 s.
+- **Desktop control:** The [Mossdive launch blog](https://www.moss.cn/blog/mossdive-full-duplex-realtime-computer-use-assistant) (Dec 30, 2026) shows MOSS-Live driving macOS in 1x videos. No independent computer-use benchmark was available as of Dec 31, 2026. Treat these demos as unverified vendor claims.
+
+**MOSS protocol features worth adopting:**
+
+- **Async tasks:** Use `async_query` for reads and `async_effect` for changes. Track `arguments_sha256` per revision. Send `task_id` and `expected_revision` with `session.tool_task.revise` or `session.tool_task.cancel`. Handle `response.function_call.cancel_requested` separately from a voice interruption.
+- **Client delegation:** Send silent facts through `session.thinking.append`. Use `session.commentary.append` for progress that the agent can speak or show on the HUD.
+- **Standby and sensitivity:** `idle_timeout_s` sets the idle period. Set `wake_policy.type` to `speech` to pause visual checks or `speech_and_vision` to check frames at a low rate. The scenario preset (`eager | normal | cautious`) controls when the assistant joins a conversation.
+
+## Blood Fall Tier-2 Protocol Requirements (Provider-Agnostic)
+
+`pkg/core/src/voice_turn.blood` owns backend-neutral turn, CAS revision and approval invariants. The planned `pkg/core/src/qwen_audio_proto.blood` adapter and every other Tier-2 provider adapter only encode and parse provider wire frames. They delegate all state transitions to `voice_turn.blood`. The following requirements apply across providers:
+
+1. **Compare-and-swap (CAS) revisioning:** Every delegated task carries `(task_id, revision, call_id, arguments_sha256)`. Compare `expected_revision` with the local revision and apply the update atomically. Reject a stale revision with `tool_task_conflict` and zero side effects.
+2. **Idempotent `call_id` deduplication:** If a repeated `call_id` has the same `arguments_sha256`, return the cached result without executing the call again. If the first call is still running, share its pending result. Reject a different hash for the same `call_id` as a protocol violation.
+3. **Canonical argument hashing:** Encode arguments as [RFC 8785 canonical JSON](https://www.rfc-editor.org/rfc/rfc8785). Sort object keys lexicographically at every level and omit insignificant whitespace. Set `arguments_sha256` to the SHA-256 digest of the UTF-8 bytes.
+4. **Queries and effects:** An `async_query` (`read_only: true`) must never mutate state and must pass all fail-closed privacy gates. An `async_effect` (`read_only: false`) must always pass the local policy gate. Before execution, check a single-use linear `Approval` token against the live `(bundle, PID, window_id, modal_id)` and consume it.
+5. **Local stop precedence:** On any local stop or cancel (`Esc` twice, spoken `"stop"`, or mouse takeover), immediately advance the local task revision and stop execution. Do not wait for the cloud. Reject late tool calls and revisions for the stopped task.
+6. **Bounded sensitivity:** The `eager | normal | cautious` presets control only whether to admit non-command speech. They must never weaken stop handling, privacy exclusions, confirmation checks, or approval gates.
 
 ## Proposed Pure Blood Module Boundaries
 
 | Module | Layer | Responsibility |
 | --- | --- | --- |
-| `pkg/core/src/qwen_audio_proto.blood` | `pkg/core` (`caps: []`) | Pure JSON event framing/parsing for `session.update`, `session.input_audio.append`, `session.output_audio.delta`, `run-task`/`continue-task`/`finish-task`, delegation state machine, standby timer policy, and fail-closed privacy gate. |
-| `pkg/core/src/qwen_audio_proto_tests.blood` | `pkg/core` (`caps: []`) | Deterministic protocol round-trips, barge-in preemption, privacy-exclusion fail-closed checks, and malformed-event rejection. |
+| `pkg/core/src/voice_turn.blood` | `pkg/core` (`caps: []`) | Own backend-neutral turn and delegation state, CAS revision checks, approval invariants, standby policy and privacy gates. Use one causal timeline for input, playback, goal revisions, approvals and actions. Track `Listen`, `Silence`, `Response` and `Backchannel`. Classify updates as `Cancel`, `Replace`, `Amend`, `Append`, `Unrelated` or `Ambiguous`. Bind each `Approval` to its goal revision and invalidate it when that revision changes. Maintain a `400 ms` playback ledger of actual output, not queued text. |
+| `pkg/core/src/qwen_audio_proto.blood` | `pkg/core` (`caps: []`) | Encode and parse Model Studio wire frames only. Delegate state transitions to `voice_turn.blood`. |
+| `pkg/core/src/qwen_audio_proto_tests.blood` | `pkg/core` (`caps: []`) | Test protocol round-trips and malformed-event rejection. |
 | `pkg/macos/src/ws_sys.blood` | `pkg/macos` | Minimal Pure Blood RFC 6455 WebSocket framing over `tls.io` (client masking, text/binary frames, ping/pong, clean close). |
 | `pkg/macos/src/qwen_audio_tts.blood` | `pkg/macos` | Tier 1 persistent `qwen-audio-4-tts` streaming client + CoreAudio playback queue with instant barge-in flush. |
 | `pkg/macos/src/qwen_audio_live.blood` | `pkg/macos` | Tier 2 `qwen-audio-4-live` full-duplex session bridged to `ui_voice.blood` and the local `Approval`-gated action loop. |

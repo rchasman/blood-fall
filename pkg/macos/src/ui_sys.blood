@@ -187,7 +187,7 @@ struct UiState {
     visual: fall.core.VoiceVisual = fall.core.VoiceVisual {}, visual_last_hops: u64 = 0, visual_hop_ms: u64 = 0,
     wave_bars: Vec<f64> = Vec.filled(12, 0.0), wave_onset_seq: u64 = 0, wave_onset_age: f64 = 1.0,
     wave_onset_strength: f64 = 0.0, wave_oxygen: f64 = 0.25, wave_last_ms: u64 = 0,
-    error_until: u64 = 0, task_stop_epoch: u64 = 0,
+    error_until: u64 = 0, task_stop_epoch: u64 = 0, speech_enabled: bool = false,
     closing_voice: u64 = 0, lid_ctx: u64 = 0, voice: u64 = 0, level: i32 = 0, locked: bool = false, asleep: bool = false
 }
 
@@ -403,9 +403,65 @@ fn UiState.say(mut s: UiState, text: str, now: u64) {
     s.dirty = true
 }
 
+// Read the front window, not just the bundle: private browsing and user
+// exclusions can depend on its title. Missing evidence never grants playback.
+priv fn speech_front_allowed(rt: ObjcRt) -> bool needs { UiSystem, std.Unsafe } {
+    let front = ax_front(rt)
+    let pid = rt.msg0_i32(front, rt.sel("processIdentifier"))
+    if pid <= 0 { return false }
+    let bundle = ax_text(rt, front, "bundleIdentifier")
+    let name = ax_text(rt, front, "localizedName")
+    if bundle.is_empty() || name.is_empty() || ax_excluded_bundle(bundle) { return false }
+    let list = InputCgApi.window_info(sys_sym("CGWindowListCopyWindowInfo"), 17, 0)
+    defer rt.cf_release_safe(list)
+    for i in 0..rt.msg0(list, rt.sel("count")) {
+        let info = rt.msg1(list, rt.sel("objectAtIndex:"), i)
+        if rt.msg0_i32(window_value(rt, info, "kCGWindowOwnerPID"), rt.sel("intValue")) != pid { continue }
+        if rt.msg0_i32(window_value(rt, info, "kCGWindowLayer"), rt.sel("intValue")) != 0 { continue }
+        let title = window_value(rt, info, "kCGWindowName")
+        return title != 0 && roster_place(bundle, name, rt.from_ns_string(title), ax_blocked_entries()).is_some() &&
+            rt.msg0_i32(ax_front(rt), rt.sel("processIdentifier")) == pid
+    }
+    false
+}
+
+priv fn speech_privacy_flags(rt: ObjcRt) -> SpeechPrivacyGate needs { UiSystem, std.Unsafe } {
+    let secure = dl_sym(DL_RTLD_DEFAULT, "IsSecureEventInputEnabled")
+    let screen = rt.msg0(rt.cls("NSScreen"), rt.sel("mainScreen"))
+    let desc = rt.msg0(screen, rt.sel("deviceDescription"))
+    let display = rt.msg0_u32(rt.msg1(desc, rt.sel("objectForKey:"), rt.ns_string("NSScreenNumber")), rt.sel("unsignedIntValue"))
+    SpeechPrivacyGate {
+        locked: stream_locked(rt), asleep: display == 0 || StreamApi.asleep(sys_sym("CGDisplayIsAsleep"), display) != 0,
+        secure_input: secure == 0 || InputCgApi.secure(secure) != 0,
+    }
+}
+
+priv fn speech_privacy_live(rt: ObjcRt) -> SpeechPrivacyGate needs { UiSystem, std.Unsafe } {
+    let gate = speech_privacy_flags(rt)
+    if gate.allows_speech() { gate.excluded_app = !speech_front_allowed(rt) }
+    gate
+}
+
+priv fn UiState.speak_pending(s: UiState, now: u64) needs { UiSystem, std.Unsafe } {
+    let text = speech_pending_live()
+    if text.is_empty() { return }
+    if s.quit || s.locked || s.asleep || s.user_speaking() { speech_flush_live(now); return }
+    speech_speak_live(text, s.queues.stop_epoch, speech_privacy_live(s.rt), now)
+}
+
 priv fn ui_say(text: str) needs { UiSystem, std.Unsafe, std.sys.Fs } {
     ui_with() { mut s =>
-        s.say(text, sys_now_ms())
+        let now = sys_now_ms()
+        s.say(text, now)
+        if s.speech_enabled {
+            s.sync_epoch()
+            if s.quit || s.locked || s.asleep { speech_flush_live(now) }
+            else if s.queues.task == 0 || s.task_stop_epoch == s.queues.stop_epoch {
+                let privacy = speech_privacy_live(s.rt)
+                speech_stage_live(text, s.queues.stop_epoch, privacy, now)
+                if s.queues.task == 0 && privacy.allows_speech() && !text.trim().is_empty() { s.speak_pending(now) }
+            }
+        }
         s.sim.log("callout_shown", "")
     }
 }
@@ -413,6 +469,7 @@ priv fn ui_say(text: str) needs { UiSystem, std.Unsafe, std.sys.Fs } {
 fn UiState.sync_epoch(mut s: UiState) needs { UiSystem, std.Unsafe } {
     let epoch = input_stop_epoch()
     if epoch == s.queues.stop_epoch { return }
+    if s.speech_enabled { speech_sync_live(epoch, sys_now_ms()) }
     if s.queues.task != 0 { s.process.on_stop(sys_now_ms()) }
     s.routing = false
     s.reply_until_ms = 0
@@ -624,6 +681,7 @@ fn resolve_mission_label(raw: str, previous: str) -> str {
 priv fn ui_task_begin(task_id: u64, label: str) needs { UiSystem, std.Unsafe, std.sys.Fs, std.sys.Env } {
     ui_with() { mut s =>
         s.sync_epoch()
+        if s.speech_enabled { speech_with() { mut live => live.stage.task_begin() } }
         s.resign_panels()
         if !s.brain_notice { s.pill_until_ms = 0 }
         s.task_error = ""
@@ -651,6 +709,10 @@ priv fn ui_task_end(task_id: u64, ok: bool, summary: str) needs { UiSystem, std.
             s.step_process(now, false, draw_point(0.0, 0.0))
         }
         s.process.on_task_end(now)
+        if s.speech_enabled {
+            if ok && s.task_error.is_empty() && s.task_stop_epoch == s.queues.stop_epoch { s.speak_pending(now) }
+            else { speech_flush_live(now) }
+        }
         if s.task_stop_epoch == s.queues.stop_epoch {
             if ok { s.open_dialogue(now) } else { s.error_until = now + 1600 }
         }
@@ -783,6 +845,7 @@ pub fn ui_finish_hud() needs { UiSystem, std.Unsafe, std.sys.Fs } {
 }
 
 fn UiState.finish(mut s: UiState) needs { UiSystem, std.Unsafe, std.sys.Fs } {
+    if s.speech_enabled { speech_teardown_live(sys_now_ms()); s.speech_enabled = false }
     stream_stop_idle()
     s.cancel_recorder()
     s.event(.ManualStop)
@@ -834,7 +897,10 @@ fn UiState.event(mut s: UiState, event: fall.core.HudEvent) needs { UiSystem, st
         }
     }
     let rt = s.rt
-    if (fx & fall.core.HUD_FX_ABORT_INPUT) != 0 { let _ = input_abort_all() }
+    if (fx & fall.core.HUD_FX_ABORT_INPUT) != 0 {
+        if s.speech_enabled { speech_flush_live(sys_now_ms()) }
+        let _ = input_abort_all()
+    }
     if (fx & fall.core.HUD_FX_CLEAR_PROMPTS) != 0 { s.sync_epoch() }
     if (fx & (fall.core.HUD_FX_STOP_CAPTURE | fall.core.HUD_FX_RESTART_CAPTURE)) != 0 {
         s.stop_voice()
@@ -1102,11 +1168,16 @@ fn UiState.forget_voice(mut s: UiState) needs { ObjcApi, LibDl, CoreSysApi, std.
 
 fn UiState.tick(mut s: UiState) needs { UiSystem, AxApi, AxCallbacks, std.Unsafe, std.sys.Fs, std.sys.Env, PrefsSystem } {
     let now = sys_now_ms()
+    if s.speech_enabled && s.shortcut.mode == .PushToTalk && input_shortcut_edges().press_seq != s.shortcut_seen {
+        speech_flush_live(now)
+    }
     s.poll_shortcut(now)
     s.poll_voice(now)
     if s.pill_until_ms != 0 && now >= s.pill_until_ms { s.restore_status() }
     let rt = s.rt
-    if s.live() { s.sync_epoch() }
+    let speech_pending_or_active = s.speech_enabled && speech_poll_live(now)
+    if s.live() || speech_pending_or_active { s.sync_epoch() }
+    if speech_pending_or_active && (s.locked || s.asleep || !speech_privacy_live(rt).allows_speech()) { speech_flush_live(sys_now_ms()) }
     s.tick_panels(rt, now)
     s.tick_count += 1
     let slow_tick = s.tick_count % 2 == 0
@@ -1247,6 +1318,8 @@ priv fn poke_hud(mut s: UiState, hit: CgPoint, now: u64) {
 @c_fn("bf_hud_action")
 pub fn bf_hud_action(_obj: u64, cmd: u64, sender: u64) {
     provide { std.Unsafe } { provide { UiSystem, PrefsIdentity, std.os.Libc, AxApi, AxCallbacks, std.sys.Host, std.sys.Threads.Live, SileroBlas, AsrWorker } {
+        // The HUD box can be busy when the lock notification arrives.
+        if cmd == ObjcApi.lookup(sys_sym("sel_registerName"), nul_bytes("bfSleep:").view_of()) { speech_flush_live(sys_now_ms()) }
         ui_with() { mut s =>
             let rt = s.rt
             if s.quit { return }
@@ -1623,6 +1696,7 @@ priv fn ui_setup(rt: ObjcRt) needs { UiSystem, PrefsSystem, std.Unsafe, std.sys.
     let reduce_motion = rt.msg0_u8(workspace, rt.sel("accessibilityDisplayShouldReduceMotion")) != 0
     let state = UiState { brain: move brain, rows, voice_profile_path: voiceprint_default_path(testing), reduce_motion, lid_ctx, rt: rt.clone(), cg: CgDraw.open(), panel, overlay, wave, emblem_view: emblem, marquee, field, mic, keyboard, stop,
         screen, hud, placement, queues: UiQueues.new(), frame: OverlayState.new(), sim: move sim }
+    state.speech_enabled = speech_setup_live(rt, testing)
     state.frame.displays = move displays
     state.frame.reduce_motion = reduce_motion
     state.model_available = std.sys.Fs.exists(speaker_model_path()) ?? false
