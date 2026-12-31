@@ -1,0 +1,527 @@
+namespace fall.macos
+
+priv fn bg_record(wid: u32, kind: u8) -> Vec<u8> {
+    let bytes = Vec.filled<u8>(0xf8, 0)
+    bytes[4] = 0xf8
+    bytes[8] = kind
+    for i in 0..4 { bytes[0x3c + i] = ((wid >> (8 * i).to_u32()) & 255).to_u8() }
+    bytes
+}
+
+pub fn bg_build_state_record(wid: u32, active: bool) -> Vec<u8> {
+    let bytes = bg_record(wid, 0x0d)
+    bytes[0x8a] = if active { 1u8 } else { 2u8 }
+    bytes
+}
+
+pub fn bg_build_pick_record(wid: u32, kind: u8) -> Vec<u8> {
+    let bytes = bg_record(wid, kind)
+    bytes[0x3a] = 0x10
+    for i in 0x20..0x30 { bytes[i] = 255 }
+    bytes
+}
+
+pub fn bg_utf16_units_grouped(text: str) -> Vec<Vec<u16>> {
+    let groups: Vec<Vec<u16>> = []
+    for ch in text.chars() {
+        let scalar: u32 = ch
+        if scalar < 0x10000 { groups.push([scalar.to_u16()]) }
+        else {
+            let n = scalar - 0x10000
+            groups.push([(0xd800 + (n >> 10)).to_u16(), (0xdc00 + (n & 1023)).to_u16()])
+        }
+    }
+    groups
+}
+
+@derive(Copy)
+priv struct BgSymbols { post: u64, location: u64, process: u64, record: u64 }
+
+priv fn bg_symbol(sky: u64, name: str) -> u64 needs { LibDl } {
+    let addr = dl_sym(sky, name)
+    if addr != 0 { addr } else { dl_sym(DL_RTLD_DEFAULT, name) }
+}
+
+priv fn bg_symbols() -> BgSymbols needs { LibDl } {
+    let sky = dl_open("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", false)
+    let post = dl_sym(sky, "SLEventPostToPid")
+    if post == 0 { post = dl_sym(DL_RTLD_DEFAULT, "CGEventPostToPid") }
+    BgSymbols { post, location: dl_sym(DL_RTLD_DEFAULT, "CGEventSetWindowLocation"),
+        process: bg_symbol(sky, "GetProcessForPID"), record: bg_symbol(sky, "SLPSPostEventRecordTo") }
+}
+
+priv struct BgRegistry { busy: Vec<i32> = [], next: i64 = 1000, symbols: BgSymbols }
+
+// The monitor publishes the process-wide ID. Box claims protect only short registry mutations.
+priv fn bg_registry_id() -> u64 needs { InputSystem } {
+    let rt = ObjcRt.open()
+    let pool = LibDl.call_void_ptr(rt.pool_push)
+    defer LibDl.call_ptr_void(rt.pool_pop, pool)
+    let owner = rt.cls("NSCondition")
+    let key = rt.sel("bfBackgroundTurns")
+    let status = rt.sync_enter(owner)
+    assert status == 0
+    defer rt.sync_exit(owner)
+    let saved = InputCgApi.associated(sys_sym("objc_getAssociatedObject"), owner, key)
+    if saved == 0 {
+        let slot = std.hot.box_new_shared(BgRegistry { symbols: bg_symbols() })
+        let number = rt.msg1(rt.cls("NSNumber"), rt.sel("numberWithUnsignedLongLong:"), slot)
+        InputCgApi.associate(sys_sym("objc_setAssociatedObject"), owner, key, number, 1)
+        slot
+    } else { rt.msg0(saved, rt.sel("unsignedLongLongValue")) }
+}
+
+priv fn bg_registry<R>(id: u64, wait: bool, work: (mut BgRegistry) -> R) -> Option<R> needs { std.sys.Clock } {
+    loop {
+        match std.hot.try_box_claim<BgRegistry>(id) {
+            .Busy => {
+                std.sys.Clock.sleep(std.time.millis(1))
+                if !wait { return .None }
+            },
+            .Invalid => return .None,
+            .Claimed(reg) => { defer std.hot.box_put(id, move reg); return .Some(work(mut reg)) },
+        }
+    }
+}
+
+priv fn bg_try_lock(id: u64, pid: i32) -> bool needs { std.sys.Clock } {
+    bg_registry(id, false) { mut reg =>
+        if reg.busy.contains(pid) { return false }
+        reg.busy.push(pid)
+        true
+    } ?? false
+}
+
+priv fn bg_unlock(id: u64, pid: i32) needs { std.sys.Clock } {
+    let _ = bg_registry(id, true) { mut reg => reg.busy.retain(|busy| busy != pid) }
+}
+
+priv fn bg_number() -> Option<i64> needs { InputSystem, std.sys.Clock } {
+    bg_registry(bg_registry_id(), true) { mut reg => let n = reg.next; reg.next += 1; n }
+}
+
+priv fn bg_lock(id: u64, pid: i32, epoch: u64) -> bool needs { InputSystem, CoreSysApi, std.Unsafe, std.sys.Clock } {
+    let deadline = sys_now_ms() + 5000
+    while input_stop_epoch() == epoch && sys_now_ms() < deadline {
+        if bg_try_lock(id, pid) { return true }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    false
+}
+
+priv fn bg_same_frame(a: fall.core.Rect, b: fall.core.Rect) -> bool {
+    (a.x - b.x).abs() <= 1.0 && (a.y - b.y).abs() <= 1.0 &&
+        (a.width - b.width).abs() <= 1.0 && (a.height - b.height).abs() <= 1.0
+}
+
+priv fn bg_send_record(s: BgSymbols, pid: i32, bytes: [u8]) -> bool needs { InputCgApi } {
+    if s.process == 0 || s.record == 0 { return false }
+    let serial = Vec.filled<u32>(2, 0)
+    if InputCgApi.process_serial(s.process, pid, mut serial.slice_mut(0, 2)) != 0 { return false }
+    InputCgApi.post_record(s.record, serial, bytes) == 0
+}
+
+@derive(Copy, Eq)
+priv enum FrontState { Frontmost, Background, Unknown }
+
+priv fn bg_classify_front(front_pid: Option<i32>, target_pid: i32) -> FrontState {
+    let .Some(owner) = front_pid else { return .Unknown }
+    if owner <= 0 || target_pid <= 0 { return .Unknown }
+    if owner == target_pid { .Frontmost } else { .Background }
+}
+
+priv fn bg_front_state(pid: i32) -> FrontState needs { AxSystem, std.Unsafe } {
+    let rt = ObjcRt.open()
+    rt.with_pool() {
+        let list = InputCgApi.window_info(sys_sym("CGWindowListCopyWindowInfo"), 1 | 16, 0)
+        defer rt.cf_release_safe(list)
+        let threshold = InputCgApi.number(rt.msg_send, rt.cls("NSNumber"), rt.sel("numberWithDouble:"), 0.05)
+        for i in 0..rt.msg0(list, rt.sel("count")) {
+            let info = ax_at(rt, list, i)
+            if rt.msg0_i32(window_value(rt, info, "kCGWindowLayer"), rt.sel("intValue")) != 0 { continue }
+            if rt.msg1(window_value(rt, info, "kCGWindowAlpha"), rt.sel("compare:"), threshold) != 1 { continue }
+            let frame = bg_bounds(rt, info) ?? continue
+            if frame.width <= 40.0 || frame.height <= 40.0 { continue }
+            let owner = rt.msg0_i32(window_value(rt, info, "kCGWindowOwnerPID"), rt.sel("intValue"))
+            if owner > 0 { return bg_classify_front(.Some(owner), pid) }
+        }
+        bg_classify_front(.None, pid)
+    }
+}
+
+priv fn bg_window_tell(s: BgSymbols, pid: i32, wid: u32, active: bool) -> bool needs { AxSystem, std.Unsafe } {
+    if bg_front_state(pid) != .Background { return false }
+    bg_send_record(s, pid, bg_build_state_record(wid, active))
+}
+
+priv fn bg_window_pick(s: BgSymbols, pid: i32, wid: u32) -> bool needs { AxSystem, std.Unsafe } {
+    for kind in [1u8, 2u8] {
+        if bg_front_state(pid) != .Background || !bg_send_record(s, pid, bg_build_pick_record(wid, kind)) { return false }
+    }
+    true
+}
+
+priv fn bg_sleep_window(s: BgSymbols, pid: i32, wid: u32, awake: bool) needs { AxSystem, std.Unsafe } {
+    if awake { let _ = bg_window_tell(s, pid, wid, false) }
+}
+
+priv struct BgTurn { pid: i32, wid: u32, epoch: u64, frame: fall.core.Rect, source: u64, s: BgSymbols }
+priv struct BgAxAttempt { handle: u64, pt: fall.core.Point, text: Option<str> = .None }
+
+// None means unsupported and verified for fallback, never an ambiguous AX timeout.
+priv fn bg_attempt_ax(pid: i32, wid: u32, epoch: u64, attempt: BgAxAttempt) -> Option<InputReport> needs { AxSystem, std.Unsafe } {
+    if attempt.handle == 0 { return .None }
+    if !ax_handle_for(attempt.handle, pid, wid) { return .Some(input_result(-2, false)) }
+    let status = if attempt.text is .Some(value) { ax_set_value_bg(attempt.handle, value, epoch) } else { ax_press_bg(attempt.handle, epoch) }
+    if status == -4 { return .Some(input_result(-9, true)) }
+    if status != -6 { return .Some(input_result(status, status == 0)) }
+    if attempt.text.is_some() {
+        let hit = ax_hit_test_for(pid, wid, attempt.pt)
+        if !(hit is .Some(el) && el.handle == attempt.handle && ax_safe_field(el)) { return .Some(input_result(-2, false)) }
+    }
+    .None
+}
+
+priv fn bg_keys_ready(pid: i32, wid: u32, epoch: u64, background: bool, picked: bool) -> bool needs { AxSystem, std.Unsafe, std.sys.Clock } {
+    if !background { return ax_focused_window_number(pid) == .Some(wid) }
+    if !picked { return false }
+    for _ in 0..8 {
+        if input_stop_epoch() != epoch { return false }
+        std.sys.Clock.sleep(std.time.millis(15))
+        if ax_focused_window_number(pid) == .Some(wid) { return true }
+    }
+    false
+}
+
+priv fn bg_turn(pid: i32, wid: u32, epoch: u64, needs_keys: bool, attempt: Option<BgAxAttempt>, work: (BgTurn) -> InputReport) -> InputReport needs { AxSystem, std.Unsafe, std.sys.Clock } {
+    if input_stop_epoch() != epoch { return input_result(-3, false) }
+    let before = bg_window_frame(pid, wid) ?? return input_result(-2, false)
+    let id = bg_registry_id()
+    if !bg_lock(id, pid, epoch) { return input_result(-3, false) }
+    defer bg_unlock(id, pid)
+    let frame = bg_window_frame(pid, wid) ?? return input_result(-6, false)
+    if !bg_same_frame(before, frame) { return input_result(-6, false) }
+    if attempt is .Some(ax) && bg_attempt_ax(pid, wid, epoch, ax) is .Some(report) { return report }
+    let s = bg_registry(id, true) { mut reg => reg.symbols } ?? return input_result(-1, false)
+    if s.post == 0 { return input_result(-1, false) }
+    let source = InputCgApi.private_source(sys_sym("CGEventSourceCreate"), -1)
+    if source == 0 { return input_result(-1, false) }
+    defer LibDl.call_ptr_void(sys_sym("CFRelease"), source)
+    InputCgApi.suppression(sys_sym("CGEventSourceSetLocalEventsSuppressionInterval"), source, 0.0)
+    if input_stop_epoch() != epoch { return input_result(-3, false) }
+    let background = bg_front_state(pid) == .Background
+    let awake = background && bg_window_tell(s, pid, wid, true)
+    defer bg_sleep_window(s, pid, wid, awake)
+    let picked = awake && bg_window_pick(s, pid, wid)
+    if needs_keys && !bg_keys_ready(pid, wid, epoch, background, picked) {
+        return input_result(if input_stop_epoch() != epoch { -3 } else { -2 }, false)
+    }
+    if input_stop_epoch() != epoch { return input_result(-3, false) }
+    let live = bg_window_frame(pid, wid) ?? return input_result(-6, false)
+    if !bg_same_frame(before, live) { return input_result(-6, false) }
+    work(BgTurn { pid, wid, epoch, frame: live, source, s })
+}
+
+priv fn BgTurn.send(t: BgTurn, ev: u64) needs { LibDl, InputCgApi } {
+    let set = sys_sym("CGEventSetIntegerValueField")
+    InputCgApi.set_field(set, ev, 42, SYNTHETIC_TAG)
+    InputCgApi.set_field(set, ev, 51, t.wid.to_i64())
+    InputCgApi.post_pid(t.s.post, t.pid, ev)
+}
+
+priv fn BgTurn.target(t: BgTurn, ev: u64, pt: fall.core.Point) needs { LibDl, InputCgApi } {
+    let set = sys_sym("CGEventSetIntegerValueField")
+    InputCgApi.set_field(set, ev, 91, t.wid.to_i64())
+    InputCgApi.set_field(set, ev, 92, t.wid.to_i64())
+    if t.s.location != 0 { InputCgApi.set_location(t.s.location, ev, CgPoint { x: pt.x - t.frame.x, y: pt.y - t.frame.y }) }
+}
+
+priv fn BgTurn.mouse(t: BgTurn, kind: u32, pt: fall.core.Point, button: u32, count: i64, number: i64) -> u64 needs { LibDl, InputCgApi } {
+    let ev = InputCgApi.mouse(sys_sym("CGEventCreateMouseEvent"), t.source, kind, CgPoint { x: pt.x, y: pt.y }, button)
+    if ev == 0 { return 0 }
+    let set = sys_sym("CGEventSetIntegerValueField")
+    InputCgApi.set_field(set, ev, 0, number)
+    InputCgApi.set_field(set, ev, 1, count)
+    InputCgApi.set_field(set, ev, 3, button.to_i64())
+    t.target(ev, pt)
+    ev
+}
+
+priv fn BgTurn.finish(t: BgTurn, ev: u64) needs { LibDl, InputCgApi } {
+    t.send(ev)
+    LibDl.call_ptr_void(sys_sym("CFRelease"), ev)
+}
+
+priv fn BgTurn.press(t: BgTurn, pt: fall.core.Point, button: u32, count: i64, number: i64) -> InputReport needs { InputSystem, std.Unsafe } {
+    let kind: u32 = if button == 0 { 1u32 } else if button == 1 { 3u32 } else { 25u32 }
+    let down = t.mouse(kind, pt, button, count, number)
+    if down == 0 { return input_result(-1, false) }
+    defer LibDl.call_ptr_void(sys_sym("CFRelease"), down)
+    let up = t.mouse(kind + 1, pt, button, count, number)
+    if up == 0 { return input_result(-1, false) }
+    defer LibDl.call_ptr_void(sys_sym("CFRelease"), up)
+    if input_stop_epoch() != t.epoch { return input_result(-3, false) }
+    t.send(down)
+    t.send(up)
+    input_result(0, true)
+}
+
+priv fn BgTurn.click(t: BgTurn, pt: fall.core.Point, button: u32, count: u64) -> InputReport needs { InputSystem, std.Unsafe, std.sys.Clock } {
+    if !bg_contains(t.frame, pt) { return input_result(-2, false) }
+    if input_stop_epoch() != t.epoch { return input_result(-3, false) }
+    let number = bg_number() ?? return input_result(-1, false)
+    let ev = t.mouse(5, pt, button, 1, number)
+    if ev == 0 { return input_result(-1, false) }
+    t.finish(ev)
+    for i in 0..count {
+        if i > 0 { number = bg_number() ?? return input_result(-1, true) }
+        let report = t.press(pt, button, i.to_i64() + 1, number)
+        if report.code != 0 { return input_result(report.code, i > 0 || report.delivery != .NotSent) }
+    }
+    input_result(0, true)
+}
+
+priv fn bg_click_report(pid: i32, wid: u32, x: f64, y: f64, button: u32, count: u64, expected_stop_epoch: u64, handle: u64 = 0) -> InputReport needs { AxSystem, std.Unsafe, std.sys.Clock } {
+    if button > 2 || count == 0 || count > 2 { return input_result(-1, false) }
+    let pt = fall.core.Point { x, y }
+    bg_turn(pid, wid, expected_stop_epoch, false, .Some(BgAxAttempt { handle, pt })) { t => t.click(pt, button, count) }
+}
+
+priv fn bg_drag_step_point(from: fall.core.Point, to: fall.core.Point, step: u64, total: u64) -> fall.core.Point {
+    if total == 0 || step == 0 { return from }
+    if step >= total { return to }
+    let fraction = step.to_f64() / total.to_f64()
+    fall.core.Point { x: from.x + (to.x - from.x) * fraction, y: from.y + (to.y - from.y) * fraction }
+}
+
+priv fn bg_drag_path(from: fall.core.Point, to: fall.core.Point, post: (u32, fall.core.Point) -> i32, release: (fall.core.Point) -> ()) -> InputReport {
+    let last_pt = from
+    let down_sent = false
+    defer { if down_sent { release(last_pt) } }
+    let down = post(1, from)
+    if down != 0 { return input_result(down, false) }
+    down_sent = true
+    for i in 1..=12 {
+        let step_pt = bg_drag_step_point(from, to, i, 12)
+        let status = post(6, step_pt)
+        if status != 0 { return input_result(status, true) }
+        last_pt = step_pt
+    }
+    input_result(0, true)
+}
+
+priv fn bg_drag_report(pid: i32, wid: u32, from: fall.core.Point, to: fall.core.Point, expected_stop_epoch: u64) -> InputReport needs { AxSystem, std.Unsafe, std.sys.Clock } {
+    bg_turn(pid, wid, expected_stop_epoch, false, .None) { t =>
+        if !bg_contains(t.frame, from) || !bg_contains(t.frame, to) { return input_result(-2, false) }
+        let number = bg_number() ?? return input_result(-1, false)
+        let moved = t.mouse(5, from, 0, 1, number)
+        if moved == 0 { return input_result(-1, false) }
+        defer LibDl.call_ptr_void(sys_sym("CFRelease"), moved)
+        t.send(moved)
+        bg_drag_path(from, to, { kind, pt =>
+            if kind == 6 { std.sys.Clock.sleep(std.time.millis(10)) }
+            if input_stop_epoch() != t.epoch { return -3 }
+            let ev = t.mouse(kind, pt, 0, 1, number)
+            if ev == 0 { return -1 }
+            t.finish(ev)
+            0
+        }) { last_pt =>
+            let up = t.mouse(2, last_pt, 0, 1, number)
+            if up != 0 { t.finish(up) }
+            else {
+                // Allocation failure must not leave the button down. Reuse our move event.
+                InputCgApi.set_event_type(sys_sym("CGEventSetType"), moved, 2)
+                InputCgApi.set_location(sys_sym("CGEventSetLocation"), moved, CgPoint { x: last_pt.x, y: last_pt.y })
+                t.target(moved, last_pt)
+                t.send(moved)
+            }
+        }
+    }
+}
+
+priv fn bg_scroll_report(pid: i32, wid: u32, dx: i32, dy: i32, x: f64, y: f64, has_pt: bool, expected_stop_epoch: u64) -> InputReport needs { AxSystem, std.Unsafe, std.sys.Clock } {
+    bg_turn(pid, wid, expected_stop_epoch, false, .None) { t =>
+        let pt = if has_pt { fall.core.Point { x, y } } else { t.frame.center() }
+        if !bg_contains(t.frame, pt) { return input_result(-2, false) }
+        let ev = InputCgApi.scroll(sys_sym("CGEventCreateScrollWheelEvent2"), t.source, 0, 2,
+            0 - std.num.clamp(dy, -4000, 4000), 0 - std.num.clamp(dx, -4000, 4000), 0)
+        if ev == 0 { return input_result(-1, false) }
+        defer LibDl.call_ptr_void(sys_sym("CFRelease"), ev)
+        InputCgApi.set_location(sys_sym("CGEventSetLocation"), ev, CgPoint { x: pt.x, y: pt.y })
+        t.target(ev, pt)
+        if input_stop_epoch() != t.epoch { return input_result(-3, false) }
+        t.send(ev)
+        input_result(0, true)
+    }
+}
+
+priv fn BgTurn.key_event(t: BgTurn, code: u16, down: u8, flags: u64, units: [u16]) -> u64 needs { InputSystem } {
+    let ev = InputCgApi.key(sys_sym("CGEventCreateKeyboardEvent"), t.source, code, down)
+    if ev == 0 { return 0 }
+    LibDl.call_2ptr_void(sys_sym("CGEventSetFlags"), ev, flags)
+    if !units.is_empty() { InputCgApi.unicode(sys_sym("CGEventKeyboardSetUnicodeString"), ev, units.len(), units) }
+    ev
+}
+
+priv fn BgTurn.key_start(t: BgTurn, code: u16, flags: u64, units: [u16], mut release: u64) -> i32 needs { InputSystem, std.Unsafe } {
+    if input_stop_epoch() != t.epoch { return -3 }
+    if InputCgApi.secure(sys_sym("IsSecureEventInputEnabled")) != 0 { return -4 }
+    let down = t.key_event(code, 1, flags, units)
+    if down == 0 { return -1 }
+    defer LibDl.call_ptr_void(sys_sym("CFRelease"), down)
+    release = t.key_event(code, 0, flags, units)
+    if release == 0 { return -1 }
+    t.send(down)
+    0
+}
+
+priv fn BgTurn.tap(t: BgTurn, code: u16, flags: u64, units: [u16]) -> i32 needs { InputSystem, std.Unsafe } {
+    let up = 0u64
+    let status = t.key_start(code, flags, units, mut up)
+    if status == 0 { t.finish(up) }
+    status
+}
+
+priv fn BgTurn.key(t: BgTurn, spec: str) -> InputReport needs { InputSystem, std.Unsafe } {
+    let (code, flags) = parse_key_spec(spec) ?? return input_result(-1, false)
+    let status = t.tap(code, flags, [])
+    input_result(status, status == 0)
+}
+
+priv fn BgTurn.type_text(t: BgTurn, text: str) -> InputReport needs { AxSystem, std.Unsafe } {
+    let groups = bg_utf16_units_grouped(text)
+    for i in 0..groups.len() {
+        if (i % 8 == 0 || groups[i][0] == 10 || groups[i][0] == 13) && ax_focused_window_number(t.pid) != .Some(t.wid) {
+            return input_progress(-2, i, groups.len())
+        }
+        let status = match groups[i][0] {
+            10 => t.tap(36, 0, []),
+            9 => t.tap(48, 0, []),
+            _ => t.tap(0, 0, groups[i]),
+        }
+        if status != 0 { return input_progress(status, i, groups.len()) }
+    }
+    input_result(0, !groups.is_empty())
+}
+
+priv fn bg_type_report(pid: i32, wid: u32, text: str, expected_stop_epoch: u64) -> InputReport needs { AxSystem, std.Unsafe, std.sys.Clock } {
+    if InputCgApi.secure(sys_sym("IsSecureEventInputEnabled")) != 0 { return input_result(-4, false) }
+    bg_turn(pid, wid, expected_stop_epoch, true, .None) { t => t.type_text(text) }
+}
+
+priv fn bg_key_report(pid: i32, wid: u32, spec: str, expected_stop_epoch: u64) -> InputReport needs { AxSystem, std.Unsafe, std.sys.Clock } {
+    bg_turn(pid, wid, expected_stop_epoch, true, .None) { t => t.key(spec) }
+}
+
+priv fn bg_hotkey_report(pid: i32, wid: u32, name: str, expected_stop_epoch: u64) -> InputReport needs { AxSystem, std.Unsafe, std.sys.Clock } {
+    bg_key_report(pid, wid, input_hotkey_spec(name), expected_stop_epoch)
+}
+
+priv fn bg_modifier(code: u16) -> u64 {
+    match code { 55 => KEY_CMD, 56 => KEY_SHIFT, 58 => KEY_ALT, 59 => KEY_CTRL, _ => 0 }
+}
+
+priv fn bg_edge_flags(active: u64, code: u16, up: bool, held: u64) -> Option<u64> {
+    if up != (held != 0) { return .None }
+    let mask = bg_modifier(code)
+    if up { .Some(active & ~mask) } else { .Some(active | mask) }
+}
+
+priv fn bg_edges(spans: Vec<fall.core.KeySpan>) -> Option<Vec<InputEdge>> {
+    // Validate physical key identities so aliases cannot schedule two downs for one key.
+    let physical: Vec<fall.core.KeySpan> = []
+    let edges: Vec<InputEdge> = []
+    for span in spans {
+        let code: u16 = match key_token(span.key) {
+            "cmd" | "command" | "meta" | "super" => 55,
+            "shift" => 56, "alt" | "opt" | "option" => 58, "ctrl" | "control" => 59,
+            _ => input_key_code(span.key)?,
+        }
+        physical.push(fall.core.KeySpan { key: "$code", start_ms: span.start_ms, end_ms: span.end_ms })
+        edges.push(InputEdge { at_ms: span.start_ms, up: false, code })
+        edges.push(InputEdge { at_ms: span.end_ms, up: true, code })
+    }
+    let _ = fall.core.validate_key_spans(physical).ok()?
+    // At equal times modifiers go down first and come up last.
+    edges.sort_by(|a, b| if a.at_ms < b.at_ms { .Less } else if a.at_ms > b.at_ms { .Greater }
+        else if a.up != b.up { if a.up { .Less } else { .Greater } }
+        else if (bg_modifier(a.code) == 0) == (bg_modifier(b.code) == 0) { .Equal }
+        else if (bg_modifier(a.code) == 0) == a.up { .Less } else { .Greater })
+    .Some(move edges)
+}
+
+priv fn BgTurn.release_keys(t: BgTurn, held: Vec<u64>, flags: u64) needs { InputSystem } {
+    let active = flags
+    for i in 0..held.len() {
+        if held[i] == 0 { continue }
+        active = active & ~bg_modifier(i.to_u16())
+        LibDl.call_2ptr_void(sys_sym("CGEventSetFlags"), held[i], active)
+        t.finish(held[i])
+    }
+}
+
+priv fn bg_combo_report(pid: i32, wid: u32, spans: Vec<fall.core.KeySpan>, expected_stop_epoch: u64) -> InputReport needs { AxSystem, std.Unsafe, std.sys.Clock } {
+    let edges = bg_edges(spans) ?? return input_result(-1, false)
+    bg_turn(pid, wid, expected_stop_epoch, true, .None) { t =>
+        let held = Vec.filled<u64>(256, 0)
+        let active = 0u64
+        defer t.release_keys(held, active)
+        let start = sys_now_ms()
+        let posted = false
+        let next_focus_check = start + 100
+        for edge in edges {
+            loop {
+                if input_stop_epoch() != t.epoch { return input_result(-3, posted) }
+                let now = sys_now_ms()
+                if start + edge.at_ms <= now { break }
+                if now >= next_focus_check {
+                    if ax_focused_window_number(pid) != .Some(wid) { return input_result(-2, posted) }
+                    next_focus_check = now + 100
+                }
+                std.sys.Clock.sleep(std.time.millis(std.num.min(10u64, start + edge.at_ms - now).to_i64()))
+            }
+            if ax_focused_window_number(pid) != .Some(wid) { return input_result(-2, posted) }
+            let i = edge.code.to_u64()
+            let flags = bg_edge_flags(active, edge.code, edge.up, held[i]) ?? return input_result(-1, posted)
+            if edge.up {
+                if held[i] != 0 {
+                    LibDl.call_2ptr_void(sys_sym("CGEventSetFlags"), held[i], flags)
+                    t.finish(held[i])
+                    held[i] = 0
+                }
+            } else {
+                let up = 0u64
+                let status = t.key_start(edge.code, flags, [], mut up)
+                if status != 0 { return input_result(status, posted) }
+                held[i] = up
+            }
+            active = flags
+            posted = true
+        }
+        input_result(0, posted)
+    }
+}
+
+priv fn bg_hold_key_report(pid: i32, wid: u32, key: str, ms: u64, expected_stop_epoch: u64) -> InputReport needs { AxSystem, std.Unsafe, std.sys.Clock } {
+    bg_combo_report(pid, wid, [fall.core.KeySpan { key: key.clone(), start_ms: 0, end_ms: ms }], expected_stop_epoch)
+}
+
+priv fn bg_set_field_report(pid: i32, wid: u32, x: f64, y: f64, text: str, expected_stop_epoch: u64, handle: u64) -> InputReport needs { AxSystem, std.Unsafe, std.sys.Clock } {
+    let pt = fall.core.Point { x, y }
+    let attempt = BgAxAttempt { handle, pt, text: .Some(text.clone()) }
+    bg_turn(pid, wid, expected_stop_epoch, true, .Some(move attempt)) { t =>
+        if InputCgApi.secure(sys_sym("IsSecureEventInputEnabled")) != 0 { return input_result(-4, false) }
+        let click = t.click(pt, 0, 1)
+        if click.code != 0 { return click }
+        std.sys.Clock.sleep(std.time.millis(40))
+        if input_stop_epoch() != t.epoch { return input_result(-3, true) }
+        if ax_focused_window_number(pid) != .Some(wid) || !ax_focused_is_writable_in(pid, wid, handle) { return input_result(-2, false) }
+        let report = t.key("cmd+a")
+        if report.code == 0 {
+            if ax_focused_window_number(pid) != .Some(wid) || !ax_focused_is_writable_in(pid, wid, handle) { return input_result(-2, true) }
+            report = if text.is_empty() { t.key("backspace") } else { t.type_text(text) }
+        }
+        if report.delivery == .NotSent { report.delivery = .Uncertain }
+        report
+    }
+}
