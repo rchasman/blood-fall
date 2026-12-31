@@ -1,5 +1,6 @@
 namespace fall.macos
 
+priv const HUD_RASTER_SIZE: u64 = 208
 priv const EMBLEM_WORLD: f64 = 192.0
 priv const EMBLEM_HALF: f32 = 96.0
 
@@ -70,7 +71,8 @@ pub struct BloodRaster {
     wave_glow: Vec<f32> = [], gaussian: Vec<f32> = [],
     hdr_r: Vec<f32> = [], hdr_g: Vec<f32> = [], hdr_b: Vec<f32> = [],
     bright: Vec<Radiance> = [], scratch: Vec<Radiance> = [], half: Vec<Radiance> = [], quarter: Vec<Radiance> = [],
-    pub rgba: Vec<u8> = [], image_api: Option<RasterSymbols> = .None
+    pub rgba: Vec<u8> = [], image_api: Option<RasterSymbols> = .None, cg_image: u64 = 0,
+    hud_gpu: Option<BloodRasterMetal> = .None, tried_metal: bool = false
 }
 
 priv const RASTER_TAU: f64 = 6.283185307179586
@@ -83,16 +85,14 @@ priv fn raster_smooth(x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-priv fn BloodRaster.resize(mut r: BloodRaster, n: u64) {
-    if r.n == n { return }
-    r.n = n
-    if r.gamma.is_empty() {
-        for i in 0..1024 { r.gamma.push(std.f64.pow(i.to_f64() / 1023.0, 1.0 / 2.2).to_f32()) }
-        for i in 0..1025 { r.gaussian.push(std.f64.exp(-i.to_f64() / 128.0).to_f32()) }
-        r.rays = Vec.filled(512, RasterRay { radius: 0.0, slope_scale: 0.0, membrane: 0.0 })
-    }
-    let count = n * n
-    r.points.clear()
+priv fn raster_tables(mut gamma: Vec<f32>, mut gaussian: Vec<f32>, mut rays: Vec<RasterRay>) {
+    for i in 0..1024 { gamma.push(std.f64.pow(i.to_f64() / 1023.0, 1.0 / 2.2).to_f32()) }
+    for i in 0..1025 { gaussian.push(std.f64.exp(-i.to_f64() / 128.0).to_f32()) }
+    rays = Vec.filled(512, RasterRay { radius: 0.0, slope_scale: 0.0, membrane: 0.0 })
+}
+
+priv fn raster_points(mut points: Vec<RasterPoint>, n: u64) {
+    points.clear()
     let step = EMBLEM_WORLD / n.to_f64()
     for row in 0..n {
         let y = (row.to_f64() + 0.5) * step - EMBLEM_WORLD * 0.5
@@ -102,11 +102,20 @@ priv fn BloodRaster.resize(mut r: BloodRaster, n: u64) {
             let u = (theta / RASTER_TAU + 1.0) * 512.0
             let idx = u.to_u64()
             let edge = std.f64.max(std.f64.abs(x), std.f64.abs(y))
-            r.points.push(RasterPoint { x: x.to_f32(), y: y.to_f32(), rho: std.f64.sqrt(x*x + y*y).to_f32(),
+            points.push(RasterPoint { x: x.to_f32(), y: y.to_f32(), rho: std.f64.sqrt(x*x + y*y).to_f32(),
                 theta: theta.to_f32(), lut_idx: idx % 512, fraction: (u - idx.to_f64()).to_f32(),
                 edge_window_w: raster_smooth(((93.0 - edge) / 7.0).to_f32()) })
         }
     }
+}
+
+priv fn BloodRaster.resize(mut r: BloodRaster, n: u64) {
+    // A Metal frame populates only n and rgba, not the software scratch planes.
+    if r.n == n && r.dist.len() == n*n { return }
+    r.n = n
+    if r.gamma.is_empty() { raster_tables(mut r.gamma, mut r.gaussian, mut r.rays) }
+    raster_points(mut r.points, n)
+    let count = n * n
     r.field = Vec.filled(count, LiquidField {})
     r.rest_phi = Vec.filled(count, 0.0)
     r.rest_d = Vec.filled(count, 0.0)
@@ -126,7 +135,7 @@ priv fn BloodRaster.resize(mut r: BloodRaster, n: u64) {
     r.rgba = Vec.filled(count * 4, 0)
 }
 
-priv fn BloodRaster.prepare_rays(mut r: BloodRaster, scene: BloodRasterScene) {
+priv fn prepare_rays(mut rays: Vec<RasterRay>, scene: BloodRasterScene) {
     assert scene.contour_r.len() == 512
     for i in 0..512 {
         let radius = scene.contour_r[i]
@@ -137,7 +146,7 @@ priv fn BloodRaster.prepare_rays(mut r: BloodRaster, scene: BloodRasterScene) {
             let lobe = std.f64.exp(3.0 * (std.f64.cos(theta - scene.lead_angle) - 1.0))
             scene.membrane_amp * std.f64.sin(8.0 * theta - scene.membrane_phase) * (0.25 + 0.75 * lobe)
         }
-        r.rays[i] = RasterRay { radius: radius.to_f32(), slope_scale: (1.0 / std.f64.sqrt(1.0 + slope*slope)).to_f32(), membrane: membrane.to_f32() }
+        rays[i] = RasterRay { radius: radius.to_f32(), slope_scale: (1.0 / std.f64.sqrt(1.0 + slope*slope)).to_f32(), membrane: membrane.to_f32() }
     }
 }
 
@@ -215,32 +224,43 @@ priv fn core_distance(p: RasterPoint, a: RasterRay, b: RasterRay) -> f32 {
     (p.rho - radius) * (a.slope_scale + p.fraction * (b.slope_scale - a.slope_scale))
 }
 
+priv struct LiquidStamp {
+    cx: f32, cy: f32, support: f32, inv_sup: f32, density: f32, stretched: bool,
+    ax: f32, ay: f32, bx: f32, by: f32, left: u64, top: u64, right: u64, bottom: u64
+}
+
+priv fn liquid_stamp(drop: LiquidDropDesc, rest: bool, scale: f32, n: u64) -> LiquidStamp {
+    let cx = if rest { drop.x-drop.dx } else { drop.x }
+    let cy = if rest { drop.y-drop.dy } else { drop.y }
+    let radius = drop.r
+    let speed = if rest { 0.0f32 } else { std.f32.sqrt(drop.vx*drop.vx + drop.vy*drop.vy) }
+    let stretch = if speed > 30.0 { 1.0 + std.f32.min(0.22, speed/900.0) } else { 1.0 }
+    let ex = if speed > 30.0 { drop.vx/speed } else { 1.0 }
+    let ey = if speed > 30.0 { drop.vy/speed } else { 0.0 }
+    let sharp_r = std.f32.min(13.5, 2.60*radius)
+    let support = sharp_r*sharp_r
+    let pad = std.f32.min(15.0, std.f32.max(12.0, sharp_r*stretch))
+    let left = std.f32.max(0.0, (cx+EMBLEM_HALF-pad)*scale).to_u64()
+    let top = std.f32.max(0.0, (cy+EMBLEM_HALF-pad)*scale).to_u64()
+    let right = std.num.min(n, ((cx+EMBLEM_HALF+pad)*scale+1.0).to_u64())
+    let bottom = std.num.min(n, ((cy+EMBLEM_HALF+pad)*scale+1.0).to_u64())
+    let density = drop.area*(3.0/(3.14159265f32*144.0))
+    let inv_s = 1.0/stretch
+    let stretched = stretch > 1.001
+    let ax = ex*inv_s
+    let ay = ey*inv_s
+    let bx = ey*stretch
+    let by = -ex*stretch
+    let inv_sup = 1.0/support
+    LiquidStamp { cx, cy, support, inv_sup, density, stretched, ax, ay, bx, by, left, top, right, bottom }
+}
+
 priv fn BloodRaster.stamp_liquid(mut r: BloodRaster, scene: BloodRasterScene, rest: bool) {
     for f in mut r.field { f = LiquidField {} }
     let scale = r.n.to_f32()/EMBLEM_WORLD.to_f32()
     for drop in scene.liquid {
-        let cx = if rest { drop.x-drop.dx } else { drop.x }
-        let cy = if rest { drop.y-drop.dy } else { drop.y }
+        let LiquidStamp { cx, cy, support, inv_sup, density, stretched, ax, ay, bx, by, left, top, right, bottom } = liquid_stamp(drop, rest, scale, r.n)
         let radius = drop.r
-        let speed = if rest { 0.0f32 } else { std.f32.sqrt(drop.vx*drop.vx + drop.vy*drop.vy) }
-        let stretch = if speed > 30.0 { 1.0 + std.f32.min(0.22, speed/900.0) } else { 1.0 }
-        let ex = if speed > 30.0 { drop.vx/speed } else { 1.0 }
-        let ey = if speed > 30.0 { drop.vy/speed } else { 0.0 }
-        let sharp_r = std.f32.min(13.5, 2.60*radius)
-        let support = sharp_r*sharp_r
-        let pad = std.f32.min(15.0, std.f32.max(12.0, sharp_r*stretch))
-        let left = std.f32.max(0.0, (cx+EMBLEM_HALF-pad)*scale).to_u64()
-        let top = std.f32.max(0.0, (cy+EMBLEM_HALF-pad)*scale).to_u64()
-        let right = std.num.min(r.n, ((cx+EMBLEM_HALF+pad)*scale+1.0).to_u64())
-        let bottom = std.num.min(r.n, ((cy+EMBLEM_HALF+pad)*scale+1.0).to_u64())
-        let density = drop.area*(3.0/(3.14159265f32*144.0))
-        let inv_s = 1.0/stretch
-        let stretched = stretch > 1.001
-        let ax = ex*inv_s
-        let ay = ey*inv_s
-        let bx = ey*stretch
-        let by = -ex*stretch
-        let inv_sup = 1.0/support
         for row in top..bottom {
             for col in left..right {
                 let i = row*r.n+col
@@ -324,6 +344,24 @@ priv fn BloodRaster.liquid_fields(mut r: BloodRaster, scene: BloodRasterScene, w
     for d in mut r.dist { d -= delta }
 }
 
+priv fn raster_advect(c: CorpuscleDesc, scene: BloodRasterScene, wet: bool) -> (f32, f32) {
+    let x = c.x.to_f32()
+    let y = c.y.to_f32()
+    if wet {
+        let weight = 0.0
+        let dx = 0.0
+        let dy = 0.0
+        for drop in scene.liquid {
+            let u = (drop.x-drop.dx).to_f64()-c.x
+            let v = (drop.y-drop.dy).to_f64()-c.y
+            let k = std.f64.max(0.0, 1.0-(u*u+v*v)/144.0)
+            weight += k*k; dx += k*k*drop.dx.to_f64(); dy += k*k*drop.dy.to_f64()
+        }
+        if weight > 0.0 { x += (dx/weight).to_f32(); y += (dy/weight).to_f32() }
+    }
+    (x, y)
+}
+
 priv fn BloodRaster.surface(mut r: BloodRaster, scene: BloodRasterScene, wet: bool) {
     let fibrin_count = std.num.min(scene.fibrin.len(), 5)
     for i in 0..r.points.len() {
@@ -369,20 +407,7 @@ priv fn BloodRaster.surface(mut r: BloodRaster, scene: BloodRasterScene, wet: bo
     }
     for j in 0..std.num.min(scene.corpuscles.len(), 14) {
         let c = scene.corpuscles[j]
-        let x = c.x.to_f32()
-        let y = c.y.to_f32()
-        if wet {
-            let weight = 0.0
-            let dx = 0.0
-            let dy = 0.0
-            for drop in scene.liquid {
-                let u = (drop.x-drop.dx).to_f64()-c.x
-                let v = (drop.y-drop.dy).to_f64()-c.y
-                let k = std.f64.max(0.0, 1.0-(u*u+v*v)/144.0)
-                weight += k*k; dx += k*k*drop.dx.to_f64(); dy += k*k*drop.dy.to_f64()
-            }
-            if weight > 0.0 { x += (dx/weight).to_f32(); y += (dy/weight).to_f32() }
-        }
+        let (x, y) = raster_advect(c, scene, wet)
         r.deposit(x, y, c.r.to_f32(), c.strength.to_f32(), true)
     }
     for j in 0..std.num.min(scene.clots.len(), 8) {
@@ -405,7 +430,13 @@ priv fn plasma_sin(angle: f32) -> f32 {
     y * (0.775 + 0.225 * std.f32.abs(y))
 }
 
-priv fn BloodRaster.shade(mut r: BloodRaster, scene: BloodRasterScene, step: f32, wet: bool) {
+priv struct RasterLighting {
+    cs: f32, sn: f32, flow: f32, pull_x: f32, pull_y: f32, energy_pulse: f32, clarity: f32,
+    rim_r: f32, rim_g: f32, rim_b: f32, rim_gain: f32, spec_gain: f32,
+    gx: f32, gy: f32, gw: f32, gg: f32, albedo_r: f32, albedo_g: f32, albedo_b: f32
+}
+
+priv fn raster_lighting(scene: BloodRasterScene) -> RasterLighting {
     let spin = scene.swirl_phase * 0.35
     let cs = std.f64.cos(spin).to_f32()
     let sn = std.f64.sin(spin).to_f32()
@@ -433,6 +464,14 @@ priv fn BloodRaster.shade(mut r: BloodRaster, scene: BloodRasterScene, step: f32
     let albedo_g = scene.albedo_g.to_f32()
     let albedo_b = scene.albedo_b.to_f32()
     let spec_gain = 0.72f32 + 0.65f32 * scene.air.to_f32()
+    RasterLighting { cs, sn, flow, pull_x, pull_y, energy_pulse, clarity,
+        rim_r, rim_g, rim_b, rim_gain, spec_gain, gx, gy, gw, gg, albedo_r, albedo_g, albedo_b }
+}
+
+priv fn BloodRaster.shade(mut r: BloodRaster, scene: BloodRasterScene, step: f32, wet: bool) {
+    let RasterLighting { cs, sn, flow, pull_x, pull_y, energy_pulse, clarity,
+        rim_r, rim_g, rim_b, rim_gain, spec_gain, gx, gy, gw, gg, albedo_r, albedo_g, albedo_b } = raster_lighting(scene)
+    let pull_distance = 12.0f32
     let n = r.n
     let scale = 0.5 / step
     for i in 0..(n*n) {
@@ -616,13 +655,20 @@ priv fn BloodRaster.composite(mut r: BloodRaster, gain: f32, step: f32) {
     }
 }
 
+priv fn raster_wet(scene: BloodRasterScene) -> bool { !scene.liquid.is_empty() && scene.liquid_mean_s < 1.0 }
+
+priv fn raster_gain(scene: BloodRasterScene, wet: bool) -> f32 {
+    let glow = if wet { 0.35 + 0.65*scene.liquid_mean_s } else { 1.0 }
+    (glow*scene.halo_gain).to_f32() * (1.0f32 - scene.veil.to_f32())
+}
+
 pub fn BloodRaster.render(mut r: BloodRaster, size: u64, scene: BloodRasterScene) {
     r.presented = .None
     let n = std.num.clamp(size, 64, 288)
     r.resize(n)
-    r.prepare_rays(scene)
+    prepare_rays(mut r.rays, scene)
     let step = EMBLEM_WORLD.to_f32() / n.to_f32()
-    let wet = !scene.liquid.is_empty() && scene.liquid_mean_s < 1.0
+    let wet = raster_wet(scene)
     if !scene.liquid.is_empty() { r.liquid_fields(scene, wet) }
     r.surface(scene, wet)
     r.shade(scene, step, wet)
@@ -630,11 +676,22 @@ pub fn BloodRaster.render(mut r: BloodRaster, size: u64, scene: BloodRasterScene
     raster_down(r.half, mut r.scratch, mut r.quarter, n/2)
     raster_up(r.quarter, mut r.scratch, mut r.half, n/2, true)
     raster_up(r.half, mut r.scratch, mut r.bright, n, false)
-    let glow = if wet { 0.35 + 0.65*scene.liquid_mean_s } else { 1.0 }
-    r.composite((glow*scene.halo_gain).to_f32() * (1.0f32 - scene.veil.to_f32()), step)
+    r.composite(raster_gain(scene, wet), step)
 }
 
-pub extern service RasterImageApi {
+// Bind the HUD backend at the existing draw roots. They already supply LibDl,
+// ObjcApi and Unsafe, so the bundle adds only the two Metal-specific services.
+pub bundle RasterImageApi = { RasterCgImage, MetalPosix, MetalObjcApi, RasterBackend.Live }
+
+priv service RasterBackend {
+    fn render(mut r: BloodRaster, size: u64, scene: BloodRasterScene)
+}
+
+priv layer RasterBackend.Live: RasterBackend needs { MetalSystem, std.Unsafe } {
+    fn render(mut r: BloodRaster, size: u64, scene: BloodRasterScene) { r.render_hud(size, scene) }
+}
+
+priv extern service RasterCgImage {
     @indirect fn device(f: u64, ctx: u64, move bounds: CgRect) -> CgRect
     @indirect fn data(f: u64, allocator: u64, @ptr bytes: [u8], length: i64) -> u64
     @indirect fn image(f: u64, w: u64, h: u64, bits: u64, pixel_bits: u64, stride: u64, space: u64,
@@ -657,32 +714,83 @@ priv fn RasterSymbols.open() -> RasterSymbols needs { LibDl } {
     }
 }
 
+// Pure render invalidates presented immediately. The next effectful replacement
+// or explicit teardown releases the immutable CoreGraphics copy.
+priv fn BloodRaster.release_image(mut r: BloodRaster) needs { LibDl } {
+    r.presented = .None
+    if r.cg_image != 0 && r.image_api is .Some(api) {
+        LibDl.call_ptr_void(api.release_image, r.cg_image)
+        r.cg_image = 0
+    }
+}
+
+pub fn BloodRaster.drop_cache(mut r: BloodRaster) needs { MetalSystem } {
+    r.release_image()
+    if move r.hud_gpu is .Some(gpu) { gpu.close() }
+    r.hud_gpu = .None
+    r.tried_metal = false
+}
+
+pub fn BloodRaster.render_metal(mut r: BloodRaster, mut gpu: BloodRasterMetal, size: u64, scene: BloodRasterScene) needs { MetalSystem, std.Unsafe } {
+    r.release_image()
+    if !gpu.render(size, scene, mut r.rgba) { r.render(size, scene); return }
+    r.n = gpu.n
+    // Public CPU-only planes must never describe an earlier frame.
+    r.dist.clear()
+    r.height.clear()
+}
+
+priv fn BloodRaster.render_hud(mut r: BloodRaster, size: u64, scene: BloodRasterScene) needs { MetalSystem, std.Unsafe } {
+    // Use the persistent GPU only at the Retina HUD cap, never for small previews.
+    if size == HUD_RASTER_SIZE {
+        if !r.tried_metal {
+            r.hud_gpu = BloodRasterMetal.open()
+            r.tried_metal = true
+        }
+        if move r.hud_gpu is .Some(gpu) {
+            r.hud_gpu = .None
+            r.render_metal(mut gpu, size, scene)
+            // A failed frame discarded all buffers. Stay on CPU until teardown.
+            if gpu.n == 0 { gpu.close() } else { r.hud_gpu = .Some(move gpu) }
+            return
+        }
+        r.hud_gpu = .None
+    }
+    r.release_image()
+    r.render(size, scene)
+}
+
 pub fn BloodRaster.draw_into_ctx(mut r: BloodRaster, cg: CgDraw, ctx: u64, bounds: CgRect, scene: BloodRasterScene) needs { LibDl, CgDrawApi, RasterImageApi } {
     r.submitted = false
     if ctx == 0 || bounds.w <= 0.0 || bounds.h <= 0.0 { return }
     if r.image_api is .None { r.image_api = .Some(RasterSymbols.open()) }
     let .Some(api) = r.image_api else { return }
-    let device = RasterImageApi.device(api.device, ctx, bounds)
+    let device = RasterCgImage.device(api.device, ctx, bounds)
     let side = std.f64.max(std.f64.abs(device.w), std.f64.abs(device.h))
     if device.w == 0.0 || device.h == 0.0 { return }
     let reuse = r.presented is .Some(last) && last.bounds == bounds && last.device == device && last.scene == scene
-    if !reuse { r.render(std.f64.min(208.0, side + 0.5).to_u64(), scene) }
+    let dst = CgRect { x: bounds.x + scene.shudder_x, y: bounds.y + scene.shudder_y, w: bounds.w, h: bounds.h }
+    if reuse && r.cg_image != 0 {
+        RasterCgImage.draw(api.draw, ctx, move dst, r.cg_image)
+        r.submitted = true
+        return
+    }
+    RasterBackend.render(mut r, std.f64.min(HUD_RASTER_SIZE.to_f64(), side + 0.5).to_u64(), scene)
     let space = CgDrawApi.object(cg.space, cg.space_key)
     if space == 0 { return }
     defer CgDrawApi.apply(cg.release_space, space)
     // CoreGraphics may defer drawing past the next write to r.rgba.
-    let data = RasterImageApi.data(api.data, 0, r.rgba.view_of(), r.rgba.len().to_i64())
+    let data = RasterCgImage.data(api.data, 0, r.rgba.view_of(), r.rgba.len().to_i64())
     if data == 0 { return }
     defer CgDrawApi.apply(api.release_data, data)
     let provider = CgDrawApi.object(api.provider, data)
     if provider == 0 { return }
     defer CgDrawApi.apply(api.release_provider, provider)
-    let image = RasterImageApi.image(api.image, r.n, r.n, 8, 32, r.n*4, space, 0x4001, provider, 0, 1, 0)
+    let image = RasterCgImage.image(api.image, r.n, r.n, 8, 32, r.n*4, space, 0x4001, provider, 0, 1, 0)
     if image == 0 { return }
-    defer CgDrawApi.apply(api.release_image, image)
-    let dst = CgRect { x: bounds.x + scene.shudder_x, y: bounds.y + scene.shudder_y, w: bounds.w, h: bounds.h }
-    RasterImageApi.draw(api.draw, ctx, move dst, image)
+    RasterCgImage.draw(api.draw, ctx, move dst, image)
     r.submitted = true
     // DrawImage is void. Only a submitted draw, never a failed allocation, commits.
-    if !reuse { r.presented = .Some(PresentedRaster { bounds, device, scene: scene.clone() }) }
+    r.cg_image = image
+    r.presented = .Some(PresentedRaster { bounds, device, scene: scene.clone() })
 }
