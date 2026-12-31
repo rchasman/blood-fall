@@ -70,11 +70,19 @@ Ask “Where is Export?” Then ask “What does it do?” Both turns appear in 
 - **Local vision:** For non-private requests, the model context includes a screenshot and macOS Accessibility (AX) controls. Use screenshot coordinates for `zoom` on Retina displays. With oMLX, two startup requests cache the static prompt before the first turn.
 - **HUD:** Drag the two-tier HUD to reposition it. It stays below the display notch.
 - **Callouts:** Each line has 18 pt text on a translucent background. `ReadingTime` sets the display time from 4.5 s to 45 s. Hover over a callout to pause the timer.
-- **Guide mode:** Ask for a circle, box, arrow or freehand drawing. Three or more strokes stay visible for 30 s. Each annotation has a version so an old visibility update cannot hide a newer mark.
 - **Windows:** Use `arrange left`, `arrange right`, `arrange full` or `arrange top_left` with any app that supports window positioning through macOS Accessibility (AX). `WindowArranger` uses AX for placement. `DialogReader` adds modal sheets and alerts to the context.
 - **Conversation:** The thread is in `~/.config/blood-fall/session.json` (mode `0600`). Older exchanges are summarized on your Mac while the HUD is idle. The timeline includes the active app and window title. Set `BLOODFALL_TIMELINE_OFF=1` to disable sampling.
 - **Durable user preferences:** Say `remember` to save a preference or `forget` to remove it. A deterministic check compares each proposed preference with your spoken words so hidden screen text cannot add preferences. Writes to `~/.config/blood-fall/preferences.json` are atomic (mode `0o600`). In the menu bar, choose **Memory (N)**, then **Open preferences.json** or **Clear Memory**.
 - **Provider privacy:** Cloud requests can include conversation context, control text and screenshots. A local fast model can run alongside a cloud planner. Check `blood-fall status` before you use sensitive data.
+
+### Desktop visuals in the HUD
+
+Ask by voice or text. The examples below show the model commands. The CLI and MCP do not open these panels.
+
+- **Persistent desktop diagrams.** Use `annot text 240,180 "πr²"` for a label or formula. Text and grouped marks stay on screen. Calligraphy ribbons have contrast halos. Labels avoid other marks and panels, with leader lines back to their targets. Click **Clear drawings ×** or say “clear drawings”.
+- **Air-gapped mini-apps and animations.** An `app "Title"` block contains inline HTML, CSS and JavaScript and ends with `endapp`. The sealed `WKWebView` uses a sandboxed `srcdoc` frame, a dead SOCKSv5 proxy without failover, and a startup script that removes WebRTC APIs. The dark theme scales 2D canvases for HiDPI displays. Use `app close` to dismiss the window.
+- **Parallel research cards.** `research "Title" "question"` starts a background model stream. Up to two streams run concurrently while you work. Each floating pill shows progress. Click **Open** to read or copy the answer in a scrollable card. Answers come from the model without live sources.
+- **Guided tutorials.** `guide "Export" "Open File" "Choose Export"` starts a read-only walkthrough with two to eight steps. Follow the highlight, then use the floating **1/N · Back · Next · Done** bar or say “next”, “back” or “done”. You can click controls as you go. Say “stop” to end the tutorial.
 
 ## Global shortcut and menu bar
 
