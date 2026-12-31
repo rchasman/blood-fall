@@ -643,7 +643,7 @@ priv fn capture_content(rt: ObjcRt, shared: u64, display: u32, pid: i32, blocked
 
 // No filter verdict means the shot failed before a privacy decision was available.
 priv fn capture_shot(rt: ObjcRt, display: u32, width: u32, ocr: bool, crop: Option<fall.core.Rect>, deadline: u64, fresh_filter: bool, cancel: Option<u64> = .None) -> (u64, CgRect, Vec<i32>, Option<bool>) needs { CaptureSystem, std.Unsafe } {
-    if !core_check("CGPreflightScreenCaptureAccess") { return (0, capture_empty(), [], .None) }
+    if !vision_access(rt) { return (0, capture_empty(), [], .None) }
     let shared = capture_shared(rt)
     let blocked = ax_blocked_entries()
     let front = ax_front(rt)
@@ -664,6 +664,7 @@ priv fn capture_shot(rt: ObjcRt, display: u32, width: u32, ocr: bool, crop: Opti
         let ids: Vec<i32> = []
         (rt.msg1(obj, rt.sel("initWithDesktopIndependentWindow:"), window), ids, false)
     }
+    if !ocr && !allowed { vision_purge(rt) }
     if filter == 0 { return (0, bounds, [], .Some(allowed)) }
     defer LibDl.call_ptr_void(rt.release, filter)
     let config = rt.msg0(rt.cls("SCStreamConfiguration"), rt.sel("new"))
@@ -676,6 +677,7 @@ priv fn capture_shot(rt: ObjcRt, display: u32, width: u32, ocr: bool, crop: Opti
     let image = capture_request(rt, filter, config, deadline, cancel)
     let current = rt.msg0_i32(ax_front(rt), rt.sel("processIdentifier"))
     if current != pid || only_pid != stream_only_pid(rt, current) {
+        vision_purge(rt)
         capture_release_image(image)
         return (0, area, [], .None)
     }
@@ -773,7 +775,7 @@ priv fn capture_ocr_safe(before: fall.core.SecretRects, after: fall.core.SecretR
 
 // The worker captures the foreground window, which need not be on the main display.
 priv fn capture_ocr_area(rt: ObjcRt, shared: u64, deadline: u64) -> Option<fall.core.Rect> needs { CaptureSystem, std.Unsafe } {
-    if !core_check("CGPreflightScreenCaptureAccess") { return .None }
+    if !vision_access(rt) { return .None }
     let front = ax_front(rt)
     let pid = rt.msg0_i32(front, rt.sel("processIdentifier"))
     if pid <= 0 || pid == capture_pid(rt) || capture_protected(rt, front) { return .None }
@@ -798,6 +800,7 @@ priv fn capture_vision(rt: ObjcRt, limit_ms: u64) -> Vec<fall.core.ScreenTextLin
     let start = sys_now_ms()
     if start >= deadline { return [] }
     let before = ax_secret_rects(area, std.num.min(25, deadline - start))
+    if !before.complete || !before.rects.is_empty() { vision_purge(rt) }
     if !before.complete || input_epoch() != epoch || sys_now_ms() >= deadline { return [] }
     let addr = capture_job(deadline)
     if addr == 0 { return [] }
@@ -815,6 +818,7 @@ priv fn capture_vision(rt: ObjcRt, limit_ms: u64) -> Vec<fall.core.ScreenTextLin
     let now = sys_now_ms()
     if now >= deadline || capture_area(job.bounds) != area { return [] }
     let after = ax_secret_rects(area, std.num.min(20, deadline - now))
+    if !after.complete || !after.rects.is_empty() { vision_purge(rt) }
     if !capture_ocr_safe(before, after, epoch, input_epoch()) { return [] }
     let lines = capture_lines(rt, job.payload, job.bounds)
     lines.retain(|line| !capture_secret_line(line, after.rects))
@@ -1015,6 +1019,34 @@ priv fn capture_record_motion(mut frame: fall.core.Frame, rgba: Vec<u8>, w: u32,
     frame.motion_luma = .Some(if safe { capture_motion_luma_from_rgba(rgba, w, h) } else { [] })
 }
 
+// Move the single memo out of the monitor. The newest shown slot owns the
+// corresponding safe output, not the raw SCK buffer. Concurrent readers miss
+// while it is checked out, rather than copying pixels under the stream lock.
+priv fn vision_take(rt: ObjcRt, epoch: u64, key: VisionKey) -> Option<(u64, Vec<u8>, CaptureProbe)> needs { CaptureSystem } {
+    stream_with(rt) { mut state =>
+        if epoch != state.vision_epoch || state.shown.is_empty() { return .None }
+        let .Some(entry) = state.memo else { return .None }
+        if entry.key != key { return .None }
+        let .Some(memo) = move std.mem.replace(mut state.memo, .None) else { return .None }
+        let image = state.shown[state.shown.len() - 1].image
+        .Some((LibDl.call_ptr_ptr(sys_sym("CGImageRetain"), image), move memo.jpeg, move memo.probe))
+    }
+}
+
+priv fn vision_render(rt: ObjcRt, image: u64, key: VisionKey, masks: Vec<fall.core.Rect>, epoch: u64)
+    -> Option<(u64, Vec<u8>, CaptureProbe)> needs { CaptureSystem, std.Unsafe } {
+    if !key.crop && masks.is_empty() && key.sequence != 0 {
+        if vision_take(rt, epoch, key) is .Some(hit) { return .Some(move hit) }
+    }
+    let probe = if !key.crop { capture_tiles(rt, image)? } else {
+        CaptureProbe { tiles: [], chroma: [], rgba: [], width: 0, height: 0 }
+    }
+    let output = capture_output(rt, image, key.area, key.limit, key.marker, key.crop, masks)?
+    let jpeg = capture_jpeg(rt, output, key.quality)
+    if jpeg.is_empty() { capture_release_image(output); return .None }
+    .Some((output, move jpeg, move probe))
+}
+
 priv struct CaptureFrameSource {
     motion_ready: bool = false
     shared: u64, start: u64, screen_bounds: CgRect, area: fall.core.Rect, epoch: u64, buffered: StreamNowResult, fresh_filter: bool = false, cancel: Option<u64> = .None,
@@ -1034,6 +1066,16 @@ priv fn capture_frame_inner(rt: ObjcRt, display: u32, deadline: u64, width: u32,
     let buffered = if now_frame && !fresh_filter { stream_now(rt, display, screen_bounds, width, deadline, .None) } else { StreamNowResult {} }
     capture_frame_from_source(rt, display, deadline, width, quality, marker, crop, now_frame,
         CaptureFrameSource { shared, start, screen_bounds, area, epoch, buffered, fresh_filter, cancel, motion_ready })
+}
+
+priv fn capture_window_epoch(rt: ObjcRt, buffered: StreamNowResult, observe: () -> StreamWindows) -> (StreamWindows, u64)
+    needs { LibDl, ObjcApi, InputCgApi } {
+    if buffered.hit is .Some(hit) { return (StreamWindows {}, hit.stamp.vision_epoch) }
+    // A pre-existing window change may purge the previous shown frame. Take
+    // the epoch after that observation, but never refresh it after the shot.
+    let previous = observe()
+    let epoch = stream_with(rt) { mut state => state.vision_epoch }
+    (move previous, epoch)
 }
 
 priv fn capture_frame_from_source(rt: ObjcRt, display: u32, deadline: u64, width: u32, quality: f64,
@@ -1066,17 +1108,18 @@ priv fn capture_frame_from_source(rt: ObjcRt, display: u32, deadline: u64, width
     }
     let stable = source.motion_ready && now_frame && crop.is_none()
     let blocked: Vec<str> = []
-    let previous = StreamWindows {}
     if stable && source.buffered.hit.is_none() {
         if source.buffered.fallback_scan is .Some(prior) && !prior.scan.rects.is_empty() { stable = false }
         blocked = ax_blocked_entries()
-        previous = stream_current_windows(rt, display)
     }
+    let (previous, vision_epoch) = capture_window_epoch(rt, source.buffered) { stream_current_windows(rt, display) }
     let (first, bounds, before, captured_ms, excluded, allowed) = if source.buffered.hit is .Some(hit) {
         saw_privacy_risk = !hit.after.rects.is_empty()
+        if !hit.before.complete || !hit.before.rects.is_empty() { vision_purge(rt) }
         (hit.image, source.screen_bounds, hit.before.clone(), hit.displayed_ms, hit.excluded.clone(), Option<bool>.Some(hit.windows.allowed))
     } else {
         let scan = capture_before(source.buffered, display, area)
+        if !scan.complete || !scan.rects.is_empty() { vision_purge(rt) }
         if !scan.complete { miss = ax_last_secret_miss() }
         let shot_ms = sys_now_ms()
         let (shot, actual, ids, safe) = capture_shot(rt, display, width, false, crop, deadline, source.fresh_filter, source.cancel)
@@ -1086,8 +1129,12 @@ priv fn capture_frame_from_source(rt: ObjcRt, display: u32, deadline: u64, width
     if first == 0 { return .None }
     defer capture_release_image(first)
     if capture_area(bounds) != area { return .None }
-    if source.buffered.hit is .Some(hit) && hit.only_pid != observation_scope.only_pid { return .None }
+    if source.buffered.hit is .Some(hit) && hit.scope is .Some(scope) && scope != observation_scope {
+        vision_purge(rt)
+        return .None
+    }
     let after = if source.buffered.hit is .Some(hit) { hit.after.clone() } else { ax_secret_rects(area, 20, .Some(excluded.clone()), .Some(observation_scope.only_pid)) }
+    if !after.complete || !after.rects.is_empty() { vision_purge(rt) }
     if !after.rects.is_empty() { saw_privacy_risk = true }
     if !after.complete && miss.is_empty() { miss = ax_last_secret_miss() }
     complete = before.complete && after.complete
@@ -1110,23 +1157,30 @@ priv fn capture_frame_from_source(rt: ObjcRt, display: u32, deadline: u64, width
     }
     defer capture_release_image(retry)
     let image = if retry != 0 { retry } else { first }
-    let probe = if crop.is_none() { capture_tiles(rt, image)? } else {
-        CaptureProbe { tiles: [], chroma: [], rgba: [], width: 0, height: 0 }
+    let windows = if source.buffered.hit is .Some(hit) { hit.windows.clone() } else { stream_current_windows(rt, display) }
+    let privacy = VisionPrivacy { scope: observation_scope.clone(), window: windows.key.clone(), fingerprint: windows.fingerprint, excluded: excluded.clone() }
+    privacy.scope.bounds = capture_area(source.screen_bounds)
+    let safe = complete && masks.is_empty() && allowed == .Some(true) && retry == 0 && stream_motion_allowed(windows, excluded) &&
+        !capture_cancelled(source.cancel) && capture_motion_ready(rt, display) && vision_access(rt)
+    if !safe { vision_purge(rt) }
+    let key = VisionKey { generation: 0, sequence: 0, privacy: privacy.clone(), area, limit: width, quality, marker, crop: crop.is_some() }
+    if safe && !key.crop && source.buffered.hit is .Some(hit) {
+        key.generation = hit.stamp.generation
+        key.sequence = hit.stamp.sequence
     }
+    let (output, jpeg, probe) = vision_render(rt, image, key, masks, vision_epoch)?
+    defer capture_release_image(output)
+    let memo: Option<VisionMemo> = if key.sequence != 0 { .Some(VisionMemo { key: move key, jpeg: jpeg.clone(), probe: probe.clone() }) } else { .None }
     let tiles = move probe.tiles
     let chroma_tiles = move probe.chroma
-    let output = capture_output(rt, image, area, width, marker, crop.is_some(), masks)?
-    defer capture_release_image(output)
-    let jpeg = capture_jpeg(rt, output, quality)
-    if jpeg.is_empty() { return .None }
+    // Delta depends on the previous delivered frame, not the immutable source.
     let (w, h) = capture_size(output)
+    if observation_scope != stream_live_scope(rt, display, area) { vision_purge(rt); return .None }
     let (id, dirty) = capture_delta(source.shared, display, tiles, chroma_tiles)
     let screen = fall.core.Display { display_id: display, bounds: area, scale: w.to_f64() / area.width,
         primary_height: capture_bounds(capture_main()).h }
-    if observation_scope != stream_live_scope(rt, display, area) { return .None }
     let frame = fall.core.Frame { id, captured_ms, display: screen, jpeg, width: w.to_u32(), height: h.to_u32(),
         tiles, chroma_tiles, dirty_count: dirty, privacy_complete: complete, redacted_count: masks.len().to_u32(), capture_ms: (sys_now_ms() - source.start).to_f64() }
-    let windows = if source.buffered.hit is .Some(hit) { hit.windows.clone() } else { stream_current_windows(rt, display) }
     if now_frame {
         let ctx = fall.core.HistoryAdmitContext { now_ms: source.start, window_key: "", enabled: stream_history_enabled(rt),
             pre_scan_complete: before.complete, post_scan_complete: after.complete,
@@ -1140,20 +1194,12 @@ priv fn capture_frame_from_source(rt: ObjcRt, display: u32, deadline: u64, width
         capture_record_motion(mut frame, probe.rgba, probe.width, probe.height, ctx, windows, excluded,
             stable && retry == 0 && masks.is_empty(), source.cancel, { => input_epoch() }) { original =>
             if ctx.enabled { stream_record(rt, original, ctx, excluded, source.epoch, velocity) }
-            else { stream_purge_history() }
+            else { stream_disable_history(rt) }
         }
     } else if crop.is_none() { frame.motion_luma = .Some([]) }
-    if complete && masks.is_empty() && allowed == .Some(true) && retry == 0 && capture_motion_ready(rt, display) &&
-        stream_motion_allowed(windows, excluded) && !capture_cancelled(source.cancel) {
-        if capture_thumbnail_at(rt, output, 1024) is .Some((rgba, tw, th)) {
-            let shown = ShownFrame { id, bounds: area, rgba, w: tw, h: th, window: windows.key.clone(), display }
-            stream_with(rt) { mut state =>
-                if !state.shown.is_empty() && state.shown[0].window != shown.window { state.shown = [] }
-                if state.shown.len() == 2 { state.shown = state.shown.slice(1, 2) }
-                state.shown.push(shown.clone())
-            }
-        }
-    } else { stream_with(rt) { mut state => state.shown = [] } }
+    if safe && capture_motion_ready(rt, display) && !capture_cancelled(source.cancel) {
+        vision_publish(rt, vision_epoch, privacy, id, area, output, move memo)
+    } else if safe { vision_purge(rt) }
     finished = true
     .Some(move frame)
 }
@@ -1265,7 +1311,7 @@ priv fn capture_live_luma(rt: ObjcRt, image: u64, before: fall.core.SecretRects,
 }
 
 priv fn capture_motion_sample(rt: ObjcRt, display: u32, deadline: u64) -> Vec<u8> needs { CaptureSystem, std.Unsafe } {
-    if !capture_motion_ready(rt, display) { return [] }
+    if !capture_motion_ready(rt, display) { vision_purge(rt); return [] }
     let epoch = input_epoch()
     let bounds = capture_bounds(display)
     let area = capture_area(bounds)
@@ -1282,12 +1328,14 @@ priv fn capture_motion_sample(rt: ObjcRt, display: u32, deadline: u64) -> Vec<u8
     let windows = stream_current_windows(rt, display)
     if !windows.allowed || !windows.complete || sys_now_ms() >= deadline { return [] }
     let before = capture_before(buffered, display, area)
+    if !before.complete || !before.rects.is_empty() { vision_purge(rt) }
     if !before.rects.is_empty() || input_epoch() != epoch { return [] }
     let (image, actual, excluded, allowed) = capture_shot(rt, display, 256, false, .None, deadline, false, .Some(epoch))
     if image == 0 { return [] }
     defer capture_release_image(image)
     if allowed != .Some(true) || capture_area(actual) != area || !stream_motion_allowed(windows, excluded) { return [] }
     let after = ax_secret_rects(area, 20, .Some(excluded.clone()))
+    if !after.complete || !after.rects.is_empty() { vision_purge(rt) }
     let current = stream_current_windows(rt, display)
     if !stream_motion_allowed(current, excluded) ||
         !capture_motion_stable(windows, current, excluded, blocked, ax_blocked_entries(), area, capture_area(capture_bounds(display))) ||
