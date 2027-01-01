@@ -59,29 +59,12 @@ priv fn hybrid_moe_gate_forced(model: HybridMoeModel, mut metal: HybridMoeBackbo
         }
         let norm = (xx * yy).sqrt()
         let cosine = if norm > 0.0 { dot / norm } else { 0.0f64 }
-        if !cosine.is_finite() || cosine < 0.9999 {
+        if !cosine.is_finite() || cosine < 0.999999 {
             fail MetalError { message: "G2a: forced route mismatch or low cosine $cosine at position ${metal.pos}" }
         }
         worst = worst.min(cosine)
     }
     worst
-}
-
-// Time only ordinary, synchronous decode including logit readback. Neither
-// the routing probes nor the scalar steps contribute to this measurement.
-priv fn hybrid_moe_gate_decode(mut metal: HybridMoeBackboneState) -> f64 needs { MetalSystem, std.Unsafe, std.sys.Clock } fails { MetalError } {
-    let start_pos = metal.pos
-    let count = 8u32
-    let elapsed = 0u64
-    for token in 1u32..(count + 1) {
-        let start = std.sys.Clock.now()
-        let logits = metal.step_token(token)?
-        elapsed += std.sys.Clock.now() - start
-        if logits.len() != metal.spec.vocab.to_u64() { fail MetalError { message: "G6: incomplete logits" } }
-        for x in logits { if !x.is_finite() { fail MetalError { message: "G6: nonfinite logits" } } }
-    }
-    if elapsed == 0 || metal.pos != start_pos + count.to_u64() { fail MetalError { message: "G6: invalid decode measurement" } }
-    elapsed.to_f64() / (count.to_f64() * 1000000.0)
 }
 
 // Complete the active controller operation with the worker's actual KV position.
@@ -90,6 +73,66 @@ priv fn hybrid_moe_gate_complete(mut slot: fall.core.DuplexSlot, metal: HybridMo
     assert slot.seq == wire && slot.last_seq == wire
     let event = fall.core.DuplexSlotEvent.Completed { slot_generation: slot.slot_generation, seq: slot.seq, context_tokens: metal.pos, taint: .Clean }
     fall.core.duplex_slot_step(mut slot, event)
+}
+
+// Nearest-rank p90 and midpoint median, in milliseconds. Throughput is
+// measured over all 64 calls, not the reciprocal of the median latency.
+priv fn hybrid_moe_gate_stats(mut samples: Vec<u64>) -> str {
+    samples.sort()
+    let median = (samples[31] + samples[32]).to_f64() / 2000000.0
+    let p90 = samples[57].to_f64() / 1000000.0
+    "$median/$p90"
+}
+
+priv fn hybrid_moe_gate_tg64(mut metal: HybridMoeBackboneState, prompt: [u32], greedy: bool) -> Vec<u32> needs { MetalSystem, std.Unsafe, std.sys.Clock, std.sys.Stdio } fails { MetalError } {
+    let label = if greedy { "greedy" } else { "full" }
+    let next = 0u32
+    for id in prompt {
+        if greedy { next = metal.step_token_greedy(id)? }
+        else {
+            let (_, prof) = metal.step_token_profiled(id)?
+            next = prof.top1_id
+        }
+    }
+    let ids: Vec<u32> = [next]
+    let total: Vec<u64> = []
+    let encode: Vec<u64> = []
+    let wait: Vec<u64> = []
+    let gpu: Vec<u64> = []
+    let readback: Vec<u64> = []
+    let elapsed = 0u64
+    for step in 0u64..75 {
+        let start = std.sys.Clock.now()
+        let (logits, prof) = metal.step_token_profiled(next, greedy)?
+        let ns = std.sys.Clock.now() - start
+        next = prof.top1_id
+        ids.push(next)
+        if greedy && !logits.is_empty() { fail MetalError { message: "G6: unexpected greedy readback" } }
+        if !greedy && logits.len() != metal.spec.vocab.to_u64() { fail MetalError { message: "G6: incomplete logits" } }
+        for x in logits { if !x.is_finite() { fail MetalError { message: "G6: nonfinite logits" } } }
+        if step < 11 { continue }
+        elapsed += ns
+        total.push(ns)
+        encode.push(prof.encode_ns)
+        wait.push(prof.wait_ns)
+        gpu.push(prof.gpu_ns)
+        readback.push(prof.readback_ns)
+    }
+    let expected: Vec<u32> = [11751, 13, 11751, 369, 7172, 303, 279, 9897, 81183, 919, 314, 279]
+    for i in 0..expected.len() {
+        if ids[i] != expected[i] { fail MetalError { message: "G2b: $label token $i expected ${expected[i]}, got ${ids[i]}" } }
+    }
+    if elapsed == 0 || metal.pos != prompt.len() + 75 { fail MetalError { message: "G6: invalid decode measurement" } }
+    for i in 0u64..40 {
+        if metal.spec.layers[i].mixer is .Attention(_) && metal.kv_len(i) != metal.pos { fail MetalError { message: "G6: incomplete KV advance" } }
+    }
+    let latency = hybrid_moe_gate_stats(mut total)
+    // Rates sort in reverse order of latency. Use nearest-rank p90 here too.
+    let median_rate = (1000000000.0 / total[31].to_f64() + 1000000000.0 / total[32].to_f64()) / 2.0
+    let p90_rate = 1000000000.0 / total[6].to_f64()
+    std.sys.Stdio.eprintln("G2b $label: 12/12 llama.cpp IDs matched")
+    std.sys.Stdio.eprintln("G6 $label tg64 ${64000000000.0 / elapsed.to_f64()} tok/s (median/p90 $median_rate/$p90_rate) | ms median/p90 total=$latency encode=${hybrid_moe_gate_stats(mut encode)} wait=${hybrid_moe_gate_stats(mut wait)} gpu=${hybrid_moe_gate_stats(mut gpu)} readback=${hybrid_moe_gate_stats(mut readback)}")
+    move ids
 }
 
 priv fn hybrid_moe_gate_real(path: str, expected: fall.core.GgufFile) needs { MetalSystem, std.Unsafe, std.sys.Clock, std.sys.Stdio } fails { MetalError } {
@@ -110,18 +153,24 @@ priv fn hybrid_moe_gate_real(path: str, expected: fall.core.GgufFile) needs { Me
     }
     let tok = hybrid_moe_gate_tokenizer(gpu, model, expected)?
     let prompt = tok.encode_untrusted("The capital of France is")
-    if prompt.len() < 2 { fail MetalError { message: "G0: tokenizer produced fewer than two tokens" } }
+    let expected_prompt: Vec<u32> = [760, 6511, 314, 9338, 369]
+    if prompt != expected_prompt { fail MetalError { message: "G1: tokenizer IDs differ from llama.cpp" } }
     std.sys.Stdio.eprintln("G0: 733 mapped tensors, 40 layers, tokenizer loaded")
+    let pids = ""
+    for id in prompt { pids.push("$id ") }
+    std.sys.Stdio.eprintln("G1 prompt tokens (${prompt.len()}): $pids")
     let HybridMoeBackbone { state: metal } = hybrid_moe_backbone_from_model(gpu, model, 0)?
     defer metal.release()
-    defer metal.purge_privacy(2)?
+    defer metal.purge_privacy(4)?
     if metal.spec.capacity != 16384 || metal.spec.layers.len() != 40 { fail MetalError { message: "G6: unexpected Metal layout" } }
+    hybrid_moe_check_serial(mut metal, prompt[0])?
+    std.sys.Stdio.eprintln("Serial/concurrent: ${metal.spec.vocab} bit-identical logits")
+    metal.purge_privacy(1)?
+    let full = hybrid_moe_gate_tg64(mut metal, prompt, false)?
+    metal.purge_privacy(2)?
+    let greedy = hybrid_moe_gate_tg64(mut metal, prompt, true)?
+    if full != greedy { fail MetalError { message: "G6: greedy and full token streams differ" } }
+    metal.purge_privacy(3)?
     let cosine = hybrid_moe_gate_forced(model, mut metal, prompt[0..2])?
     std.sys.Stdio.eprintln("G2a: 2 tokens, forced-routing min cosine=$cosine")
-    let start = metal.pos
-    let ms = hybrid_moe_gate_decode(mut metal)?
-    for i in 0u64..40 {
-        if model.plan.layers[i].full && metal.kv_len(i) != metal.pos { fail MetalError { message: "G6: incomplete KV advance" } }
-    }
-    std.sys.Stdio.eprintln("G6: 40 layers, KV capacity=${metal.spec.capacity}, ${metal.pos - start} tokens, ${1000.0 / ms} tok/s, $ms ms/token")
 }
