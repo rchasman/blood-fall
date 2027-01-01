@@ -1,0 +1,168 @@
+namespace fall.core
+
+test "local_model_parse classifies all native models with trimming and rejects cloud ids" {
+    assert local_model_parse("local-omni") == .Some(.Omni)
+    assert local_model_parse("  local-omni \n") == .Some(.Omni)
+    assert local_model_parse("skycua") == .Some(.SkyCua)
+    assert local_model_parse(" skycua ") == .Some(.SkyCua)
+    assert local_model_parse("local-venus") == .Some(.Venus)
+    assert local_model_parse("\tlocal-venus ") == .Some(.Venus)
+    assert local_model_parse("") == .None
+    assert local_model_parse("openai/gpt-6.3-astra-fast") == .None
+    assert local_model_parse("anthropic/claude-opus-5.5") == .None
+    assert local_model_parse("local-omni-2") == .None
+    assert LocalModelKind.Omni.name() == "local-omni"
+    assert LocalModelKind.SkyCua.name() == "skycua"
+    assert LocalModelKind.Venus.name() == "local-venus"
+    assert LocalModelKind.Omni.provider_layer() == "Model.LocalOmni"
+    assert LocalModelKind.SkyCua.provider_layer() == "Model.SkyCua"
+    assert LocalModelKind.Venus.provider_layer() == "Model.LocalVenus"
+}
+
+test "local recovery distinguishes worker prefixes from exact events" {
+    assert local_model_classify(.Omni, "local-omni:stopped: reason") == .Interrupted
+    assert local_model_classify(.Omni, "local-omni:dead: reason") == .Dead
+    assert local_model_classify(.Omni, "local-omni:scope_changed: reason") == .ScopeChanged
+    assert local_model_classify(.Omni, "local-venus:stopped") == .Other
+    assert local_model_classify(.Venus, "local-venus:stopped") == .Interrupted
+    assert local_model_classify(.Venus, "local-venus:scope_changed") == .ScopeChanged
+    assert local_model_classify(.Venus, "local-venus:worker_failed") == .Dead
+    assert local_model_classify(.Venus, "local-venus:offline") == .Dead
+    for message in ["stopped", "scope_changed", "worker_failed", "offline"] {
+        assert local_model_classify(.Venus, "local-venus:$message: reason") == .Other
+    }
+    assert local_model_classify(.SkyCua, "skycua:stopped") == .Interrupted
+    assert local_model_classify(.SkyCua, "skycua:scope_changed") == .ScopeChanged
+    assert local_model_classify(.SkyCua, "skycua:cancelled") == .ScopeChanged
+    assert local_model_classify(.SkyCua, "skycua:stopped: reason") == .Dead
+    assert local_model_classify(.SkyCua, "skycua:escalate:invalid_prompt") == .PromptInvalid
+    assert local_model_classify(.SkyCua, "skycua:escalate:prompt_too_long") == .PromptInvalid
+    assert local_model_classify(.SkyCua, "skycua:escalate:invalid_prompt: reason") == .Escalate
+    assert classify_model_error(402, "LOCAL-OMNI:busy") == .Overloaded
+    assert classify_model_error(402, "local-omni:fault") == .ServerError
+    assert classify_model_error(402, "local-omni:dead") == .ModelNotFound
+    assert classify_model_error(402, "local-omni:other") == .Unknown
+}
+
+test "local recovery cooldown and reset never reopen a disabled worker" {
+    let health = LocalMotionHealth { faults: 2 }
+    assert !health.blocked()
+    health.cool(2)
+    health.tick()
+    assert health.gate == .Cooling(1) && health.blocked()
+    health.reset_faults()
+    assert health.faults == 0 && health.gate == .Cooling(1)
+    health.tick()
+    health.tick()
+    assert !health.blocked()
+    health.gate = .Disabled
+    health.cool(2)
+    health.tick()
+    health.reset_faults()
+    assert health.gate == .Disabled && health.blocked()
+}
+
+test "local recovery strict and bypassable streams fail or disable on the third fault" {
+    provide { Desktop.Fake, Ui.Fake, Clock.Fake, Input.Fake, Confirm.Allow, Trace.Off, AgentExecutor.ObjectGate } {
+        for strict in [true, false] {
+            let policy: MotionPolicy = if strict { .Strict } else { .Bypass }
+            let run = align_run()
+            let dead = local_motion_failure(mut run, .Dead, policy)
+            if strict { assert dead is .Failed("Local motion model unavailable") && !run.turn.local_motion.blocked() }
+            else { assert dead is .Look && run.turn.local_motion.gate == .Disabled }
+            assert run.turn.local_motion.faults == 0
+            run.turn.local_motion = LocalMotionHealth {}
+            assert local_motion_failure(mut run, .ScopeChanged, policy) is .Look
+            assert run.transcript.priors_after_ms > 0 && run.turn.local_motion.faults == 0
+            if strict { assert !run.turn.local_motion.blocked() }
+            else { assert run.turn.local_motion.gate == .Cooling(2) }
+            for i in 1..4 {
+                run.turn.local_motion.tick()
+                run.turn.local_motion.tick()
+                let out = local_motion_failure(mut run, .Other, policy)
+                assert run.turn.local_motion.faults == i
+                if strict && i == 3 { assert out is .Failed("Local motion model unavailable") }
+                else { assert out is .Look }
+                if strict { assert !run.turn.local_motion.blocked() }
+                else if i == 3 { assert run.turn.local_motion.gate == .Disabled }
+                else { assert run.turn.local_motion.gate == .Cooling(2) }
+            }
+        }
+    }
+}
+
+test "local recovery SkyCUA interrupts reobserves disables or plans exactly once" {
+    provide { Desktop.Fake, Ui.Fake, Clock.Fake, Input.Fake, Confirm.Allow, Trace.Off, AgentExecutor.ObjectGate } {
+        let run = align_run()
+        assert skycua_motion_failure(mut run, "skycua:stopped") is .Interrupted
+        assert skycua_motion_failure(mut run, "skycua:cancelled") is .Look
+        assert run.transcript.priors_after_ms > 0 && run.turn.local_motion == LocalMotionHealth {}
+        for message in ["skycua:worker_failed", "skycua:escalate:invalid_prompt", "skycua:escalate:prompt_too_long"] {
+            run.turn.local_motion = LocalMotionHealth {}
+            assert skycua_motion_failure(mut run, message) is .Look
+            assert run.turn.local_motion.gate == .Disabled && !turn_is_planner(run.turn)
+        }
+        run.turn.local_motion = LocalMotionHealth {}
+        for i in 1..5 {
+            agent_fast(mut run)
+            assert skycua_motion_failure(mut run, "skycua:escalate:entropy") is .Look
+            assert run.turn.schedule == .Once(.SkyCuaEscalate) && run.turn.local_motion.faults == i
+            if i == 1 { assert !run.turn.local_motion.blocked() }
+            else { assert run.turn.local_motion.gate == .Cooling(2) }
+        }
+        Input.FakeControl.set_stop_epoch(99)
+        assert skycua_motion_failure(mut run, "skycua:worker_failed") is .Interrupted
+    }
+}
+
+test "local recovery stream and bypass predicates distinguish every model pair" {
+    provide { Desktop.Fake, Ui.Fake, Clock.Fake, Input.Fake, Confirm.Allow, Trace.Off, AgentExecutor.ObjectGate } {
+        let run = align_run()
+        let cfg = v10_config()
+        assert agent_native_stream(" local-omni ") && agent_native_stream("local-venus")
+        assert !agent_native_stream("skycua") && !agent_native_stream("fast")
+        assert !bypass_local_motion(run.turn, cfg)
+        run.turn.local_motion.gate = .Disabled
+        for motion in ["local-omni", "skycua", "local-venus", "cloud"] {
+            cfg.motion_model = motion.clone()
+            cfg.fast_model = "local-omni"
+            assert !bypass_local_motion(run.turn, cfg)
+            cfg.fast_model = "local-venus"
+            assert bypass_local_motion(run.turn, cfg) == (motion == "local-omni" || motion == "skycua")
+            for fast in ["skycua", "fast"] {
+                cfg.fast_model = fast.clone()
+                assert bypass_local_motion(run.turn, cfg) == (motion != "cloud")
+            }
+        }
+    }
+}
+
+test "local recovery lease survives its final lean capture for confirmation" {
+    provide { Desktop.Fake, Ui.Fake } {
+        let scene = Scene { last_ui: "", last_tiles: [] }
+        scene.motion.active = true
+        scene.lease = .Some(SceneLease { snapshot: obs_browser(4), remaining: 1 })
+        Desktop.FakeControl.set_snapshot(obs_browser(4))
+        let .Ok((_, lean)) = agent_snapshot(mut scene, obs_config()) else { assert false; return }
+        assert lean && scene.lease.is_some() && scene_lease_remaining(scene) == 0
+        regime_store_pending(mut scene.regime, RegimeVerdict { regime: .Reflex, confidence: 0.90, modal_blocker: 0.0 })
+        agent_regime_commit(mut scene, lean)
+        assert scene_lease_remaining(scene) == 7
+    }
+}
+
+test "local recovery planner override belongs only to Omni" {
+    for fast in ["local-omni", "local-venus", "skycua", "fast"] {
+        provide { Desktop.Fake, Ui.Fake, Clock.Fake, Model.Fake, Input.Fake, Confirm.Allow, Trace.Off, AgentExecutor.ObjectGate } {
+            let run = align_run()
+            let cfg = v10_config()
+            cfg.fast_model = fast.clone()
+            let step = v10_step()
+            step.route = .Planner
+            Model.FakeControl.set_script(["note \"move right\"\n"], true)
+            let _ = agent_stream_messages(mut run, mut step, cfg, .None)
+            if fast == "local-omni" { assert step.event.model == "local-omni" }
+            else { assert step.event.model == cfg.planner_model }
+        }
+    }
+}

@@ -1,0 +1,272 @@
+namespace fall.macos
+
+priv const LOCAL_MODEL_BIT: u64 = 1u64 << 63
+
+priv struct LocalModelJob {
+    id: u64
+    messages: Vec<fall.core.ModelMessage>
+    budget: u64
+}
+
+@derive(Copy)
+priv struct LocalModelTiming {
+    vision_ms: u64 = 0
+    prefill_ms: u64 = 0
+    decode_ms: u64 = 0
+    total_ms: u64 = 0
+    dynamic_tokens: u64 = 0
+    restored: bool = false
+}
+
+priv struct LocalModelMailbox {
+    wake: std.sync.Sink<bool>
+    stopped: bool = false
+    dead: bool = false
+    invalidated: Map<u64, str> = Map.new<u64, str>()
+    vision_epoch: u64 = 0
+    stop_epoch: u64 = 0
+    caller_epoch: u64 = 0
+    purge_requested_epoch: u64 = 0
+    counter: u64 = 0
+    cloud_counter: u64 = 0
+    cloud: Map<u64, u64> = Map.new<u64, u64>()
+    pending: Option<LocalModelJob> = .None
+    streams: Map<u64, Vec<fall.core.StreamPoll>>
+    timing: LocalModelTiming = LocalModelTiming {}
+}
+
+priv struct LocalModelHandle {
+    priv box: std.sync.Shared<std.sync.Mutex<LocalModelMailbox>>
+}
+
+priv fn local_model_mailbox(move wake: std.sync.Sink<bool>) -> LocalModelHandle {
+    LocalModelHandle { box: std.sync.Shared.new_mutex(LocalModelMailbox { wake, streams: Map.new<u64, Vec<fall.core.StreamPoll>>() }) }
+}
+
+priv fn local_model_release(move h: LocalModelHandle) {
+    std.sync.Shared.release_mutex_with(move h.box) { move state =>
+        local_model_drop_pending(mut state)
+        std.sync.Sink.release(move state.wake)
+    }
+}
+
+priv fn local_model_wipe_text(move text: str) {
+    let bytes = std.bytes.Bytes.into_vec(std.text.into_bytes(move text))
+    std.mem.volatile_zero_slice(mut bytes)
+}
+
+priv fn local_model_wipe_messages(mut messages: Vec<fall.core.ModelMessage>) {
+    for i in 0u64..messages.len() {
+        local_model_wipe_text(std.mem.take(mut messages[i].text))
+        local_model_wipe_text(std.mem.take(mut messages[i].crop_label))
+        std.mem.volatile_zero_slice(mut messages[i].jpeg)
+        std.mem.volatile_zero_slice(mut messages[i].crop_jpeg)
+        for j in 0u64..messages[i].prior.len() {
+            local_model_wipe_text(std.mem.take(mut messages[i].prior[j].label))
+            std.mem.volatile_zero_slice(mut messages[i].prior[j].jpeg)
+        }
+    }
+}
+
+priv fn local_model_drop_pending(mut state: LocalModelMailbox) {
+    if std.mem.take(mut state.pending) is .Some(job) { local_model_wipe_messages(mut job.messages) }
+}
+
+priv fn local_model_invalidate(mut state: LocalModelMailbox, reason: str) {
+    // Preserve each outstanding stream's terminal reason across later purges.
+    for id in state.streams.keys_view() { state.invalidated.insert(id, reason.clone()) }
+    local_model_drop_pending(mut state)
+    state.streams = Map.new<u64, Vec<fall.core.StreamPoll>>()
+    state.purge_requested_epoch += 1
+    let _ = state.wake.try_send(true)
+}
+
+// Child models invalidate on either change, even if a counter goes backwards.
+priv fn local_model_observe_exact(mut state: LocalModelMailbox, vision: u64, stop: u64, model: str) {
+    if vision == state.vision_epoch && stop == state.stop_epoch { return }
+    local_model_invalidate(mut state, if stop != state.stop_epoch { "$model:stopped" } else { "$model:scope_changed" })
+    state.vision_epoch = vision
+    state.stop_epoch = stop
+}
+
+priv fn local_model_active(h: LocalModelHandle, id: u64) -> bool {
+    std.sync.Shared.with_mutex(h.box) { mut state => state.streams.contains(id) }
+}
+
+priv fn local_model_publish(h: LocalModelHandle, id: u64, move event: fall.core.StreamPoll) {
+    std.sync.Shared.with_mutex(h.box) { mut state =>
+        if state.streams.remove(id) is .Some(events) {
+            events.push(move event)
+            state.streams.insert(id, move events)
+        }
+    }
+}
+
+// Called under the same lock as epoch observation, so stale events cannot escape.
+priv fn local_model_dequeue(mut state: LocalModelMailbox, id: u64, model: str) -> fall.core.StreamPoll {
+    if state.streams.remove(id) is .Some(events) {
+        let event: fall.core.StreamPoll = events.remove(0) ?? .Delta("")
+        if event is .Delta(_) { state.streams.insert(id, move events) }
+        move event
+    } else if state.invalidated.remove(id) is .Some(reason) { fall.core.StreamPoll.Failed(move reason) }
+    else { fall.core.StreamPoll.Failed("$model:cancelled") }
+}
+
+priv fn local_model_poll_child(h: LocalModelHandle, id: u64, model: str) -> fall.core.StreamPoll needs { fall.core.Desktop, fall.core.Input } {
+    let vision = fall.core.Desktop.vision_epoch()
+    let stop = fall.core.Input.stop_epoch()
+    std.sync.Shared.try_with_mutex(h.box) { mut state =>
+        local_model_observe_exact(mut state, vision, stop, model)
+        local_model_dequeue(mut state, id, model)
+    } ?? .Delta("")
+}
+
+priv fn local_model_wait_child(h: LocalModelHandle, id: u64, model: str) -> fall.core.StreamPoll needs { fall.core.Desktop, fall.core.Input, fall.core.Clock } {
+    let deadline = fall.core.Clock.now_ms() + 8
+    loop {
+        let event = local_model_poll_child(h, id, model)
+        if !(event is .Delta("")) || fall.core.Clock.now_ms() >= deadline { return move event }
+        fall.core.Clock.sleep_ms(1)
+    }
+}
+
+priv fn local_model_worker_failed(h: LocalModelHandle, reason: str) {
+    std.sync.Shared.with_mutex(h.box) { mut state =>
+        state.dead = true
+        local_model_invalidate(mut state, reason)
+    }
+}
+
+priv fn local_model_cancel(h: LocalModelHandle, id: u64, strict_local: bool, purge: bool) needs { fall.core.Model } {
+    if !strict_local && (id & LOCAL_MODEL_BIT) == 0 {
+        local_model_cancel_cloud(h, id)
+        return
+    }
+    std.sync.Shared.with_mutex(h.box) { mut state =>
+        let _ = state.invalidated.remove(id)
+        if state.streams.remove(id).is_some() {
+            if state.pending is .Some(job) && job.id == id { local_model_drop_pending(mut state) }
+            if purge {
+                state.purge_requested_epoch += 1
+                let _ = state.wake.try_send(true)
+            }
+        }
+    }
+}
+
+priv fn local_model_wrap_cloud(h: LocalModelHandle, inner: u64) -> u64 {
+    std.sync.Shared.with_mutex(h.box) { mut state =>
+        state.cloud_counter = if state.cloud_counter >= LOCAL_MODEL_BIT - 1 { 1u64 } else { state.cloud_counter + 1 }
+        while state.cloud.contains(state.cloud_counter) {
+            state.cloud_counter = if state.cloud_counter >= LOCAL_MODEL_BIT - 1 { 1u64 } else { state.cloud_counter + 1 }
+        }
+        let ext = state.cloud_counter
+        state.cloud.insert(ext, inner)
+        ext
+    }
+}
+
+priv fn local_model_lookup_cloud(h: LocalModelHandle, ext: u64) -> Option<u64> {
+    std.sync.Shared.with_mutex(h.box) { mut state => (try state.cloud.get(ext)).ok() }
+}
+
+priv fn local_model_take_cloud(h: LocalModelHandle, ext: u64) -> Option<u64> {
+    std.sync.Shared.with_mutex(h.box) { mut state => state.cloud.remove(ext) }
+}
+
+// Only forward IDs issued by the inner layer. A terminal event retires the mapping.
+priv fn local_model_poll_cloud(h: LocalModelHandle, id: u64, model: str, blocking: bool) -> fall.core.StreamPoll needs { fall.core.Model } {
+    let inner = local_model_lookup_cloud(h, id) ?? return .Failed("$model:unknown_stream")
+    let event = if blocking { fall.core.Model.poll_stream(inner) } else { fall.core.Model.try_poll_stream(inner) }
+    if !(event is .Delta(_)) { let _ = local_model_take_cloud(h, id) }
+    move event
+}
+
+priv fn local_model_cancel_cloud(h: LocalModelHandle, id: u64) needs { fall.core.Model } {
+    if local_model_take_cloud(h, id) is .Some(inner) { fall.core.Model.cancel_stream(inner) }
+}
+
+// duplex_worker_pair sets SO_NOSIGPIPE before spawning. Reassert it on the
+// inherited descriptor and also make the child end nonblocking before use.
+priv fn local_model_socket_setup(fd: i32) -> bool needs { std.os.Libc } {
+    (std.os.Libc.setsockopt(fd,std.os.SOL_SOCKET,std.os.SO_NOSIGPIPE,std.os.SockOpt { value: 1 },4) ?? -1) == 0 &&
+        (std.os.Libc.fcntl(fd,std.os.F_SETFL,std.os.O_NONBLOCK) ?? -1) == 0
+}
+
+priv fn local_model_ipc_ready(fd: i32, events: i16, deadline: u64) -> bool needs { std.os.Libc, std.sys.Clock } {
+    let batch = std.os.poll_batch(fd,events)
+    loop {
+        let now = std.sys.Clock.now()
+        if deadline != 0 && now >= deadline { return false }
+        let timeout = if deadline == 0 { -1i32 } else { ((deadline-now+999999)/1000000).to_i32() }
+        let n = std.os.Libc.poll(mut batch,std.ffi.CNfds.from_u64(1),timeout) catch {
+            std.os.Errno { code } => { if code == std.os.EINTR { continue }; return false },
+        }
+        return n == 1 && (deadline == 0 || std.sys.Clock.now() < deadline)
+    }
+}
+
+priv fn local_model_ipc_transfer(fd: i32, mut bytes: [u8], write: bool, deadline: u64) -> bool needs { std.os.Libc, std.sys.Clock } {
+    let i = 0u64
+    let end = bytes.len()
+    while i < end {
+        if !local_model_ipc_ready(fd,if write { std.os.POLLOUT } else { std.os.POLLIN },deadline) { return false }
+        let n = try {
+            if write { std.os.Libc.write(fd,bytes[i..end])? } else { std.os.Libc.read(fd,mut bytes[i..end])? }
+        } catch { std.os.Errno { code } => { if code == std.os.EINTR || code == std.os.EAGAIN { continue }; return false } }
+        if n <= 0 { return false }
+        i += n.to_u64()
+    }
+    true
+}
+
+priv struct LocalModelPump {
+    fd: i32
+    handle: LocalModelHandle
+    wake: std.sync.Channel<bool>
+    cap: u64
+    finished: std.sync.Sink<bool>
+}
+
+priv struct LocalModelChildHost {
+    handle: LocalModelHandle
+    worker: DuplexWorker
+    pump: std.sys.Thread<()>
+    finished: std.sync.Channel<bool>
+}
+
+priv fn local_model_pump(fd: i32, cap: u64) -> (LocalModelHandle, std.sync.Channel<bool>, LocalModelPump) {
+    let finished = std.sync.Channel.new<bool>(1)
+    let wake = std.sync.Channel.new<bool>(1)
+    let h = local_model_mailbox(wake.sink())
+    let pump = LocalModelPump { fd, handle: LocalModelHandle { box: h.box.share() }, wake, cap, finished: finished.sink() }
+    (move h, move finished, move pump)
+}
+
+priv fn local_model_release_pump(move p: LocalModelPump) {
+    let _ = p.finished.try_send(true)
+    std.sync.Sink.release(move p.finished)
+    local_model_release(move p.handle)
+    std.sync.Channel.release(move p.wake)
+}
+
+priv fn local_model_close_child(move host: LocalModelChildHost) needs { DuplexWorkerSystem } {
+    std.sync.Shared.with_mutex(host.handle.box) { mut state =>
+        state.stopped = true
+        local_model_drop_pending(mut state)
+        let _ = state.wake.try_send(true)
+    }
+    // A blocked poll cannot consume the wake. Interrupt both directions while
+    // the host still owns the fd, then join before closing or reusing it.
+    let idle = host.finished.recv_timeout(100000000).is_ok()
+    if !idle { let _ = std.os.Libc.shutdown(host.worker.fd,2) ?? -1 }
+    std.sys.Thread.join(move host.pump)
+    std.sync.Channel.release(move host.finished)
+    local_model_release(move host.handle)
+    let deadline = sys_now_ms()+500
+    if idle && duplex_worker_write(host.worker.fd,Vec.filled(12,0u8),deadline) {
+        let ack = std.bytes.Bytes.new()
+        let _ = duplex_worker_fill(host.worker.fd,mut ack,1,deadline)
+    }
+    let _ = duplex_worker_close(move host.worker)
+}
