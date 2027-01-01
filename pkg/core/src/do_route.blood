@@ -4,7 +4,19 @@ namespace fall.core
 // one low bit. Four denotes no heading or no safe move.
 priv const DO_IDLE: u64 = 4
 
+@derive(Copy)
+priv struct DoSpawn {
+    priv id: u64
+    priv point: Point
+    priv first_ms: u64
+    priv last_capture_ms: u64
+    priv count: u64 = 1
+}
+
 priv struct DoRoute {
+    priv rebase: bool = false
+    priv prior_objects: Vec<VisualObject> = []
+    priv pending_spawns: Vec<DoSpawn> = []
     priv epoch: u64
     priv background: u32
     priv actor_rgb: u32
@@ -123,27 +135,73 @@ priv fn do_adjacent(t: ObjectTracker, floor: Vec<bool>, o: VisualObject, bg: u32
     false
 }
 
-priv fn do_reacquire(t: ObjectTracker, mut s: DoRoute, me: u64) -> bool needs {} {
-    let .Some(proto) = s.prototype else { return false }
-    let best = 1.0e30
-    let candidate = 0u64
-    let floor: Vec<bool> = []
-    let goal = s.goal
+// Keep the last visible pre-contact frame. Neither the actor nor the consumed
+// goal is a persistent obstacle, even when a respawn reuses the goal ID.
+priv fn do_baseline(mut s: DoRoute, t: ObjectTracker, me: u64) {
+    s.prior_objects.clear()
     for tr in t.tracks {
         let o = tr.obj
-        if o.id == me || o.last_seen_ms != t.prev_ms || !do_similar(o, proto) { continue }
+        if o.id != me && o.id != s.goal_id && o.last_seen_ms == t.prev_ms { s.prior_objects.push(o.clone()) }
+    }
+}
+
+priv fn do_new_appearance(s: DoRoute, o: VisualObject) -> bool {
+    if o.area < 4 || obj_connected(o.rgb, s.actor_rgb) || o.w > 3.0 * s.pitch ||
+        o.h > 3.0 * s.pitch || obj_delta(o.rgb, s.background) <= 24 { return false }
+    for prior in s.prior_objects {
+        if prior.id == o.id { return false }
+        if prior.w <= 3.0 * s.pitch && prior.h <= 3.0 * s.pitch &&
+            obj_distance(o.x - prior.x, o.y - prior.y) <= s.pitch * s.pitch { return false }
+    }
+    true
+}
+
+// Track candidates independently so a closer moving fragment cannot starve a
+// stationary target. Repeated observations of one capture never add evidence.
+priv fn do_spawn_sample(s: DoRoute, o: VisualObject, captured: u64) -> DoSpawn {
+    for prev in s.pending_spawns {
+        if prev.id != o.id || obj_distance(o.x - prev.point.x, o.y - prev.point.y) >= 0.25 * s.pitch * s.pitch { continue }
+        let sample = prev
+        if captured > sample.last_capture_ms {
+            sample.count += 1
+            sample.last_capture_ms = captured
+        }
+        return sample
+    }
+    DoSpawn { id: o.id, point: Point { x: o.x, y: o.y }, first_ms: captured, last_capture_ms: captured }
+}
+
+priv fn do_reacquire(t: ObjectTracker, mut s: DoRoute, me: u64, fresh: bool = false) -> bool needs {} {
+    let best = 1.0e30
+    let candidate: Option<VisualObject> = .None
+    let floor: Vec<bool> = []
+    let pending: Vec<DoSpawn> = []
+    for tr in t.tracks {
+        let o = tr.obj
+        if o.id == me || o.last_seen_ms != t.prev_ms { continue }
         if o.min_x == 0 || o.min_y == 0 || o.max_x + 1 == t.cols || o.max_y + 1 == t.rows { continue }
+        if fresh {
+            if !do_new_appearance(s, o) { continue }
+            let sample = do_spawn_sample(s, o, t.prev_ms)
+            pending.push(sample)
+            if sample.count < 2 || sample.last_capture_ms - sample.first_ms < 100 { continue }
+        } else {
+            let .Some(proto) = s.prototype else { return false }
+            if !do_similar(o, proto) { continue }
+        }
         let d = obj_distance(o.x - s.tip.x, o.y - s.tip.y)
         if d >= best { continue }
         if floor.is_empty() { floor = do_floor_component(t, s) }
         if !do_adjacent(t, floor, o, s.background) { continue }
         best = d
-        candidate = o.id
-        goal = Point { x: o.x, y: o.y }
+        candidate = .Some(o.clone())
     }
-    if candidate == 0 { return false }
-    s.goal = goal
-    s.goal_id = candidate
+    if fresh { s.pending_spawns = move pending }
+    let .Some(goal) = move candidate else { return false }
+    s.pending_spawns.clear()
+    s.goal = Point { x: goal.x, y: goal.y }
+    s.goal_id = goal.id
+    if fresh { s.prototype = .Some(move goal) }
     s.missing_since = .None
     s.best = 1.0e30
     true
@@ -170,6 +228,7 @@ priv fn do_bind(spec: DoRouteSpec, t: ObjectTracker, shown: ObjectSnapshot, mapp
             } else if !(spec.target is .Like(_)) || !do_reacquire(t, mut s, spec.me) { return .Err("target_lost") }
         },
     }
+    do_baseline(mut s, t, spec.me)
     .Ok(move s)
 }
 
@@ -419,15 +478,36 @@ priv fn do_lead(t: ObjectTracker, s: DoRoute, now: u64) -> Point needs {} {
     origin
 }
 
-priv fn do_tick(mut s: DoRoute, spec: DoRouteSpec, t: ObjectTracker, now: u64) -> DoDecision needs {} {
+priv fn do_capture_gap(s: DoRoute, t: ObjectTracker) -> bool {
+    s.last_capture is .Some(c) && t.prev_ms > c && t.prev_ms - c > 250
+}
+
+priv fn do_tick(mut s: DoRoute, spec: DoRouteSpec, t: ObjectTracker, now: u64, standing: bool = false, seeking: bool = false) -> DoDecision needs {} {
     if t.epoch != s.epoch || t.cut_recovering { return .Stop("scene_cut") }
-    if now - s.goal_progress_ms > 5000 { return .Stop("no_progress") }
-    if s.missing_since is .Some(since) && now - since > 400 { return .Stop("target_lost") }
+    if standing && do_capture_gap(s, t) {
+        s.rebase = true
+        s.me_seen = now
+        if s.missing_since.is_some() { s.missing_since = .Some(now) }
+        s.pending = DO_IDLE
+        s.pending_steps = 0
+        s.pending_spawns.clear()
+        s.last_capture = .Some(t.prev_ms)
+    }
+    if !standing && now - s.goal_progress_ms > 5000 { return .Stop("no_progress") }
+    if !seeking && s.missing_since is .Some(since) && now - since > 400 { return .Stop("target_lost") }
     let .Some(me) = do_current(t, spec.me, now) else {
         if now - s.me_seen > 300 { return .Stop("me_lost") }
         return .Idle
     }
     s.me_seen = now
+    if s.rebase {
+        s.tip = if me.has_head { Point { x: me.head_x, y: me.head_y } } else { Point { x: me.x, y: me.y } }
+        s.heading = DO_IDLE
+        s.last_step_capture_ms = t.prev_ms
+        s.last_capture = .Some(t.prev_ms)
+        s.rebase = false
+        return .Idle
+    }
     if s.last_capture == .Some(t.prev_ms) { return .Idle }
     s.last_capture = .Some(t.prev_ms)
     // A repeated position or a pre-delivery capture is not evidence of a turn.
@@ -454,13 +534,19 @@ priv fn do_tick(mut s: DoRoute, spec: DoRouteSpec, t: ObjectTracker, now: u64) -
             s.head_capture = .Some(t.prev_ms)
         } else { do_observe_step(mut s, head, t.prev_ms) }
     }
-    do_target(t, spec, mut s, previous, now)
+    let before = s.completed
+    if !seeking {
+        do_target(t, spec, mut s, previous, now)
+        if s.missing_since.is_none() && (s.completed == before || s.goal_id != 0) { do_baseline(mut s, t, spec.me) }
+    }
     if !s.armed { return .Idle }
     if s.ineffective >= 4 { return .Stop("keys_no_effect") }
-    if s.completed >= spec.times { return .Done("reached ${s.completed}/${spec.times}") }
+    if !standing && s.completed >= spec.times { return .Done("reached ${s.completed}/${spec.times}") }
+    if standing && s.completed > before { s.missing_since = .Some(now) }
     let distance = obj_distance(s.goal.x - s.tip.x, s.goal.y - s.tip.y)
     if s.missing_since.is_none() && distance < s.best { s.best = distance; s.goal_progress_ms = now }
     if s.pending != DO_IDLE || now < s.last_step_capture_ms || now - s.last_step_capture_ms > 500 { return .Idle }
+    if s.heading == DO_IDLE { return .Idle }
     let origin = do_lead(t, s, now)
     let dir = do_plan(t, s, origin)
     if dir == DO_IDLE || dir == s.heading { return .Idle }
@@ -483,4 +569,44 @@ priv fn do_sent(mut s: DoRoute, dir: u64, delivered: u64, duration: f64) needs {
     s.pending_steps = 0
     s.last_sent_ms = delivered
     s.delivery_ms = std.num.min(100u64, duration.to_u64())
+}
+
+// Keep the original Like template separate from the current target: a later
+// respawn can match the original again after a change of appearance.
+priv fn standing_route_order(mut lease: StandingDo, t: ObjectTracker, now: u64) -> DoOrder needs {} {
+    let .Route(spec) = lease.program.driver else { return .Stop("invalid_driver") }
+    let .Route(s) = move std.mem.replace(mut lease.active, .Watch) else { return .Stop("invalid_driver") }
+    let completed = s.completed
+    let best = s.best
+    let acquired = false
+    let gap = do_capture_gap(s, t) || s.rebase
+    if !gap && !lease.reacquiring && s.missing_since is .Some(since) && now - std.num.min(now, since) > 300 {
+        lease.reacquiring = true
+    }
+    if !gap && lease.reacquiring && t.prev_ms > s.last_sent_ms && s.last_capture != .Some(t.prev_ms) && do_current(t, spec.me, now).is_some() {
+        s.missing_since = .Some(now)
+        s.prototype = lease.like.clone()
+        acquired = (lease.like.is_some() && do_reacquire(t, mut s, spec.me)) || do_reacquire(t, mut s, spec.me, true)
+        if acquired { lease.reacquiring = false }
+    }
+    let current = spec.clone()
+    current.times = completed + 1
+    if s.goal_id != 0 { current.target = .Object(s.goal_id) }
+    let decision = do_tick(mut s, current, t, now, true, lease.reacquiring)
+    let reached = s.completed > completed
+    if reached {
+        lease.reached_delta += 1
+        lease.reacquiring = true
+    }
+    if reached || acquired || (s.best < best && best < 1.0e30) {
+        lease.last_progress_ms = now
+        lease.lease_until_ms = std.num.min(now + 8_000, lease.max_until_ms)
+    }
+    lease.active = .Route(move s)
+    match move decision {
+        .Idle => .Idle,
+        .Stop(why) => .Stop(move why),
+        .Done(why) => .Done(move why),
+        .Turn(d) => .Emit { action: .Key(spec.keys[d].clone()), anchor: spec.me, feedback: .Turn(d) },
+    }
 }
