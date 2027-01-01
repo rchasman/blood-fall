@@ -1,0 +1,628 @@
+namespace fall.macos
+
+priv const VENUS_CHUNK: u64 = 64
+
+priv struct VenusWeight {
+    buf: MetalBuf
+    ty: u32
+    rows: u32
+    cols: u32
+}
+
+// The arena owns every handle. Only allocations from writable_start onward
+// hold session data. Checkpoint slots are included in the same privacy sweep.
+priv struct VenusArena {
+    gpu: MetalGpu
+    bufs: Vec<MetalBuf>
+    writable_start: u64 = 0
+    pipes: Vec<MetalPipe>
+    kernels: Map<str, MetalPipe>
+    residency: u64 = 0
+}
+
+priv fn venus_new(gpu: MetalGpu) -> VenusArena {
+    VenusArena { gpu: gpu, bufs: [], pipes: [], kernels: Map.new() }
+}
+
+priv fn venus_release(mut a: VenusArena) needs { MetalSystem } {
+    if a.residency != 0 { a.gpu.release_residency(a.residency); a.residency = 0 }
+    for b in a.bufs { b.release() }
+    for p in a.pipes { p.release() }
+    a.bufs.clear(); a.pipes.clear()
+}
+
+priv fn venus_alloc(mut a: VenusArena, size: u64) -> MetalBuf needs { MetalSystem } fails { MetalError } {
+    let b = a.gpu.buffer(size)?
+    a.bufs.push(b)
+    b
+}
+
+priv fn venus_compile(mut a: VenusArena) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let lib = a.gpu.compile_metal4(qwen4_backbone_msl(), false)?
+    defer lib.release()
+    for name in ["align_q8", "hc_down", "q8v", "q8m", "q4v", "q4m", "q5v", "q5m", "fpv", "fpm", "embed", "grouped", "low", "collapse",
+                 "combine", "ple_gate", "causal", "prepare", "delta", "z_norm", "rope", "attend", "route", "group_routes", "reduce_moe", "greedy", "best"] {
+        let pipe = a.gpu.pipeline_from(lib, name, [])?
+        a.pipes.push(pipe)
+        if pipe.info(1) != 32 { fail MetalError { message: "Expected SIMD32 on Venus" } }
+        a.kernels.insert(name.clone(), pipe)
+    }
+}
+
+priv fn venus_upload(b: MetalBuf, off: u64, x: [f32]) needs { MetalSystem, SkyCuaFileApi } fails { MetalError } {
+    if off > b.length || x.len() > (b.length - off) / 4 { fail MetalError { message: "Invalid Venus upload" } }
+    if !x.is_empty() { let _ = SkyCuaFileApi.upload_float(b.memcpy_fn, b.contents + off, x, x.len() * 4) }
+}
+
+priv struct VenusScratch {
+    x: MetalBuf
+    y: MetalBuf
+    res: MetalBuf
+    xn: MetalBuf
+    lo: MetalBuf
+    inject: MetalBuf
+    gate: MetalBuf
+    ple: MetalBuf
+    vision: MetalBuf
+    ids: MetalBuf
+    pos: MetalBuf
+    packed: MetalBuf
+    conv: MetalBuf
+    q: MetalBuf
+    k: MetalBuf
+    v: MetalBuf
+    kraw: MetalBuf
+    core: MetalBuf
+    ba: MetalBuf
+    rates: MetalBuf
+    router: MetalBuf
+    shared_gate: MetalBuf
+    shared_up: MetalBuf
+    shared: MetalBuf
+    experts: MetalBuf
+    prob: MetalBuf
+    perm: MetalBuf
+    tiles: MetalBuf
+    up: MetalBuf
+    down: MetalBuf
+    logits: MetalBuf
+    best: MetalBuf
+}
+
+priv fn venus_scratch(mut a: VenusArena, vocab: u64) -> VenusScratch needs { MetalSystem } fails { MetalError } {
+    VenusScratch {
+        x: venus_alloc(mut a, VENUS_CHUNK * 2048 * 4)?,
+        y: venus_alloc(mut a, VENUS_CHUNK * 2048 * 4)?,
+        res: venus_alloc(mut a, VENUS_CHUNK * 8192 * 4)?,
+        xn: venus_alloc(mut a, VENUS_CHUNK * 8192 * 4)?,
+        lo: venus_alloc(mut a, VENUS_CHUNK * 260 * 4)?,
+        inject: venus_alloc(mut a, VENUS_CHUNK * 4 * 4)?,
+        gate: venus_alloc(mut a, VENUS_CHUNK * 8192 * 4)?,
+        ple: venus_alloc(mut a, VENUS_CHUNK * 2048 * 4)?,
+        vision: venus_alloc(mut a, VENUS_CHUNK * 2048 * 4)?,
+        ids: venus_alloc(mut a, VENUS_CHUNK * 1 * 4)?,
+        pos: venus_alloc(mut a, VENUS_CHUNK * 3 * 4)?,
+        packed: venus_alloc(mut a, VENUS_CHUNK * 12288 * 4)?,
+        conv: venus_alloc(mut a, VENUS_CHUNK * 8192 * 4)?,
+        q: venus_alloc(mut a, VENUS_CHUNK * 4096 * 4)?,
+        k: venus_alloc(mut a, VENUS_CHUNK * 2048 * 4)?,
+        v: venus_alloc(mut a, VENUS_CHUNK * 512 * 4)?,
+        kraw: venus_alloc(mut a, VENUS_CHUNK * 512 * 4)?,
+        core: venus_alloc(mut a, VENUS_CHUNK * 4096 * 4)?,
+        ba: venus_alloc(mut a, VENUS_CHUNK * 64 * 4)?,
+        rates: venus_alloc(mut a, VENUS_CHUNK * 64 * 4)?,
+        router: venus_alloc(mut a, VENUS_CHUNK * 256 * 4)?,
+        shared_gate: venus_alloc(mut a, VENUS_CHUNK * 1 * 4)?,
+        shared_up: venus_alloc(mut a, VENUS_CHUNK * 512 * 4)?,
+        shared: venus_alloc(mut a, VENUS_CHUNK * 2048 * 4)?,
+        experts: venus_alloc(mut a, VENUS_CHUNK * 8 * 4)?,
+        prob: venus_alloc(mut a, VENUS_CHUNK * 8 * 4)?,
+        perm: venus_alloc(mut a, VENUS_CHUNK * 8 * 4)?,
+        tiles: venus_alloc(mut a, VENUS_CHUNK * 32 * 4)?,
+        up: venus_alloc(mut a, VENUS_CHUNK * 4096 * 4)?,
+        down: venus_alloc(mut a, VENUS_CHUNK * 16384 * 4)?,
+        logits: venus_alloc(mut a, vocab * 4)?, best: venus_alloc(mut a, 4)?,
+    }
+}
+
+priv fn venus_run(a: VenusArena, e: MetalEnc, name: str, buffers: [MetalBuf], params: [u32], gx: u32, gy: u32, threads: u32) needs { MetalSystem } fails { MetalError } {
+    let .Some(pipe) = a.kernels.lookup(name) else { e.discard(); fail MetalError { message: "Missing Venus pipeline $name" } }
+    e.pipeline(pipe)
+    for i in 0u64..buffers.len() { e.buffer(i.to_u32(), buffers[i], 0)? }
+    if !params.is_empty() { e.u32s(buffers.len().to_u32(), params)? }
+    e.dispatch(gx, gy, 1, threads, 1, 1)?
+}
+
+priv fn venus_mat(a: VenusArena, e: MetalEnc, t: VenusScratch, w: VenusWeight, x: MetalBuf, y: MetalBuf, n: u32, op: u32) needs { MetalSystem } fails { MetalError } {
+    let single = n == 1
+    let name = match w.ty {
+        8 => if single { "q8v" } else { "q8m" },
+        12 => if single { "q4v" } else { "q4m" },
+        13 => if single { "q5v" } else { "q5m" },
+        _ => if single { "fpv" } else { "fpm" },
+    }
+    let groups = if op >= 2 && op <= 4 { 8 * n } else { (n + 7) / 8 }
+    if single {
+        let rows = if w.ty == 8 { 8u32 } else { 4u32 }
+        venus_run(a, e, name, [w.buf, x, y, t.experts], [w.rows, w.cols, n, op], (w.rows+rows-1)/rows, groups, 128)?
+    } else {
+        venus_run(a, e, name, [w.buf, x, y, t.perm, t.tiles], [w.rows, w.cols, n, op], w.rows, groups, 32)?
+    }
+}
+
+priv struct VenusLayerState {
+    // Recurrent: FP32 delta matrix and three past inputs. Full: key and value caches.
+    first: MetalBuf
+    second: MetalBuf
+}
+
+@derive(Copy)
+priv struct VenusMark { length: u64, pos: u64, prev: [u32; 2] }
+
+/// llama.cpp src/models/qwen4exp.cpp build_norm_gated uses sigmoid, not
+/// the Qwen3.5 SiLU gate. Select SiLU explicitly for formula comparisons.
+@derive(Copy, Eq)
+pub enum Qwen4GdnGate { Sigmoid, Silu }
+
+/// Borrows the GPU. The read-only model descriptor remains open until release;
+/// the only host reads during inference are the selected 88-byte PLE rows.
+pub struct Qwen4Backbone {
+    priv gdn_gate: Qwen4GdnGate
+    priv arena: VenusArena
+    priv weights: Map<str, VenusWeight>
+    priv scratch: VenusScratch
+    priv layers: Vec<VenusLayerState>
+    priv ple_conv: MetalBuf
+    priv snapshots: Vec<VenusLayerState>
+    priv mark: Option<VenusMark> = .None
+    priv fd: i32
+    priv length: u64
+    priv ple_offset: u64
+    priv history: fall.core.Qwen4PleHistory
+    priv committed: u64 = 0
+    priv logical: u64 = 0
+    priv poisoned: bool = false
+    priv reads: u64 = 0
+    priv last_gpu_ns: u64 = 0
+}
+
+pub fn Qwen4Backbone.committed_len(s: Qwen4Backbone) -> u64 { s.committed }
+pub fn Qwen4Backbone.next_pos(s: Qwen4Backbone) -> u64 { s.logical }
+pub fn Qwen4Backbone.ple_reads(s: Qwen4Backbone) -> u64 { s.reads }
+
+priv fn venus_read(fd: i32, length: u64, start: u64, n: u64) -> Vec<u8> needs { SkyCuaFiles } fails { MetalError } {
+    match skycua_read_range(fd, length, start, n) {
+        .Ok(b) => move b,
+        .Err(_) => fail MetalError { message: "Venus GGUF short read" },
+    }
+}
+
+priv fn venus_header_read(fd: i32, length: u64) -> fall.core.GgufFile needs { SkyCuaFiles } fails { MetalError } {
+    let n = std.num.min(length, 16u64 * 1024 * 1024)
+    while n <= 128 * 1024 * 1024 {
+        let bytes = venus_read(fd, length, 0, n)?
+        match fall.core.gguf_parse_qwen4(bytes, length) {
+            .Ok(header) => return move header,
+            .NeedMore(next) => { n = next },
+            .Err(message) => fail MetalError { message: move message },
+        }
+    }
+    fail MetalError { message: "Oversized Venus GGUF header" }
+}
+
+priv fn venus_weights(mut a: VenusArena, file: fall.core.GgufFile, plan: fall.core.Qwen4ModelPlan,
+    fd: i32, length: u64) -> Map<str, VenusWeight> needs { SkyCuaFiles } fails { MetalError } {
+    // This is a CPU mapping, never a Metal no-copy allocation: even page
+    // padding around an active tensor cannot admit the adjacent PLE table.
+    let ptr = MetalPosix.mmap(sys_sym("mmap"), 0, length, 1, 2, fd, 0)
+    if ptr == 0xffffffffffffffff { fail MetalError { message: "Cannot map Venus GGUF" } }
+    defer { let _ = MetalPosix.munmap(sys_sym("munmap"), ptr, length) }
+    let weights = Map.new<str, VenusWeight>()
+    for name in file.tensor_names_in_order() {
+        let .Some(t) = plan.gpu_tensors.lookup(name) else { continue }
+        let ty = t.dtype
+        let expand = ty == fall.core.GGUF_TYPE_BF16 || ty == fall.core.GGUF_TYPE_F16
+        let b = venus_alloc(mut a, if expand { 2 * t.byte_len } else { t.byte_len })?
+        if expand {
+            let bytes = venus_read(fd, length, t.offset, t.byte_len)?
+            let values = Vec.with_capacity<f32>(t.byte_len / 2)
+            for i in 0u64..(t.byte_len / 2) {
+                let bits = std.bytes.load_u16_le(bytes, i * 2)
+                values.push(if ty == fall.core.GGUF_TYPE_BF16 { fall.core.bf16_to_f32(bits) } else { fall.core.fp16_to_f32(bits) })
+            }
+            venus_upload(b, 0, values)?
+            ty = 0
+        } else {
+            let _ = MetalPosix.memcpy(b.memcpy_fn, b.contents, ptr + t.offset, t.byte_len)
+        }
+        weights.insert(name.clone(), VenusWeight { buf: b, ty: ty, rows: t.d1.to_u32(), cols: t.d0.to_u32() })
+    }
+    weights
+}
+
+priv fn venus_align_q8(a: VenusArena, buffers: [MetalBuf]) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let e = a.gpu.begin_serial()?
+    for b in buffers {
+        if b.length%272 != 0 || b.length/272 > 0xffffffff { e.discard(); fail MetalError { message: "Invalid Venus Q8 tile" } }
+        venus_run(a,e,"align_q8",[b],[],(b.length/272).to_u32(),1,32)?
+    }
+    e.commit(); let _ = e.wait()?
+}
+
+priv fn venus_session(move a: VenusArena, move weights: Map<str, VenusWeight>, fd: i32, length: u64,
+    offset: u64, c: fall.core.Qwen4Config, gate: Qwen4GdnGate) -> Qwen4Backbone needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    errdefer venus_release(mut a)
+    let output = weights.lookup("output.weight") ?? fail MetalError { message: "No Venus output" }
+    let q8: Vec<MetalBuf> = []
+    let unique = Set.new<u64>()
+    for w in weights.values_view() {
+        if w.ty == 8 && unique.insert(w.buf.raw) { q8.push(w.buf) }
+    }
+    venus_align_q8(a, q8)?
+    a.writable_start = a.bufs.len()
+    let scratch = venus_scratch(mut a, output.rows.to_u64())?
+    let layers: Vec<VenusLayerState> = []
+    let snapshots: Vec<VenusLayerState> = []
+    for i in 0u64..c.active_layers {
+        if i % 4 == 3 {
+            layers.push(VenusLayerState { first: venus_alloc(mut a, 2048*512*4)?, second: venus_alloc(mut a, 2048*512*4)? })
+        } else {
+            let state = venus_alloc(mut a, 32*128*128*4)?
+            let history = venus_alloc(mut a, 3*8192*4)?
+            layers.push(VenusLayerState { first: state, second: history })
+            for b in [state, history] { snapshots.push(VenusLayerState { first: b, second: venus_alloc(mut a, b.length)? }) }
+        }
+    }
+    let ple = venus_alloc(mut a, 9*8192*4)?
+    for b in [ple, scratch.logits, scratch.best] {
+        snapshots.push(VenusLayerState { first: b, second: venus_alloc(mut a, b.length)? })
+    }
+    for i in a.writable_start..a.bufs.len() { a.bufs[i].zero()? }
+    a.residency = a.gpu.resident(a.bufs)?
+    Qwen4Backbone { gdn_gate: gate, arena: move a, weights: move weights, scratch: move scratch, layers: move layers,
+        snapshots: move snapshots, ple_conv: ple, fd: fd, length: length, ple_offset: offset,
+        history: fall.core.Qwen4PleHistory.new(c) }
+}
+
+pub fn Qwen4Backbone.open(gpu: MetalGpu, path: str, gate: Qwen4GdnGate = .Sigmoid) -> Qwen4Backbone needs { SkyCuaFiles, std.Unsafe } fails { MetalError } {
+    let (fd, length) = metal_open_file(path)?
+    errdefer { let _ = MetalPosix.close(sys_sym("close"), fd) }
+    let file = venus_header_read(fd, length)?
+    let c = match fall.core.Qwen4Config.parse(file) {
+        .Ok(config) => move config,
+        .Err(message) => fail MetalError { message: move message },
+    }
+    let plan = match fall.core.Qwen4ModelPlan.build(file, c) {
+        .Ok(model) => move model,
+        .Err(message) => fail MetalError { message: move message },
+    }
+    let a = venus_new(gpu)
+    let weights = {
+        errdefer venus_release(mut a)
+        venus_compile(mut a)?
+        venus_weights(mut a, file, plan, fd, length)?
+    }
+    venus_session(move a, move weights, fd, length, plan.cpu_only_ple.offset, c, gate)?
+}
+
+pub fn Qwen4Backbone.checkpoint(mut s: Qwen4Backbone) needs { MetalSystem } fails { MetalError } {
+    if s.poisoned { fail MetalError { message: "Invalid Venus session" } }
+    s.mark = .None
+    for pair in s.snapshots { pair.first.copy_to(0, pair.second, 0, pair.first.length)? }
+    s.mark = .Some(VenusMark { length: s.committed, pos: s.logical, prev: s.history.checkpoint() })
+}
+
+/// KV is append-only. Restoring its prefix length invalidates the suffix;
+/// the next branch overwrites those slots before attending to them.
+pub fn Qwen4Backbone.restore(mut s: Qwen4Backbone) needs { MetalSystem } fails { MetalError } {
+    let m = s.mark ?? fail MetalError { message: "No Venus checkpoint" }
+    s.poisoned = true
+    for pair in s.snapshots { pair.second.copy_to(0, pair.first, 0, pair.first.length)? }
+    s.history.restore(m.prev)
+    s.committed = m.length; s.logical = m.pos; s.poisoned = false
+}
+
+priv fn venus_scrub(mut s: Qwen4Backbone) -> Option<str> needs { MetalSystem } {
+    s.poisoned = true
+    s.mark = .None; s.committed = 0; s.logical = 0; s.reads = 0; s.last_gpu_ns = 0
+    s.history.purge_privacy()
+    let error: Option<str> = .None
+    for i in s.arena.writable_start..s.arena.bufs.len() { s.arena.bufs[i].zero_best_effort(mut error) }
+    error
+}
+
+pub fn Qwen4Backbone.purge_privacy(mut s: Qwen4Backbone) needs { MetalSystem } fails { MetalError } {
+    if venus_scrub(mut s) is .Some(message) { fail MetalError { message: move message } }
+    s.poisoned = false
+}
+
+pub fn Qwen4Backbone.release(mut s: Qwen4Backbone) needs { MetalSystem } {
+    let _ = venus_scrub(mut s)
+    venus_release(mut s.arena)
+    if s.fd >= 0 { let _ = MetalPosix.close(sys_sym("close"), s.fd); s.fd = -1 }
+}
+
+priv fn venus_rows(mut s: Qwen4Backbone, ids: [u32]) needs { SkyCuaFiles } fails { MetalError } {
+    let hashes = s.history.step_tokens(ids)
+    defer { for i in 0u64..hashes.len() { std.mem.volatile_zero_slice(mut hashes[i]) } }
+    let seen = Map.new<u64, u64>()
+    let buf = s.scratch.ple
+    for t in 0u64..hashes.len() {
+        for h in 0u64..16 {
+            let row = hashes[t][h]
+            let off = (16*t + h)*512
+            if seen.lookup(row) is .Some(src) { buf.copy_to(src, buf, off, 512)?; continue }
+            let bytes = venus_read(s.fd, s.length, s.ple_offset + row * 88, 88)?
+            defer std.mem.volatile_zero_slice(mut bytes)
+            let .Ok(v) = fall.core.gguf_dequant_q5_0_row(bytes, 128) else { fail MetalError { message: "Invalid PLE row" } }
+            defer std.mem.volatile_zero_slice(mut v)
+            venus_upload(buf, off, v)?
+            seen.insert(row, off)
+            s.reads += 1
+        }
+    }
+}
+
+priv fn venus_w(s: Qwen4Backbone, e: MetalEnc, name: str) -> VenusWeight needs { MetalSystem } fails { MetalError } {
+    let .Some(w) = s.weights.lookup(name) else { e.discard(); fail MetalError { message: "Missing Venus weight: $name" } }
+    w
+}
+
+priv fn venus_project(s: Qwen4Backbone, e: MetalEnc, key: str, x: MetalBuf, y: MetalBuf, n: u32, op: u32 = 0) needs { MetalSystem } fails { MetalError } {
+    let w = venus_w(s, e, "${key}.weight")?
+    venus_mat(s.arena, e, s.scratch, w, x, y, n, op)?
+}
+
+priv fn venus_norm(s: Qwen4Backbone, e: MetalEnc, key: str, x: MetalBuf, y: MetalBuf, n: u32) needs { MetalSystem } fails { MetalError } {
+    let w = venus_w(s, e, "${key}.weight")?
+    venus_run(s.arena, e, "grouped", [x, w.buf, y], [], n*4, 1, 256)?
+}
+
+priv fn venus_mix(s: Qwen4Backbone, e: MetalEnc, p: str, n: u32, output: bool) needs { MetalSystem } fails { MetalError } {
+    let t = s.scratch
+    venus_norm(s, e, "${p}_norm", t.res, t.xn, n)?
+    e.barrier()
+    let down = if output { "${p}_down" } else { "${p}_down_inject" }
+    if n == 1 && !output {
+        let w = venus_w(s, e, "${down}.weight")?
+        venus_run(s.arena, e, "hc_down", [w.buf, t.xn, t.lo, t.inject], [], 260, 1, 256)?
+        e.barrier()
+    } else {
+        venus_project(s, e, down, t.xn, t.lo, n)?
+        e.barrier()
+        venus_run(s.arena, e, "low", [t.lo, t.inject], [if output { 256u32 } else { 260u32 }], 1, n, 256)?
+        e.barrier()
+    }
+    venus_project(s, e, "${p}_up", t.lo, t.gate, n, if output { 0u32 } else { 5u32 })?
+    e.barrier()
+    venus_run(s.arena, e, "collapse", [t.xn, t.gate, t.x], [], 8, n, 256)?
+    e.barrier()
+}
+
+priv fn venus_ple(s: Qwen4Backbone, e: MetalEnc, n: u32) needs { MetalSystem } fails { MetalError } {
+    let t = s.scratch
+    venus_project(s, e, "blk.1.ple_key", t.ple, t.packed, n)?
+    e.barrier()
+    venus_norm(s, e, "blk.1.ple_norm_key", t.packed, t.xn, n)?
+    venus_norm(s, e, "blk.1.ple_norm_query", t.res, t.conv, n)?
+    venus_project(s, e, "blk.1.ple_value", t.ple, t.y, n)?
+    e.barrier()
+    venus_run(s.arena, e, "ple_gate", [t.xn, t.conv, t.y, t.gate], [], n*4, 1, 32)?
+    e.barrier()
+    venus_norm(s, e, "blk.1.ple_norm_conv", t.gate, t.xn, n)?
+    e.barrier()
+    let w = venus_w(s, e, "blk.1.ple_conv1d.weight")?
+    venus_run(s.arena, e, "causal", [t.xn, w.buf, s.ple_conv, t.res, t.gate], [n, 3], 32, 1, 256)?
+    e.barrier()
+}
+
+priv fn venus_delta(s: Qwen4Backbone, e: MetalEnc, p: str, state: VenusLayerState, n: u32) needs { MetalSystem } fails { MetalError } {
+    let t = s.scratch
+    venus_project(s, e, "${p}attn_qkv_gate", t.x, t.packed, n)?
+    venus_project(s, e, "${p}ssm_beta_alpha", t.x, t.ba, n)?
+    e.barrier()
+    let w = venus_w(s, e, "${p}ssm_conv1d.weight")?
+    venus_run(s.arena, e, "causal", [t.packed, w.buf, state.second, t.conv, t.gate], [n, 1], 32, 1, 256)?
+    e.barrier()
+    let a = venus_w(s, e, "${p}ssm_a")?
+    let dt = venus_w(s, e, "${p}ssm_dt.bias")?
+    venus_run(s.arena, e, "prepare", [t.conv, t.ba, a.buf, dt.buf, t.q, t.k, t.rates], [], 32, n, 32)?
+    e.barrier()
+    venus_run(s.arena, e, "delta", [state.first, t.q, t.k, t.conv, t.rates, t.core], [n], 32, 32, 128)?
+    e.barrier()
+    let norm = venus_w(s, e, "${p}ssm_norm.weight")?
+    venus_run(s.arena, e, "z_norm", [t.core, t.packed, norm.buf], [if s.gdn_gate == .Silu { 1u32 } else { 0u32 }], n*32, 1, 32)?
+    e.barrier()
+    venus_project(s, e, "${p}ssm_out", t.core, t.y, n)?
+    e.barrier()
+}
+
+priv fn venus_attend(s: Qwen4Backbone, e: MetalEnc, p: str, state: VenusLayerState, n: u32) needs { MetalSystem } fails { MetalError } {
+    let t = s.scratch
+    venus_project(s, e, "${p}attn_q", t.x, t.packed, n)?
+    venus_project(s, e, "${p}attn_k", t.x, t.kraw, n)?
+    venus_project(s, e, "${p}attn_v", t.x, t.v, n)?
+    e.barrier()
+    let qn = venus_w(s, e, "${p}attn_q_norm.weight")?
+    let kn = venus_w(s, e, "${p}attn_k_norm.weight")?
+    venus_run(s.arena, e, "rope", [t.packed, t.kraw, t.v, qn.buf, kn.buf, t.q, t.gate, state.first, state.second, t.pos], [s.committed.to_u32()], 18, n, 32)?
+    e.barrier()
+    venus_run(s.arena, e, "attend", [t.q, t.gate, state.first, state.second, t.core], [s.committed.to_u32()], 16, n, 256)?
+    e.barrier()
+    venus_project(s, e, "${p}attn_output", t.core, t.y, n)?
+    e.barrier()
+}
+
+priv fn venus_moe(s: Qwen4Backbone, e: MetalEnc, p: str, n: u32) needs { MetalSystem } fails { MetalError } {
+    let t = s.scratch
+    // Shared projections do not consume the routed inputs. Overlap them
+    // with the low-occupancy router and the indirect expert dispatches.
+    venus_project(s, e, "${p}ffn_gate_inp", t.x, t.router, n)?
+    venus_project(s, e, "${p}ffn_gate_inp_shexp", t.x, t.shared_gate, n)?
+    venus_project(s, e, "${p}ffn_gate_shexp", t.x, t.shared_up, n)?
+    e.barrier()
+    venus_run(s.arena, e, "route", [t.router, t.experts, t.prob], [], n, 1, 256)?
+    venus_project(s, e, "${p}ffn_up_shexp", t.x, t.shared_up, n, 1)?
+    e.barrier()
+    if n > 1 {
+        venus_run(s.arena, e, "group_routes", [t.experts, t.perm, t.tiles], [8*n, 8*n], 1, 1, 256)?
+        e.barrier()
+    }
+    venus_project(s, e, "${p}ffn_down_shexp", t.shared_up, t.shared, n)?
+    venus_project(s, e, "${p}ffn_gate_exps", t.x, t.up, n, 2)?
+    e.barrier()
+    venus_project(s, e, "${p}ffn_up_exps", t.x, t.up, n, 3)?
+    e.barrier()
+    venus_project(s, e, "${p}ffn_down_exps", t.up, t.down, n, 4)?
+    e.barrier()
+    venus_run(s.arena, e, "reduce_moe", [t.down, t.prob, t.shared, t.shared_gate, t.y], [], 8, n, 256)?
+    e.barrier()
+}
+
+priv fn venus_encode(s: Qwen4Backbone, n: u32, visual: bool, readout: bool) -> MetalSpan needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let t = s.scratch
+    let e = s.arena.gpu.begin()?
+    let emb = venus_w(s, e, "token_embd.weight")?
+    venus_run(s.arena, e, "embed", [emb.buf, t.ids, t.vision, t.res], [if visual { 1u32 } else { 0u32 }], 8, n, 256)?
+    e.barrier()
+    for i in 0u64..s.layers.len() {
+        let p = "blk.${i}."
+        if i == 1 { venus_ple(s, e, n)? }
+        venus_mix(s, e, "${p}hc_attn", n, false)?
+        if i % 4 == 3 { venus_attend(s, e, p, s.layers[i], n)? }
+        else { venus_delta(s, e, p, s.layers[i], n)? }
+        venus_run(s.arena, e, "combine", [t.res, t.y, t.inject], [], 32*n, 1, 256)?
+        e.barrier()
+        venus_mix(s, e, "${p}hc_ffn", n, false)?
+        venus_moe(s, e, p, n)?
+        venus_run(s.arena, e, "combine", [t.res, t.y, t.inject], [], 32*n, 1, 256)?
+        e.barrier()
+    }
+    if readout {
+        venus_mix(s, e, "output_hc", n, true)?
+        let out = venus_w(s, e, "output.weight")?
+        let .Some(pipe) = s.arena.kernels.lookup("greedy") else { e.discard(); fail MetalError { message: "Missing output pipeline" } }
+        e.pipeline(pipe)
+        e.buffer(0, out.buf, 0)?
+        e.buffer(1, t.x, (n.to_u64()-1)*2048*4)?
+        e.buffer(2, t.logits, 0)?
+        // The final router scratch is dead. Reuse it for the 256 argmax keys.
+        e.buffer(3, t.router, 0)?
+        e.u32s(4, [out.rows])?
+        e.dispatch(256, 1, 1, 256, 1, 1)?
+        e.barrier()
+        venus_run(s.arena, e, "best", [t.router, t.best], [], 1, 1, 32)?
+    }
+    e.commit()
+    e.wait()?
+}
+
+pub fn Qwen4Backbone.require_room(s: Qwen4Backbone, budget: u64) fails { MetalError } {
+    if s.poisoned || s.fd < 0 { fail MetalError { message: "Invalid Venus session" } }
+    if budget > 2048 - s.committed { fail MetalError { message: "Venus Wave 1 supports 2048 physical tokens; QSA required" } }
+}
+
+priv fn venus_forward(mut s: Qwen4Backbone, ids: [u32], vision: [f32], positions: [u32], abort: () -> bool) -> u32 needs { SkyCuaFiles, std.Unsafe } fails { MetalError } {
+    s.require_room(ids.len())?
+    if ids.is_empty() { fail MetalError { message: "Empty Venus batch" } }
+    let visual = !vision.is_empty()
+    let vocab = s.scratch.logits.length / 4
+    if visual {
+        if vision.len() != ids.len()*2048 || positions.len() != ids.len()*3 { fail MetalError { message: "Invalid Venus visual batch" } }
+        for value in vision { if !value.is_finite() { fail MetalError { message: "Nonfinite visual input" } } }
+    } else {
+        for id in ids { if id.to_u64() >= vocab { fail MetalError { message: "Venus token outside vocabulary" } } }
+    }
+    let pos = s.logical
+    if visual {
+        for axis in positions { pos = std.num.max(pos, axis.to_u64()+1) }
+    } else { pos += ids.len() }
+    if pos > 1048576 { fail MetalError { message: "Venus logical position overflow" } }
+    // Never publish a partially encoded session after an I/O or GPU failure.
+    errdefer { s.poisoned = true }
+    if s.committed == 0 { s.history.restore([248044, 248044]) }
+    let start = 0u64
+    while start < ids.len() {
+        if abort() { fail MetalError { message: "cancelled" } }
+        let end = std.num.min(start + VENUS_CHUNK, ids.len())
+        let tokens = Vec.with_capacity<u8>((end-start)*4)
+        defer std.mem.volatile_zero_slice(mut tokens)
+        let coords = Vec.with_capacity<u8>((end-start)*12)
+        defer std.mem.volatile_zero_slice(mut coords)
+        for i in start..end {
+            tokens.push_u32_le(ids[i])
+            for axis in 0u64..3 { coords.push_u32_le(if visual { positions[3*i+axis] } else { (s.logical+i).to_u32() }) }
+        }
+        s.scratch.ids.write(0, tokens)?
+        s.scratch.pos.write(0, coords)?
+        if visual { venus_upload(s.scratch.vision, 0, vision[start*2048..end*2048])? }
+        venus_rows(mut s, ids[start..end])?
+        let span = venus_encode(s, (end-start).to_u32(), visual, end == ids.len())?
+        s.last_gpu_ns = if span.end_ns > span.start_ns { span.end_ns - span.start_ns } else { 0u64 }
+        s.committed += end-start
+        start = end
+    }
+    s.logical = pos
+    let result = Vec.filled(4, 0u8)
+    s.scratch.best.read(0, mut result)?
+    let token = std.bytes.load_u32_le(result, 0)
+    if token.to_u64() >= vocab { fail MetalError { message: "Nonfinite Venus output" } }
+    token
+}
+
+pub fn Qwen4Backbone.prefill_tokens(mut s: Qwen4Backbone, tokens: [u32]) -> u32 needs { SkyCuaFiles, std.Unsafe } fails { MetalError } {
+    venus_forward(mut s, tokens, [], [], { => false })?
+}
+
+pub fn Qwen4Backbone.step_token(mut s: Qwen4Backbone, token: u32) -> u32 needs { SkyCuaFiles, std.Unsafe } fails { MetalError } {
+    s.prefill_tokens([token])?
+}
+
+/// Positions are flattened (time, height, width) triples in embedding order.
+pub fn Qwen4Backbone.prefill_vision(mut s: Qwen4Backbone, embeddings: [f32], positions: [u32]) -> u32 needs { SkyCuaFiles, std.Unsafe } fails { MetalError } {
+    let count = embeddings.len()/2048
+    s.require_room(count)?
+    let ids = Vec.filled(count, 248056u32)
+    defer std.mem.volatile_zero_slice(mut ids)
+    venus_forward(mut s, ids, embeddings, positions, { => false })?
+}
+
+pub fn Qwen4Backbone.logits(s: Qwen4Backbone) -> Vec<f32> needs { MetalSystem } fails { MetalError } {
+    s.require_room(0)?
+    let y = Vec.filled(s.scratch.logits.length/4, 0.0f32)
+    s.scratch.logits.read_f32(0, mut y)?
+    y
+}
+
+/// Independent CPU readout for callers that already need host logits.
+pub fn qwen4_backbone_argmax(logits: [f32]) -> Option<u32> {
+    if logits.is_empty() || logits.len() > 0xffffffff { return .None }
+    let winner = 0u64
+    for i in 0u64..logits.len() {
+        if !logits[i].is_finite() { return .None }
+        if logits[i] > logits[winner] { winner = i }
+    }
+    .Some(winner.to_u32())
+}
+
+/// Greedy decoding copies only the winning 32-bit ID out of shared memory.
+pub fn Qwen4Backbone.step_token_greedy(mut s: Qwen4Backbone, token: u32) -> Result<u32, str> needs { SkyCuaFiles, std.Unsafe } {
+    let id = s.step_token(token) catch { MetalError { message } => return .Err(move message) }
+    .Ok(id)
+}
+
+/// Row-major merged visual grid. All patches share the time coordinate;
+/// the following text starts at base + max(grid_rows, grid_cols).
+pub fn Qwen4Backbone.prefill_visual_embeddings(mut s: Qwen4Backbone, embs: [f32], grid_rows: u64, grid_cols: u64) -> Result<u32, str> needs { SkyCuaFiles, std.Unsafe } {
+    if grid_rows == 0 || grid_cols == 0 || grid_rows > 2048 / grid_cols { return .Err("Invalid Venus visual grid (maximum 2048 tokens)") }
+    let count = grid_rows * grid_cols
+    s.require_room(count) catch { MetalError { message } => return .Err(move message) }
+    if embs.len() != count * 2048 { return .Err("Invalid Venus visual embedding length") }
+    let base = s.logical.to_u32()
+    let pos = Vec.with_capacity<u32>(3 * count)
+    for i in 0u64..count {
+        pos.push(base); pos.push(base + (i/grid_cols).to_u32()); pos.push(base + (i%grid_cols).to_u32())
+    }
+    let id = s.prefill_vision(embs, pos) catch { MetalError { message } => return .Err(move message) }
+    .Ok(id)
+}

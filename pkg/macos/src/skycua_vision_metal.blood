@@ -59,7 +59,7 @@ priv fn SkyCuaLoader.pair(mut l: SkyCuaLoader, name: str, dims: [u64]) -> SkyCua
     SkyCuaPair { weight: l.tensor("$name.weight", dims, dims.len() > 1)?, bias: l.tensor("$name.bias", [dims[0]], false)? }
 }
 
-priv fn SkyCuaLoader.load_vision(mut l: SkyCuaLoader) -> SkyCuaWeights needs { SkyCuaFiles } fails { MetalError } {
+priv fn SkyCuaLoader.load_vision(mut l: SkyCuaLoader, out_dim: u64) -> SkyCuaWeights needs { SkyCuaFiles } fails { MetalError } {
     let blocks: Vec<SkyCuaBlock> = []
     for i in 0u64..27 {
         let prefix = "blocks.$i"
@@ -72,13 +72,13 @@ priv fn SkyCuaLoader.load_vision(mut l: SkyCuaLoader) -> SkyCuaWeights needs { S
     SkyCuaWeights {
         patch: l.pair("patch_embed.proj", [1152,3,2,16,16])?, position: l.tensor("pos_embed.weight", [2304,1152], false)?,
         blocks: move blocks, norm: l.pair("merger.norm", [1152])?, up: l.pair("merger.linear_fc1", [4608,4608])?,
-        down: l.pair("merger.linear_fc2", [5120,4608])?,
+        down: l.pair("merger.linear_fc2", [out_dim,4608])?,
     }
 }
 
 pub struct SkyCuaVisionMetal {
     priv gpu: MetalGpu, priv weights: SkyCuaPool, priv residency: u64, priv params: SkyCuaWeights
-    priv pool: SkyCuaPool, priv state: OmniVisionState, priv capacity: u32
+    priv pool: SkyCuaPool, priv state: OmniVisionState, priv capacity: u32, pub out_dim: u64
     priv pack: MetalPipe, priv linear: MetalPipe, priv position: MetalPipe, priv rope: MetalPipe
     priv attention: MetalPipe, priv norm: MetalPipe
     priv pixels: MetalBuf, priv packed: MetalBuf, priv tmp: MetalBuf, priv hidden: MetalBuf
@@ -92,7 +92,7 @@ priv fn SkyCuaPool.skycua_pipe(mut p: SkyCuaPool, lib: MetalLib, name: str) -> M
     pipe
 }
 
-priv fn skycua_build(gpu: MetalGpu, move weights: SkyCuaPool, move params: SkyCuaWeights, capacity: u32) -> SkyCuaVisionMetal needs { MetalSystem, std.Unsafe } fails { MetalError } {
+priv fn skycua_build(gpu: MetalGpu, move weights: SkyCuaPool, move params: SkyCuaWeights, capacity: u32, out_dim: u64) -> SkyCuaVisionMetal needs { MetalSystem, std.Unsafe } fails { MetalError } {
     errdefer weights.sky_release()
     let n = capacity.to_u64()
     if n == 0 || n > 0xffffffffu64 / 4304 || n % 4 != 0 { fail MetalError { message: "Invalid SkyCUA capacity" } }
@@ -103,14 +103,14 @@ priv fn skycua_build(gpu: MetalGpu, move weights: SkyCuaPool, move params: SkyCu
     errdefer p.sky_release()
     let row = n * 1152 * 4
     SkyCuaVisionMetal {
-        gpu, residency, capacity, state: .Ready,
+        gpu, residency, capacity, out_dim, state: .Ready,
         pack: p.skycua_pipe(lib, "omni_vision_cast4")?, linear: p.skycua_pipe(lib, "skycua_linear4")?,
         position: p.skycua_pipe(lib, "skycua_position")?, rope: p.skycua_pipe(lib, "skycua_rope")?,
         attention: p.sky_base_pipe("omni_vision_attention", 128)?, norm: p.sky_base_pipe("omni_vision_norm", 128)?,
         pixels: p.sky_buffer(n*1536*4)?, packed: p.sky_buffer(n*4304*2)?,
         tmp: p.sky_buffer(row)?, hidden: p.sky_buffer(n*4304*4)?,
         q: p.sky_buffer(row)?, k: p.sky_buffer(row)?, v: p.sky_buffer(row)?,
-        pre: p.sky_buffer(row)?, output: p.sky_buffer(n*5120)?,
+        pre: p.sky_buffer(row)?, output: p.sky_buffer(n*out_dim)?,
         params: move params, weights: move weights, pool: move p,
     }
 }
@@ -121,8 +121,9 @@ pub fn skycua_vision_open(model_dir: str, capacity: u32) -> SkyCuaVisionMetal ne
     let path = "$model_dir/backbone/model-00001-of-00018.safetensors"
     let .Ok(header) = skycua_header(path) else { fail MetalError { message: "Cannot load SkyCUA visual header" } }
     let loader = SkyCuaLoader { path, header, pool: SkyCuaPool { gpu, buffers: [], pipes: [], lib4: .None } }
-    let params = try { loader.load_vision()? } catch { MetalError { message } => { loader.pool.sky_release(); fail MetalError { message } } }
-    skycua_build(gpu, move loader.pool, move params, capacity)?
+    let out_dim = 5120u64
+    let params = try { loader.load_vision(out_dim)? } catch { MetalError { message } => { loader.pool.sky_release(); fail MetalError { message } } }
+    skycua_build(gpu, move loader.pool, move params, capacity, out_dim)?
 }
 
 pub fn SkyCuaVisionMetal.purge_privacy(mut m: SkyCuaVisionMetal) needs { MetalSystem, std.Unsafe } fails { MetalError } {
@@ -224,13 +225,12 @@ priv fn skycua_encode_commands(m: SkyCuaVisionMetal, e: MetalEnc, h: u32, w: u32
     // contiguous, so the pre-shuffle LayerNorm needs no subsequent copy.
     skycua_norm(m, e, m.params.norm, n)?
     skycua_project(m, e, m.tmp, m.params.up, m.hidden, n / 4, 4608, 4608, 3)?
-    skycua_project(m, e, m.hidden, m.params.down, m.output, n / 4, 4608, 5120, 0)?
+    skycua_project(m, e, m.hidden, m.params.down, m.output, n / 4, 4608, m.out_dim.to_u32(), 0)?
 }
 
 pub struct SkyCuaVisionOutput { pub pre_merger: Vec<f32>, pub merged: Vec<f32> }
 
-/// The caller owns both readbacks and the input and must wipe them on purge.
-pub fn SkyCuaVisionMetal.encode(mut m: SkyCuaVisionMetal, pixels: [f32], h: u32, w: u32) -> SkyCuaVisionOutput needs { MetalSystem, SkyCuaFileApi, std.Unsafe } fails { MetalError } {
+priv fn SkyCuaVisionMetal.encode_frame(mut m: SkyCuaVisionMetal, pixels: [f32], h: u32, w: u32, read_pre: bool) -> SkyCuaVisionOutput needs { MetalSystem, SkyCuaFileApi, std.Unsafe } fails { MetalError } {
     let n = h.to_u64() * w.to_u64()
     if m.state != .Ready || n == 0 || n > m.capacity.to_u64() || h % 2 != 0 || w % 2 != 0 || pixels.len() != n * 1536 {
         fail MetalError { message: "Invalid SkyCUA frame or encoder state" }
@@ -242,14 +242,25 @@ pub fn SkyCuaVisionMetal.encode(mut m: SkyCuaVisionMetal, pixels: [f32], h: u32,
     skycua_encode_commands(m, e, h, w)?
     e.commit()
     let _ = e.wait()?
-    let pre_merger = Vec.filled(n * 1152, 0.0f32)
-    let merged = Vec.filled(n / 4 * 5120, 0.0f32)
+    let pre_merger = Vec.filled(if read_pre { n * 1152 } else { 0 }, 0.0f32)
+    let merged = Vec.filled(n / 4 * m.out_dim, 0.0f32)
     errdefer std.mem.volatile_zero_slice(mut pre_merger)
     errdefer std.mem.volatile_zero_slice(mut merged)
-    m.pre.read_f32(0, mut pre_merger)?
+    if read_pre { m.pre.read_f32(0, mut pre_merger)? }
     m.output.read_f32(0, mut merged)?
     m.state = .Ready
     SkyCuaVisionOutput { pre_merger, merged }
+}
+
+/// The caller owns both readbacks and the input and must wipe them on purge.
+pub fn SkyCuaVisionMetal.encode(mut m: SkyCuaVisionMetal, pixels: [f32], h: u32, w: u32) -> SkyCuaVisionOutput needs { MetalSystem, SkyCuaFileApi, std.Unsafe } fails { MetalError } {
+    m.encode_frame(pixels, h, w, true)?
+}
+
+/// Skip the pre-merger readback. The caller must wipe the input and returned rows on purge.
+pub fn SkyCuaVisionMetal.encode_merged_only(mut m: SkyCuaVisionMetal, pixels: [f32], grid_h: u32, grid_w: u32) -> Result<Vec<f32>, str> needs { MetalSystem, SkyCuaFileApi, std.Unsafe } {
+    let result = m.encode_frame(pixels, grid_h, grid_w, false) catch { MetalError { message } => return .Err(move message) }
+    .Ok(move result.merged)
 }
 
 pub struct SkyCuaPixels { pub grid_h: u32, pub grid_w: u32, pub pixels: Vec<f32> }
@@ -286,4 +297,78 @@ pub fn skycua_preprocess(rgb: [u8], width: u32, height: u32) -> Result<SkyCuaPix
         }
     }
     .Ok(SkyCuaPixels { grid_h: gh.to_u32(), grid_w: gw.to_u32(), pixels })
+}
+
+// GGUF [16,16,3,1152] has X fastest. Each (output, channel) owns
+// one contiguous 16x16 half plane in each of the two temporal tensors.
+priv fn skycua_interleave_patch(src: MetalBuf, first: u64, second: u64, dst: MetalBuf) needs { MetalSystem } fails { MetalError } {
+    for plane in 0u64..(1152*3) {
+        src.copy_to(first + plane*512, dst, plane*1024, 512)?
+        src.copy_to(second + plane*512, dst, plane*1024 + 512, 512)?
+    }
+}
+
+priv struct SkyCuaGgufLoader { src: MetalBuf, file: fall.core.GgufFile, pool: SkyCuaPool }
+
+priv fn SkyCuaGgufLoader.upload(mut l: SkyCuaGgufLoader, offset: u64, bytes: u64) -> MetalBuf needs { MetalSystem } fails { MetalError } {
+    let dst = l.pool.sky_buffer(bytes)?
+    l.src.copy_to(offset, dst, 0, bytes)?
+    dst
+}
+
+// GGUF [in,out] is already the contiguous [out,in] matrix used by linear4.
+priv fn SkyCuaGgufLoader.gguf_pair(mut l: SkyCuaGgufLoader, name: str, dims: [u64]) -> SkyCuaPair needs { MetalSystem } fails { MetalError } {
+    let offsets = omni_vision_pair(l.file, l.src.length, name, dims)?
+    let rows = dims[dims.len()-1]
+    let bytes = if dims.len() == 1 { rows*4 } else { rows*dims[0]*2 }
+    SkyCuaPair { weight: l.upload(offsets.weight, bytes)?, bias: l.upload(offsets.bias, rows*4)? }
+}
+
+priv fn SkyCuaGgufLoader.gguf_vision(mut l: SkyCuaGgufLoader, out_dim: u64) -> SkyCuaWeights needs { MetalSystem } fails { MetalError } {
+    let patch = omni_vision_pair(l.file, l.src.length, "v.patch_embd", [16,16,3,1152])?
+    let second = omni_gguf_tensor_offset(l.file, l.src.length, "v.patch_embd.weight.1", fall.core.GGUF_TYPE_F16, [16,16,3,1152])?
+    let weight = l.pool.sky_buffer(1152*1536*2)?
+    skycua_interleave_patch(l.src, patch.weight, second, weight)?
+    let bias = l.upload(patch.bias, 1152*4)?
+    // 2304 contiguous rows of 1152 floats, no transpose.
+    let pos = omni_gguf_tensor_offset(l.file, l.src.length, "v.position_embd.weight", fall.core.GGUF_TYPE_F32, [1152,2304])?
+    let position = l.upload(pos, 1152*2304*4)?
+    let blocks: Vec<SkyCuaBlock> = []
+    for i in 0u64..27 {
+        let prefix = "v.blk.$i"
+        blocks.push(SkyCuaBlock {
+            norm1: l.gguf_pair("$prefix.ln1", [1152])?, qkv: l.gguf_pair("$prefix.attn_qkv", [1152,3456])?,
+            proj: l.gguf_pair("$prefix.attn_out", [1152,1152])?, norm2: l.gguf_pair("$prefix.ln2", [1152])?,
+            up: l.gguf_pair("$prefix.ffn_up", [1152,4304])?, down: l.gguf_pair("$prefix.ffn_down", [4304,1152])?,
+        })
+    }
+    SkyCuaWeights {
+        patch: SkyCuaPair { weight, bias }, position, blocks: move blocks,
+        norm: l.gguf_pair("v.post_ln", [1152])?, up: l.gguf_pair("mm.0", [4608,4608])?,
+        down: l.gguf_pair("mm.2", [4608,out_dim])?,
+    }
+}
+
+priv fn skycua_open_projector(path: str) -> SkyCuaVisionMetal needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let gpu = MetalGpu.open_safe_math(omni_vision_msl())?
+    errdefer gpu.close()
+    let (src, _) = gpu.map_file(path)?
+    defer src.release()
+    let file = omni_gguf_read_header(src, 16 * 1024 * 1024)?
+    omni_gguf_validate_layout(file, src.length, "clip", 334)?
+    let out_dim = (file.kv_u32("clip.vision.projection_dim") ?? 0).to_u64()
+    if file.kv_str("clip.projector_type") != .Some("qwen3vl_merger") ||
+       file.kv_u32("clip.vision.block_count") != .Some(27) || file.kv_u32("clip.vision.embedding_length") != .Some(1152) ||
+       file.kv_u32("clip.vision.feed_forward_length") != .Some(4304) || file.kv_u32("clip.vision.attention.head_count") != .Some(16) ||
+       file.kv_u32("clip.vision.patch_size") != .Some(16) || file.kv_u32("clip.vision.spatial_merge_size") != .Some(2) ||
+       (out_dim != 2048 && out_dim != 5120) { fail MetalError { message: "Unsupported Qwen vision projector" } }
+    let loader = SkyCuaGgufLoader { src, file, pool: SkyCuaPool { gpu, buffers: [], pipes: [], lib4: .None } }
+    let params = try { loader.gguf_vision(out_dim)? } catch { MetalError { message } => { loader.pool.sky_release(); fail MetalError { message } } }
+    skycua_build(gpu, move loader.pool, move params, 4160, out_dim)?
+}
+
+/// Load a Qwen3-VL merger and tower from a standalone F16/F32 GGUF.
+pub fn skycua_vision_open_gguf(mmproj_path: str) -> Result<SkyCuaVisionMetal, str> needs { MetalSystem, std.Unsafe } {
+    let model = skycua_open_projector(mmproj_path) catch { MetalError { message } => return .Err(move message) }
+    .Ok(move model)
 }

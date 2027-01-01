@@ -1,0 +1,239 @@
+namespace fall.core
+
+// Venus has no BOS metadata. No BOS is inserted; endoftext is the padding
+// sentinel and all IDs from it onwards are added controls or unused padding.
+pub struct Qwen4Tok { priv codec: HybridMoeTok, pub eos_id: u32 }
+
+pub fn Qwen4Tok.from_gguf(file: GgufFile) -> Result<Qwen4Tok, str> needs {} {
+    if file.kv_str("tokenizer.ggml.model") != .Some("gpt2") || file.kv_u32("tokenizer.ggml.eos_token_id") != .Some(248046) ||
+       (file.kv_u32("tokenizer.ggml.padding_token_id") ?? 248044) != 248044 || file.kv_bool("tokenizer.ggml.add_bos_token") == .Some(true) {
+        return .Err("Wrong Venus tokenizer metadata")
+    }
+    let pre = file.kv_str("tokenizer.ggml.pre") ?? return .Err("Missing Venus pre-tokenizer")
+    let pre_kind: HybridMoePreKind = if pre == "qwen2" { .Qwen2 } else if pre == "qwen4" || pre == "qwen35" { .Qwen35 }
+        else { return .Err("Unsupported Venus pre-tokenizer") }
+    let tokens = file.kv_str_arena("tokenizer.ggml.tokens") ?? return .Err("Missing Venus vocabulary")
+    let merges = file.kv_str_arena("tokenizer.ggml.merges") ?? return .Err("Missing Venus BPE ranks")
+    let types = file.kv_u32_array("tokenizer.ggml.token_type") ?? []
+    if file.has_kv("tokenizer.ggml.token_type") && types.len() != tokens.len() { return .Err("Invalid Venus token types") }
+    let bpe = QwenBpe.new(tokens.bytes, tokens.starts, tokens.lens, merges.bytes, merges.starts, merges.lens, 248046)?
+    for (name, id) in [("<|endoftext|>",248044u32),("<|im_start|>",248045),("<|im_end|>",248046),
+            ("<|vision_start|>",248053),("<|vision_end|>",248054),("<|image_pad|>",248056),("<think>",248068),("</think>",248069),
+            ("Ċ",198),("ĊĊ",271)] {
+        if bpe.find_special_id(name) != .Some(id) { return .Err("Wrong Venus control: $name") }
+    }
+    let controls = Vec.with_capacity<bool>(tokens.len())
+    for i in 0u64..tokens.len() {
+        controls.push(i >= 248044 || (!types.is_empty() && types[i] != 1 && types[i] != 6))
+    }
+    for id in bpe.alphabet { if controls[id.to_u64()] { return .Err("Venus control aliases byte alphabet") } }
+    let codec = HybridMoeTok { bpe: move bpe, pre_kind, bos_id: 248044, eos_id: 248046, pad_id: 248044, controls: move controls }
+    .Ok(Qwen4Tok { codec: move codec, eos_id: 248046 })
+}
+
+pub fn Qwen4Tok.encode_untrusted(tok: Qwen4Tok, text: str) -> Vec<u32> needs {} { tok.codec.encode_untrusted(text) }
+
+pub struct Qwen4Utf8Stream { priv decoder: HybridMoeUtf8Stream }
+
+pub fn Qwen4Utf8Stream.new() -> Qwen4Utf8Stream { Qwen4Utf8Stream { decoder: HybridMoeUtf8Stream.new() } }
+
+pub fn Qwen4Utf8Stream.push_token(mut s: Qwen4Utf8Stream, tok: Qwen4Tok, id: u32) -> Result<str, str> needs {} {
+    if id == tok.eos_id || id == 248044 { return s.finish() }
+    if id.to_u64() >= tok.codec.controls.len() || (tok.codec.controls[id.to_u64()] && id != 248068 && id != 248069) {
+        s.decoder.clear()
+        return .Err("Unexpected Venus control or invalid token")
+    }
+    .Ok(s.decoder.push_token(tok.codec, id))
+}
+
+pub fn Qwen4Utf8Stream.finish(mut s: Qwen4Utf8Stream) -> Result<str, str> {
+    if !s.decoder.pending.is_empty() { s.decoder.clear(); return .Err("Incomplete UTF-8 at Venus stop") }
+    .Ok("")
+}
+
+@derive(Copy, Eq)
+pub enum Qwen4Template { LlamaGolden, GgufCompatibility }
+
+// Merged grids are supplied in message order: prior frames, current, crop.
+@derive(Copy)
+pub struct Qwen4Grid { pub rows: u64, pub cols: u64 }
+
+@derive(Copy)
+pub struct Qwen4ImageSlot {
+    pub image_start: u64, pub image_count: u64, pub grid_rows: u64, pub grid_cols: u64
+}
+
+pub struct Qwen4Prompt {
+    pub input_ids: Vec<u32> = []
+    pub pos_t: Vec<u32> = [], pub pos_h: Vec<u32> = [], pub pos_w: Vec<u32> = []
+    pub images: Vec<Qwen4ImageSlot> = []
+    pub total_prompt_tokens: u64 = 0, pub next_pos: u32 = 0
+    priv split: u64 = 0
+}
+
+pub fn Qwen4Prompt.static_prefix_tokens(p: Qwen4Prompt) -> [u32] from { p } { p.input_ids[0..p.split] }
+pub fn Qwen4Prompt.dynamic_suffix(p: Qwen4Prompt) -> [u32] from { p } { p.input_ids[p.split..p.input_ids.len()] }
+
+priv fn Qwen4Prompt.image(mut p: Qwen4Prompt, grids: [Qwen4Grid]) -> Result<(), str> {
+    if p.images.len() >= grids.len() { return .Err("Missing Venus image grid") }
+    let g = grids[p.images.len()]
+    if g.rows == 0 || g.cols == 0 || g.rows > 2048/g.cols { return .Err("Invalid Venus image grid") }
+    let count = g.rows*g.cols
+    if p.input_ids.len()+count+2 > 2048 { return .Err("Venus image exceeds dense context") }
+    p.input_ids.push(248053)
+    p.images.push(Qwen4ImageSlot { image_start: p.input_ids.len(), image_count: count, grid_rows: g.rows, grid_cols: g.cols })
+    for _ in 0u64..count { p.input_ids.push(248056) }
+    p.input_ids.push(248054)
+    .Ok(())
+}
+
+// Physical offsets count every PLE placeholder. Only the largest visual axis
+// advances the logical clock, including when several frames share a turn.
+priv fn Qwen4Prompt.positions(mut p: Qwen4Prompt) {
+    p.total_prompt_tokens = p.input_ids.len()
+    let i = 0u64
+    let slot = 0u64
+    while i < p.total_prompt_tokens {
+        let t = p.next_pos
+        if slot < p.images.len() && i == p.images[slot].image_start {
+            let image = p.images[slot]
+            for j in 0u64..image.image_count {
+                p.pos_t.push(t)
+                p.pos_h.push(t + (j/image.grid_cols).to_u32())
+                p.pos_w.push(t + (j%image.grid_cols).to_u32())
+            }
+            i += image.image_count
+            p.next_pos += std.num.max(image.grid_rows, image.grid_cols).to_u32()
+            slot += 1
+        } else {
+            p.pos_t.push(t); p.pos_h.push(t); p.pos_w.push(t)
+            p.next_pos += 1
+            i += 1
+        }
+    }
+}
+
+priv fn Qwen4Prompt.content(mut p: Qwen4Prompt, tok: Qwen4Tok, m: ModelMessage, grids: [Qwen4Grid], motion: bool, skip: u64) -> Result<(), str> {
+    let boundary = if motion { m.stable_len } else { 0u64 }
+    if boundary > m.text.len() || !m.text.is_char_boundary(boundary) { return .Err("Invalid Venus task boundary") }
+    let media = m.prior.len() > skip || !m.jpeg.is_empty() || !m.crop_jpeg.is_empty()
+    if media && m.role != "user" { return .Err("Unexpected media outside Venus user message") }
+    if boundary > 0 {
+        let prefix = tok.encode_untrusted(m.text[0..boundary])
+        if !media {
+            // A valid UTF-8 cut can still bisect a BPE merge. Never change
+            // single-shot tokenization just to make a larger checkpoint.
+            let whole = tok.encode_untrusted(m.text)
+            let common = 0u64
+            while common < prefix.len() && common < whole.len() && prefix[common] == whole[common] { common += 1 }
+            p.split = p.input_ids.len() + common
+            p.input_ids.append_move(move whole)
+            return .Ok(())
+        }
+        p.input_ids.append_move(move prefix)
+        p.split = p.input_ids.len()
+    }
+    for j in skip..m.prior.len() {
+        let prior = m.prior[j]
+        if prior.jpeg.is_empty() { return .Err("Missing Venus prior frame") }
+        p.input_ids.append_move(tok.encode_untrusted(prior.label))
+        p.image(grids)?
+    }
+    if !m.jpeg.is_empty() { p.image(grids)? }
+    if !m.crop_jpeg.is_empty() {
+        p.input_ids.append_move(tok.encode_untrusted(m.crop_label))
+        p.image(grids)?
+    }
+    let text: view str = if m.role == "assistant" { m.text.trim() } else { m.text[boundary..m.text.len()] }
+    p.input_ids.append_move(tok.encode_untrusted(text))
+    .Ok(())
+}
+
+/// LlamaGolden is the Blood Fall wire format. The GGUF compatibility Jinja
+/// additionally emits an effort system turn and uses adjacent think tags.
+pub fn qwen4_prompt(tok: Qwen4Tok, messages: [ModelMessage], grids: [Qwen4Grid], enable_thinking: bool,
+                    template: Qwen4Template = .LlamaGolden, skip_prior: u64 = 0) -> Result<Qwen4Prompt, str> needs {} {
+    if messages.is_empty() { return .Err("Empty Venus conversation") }
+    let p = Qwen4Prompt {}
+    let remaining = skip_prior
+    if template == .GgufCompatibility {
+        let effort = if enable_thinking { "xhigh" } else { "off" }
+        p.input_ids.push(248045)
+        p.input_ids.append_move(tok.encode_untrusted("system\nReasoning effort is set to $effort."))
+        p.input_ids.append_move([248046,198])
+    }
+    for i in 0u64..messages.len() {
+        let m = messages[i]
+        let role: view str = if m.role == "developer" { "system" } else { m.role }
+        if role != "user" && role != "assistant" && role != "system" && role != "tool" { return .Err("Invalid Venus role") }
+        p.input_ids.push(248045)
+        p.input_ids.append_move(tok.encode_untrusted("$role\n"))
+        if role == "assistant" { p.input_ids.append_move([248068,248069]) }
+        let motion = !enable_thinking && i == 1 && messages.len() == 2 && messages[0].role == "system" && role == "user"
+        let skip = std.num.min(remaining,m.prior.len())
+        remaining -= skip
+        p.content(tok, m, grids, motion, skip)?
+        if role == "tool" { p.input_ids.push(198) }
+        p.input_ids.append_move([248046,198])
+    }
+    if remaining != 0 || p.images.len() != grids.len() { return .Err("Unused Venus image grids") }
+    p.input_ids.push(248045)
+    p.input_ids.append_move(tok.encode_untrusted("assistant\n"))
+    p.input_ids.push(248068)
+    if template == .GgufCompatibility {
+        if !enable_thinking { p.input_ids.push(248069) }
+    } else if enable_thinking { p.input_ids.push(198) }
+    else { p.input_ids.append_move([271,248069,198]) }
+    if p.input_ids.len() > 2048 { return .Err("Venus prompt exceeds dense context") }
+    p.positions()
+    .Ok(move p)
+}
+
+/// Only a possible tag prefix survives a chunk boundary, never the reasoning
+/// body. Start inside reasoning when the planner prompt prefilled the opener.
+pub struct Qwen4ThinkFilter { priv depth: u64, priv pending: str = "", priv closed: bool = false }
+
+pub fn Qwen4ThinkFilter.new(enable_thinking: bool) -> Qwen4ThinkFilter {
+    Qwen4ThinkFilter { depth: if enable_thinking { 1 } else { 0 } }
+}
+
+pub fn Qwen4ThinkFilter.push(mut f: Qwen4ThinkFilter, delta: str) -> Result<str, str> needs {} {
+    if f.closed { return .Err("Venus filter closed") }
+    let text = std.mem.take(mut f.pending)
+    text.push(delta)
+    defer {
+        let bytes = std.bytes.Bytes.into_vec(std.text.into_bytes(move text))
+        std.mem.volatile_zero_slice(mut bytes)
+    }
+    let visible = ""
+    let at = 0u64
+    while at < text.len() {
+        let tag = text.find_from("<", at) ?? text.len()
+        if f.depth == 0 { visible.push(text[at..tag]) }
+        if tag == text.len() { break }
+        let tail = text[tag..text.len()]
+        if tail.starts_with("<think>") {
+            f.depth += 1
+            at = tag+7
+        } else if tail.starts_with("</think>") {
+            if f.depth == 0 { f.closed = true; return .Err("Unexpected Venus reasoning close") }
+            f.depth -= 1
+            at = tag+8
+        } else if "<think>".starts_with(tail) || "</think>".starts_with(tail) {
+            f.pending = tail.clone()
+            break
+        } else {
+            if f.depth == 0 { visible.push("<") }
+            at = tag+1
+        }
+    }
+    .Ok(move visible)
+}
+
+/// Require success before committing any parsed action.
+pub fn Qwen4ThinkFilter.finish(mut f: Qwen4ThinkFilter) -> Result<str, str> {
+    if f.closed { return .Err("Venus filter closed") }
+    f.closed = true
+    if f.depth != 0 || (!f.pending.is_empty() && f.pending != "<") { return .Err("Unclosed Venus reasoning") }
+    .Ok(std.mem.take(mut f.pending))
+}
