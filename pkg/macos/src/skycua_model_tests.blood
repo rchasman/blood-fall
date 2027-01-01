@@ -1,0 +1,408 @@
+namespace fall.macos
+
+test "skycua_model rejects invalid paths and honors explicit absolute model directories" {
+    provide { std.sys.Host } {
+        assert skycua_resolve_dir("relative") is .Err(_)
+        assert skycua_resolve_dir("/private/tmp/no-such-skycua-bundle") is .Err(_)
+        assert skycua_resolve_dir("/bin/sh") is .Err(_)
+        assert skycua_resolve_dir("/private/tmp") is .Ok("/private/tmp")
+        assert skycua_target(1280,835,1064960) == (1280u64,832u64)
+        let (w,h) = skycua_target(1280,835,262144)
+        assert w%32 == 0 && h%32 == 0 && w*h <= 262144 && w >= 608 && h >= 384
+    }
+}
+
+priv struct SkyEvalCase { task: str, jpg: str, label: str, prompt: str, width: u64, height: u64, x: u64, y: u64 }
+
+// Match eval_skycua.py: the first two distinct labels per Web task, then
+// truncate to six. Play uses the first screenshot of each three-frame group.
+priv fn sky_eval_cases(raw: str) -> Vec<SkyEvalCase> fails { std.json.Bad } {
+    let stream = std.json.Cursor.new(raw)
+    let .Some(root) = stream.next_doc()? else { return [] }
+    let web = root.field("web")?
+    let cases: Vec<SkyEvalCase> = []
+    while web.next_elem()? is .Some(item) {
+        let task = item.field("task")?.as_str()?
+        let label = item.field("label")?.as_str()?
+        let count = 0u64
+        for prev in cases {
+            if prev.task == task { count += 1; if prev.label == label { count = 2; break } }
+        }
+        if count >= 2 { continue }
+        let prompt = "Click the \"$label\" button/control."
+        cases.push(SkyEvalCase { task, label, prompt, jpg: item.field("jpg")?.as_str()?,
+            width: item.field("w")?.as_u64()?, height: item.field("h")?.as_u64()?, x: item.field("x")?.as_u64()?, y: item.field("y")?.as_u64()? })
+        if cases.len() == 6 { break }
+    }
+    let play = root.field("play")?
+    let index = 0u64
+    while play.next_elem()? is .Some(item) {
+        if index%3 == 0 {
+            cases.push(SkyEvalCase { task: item.field("task")?.as_str()?, label: "Play", prompt: item.field("prompt")?.as_str()?,
+                jpg: item.field("jpg")?.as_str()?, width: 0, height: 0, x: 0, y: 0 })
+        }
+        index += 1
+    }
+    move cases
+}
+
+priv fn sky_eval_error(c: SkyEvalCase, dsl: str) -> f64 {
+    if !dsl.starts_with("click ") { return -1.0 }
+    let parts = dsl.replace("click ", "").split(",")
+    if parts.len() != 2 { return -1.0 }
+    let x = (std.num.parse_u64(parts[0]) ?? return -1.0).to_f64()
+    let y = (std.num.parse_u64(parts[1]) ?? return -1.0).to_f64()
+    // The source dataset mixes screenshot pixels and Chrome screen pixels.
+    let dx = x-c.x.to_f64()
+    let dy = y-c.y.to_f64()
+    let sx = x*1440.0/c.width.to_f64()+80.0-c.x.to_f64()
+    let sy = y*960.0/c.height.to_f64()+40.0-c.y.to_f64()
+    (dx*dx+dy*dy).min(sx*sx+sy*sy).sqrt()
+}
+
+priv fn sky_eval_close(mut engine: SkyCuaEngine) needs { MetalSystem, std.Unsafe, std.sys.Stdio } {
+    if engine.close() is .Err(reason) { std.sys.Stdio.eprintln(reason) }
+}
+
+test "skycua_model real end-to-end Web and Play" {
+    provide { std.sys.Host, std.Unsafe, MetalSystem, SkyCuaFileApi } { provide { CaptureSystem } {
+        let dir = std.sys.Env.var("BLOODFALL_SKYCUA_DIR") ?? ""
+        let dataset = std.sys.Env.var("BLOODFALL_SKYCUA_DATASET") ?? ""
+        if dir.is_empty() || dataset.is_empty() { std.r#test.skip("Set BLOODFALL_SKYCUA_DIR and BLOODFALL_SKYCUA_DATASET"); return }
+        let cases = sky_eval_cases(std.sys.Fs.read_text(dataset)?)?
+        assert cases.len() == 10
+        let engine = match skycua_engine_open(dir) {
+            .Err(reason) => { std.sys.Stdio.eprintln(reason); assert false; return },
+            .Ok(model) => move model,
+        }
+        defer sky_eval_close(mut engine)
+        let hits = 0u64
+        for i in 0u64..cases.len() {
+            let c = cases[i]
+            let jpeg = std.sys.Fs.read(c.jpg)?
+            for cap in [1064960u64,262144u64] {
+                if i < 6 && cap != 1064960 { continue }
+                let start = std.perf.now_ns()
+                let response = engine.decide_jpeg(jpeg,c.prompt,.Browser,cap)
+                let ms = (std.perf.now_ns()-start).to_f64()/1e6
+                let result = match response {
+                    .Ok(.Act { dsl, .. }) => move dsl,
+                    .Ok(.Escalate { reason, .. }) => "Escalate:$reason",
+                    .Err(reason) => { std.sys.Stdio.eprintln(reason); assert false; return },
+                }
+                let label = c.label
+                let name = c.task
+                if i < 6 {
+                    let error = sky_eval_error(c,result)
+                    if error >= 0.0 && error <= 55.0 { hits += 1 }
+                    std.sys.Stdio.eprintln("SkyCUA Web $name $label: $result error_px=$error ms=$ms")
+                } else { std.sys.Stdio.eprintln("SkyCUA Play $name max_pixels=$cap: $result ms=$ms") }
+            }
+        }
+        assert engine.close() is .Ok(_)
+        assert hits == 6
+    } }
+}
+
+// Re-enter the native harness behind the same private socket and sandbox as
+// the CLI, without sending a real click or opening desktop permissions.
+test "skycua_model isolated host smoke" {
+    provide { std.Unsafe, std.sys.Host, std.sys.Threads.Live } { provide { DuplexWorkerSystem, std.os.KqueueSys, SkyCuaFileApi } {
+        if std.sys.Env.var("BLOODFALL_DUPLEX_CHILD") == .Some("1") {
+            skycua_child_main(3,std.sys.Env.var("BLOODFALL_DUPLEX_CHILD_VISION") ?? "")
+            return
+        }
+        if std.sys.Env.var("BLOODFALL_SKYCUA_IPC") != .Some("1") { std.r#test.skip("Set BLOODFALL_SKYCUA_IPC=1"); return }
+        let dir = std.sys.Env.var("BLOODFALL_SKYCUA_DIR") ?? fail NotFound {}
+        let dataset = std.sys.Env.var("BLOODFALL_SKYCUA_DATASET") ?? fail NotFound {}
+        let cases = sky_eval_cases(std.sys.Fs.read_text(dataset)?)?
+        let args = std.os.args()
+        assert args.len() == 1 && cases.len() == 10
+        let binary = duplex_worker_executable() ?? fail NotFound {}
+        let worker = duplex_worker_new(120000,30000)
+        assert duplex_worker_spawn_args(mut worker,[binary,args[0].clone()],"",dir)
+        let host = match skycua_attach(move worker,1064960) {
+            .Ok(value) => move value,
+            .Err(reason) => { std.sys.Stdio.eprintln(reason); fail NotFound {} },
+        }
+        defer host.close()
+        let msg = local_omni_message("user",cases[0].prompt)
+        msg.jpeg = std.sys.Fs.read(cases[0].jpg)?
+        let cfg = example_config("openai")
+        cfg.fast_model = SKYCUA_MODEL
+        provide { fall.core.Desktop.Fake, fall.core.Input.Fake, SkyHostClock, fall.core.Model.Fake } { provide { Model.SkyCua(host.handle(),false) } {
+            let id = fall.core.Model.start_stream(cfg,[move msg],false)?
+            let deadline = sys_now_ms()+35000
+            let received = false
+            loop {
+                assert sys_now_ms() < deadline
+                match fall.core.Model.poll_stream(id) {
+                    .Delta("") => continue,
+                    .Delta(text) => { std.sys.Stdio.eprintln(text); assert text == "click 226,203"; received = true },
+                    .Failed(reason) => { std.sys.Stdio.eprintln(reason); assert false; break },
+                    .Done(result) => { assert received && result.normal_stop; break },
+                }
+            }
+        } }
+    } }
+}
+
+priv layer SkyHostClock: fall.core.Clock needs { std.sys.Clock } {
+    fn now_ms() -> u64 { std.sys.Clock.now()/1000000 }
+    fn sleep_ms(ms: u64) { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+}
+
+priv fn sky_test_messages() -> Vec<fall.core.ModelMessage> {
+    let old = local_omni_message("user","Old instruction")
+    old.jpeg = [1,2]
+    let current = local_omni_message("user","Task: Move right\nRecent: click 7,8")
+    current.stable_len = "Task: Move right".len()
+    current.jpeg = [8,9]
+    current.crop_jpeg = [6,7]
+    [move old,move current]
+}
+
+priv fn sky_test_receive(handle: SkyCuaHandle) -> Option<LocalOmniJob> {
+    std.sync.Shared.with_mutex(handle.inner.box) { mut state => std.mem.take(mut state.pending) }
+}
+
+priv fn sky_test_click() -> Result<str,str> {
+    skycua_dsl(.Ok(.Act { dsl: "click 12,34", op: "click", h_op: 0.1, h_spatial: 0.2 }))
+}
+
+test "skycua_model routes the newest frame and wraps bit-63 cloud and planner IDs" {
+    let wake = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move wake)
+    let handle = SkyCuaHandle { inner: local_omni_mailbox(wake.sink()) }
+    defer local_omni_release(move handle.inner)
+    let cancelled = std.sync.Channel.new<u64>(3)
+    defer std.sync.Channel.release(move cancelled)
+    let sink = cancelled.sink()
+    defer std.sync.Sink.release(move sink)
+    provide { std.Unsafe } { provide { fall.core.Desktop.Fake, fall.core.Input.Fake, fall.core.Clock.Fake, LocalOmniInner(false,sink) } {
+        provide { Model.SkyCua(handle,false) } {
+            let cfg = example_config("openai")
+            cfg.fast_model = "collision"
+            let cloud = fall.core.Model.start_stream(cfg,[],false)?
+            assert cloud > 0 && cloud>>63 == 0
+            cfg.fast_model = SKYCUA_MODEL
+            let local = fall.core.Model.start_stream(cfg,sky_test_messages(),false)?
+            assert local>>63 == 1
+            let planner = fall.core.Model.start_stream(cfg,[],true)?
+            assert planner>>63 == 0 && cloud != planner
+            assert fall.core.Model.poll_stream(planner) is .Delta("planner")
+            assert fall.core.Model.try_poll_stream(local) is .Delta("")
+            let .Some(job) = sky_test_receive(handle) else { assert false; return }
+            assert job.id == local && job.messages.len() == 1
+            assert job.messages[0].jpeg == [8u8,9] && job.messages[0].text == "Move right"
+            skycua_publish(handle.inner,local,sky_test_click(),10.0,1280,835)
+            assert fall.core.Model.try_poll_stream(local) is .Delta("click 12,34")
+            assert fall.core.Model.poll_stream(local) is .Done(result) && result.normal_stop && result.full_text == "click 12,34"
+            fall.core.Model.cancel_stream(cloud)
+            fall.core.Model.cancel_stream(planner)
+            assert cancelled.try_recv() is .Ok(id) && id == (1u64<<63)+7
+            assert cancelled.try_recv() is .Ok(8)
+            assert fall.core.Model.start_decide(local_omni_decide()) == 9
+        }
+    } }
+}
+
+test "skycua_model strict routing fails closed for entropy errors and missing frames" {
+    let wake = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move wake)
+    let handle = SkyCuaHandle { inner: local_omni_mailbox(wake.sink()) }
+    defer local_omni_release(move handle.inner)
+    let cancelled = std.sync.Channel.new<u64>(1)
+    defer std.sync.Channel.release(move cancelled)
+    let sink = cancelled.sink()
+    defer std.sync.Sink.release(move sink)
+    provide { std.Unsafe } { provide { fall.core.Desktop.Fake, fall.core.Input.Fake, fall.core.Clock.Fake, LocalOmniInner(true,sink) } {
+        provide { Model.SkyCua(handle,true) } {
+            let cfg = example_config("openai")
+            let id = fall.core.Model.start_stream(cfg,sky_test_messages(),true)?
+            let _ = sky_test_receive(handle)
+            skycua_publish(handle.inner,id,skycua_dsl(.Ok(.Escalate { reason: "high_spatial_entropy", h_op: 0.2, h_spatial: 0.91 })),1.0,1280,835)
+            assert fall.core.Model.poll_stream(id) is .Failed("skycua:escalate:high_spatial_entropy")
+            let msgs = sky_test_messages()
+            msgs[1].jpeg.clear()
+            let third = fall.core.Model.start_stream(cfg,msgs,false)?
+            assert fall.core.Model.try_poll_stream(third) is .Failed("skycua:escalate:missing_frame")
+            let second = fall.core.Model.start_stream(cfg,sky_test_messages(),false)?
+            let _ = sky_test_receive(handle)
+            skycua_publish(handle.inner,second,skycua_dsl(.Ok(.Act { dsl: "click 1,2", op: "click", h_op: std.f32.NAN, h_spatial: 0.0 })),1.0,1280,835)
+            assert fall.core.Model.try_poll_stream(second) is .Failed("skycua:worker_failed")
+            assert fall.core.Model.start_decide(local_omni_decide()) == 0
+        }
+    } }
+}
+
+test "skycua_model vision and stop epochs discard ready and late actions" {
+    let wake = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move wake)
+    let handle = SkyCuaHandle { inner: local_omni_mailbox(wake.sink()) }
+    defer local_omni_release(move handle.inner)
+    provide { std.Unsafe } { provide { fall.core.Desktop.Fake, fall.core.Input.Fake, fall.core.Clock.Fake, fall.core.Model.Fake } {
+        provide { Model.SkyCua(handle,false) } {
+            let cfg = example_config("openai")
+            cfg.fast_model = SKYCUA_MODEL
+            fall.core.Desktop.FakeControl.set_vision_epoch(100)
+            let id = fall.core.Model.start_stream(cfg,sky_test_messages(),false)?
+            let _ = sky_test_receive(handle)
+            assert fall.core.Model.try_poll_stream(id) is .Delta("")
+            skycua_publish(handle.inner,id,sky_test_click(),1.0,1280,835)
+            fall.core.Desktop.FakeControl.set_vision_epoch(101)
+            assert fall.core.Model.try_poll_stream(id) is .Failed("skycua:scope_changed")
+            let second = fall.core.Model.start_stream(cfg,sky_test_messages(),false)?
+            let _ = sky_test_receive(handle)
+            skycua_publish(handle.inner,second,sky_test_click(),1.0,1280,835)
+            fall.core.Input.FakeControl.set_stop_epoch(2)
+            assert fall.core.Model.poll_stream(second) is .Failed("skycua:stopped")
+            let third = fall.core.Model.start_stream(cfg,sky_test_messages(),false)?
+            fall.core.Model.cancel_stream(third)
+            skycua_publish(handle.inner,third,sky_test_click(),1.0,1280,835)
+            assert fall.core.Model.try_poll_stream(third) is .Failed("skycua:cancelled")
+            assert sky_test_receive(handle).is_none()
+        }
+    } }
+}
+
+test "skycua_review parent vetoes forged controls invalid commands and off-frame pixels" {
+    provide { std.Unsafe } { provide { fall.core.Desktop.Fake, fall.core.Input.Fake, fall.core.Clock.Fake } {
+        for reason in ["stopped","scope_changed","cancelled","worker_failed","privacy_purge","non_finite","vision","backbone","busy","missing_frame","anything"] {
+            let wake = std.sync.Channel.new<bool>(1)
+            defer std.sync.Channel.release(move wake)
+            let h = local_omni_mailbox(wake.sink())
+            defer local_omni_release(move h)
+            let id = skycua_submit(h,sky_test_messages(),fall.core.Desktop.vision_epoch(),fall.core.Input.stop_epoch())?
+            skycua_publish(h,id,.Err(reason.clone()),1.0,20,10)
+            assert skycua_poll(h,id) is .Failed("skycua:worker_failed")
+            assert std.sync.Shared.with_mutex(h.box) { mut state => state.dead }
+            let next = skycua_submit(h,sky_test_messages(),fall.core.Desktop.vision_epoch(),fall.core.Input.stop_epoch())?
+            assert skycua_poll(h,next) is .Failed("skycua:offline")
+        }
+        for command in ["click 1,2\nclick 2,3","click 1,2\r","click 20,0","click 0,10","hover -1,0","drag 1,2 9,10",
+                        "scroll 0,9 1,2","scroll 0,1 20,2","key launch","hotkey ctrl+c","hotkey alt+f4","done","wait 9999","click #7","type password"] {
+            let wake = std.sync.Channel.new<bool>(1)
+            defer std.sync.Channel.release(move wake)
+            let h = local_omni_mailbox(wake.sink())
+            defer local_omni_release(move h)
+            let id = skycua_submit(h,sky_test_messages(),fall.core.Desktop.vision_epoch(),fall.core.Input.stop_epoch())?
+            skycua_publish(h,id,.Ok(command.clone()),1.0,20,10)
+            assert skycua_poll(h,id) is .Failed("skycua:worker_failed")
+            assert std.sync.Shared.with_mutex(h.box) { mut state => state.dead }
+        }
+        for command in ["click 19,9","dclick 0,0","rclick 1,2","hover 3,4","longpress 1,2 500","drag 0,0 19,9","scroll 0,-8 0,0","wait 500","key right","hotkey cmd+c"] {
+            assert fall.core.skycua_valid_command(command,20,10)
+        }
+    } }
+}
+
+test "skycua_review child exits mid-write without killing parent or reusing the worker" {
+    provide { std.Unsafe, std.sys.Host, std.sys.Threads.Live } { provide { DuplexWorkerSystem } {
+        if std.sys.Env.var("BLOODFALL_DUPLEX_CHILD") == .Some("1") {
+            assert duplex_worker_accept(3,SKYCUA_BUILD)
+            let prefix = std.bytes.Bytes.new()
+            assert duplex_worker_fill(3,mut prefix,128,0)
+            DuplexWorkerApi.exit_now(sys_sym("_exit"),1)
+            return
+        }
+        let binary = duplex_worker_executable() ?? fail NotFound {}
+        let args = std.os.args()
+        assert args.len() == 1
+        let worker = duplex_worker_new(5000,5000)
+        assert duplex_worker_spawn_args(mut worker,[binary,args[0].clone()],"","")
+        let .Ok(host) = skycua_attach(move worker,262144) else { fail NotFound {} }
+        defer host.close()
+        let msg = local_omni_message("user","test")
+        msg.jpeg = Vec.filled(4*1024*1024,55u8)
+        provide { fall.core.Desktop.Fake, fall.core.Input.Fake, SkyHostClock, fall.core.Model.Fake } { provide { Model.SkyCua(host.handle(),true) } {
+            let cfg = example_config("openai")
+            let id = fall.core.Model.start_stream(cfg,[move msg],false)?
+            let deadline = sys_now_ms()+3000
+            loop {
+                assert sys_now_ms() < deadline
+                let event = fall.core.Model.poll_stream(id)
+                if event is .Delta("") { continue }
+                assert event is .Failed("skycua:worker_failed")
+                break
+            }
+            let next = fall.core.Model.start_stream(cfg,sky_test_messages(),false)?
+            assert fall.core.Model.poll_stream(next) is .Failed("skycua:offline")
+        } }
+    } }
+}
+
+test "skycua_review close wakes idle pump and cuts off an in-flight blocked write" {
+    provide { std.Unsafe, std.sys.Host, std.sys.Threads.Live } { provide { DuplexWorkerSystem } {
+        for active in [false,true] {
+            let (parent,peer) = duplex_worker_pair() ?? fail NotFound {}
+            defer script_close(parent)
+            defer script_close(peer)
+            assert skycua_socket(parent) && skycua_socket(peer)
+            for fd in [parent,peer] {
+                let flags = std.os.Libc.fcntl(fd,std.os.F_GETFL,0) ?? -1
+                assert flags >= 0 && flags & std.os.O_NONBLOCK != 0
+            }
+            let worker = duplex_worker_new(1000,1000)
+            worker.fd = parent
+            let .Ok(host) = skycua_start_pump(move worker,262144) else { fail NotFound {} }
+            if active {
+                let msg = local_omni_message("user","test")
+                msg.jpeg = Vec.filled(4*1024*1024,12u8)
+                let _ = skycua_submit(host.handle().inner,[move msg],0,0) catch { fall.core.ModelError { .. } => 0u64 }
+                let prefix = std.bytes.Bytes.new()
+                assert duplex_worker_fill(peer,mut prefix,128,sys_now_ms()+2000)
+            } else {
+                // A clean peer acknowledges the close frame without a real model.
+                assert duplex_worker_write(peer,[1],sys_now_ms()+500)
+            }
+            let start = sys_now_ms()
+            host.close()
+            assert sys_now_ms()-start < 1500
+        }
+    } }
+}
+
+test "skycua_review Metal projection guards exact merger rows and FFN columns in all modes" {
+    provide { std.Unsafe, std.sys.Host, MetalSystem } {
+        let gpu = MetalGpu.open_safe_math(omni_vision_msl())?
+        defer gpu.close()
+        let lib = gpu.compile_metal4(skycua_vision_msl(),false)?
+        defer lib.release()
+        let pipe = gpu.pipeline_from(lib,"skycua_linear4",[])?
+        defer pipe.release()
+        let x = gpu.buffer(1040*64*2)?
+        defer x.release()
+        let weight = gpu.buffer(4304*64*2)?
+        defer weight.release()
+        let bias = gpu.buffer(4304*4)?
+        defer bias.release()
+        let size = 1040u64*4304*4
+        let dst = gpu.buffer(size+64*4304*4)?
+        defer dst.release()
+        let pair = SkyCuaPair { weight,bias }
+        let ones: Vec<u8> = []
+        for i in 0u64..(4304*64) { ones.push_u16_le(0x3c00) }
+        weight.write(0,ones)?
+        x.write(0,ones[0..x.length])?
+        bias.zero()?
+        for mode in [0u32,1,2,3,8,24] {
+            dst.zero()?
+            let e = gpu.begin()?
+            skycua_linear4(e,pipe,x,pair,dst,1040,64,4304,mode)?
+            e.commit()
+            let _ = e.wait()?
+            let tail = Vec.filled(1+64*4304,0.0f32)
+            dst.read_f32(size-4,mut tail)?
+            assert tail[0] == 64.0f32
+            for j in 1u64..tail.len() { assert tail[j].to_bits() == 0 }
+        }
+        let invalid = gpu.begin()?
+        let rejected = try {
+            skycua_linear4(invalid,pipe,x,pair,dst,1088,64,4304,0)?
+            invalid.discard()
+            false
+        } catch { MetalError { message } => message == "Invalid SkyCUA projection extent" }
+        assert rejected
+    }
+}

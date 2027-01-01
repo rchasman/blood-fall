@@ -1,0 +1,151 @@
+namespace fall.macos
+
+pub extern service SkyCuaFileApi {
+    @indirect fn pread(f: u64, fd: i32, @ptr mut dst: [u8], count: u64, offset: i64) -> i64 fails { std.os.Errno }
+    @indirect fn upload_half(f: u64, dst: u64, @ptr src: [u16], count: u64) -> u64
+    @indirect fn upload_float(f: u64, dst: u64, @ptr src: [f32], count: u64) -> u64
+}
+
+pub bundle SkyCuaFiles = { MetalSystem, SkyCuaFileApi, std.sys.Fs }
+
+pub struct SkyCuaBundleManifest {
+    pub index: Vec<(str, str)>
+    pub visual: fall.core.SafetensorsHeader
+    pub policy: fall.core.SafetensorsHeader
+    pub lora_pairs: u64
+    pub head_slots: u64
+}
+
+priv fn skycua_read_range(fd: i32, length: u64, offset: u64, size: u64) -> Result<Vec<u8>, str> needs { SkyCuaFiles } {
+    if offset > length || size > length - offset { return .Err("Invalid safetensors byte range") }
+    let bytes = Vec.filled(size, 0u8)
+    let pos = 0u64
+    let read = sys_sym("pread")
+    while pos < size {
+        let count = SkyCuaFileApi.pread(read,fd,mut bytes[pos..size],size-pos,(offset+pos).to_i64()) catch {
+            std.os.Errno { code } => { if code == std.os.EINTR { continue }; return .Err("Safetensors read failed") },
+        }
+        if count <= 0 { return .Err("Short safetensors read") }
+        pos += count.to_u64()
+    }
+    .Ok(move bytes)
+}
+
+pub fn skycua_header(path: str) -> Result<fall.core.SafetensorsHeader, str> needs { SkyCuaFiles } {
+    let (fd, length) = metal_open_file(path) ?? return .Err("Cannot open $path")
+    defer { let _ = MetalPosix.close(sys_sym("close"), fd) }
+    let prefix = skycua_read_range(fd, length, 0, 8)?
+    let size = fall.core.safetensors_header_bytes_needed(prefix, length)?
+    let bytes = skycua_read_range(fd, length, 0, size)?
+    fall.core.safetensors_parse_header(bytes, length)
+}
+
+pub fn skycua_tensor_bytes(path: str, abs_start: u64, byte_len: u64) -> Result<Vec<u8>, str> needs { SkyCuaFiles } {
+    let (fd, length) = metal_open_file(path) ?? return .Err("Cannot open $path")
+    defer { let _ = MetalPosix.close(sys_sym("close"), fd) }
+    skycua_read_range(fd, length, abs_start, byte_len)
+}
+
+priv fn skycua_decode_f32(bytes: [u8], dtype: fall.core.SafetensorsDtype) -> Result<Vec<f32>, str> {
+    let width = if dtype == .F32 { 4u64 } else { 2u64 }
+    if bytes.len() % width != 0 { return .Err("Incomplete floating-point tensor") }
+    let out = Vec.with_capacity<f32>(bytes.len() / width)
+    for i in 0u64..(bytes.len() / width) {
+        out.push(match dtype {
+            .BF16 => fall.core.bf16_to_f32(std.bytes.load_u16_le(bytes, 2*i)),
+            .F16 => fall.core.fp16_to_f32(std.bytes.load_u16_le(bytes, 2*i)),
+            .F32 => std.f32.from_bits(std.bytes.load_u32_le(bytes, 4*i)),
+            _ => return .Err("Expected floating-point tensor"),
+        })
+    }
+    .Ok(move out)
+}
+
+pub fn skycua_tensor_f32(path: str, abs_start: u64, byte_len: u64, dtype: fall.core.SafetensorsDtype) -> Result<Vec<f32>, str> needs { SkyCuaFiles } {
+    skycua_decode_f32(skycua_tensor_bytes(path, abs_start, byte_len)?, dtype)
+}
+
+pub fn skycua_tensor_fp16(path: str, abs_start: u64, byte_len: u64, dtype: fall.core.SafetensorsDtype) -> Result<Vec<u16>, str> needs { SkyCuaFiles } {
+    let bytes = skycua_tensor_bytes(path, abs_start, byte_len)?
+    if dtype == .BF16 { return fall.core.bf16_slice_to_fp16(bytes) }
+    let values = skycua_decode_f32(bytes, dtype)?
+    let out = Vec.with_capacity<u16>(values.len())
+    for value in values { out.push(fall.core.f32_to_fp16(value)) }
+    .Ok(move out)
+}
+
+pub fn skycua_validate_bundle(model_dir: str) -> Result<SkyCuaBundleManifest, str> needs { SkyCuaFiles } {
+    let text = std.sys.Fs.read_text("$model_dir/backbone/model.safetensors.index.json") ?? return .Err("Cannot read backbone index")
+    let index = fall.core.safetensors_parse_index(text)?
+    let visual: Option<fall.core.SafetensorsHeader> = .None
+    // Keep only two-dimensional base signatures, never a second shard header.
+    let matrices = Set.new<str>()
+    let seen = 0u64
+    for i in 1u64..19 {
+        let shard = if i < 10 { "model-0000$i-of-00018.safetensors" } else { "model-000$i-of-00018.safetensors" }
+        let header = skycua_header("$model_dir/backbone/$shard")?
+        let names = Set.new<str>()
+        for (name, file) in index {
+            if file == shard { let _ = names.insert(name.clone()) }
+        }
+        if names.len() == 0 || names.len() != header.tensors.len() { return .Err("Unexpected shard size: $shard") }
+        let tensors: Vec<fall.core.SafetensorsTensor> = []
+        for t in header.tensors {
+            if !names.contains(t.name) { return .Err("Shard index mismatch: $shard") }
+            if t.dtype == .BF16 && t.shape.len() == 2 {
+                let key = t.name
+                let rows = t.shape[0]
+                let cols = t.shape[1]
+                let _ = matrices.insert("$key:$rows:$cols")
+            }
+            if t.name.starts_with("model.visual.") {
+                if i != 1 || t.dtype != .BF16 { return .Err("Unexpected visual tensor location or dtype") }
+                tensors.push(t.clone())
+            }
+        }
+        seen += names.len()
+        if i == 1 {
+            if tensors.len() != 333 { return .Err("Expected 333 visual tensors") }
+            visual = .Some(fall.core.SafetensorsHeader { header_len: header.header_len, data_start: header.data_start, file_len: header.file_len, tensors })
+        }
+    }
+    if seen != index.len() { return .Err("Unexpected backbone shard") }
+    let policy = skycua_header("$model_dir/policy/model.safetensors")?
+    if policy.tensors.len() != 659 { return .Err("Expected 659 policy tensors") }
+    let lora_pairs = 0u64
+    let head_slots = 0u64
+    for t in policy.tensors {
+        if t.dtype != .F32 { return .Err("Expected F32 policy") }
+        if t.name.starts_with("heads.") || t.name == "action_slots.weight" || t.name == "latent_slots.weight" {
+            head_slots += 1
+        } else if t.name.starts_with("backbone.base_model.model.") && t.name.ends_with(".lora_A.default.weight") {
+            let mate = t.name.replace(".lora_A.default.weight", ".lora_B.default.weight")
+            let .Some(b) = policy.find(mate) else { return .Err("Missing LoRA B") }
+            if t.shape.len() != 2 || b.shape.len() != 2 || t.shape[0] != 64 || t.shape[0] != b.shape[1] { return .Err("Invalid LoRA rank") }
+            let key = t.name.replace("backbone.base_model.model.", "").replace(".lora_A.default.weight", ".weight")
+            let rows = b.shape[0]
+            let cols = t.shape[1]
+            if !matrices.contains("$key:$rows:$cols") { return .Err("No matching base matrix: $key") }
+            lora_pairs += 1
+        } else if !t.name.ends_with(".lora_B.default.weight") { return .Err("Unexpected policy tensor") }
+    }
+    if policy.find("action_slots.weight").is_none() || policy.find("latent_slots.weight").is_none() || lora_pairs != 298 || head_slots != 63 { return .Err("Invalid SkyCUA policy counts") }
+    let .Some(v) = visual else { return .Err("Missing vision tower") }
+    .Ok(SkyCuaBundleManifest { index, visual: move v, policy, lora_pairs, head_slots })
+}
+
+pub fn skycua_merge_lora_to_fp16(w_bf16_le: [u8], a_f32: [f32], b_f32: [f32], out_dim: u64, in_dim: u64, rank: u64, scale: f32) -> Vec<u16> {
+    if in_dim == 0 || rank == 0 || out_dim == 0 || w_bf16_le.len() % 2 != 0 ||
+       w_bf16_le.len()/2/in_dim != out_dim || w_bf16_le.len()/2 % in_dim != 0 ||
+       a_f32.len()/rank != in_dim || a_f32.len()%rank != 0 || b_f32.len()/rank != out_dim || b_f32.len()%rank != 0 { return [] }
+    let out = Vec.with_capacity<u16>(out_dim * in_dim)
+    for row in 0u64..out_dim {
+        for col in 0u64..in_dim {
+            let sum = 0.0f32
+            for k in 0u64..rank { sum += b_f32[row * rank + k] * a_f32[k * in_dim + col] }
+            let w = fall.core.bf16_to_f32(std.bytes.load_u16_le(w_bf16_le, (row * in_dim + col) * 2))
+            out.push(fall.core.f32_to_fp16(w + scale * sum))
+        }
+    }
+    move out
+}

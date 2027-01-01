@@ -1,0 +1,546 @@
+namespace fall.core
+
+@derive(Copy, Eq)
+pub enum SkyCuaDomain { Browser, Desktop, Mobile }
+
+@derive(Copy, Eq)
+pub enum SkyCuaArgument { Key, Combo, Direction, Amount, Clear, Enter, Grounded, Select }
+
+pub fn skycua_ops() -> Vec<str> {
+    ["click", "double_click", "right_click", "long_press", "hover", "drag", "scroll", "type", "key", "hotkey",
+     "navigate_back", "navigate_home", "open_app", "wait", "done", "fail", "triple_click"]
+}
+
+pub fn skycua_keys() -> Vec<str> {
+    ["Enter", "Tab", "Escape", "Backspace", "Delete", "Meta", "Space", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight",
+     "Home", "End", "PageUp", "PageDown", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o",
+     "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+     "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12"]
+}
+
+pub fn skycua_combos() -> Vec<str> {
+    ["Control+a", "Control+b", "Control+c", "Control+d", "Control+e", "Control+f", "Control+g", "Control+h", "Control+i",
+     "Control+j", "Control+k", "Control+l", "Control+m", "Control+n", "Control+o", "Control+p", "Control+q", "Control+r",
+     "Control+s", "Control+t", "Control+u", "Control+v", "Control+w", "Control+x", "Control+y", "Control+z",
+     "Control+Shift+t", "Control+Shift+s", "Alt+Tab", "Alt+F4", "Control+Enter", "Shift+Tab", "Meta+c", "Meta+v", "Meta+a"]
+}
+
+pub fn skycua_directions() -> Vec<str> { ["up", "down", "left", "right"] }
+
+pub fn skycua_supported(domain: SkyCuaDomain, op: u64) -> bool {
+    if op >= 17 { return false }
+    match domain {
+        .Desktop => op != 3 && (op < 10 || op >= 13),
+        .Browser => op != 2 && op != 12 && op != 16,
+        .Mobile => op != 2 && op != 4 && op != 9 && op != 16,
+    }
+}
+
+priv fn sky_argmax(logits: [f32]) -> Option<u64> {
+    if logits.len() == 0 { return .None }
+    let best = 0u64
+    for i in 0..logits.len() {
+        if !logits[i].is_finite() { return .None }
+        if logits[i] > logits[best] { best = i }
+    }
+    .Some(best)
+}
+
+priv fn SkyCuaArgument.width(arg: SkyCuaArgument) -> u64 {
+    match arg { .Key => 63, .Combo => 35, .Direction => 4, .Amount => 8, _ => 2 }
+}
+
+// Zero-based factor indices. Amount i means i+1; boolean factors are [false,true].
+pub fn skycua_argument(domain: SkyCuaDomain, arg: SkyCuaArgument, logits: [f32]) -> Option<u64> {
+    if logits.len() != arg.width() { return .None }
+    let best = sky_argmax(logits)?
+    if arg == .Select || (domain != .Desktop && (arg == .Clear || arg == .Enter || arg == .Grounded)) { return .Some(0) }
+    if domain == .Mobile && arg == .Key { return .Some(0) }
+    if domain == .Mobile && arg == .Amount { return .Some(2) }
+    .Some(best)
+}
+
+// Policy tensors are contiguous F32 in checkpoint (output, input) order.
+// A bias-free Linear has an empty bias. LayerNorm has one weight and bias per input.
+pub struct SkyCuaLinear { pub weight: Vec<f32>, pub bias: Vec<f32> }
+pub struct SkyCuaNorm { pub weight: Vec<f32>, pub bias: Vec<f32> }
+pub struct SkyCuaProjection { pub norm: SkyCuaNorm, pub linear: SkyCuaLinear }
+pub struct SkyCuaArguments {
+    pub key: SkyCuaLinear, pub combo: SkyCuaLinear, pub direction: SkyCuaLinear, pub amount: SkyCuaLinear
+    pub clear: SkyCuaLinear, pub enter: SkyCuaLinear, pub grounded: SkyCuaLinear, pub select: SkyCuaLinear
+}
+pub struct SkyCuaPointer { pub query: SkyCuaProjection, pub key: SkyCuaProjection }
+pub struct SkyCuaRouter {
+    pub prior: Vec<f32>, pub norm: SkyCuaNorm, pub route: SkyCuaLinear, pub cond_scale: f32
+}
+pub struct SkyCuaOffset {
+    pub action: SkyCuaProjection, pub visual: SkyCuaProjection
+    pub subpatch: SkyCuaProjection, pub attention: SkyCuaProjection
+    pub fuse: SkyCuaLinear, pub ox: SkyCuaLinear, pub oy: SkyCuaLinear, pub res64: SkyCuaLinear
+}
+pub struct SkyCuaHeads {
+    pub op_head: SkyCuaProjection, pub arguments: SkyCuaArguments
+    pub point_embedding: Vec<f32>, pub start_projection: SkyCuaProjection, pub start_up: SkyCuaLinear
+    pub pointer: SkyCuaPointer, pub pointer_scale: f32, pub router: SkyCuaRouter, pub offset: SkyCuaOffset
+}
+
+priv fn SkyCuaNorm.apply(norm: SkyCuaNorm, x: [f32]) -> Option<Vec<f32>> {
+    let n = x.len()
+    if n == 0 || norm.weight.len() != n || norm.bias.len() != n { return .None }
+    let mean = 0.0f32
+    for v in x { mean += v }
+    mean /= n.to_f32()
+    let variance = 0.0f32
+    for v in x { variance += (v - mean) * (v - mean) }
+    let inv = 1.0f32 / (variance / n.to_f32() + 0.00001).sqrt()
+    if !inv.is_finite() || inv == 0.0 { return .None }
+    .Some([(x[i] - mean) * inv * norm.weight[i] + norm.bias[i] for i in 0..n])
+}
+
+priv fn SkyCuaLinear.apply(layer: SkyCuaLinear, x: [f32], rows: u64, biased: bool) -> Option<Vec<f32>> {
+    if layer.weight.len() != x.len() * rows || layer.bias.len() != (if biased { rows } else { 0 }) { return .None }
+    let out = Vec.with_capacity<f32>(rows)
+    for r in 0..rows {
+        let sum = 0.0f32
+        for i in 0..x.len() { sum += layer.weight[r * x.len() + i] * x[i] }
+        if biased { sum += layer.bias[r] }
+        if !sum.is_finite() { return .None }
+        out.push(sum)
+    }
+    .Some(move out)
+}
+
+priv fn SkyCuaProjection.apply(p: SkyCuaProjection, x: [f32], rows: u64, biased: bool = true) -> Option<Vec<f32>> {
+    let normalized = p.norm.apply(x)?
+    p.linear.apply(normalized, rows, biased)
+}
+
+pub fn SkyCuaArguments.decode(args: SkyCuaArguments, domain: SkyCuaDomain, arg: SkyCuaArgument, h: [f32]) -> Option<u64> {
+    if h.len() != 5120 { return .None }
+    let logits = match arg {
+        .Key => args.key.apply(h, 63, true)?, .Combo => args.combo.apply(h, 35, true)?,
+        .Direction => args.direction.apply(h, 4, true)?, .Amount => args.amount.apply(h, 8, true)?,
+        .Clear => args.clear.apply(h, 2, true)?, .Enter => args.enter.apply(h, 2, true)?,
+        .Grounded => args.grounded.apply(h, 2, true)?, .Select => args.select.apply(h, 2, true)?,
+    }
+    skycua_argument(domain, arg, logits)
+}
+
+pub fn skycua_pointer_keys(pointer: SkyCuaPointer, visual: [f32]) -> Option<Vec<f32>> {
+    if visual.len() == 0 || visual.len() % 5120 != 0 { return .None }
+    let keys = Vec.with_capacity<f32>(visual.len() / 10)
+    for j in 0..(visual.len() / 5120) {
+        let key = pointer.key.apply(visual[j * 5120..(j + 1) * 5120], 512, false)?
+        for v in key { keys.push(v) }
+    }
+    .Some(move keys)
+}
+
+pub fn skycua_pointer_logits(pointer: SkyCuaPointer, query: [f32], keys: [f32]) -> Option<Vec<f32>> {
+    if query.len() != 5120 || keys.len() == 0 || keys.len() % 512 != 0 { return .None }
+    let q = pointer.query.apply(query, 512, false)?
+    let out = Vec.with_capacity<f32>(keys.len() / 512)
+    for j in 0..(keys.len() / 512) {
+        let dot = 0.0f32
+        for i in 0..512 { dot += keys[j * 512 + i] * q[i] }
+        if !dot.is_finite() { return .None }
+        out.push(dot / std.f32.sqrt(512.0))
+    }
+    .Some(move out)
+}
+
+pub fn SkyCuaRouter.weights(router: SkyCuaRouter, query: [f32]) -> Option<Vec<f32>> {
+    if query.len() != 5120 || router.prior.len() != 384 { return .None }
+    let normalized = router.norm.apply(query)?
+    let delta = router.route.apply(normalized, 384, false)?
+    .Some([router.prior[a] + router.cond_scale * delta[a] for a in 0..384])
+}
+
+pub struct SkyCuaRoute {
+    pub logits: Vec<f32>, pub probabilities: Vec<f32>, pub j: u64, pub z: Vec<f32>
+}
+
+// Empty mask means every patch is valid. Only this step introduces -infinity.
+priv fn sky_distribution(move logits: Vec<f32>, mask: [bool], move z: Vec<f32>) -> Option<SkyCuaRoute> {
+    let n = logits.len()
+    if n == 0 || (mask.len() != 0 && mask.len() != n) { return .None }
+    let j = 0u64
+    for i in 0..n {
+        if !logits[i].is_finite() { return .None }
+        if mask.len() != 0 && !mask[i] { logits[i] = std.f32.NEG_INFINITY }
+        if logits[i] > logits[j] { j = i }
+    }
+    if !logits[j].is_finite() { return .None }
+    let probabilities = Vec.with_capacity<f32>(n)
+    let total = 0.0f32
+    for v in logits {
+        let p = (v - logits[j]).exp()
+        probabilities.push(p)
+        total += p
+    }
+    for i in 0..n { probabilities[i] /= total }
+    .Some(SkyCuaRoute { logits, probabilities, j, z })
+}
+
+pub fn skycua_route(pointer: [f32], maps: [f32], weights: [f32], scale: f32, mask: [bool]) -> Option<SkyCuaRoute> {
+    let n = pointer.len()
+    if n == 0 || maps.len() % 384 != 0 || maps.len() / 384 != n || weights.len() != 384 { return .None }
+    if mask.len() != 0 && mask.len() != n { return .None }
+    let count = 0u64
+    for j in 0..n { if mask.len() == 0 || mask[j] { count += 1 } }
+    if count == 0 { return .None }
+    let z = Vec.filled(maps.len(), 0.0f32)
+    let logits = Vec.filled(n, 0.0f32)
+    for a in 0..384 {
+        let base = a * n
+        let mean = 0.0f32
+        for j in 0..n {
+            if !maps[base + j].is_finite() { return .None }
+            if mask.len() == 0 || mask[j] { mean += maps[base + j] }
+        }
+        mean /= count.to_f32()
+        let variance = 0.0f32
+        for j in 0..n {
+            if mask.len() != 0 && !mask[j] { continue }
+            let centered = maps[base + j] - mean
+            z[base + j] = centered
+            variance += centered * centered
+        }
+        if !variance.is_finite() { return .None }
+        let inv = 1.0f32 / std.num.max(variance / count.to_f32(), 0.01f32).sqrt()
+        for j in 0..n {
+            z[base + j] *= inv
+            logits[j] += weights[a] * z[base + j]
+        }
+    }
+    for j in 0..n { logits[j] += scale * pointer[j] }
+    sky_distribution(move logits, mask, move z)
+}
+
+pub struct SkyCuaLocal { pub maps: Vec<f32>, pub relative: Vec<f32> }
+
+// Out-of-grid or masked cells contribute zeros, not repeated border values.
+// A conditioned drag endpoint has no attention maps, but still uses relative logits.
+pub fn skycua_neighbors(rows: u64, cols: u64, j: u64, logits: [f32], z: [f32]) -> Option<SkyCuaLocal> {
+    let n = logits.len()
+    if cols == 0 || n % cols != 0 || n / cols != rows || j >= n { return .None }
+    if z.len() != 0 && (z.len() % 384 != 0 || z.len() / 384 != n) { return .None }
+    let maps = Vec.filled(3456, 0.0f32)
+    let relative = Vec.filled(9, 0.0f32)
+    if logits[j].is_finite() {
+        for k in 0..9 {
+            let row = (j / cols).to_i64() + (k / 3).to_i64() - 1
+            let col = (j % cols).to_i64() + (k % 3).to_i64() - 1
+            if row < 0 || col < 0 || row.to_u64() >= rows || col.to_u64() >= cols { continue }
+            let p = row.to_u64() * cols + col.to_u64()
+            if !logits[p].is_finite() { continue }
+            relative[k] = std.num.clamp(logits[p] - logits[j], -10.0, 10.0)
+            if z.len() != 0 {
+                for a in 0..384 { maps[a * 9 + k] = z[a * n + p] }
+            }
+        }
+    }
+    .Some(SkyCuaLocal { maps, relative })
+}
+
+pub fn skycua_lattice(ox: [f32], oy: [f32], res64: [f32]) -> Option<Vec<f32>> {
+    if ox.len() != 8 || oy.len() != 8 || res64.len() != 64 { return .None }
+    .Some([oy[u / 8] + ox[u % 8] + res64[u] for u in 0..64])
+}
+
+pub fn SkyCuaOffset.logits(head: SkyCuaOffset, query: [f32], selected: [f32], pre: [f32], local: SkyCuaLocal) -> Option<Vec<f32>> {
+    if query.len() != 5120 || selected.len() != 5120 || pre.len() != 4608 || local.maps.len() != 3456 || local.relative.len() != 9 { return .None }
+    let features = Vec.with_capacity<f32>(1289)
+    let action = head.action.apply(query, 256)?
+    let visual = head.visual.apply(selected, 256)?
+    for v in action { features.push(v) }
+    for v in visual { features.push(v) }
+    for r in 0..4 {
+        let sub = head.subpatch.apply(pre[r * 1152..(r + 1) * 1152], 128)?
+        for v in sub { features.push(v) }
+    }
+    let attention = head.attention.apply(local.maps, 256)?
+    for v in attention { features.push(v) }
+    for v in local.relative { features.push(v) }
+    let fused = head.fuse.apply(features, 256, true)?
+    for i in 0..256 {
+        let x = fused[i]
+        fused[i] = 0.5 * x * (1.0 + (x / std.f32.sqrt(2.0)).erf())
+    }
+    let ox = head.ox.apply(fused, 8, true)?
+    let oy = head.oy.apply(fused, 8, true)?
+    let residual = head.res64.apply(fused, 64, true)?
+    skycua_lattice(ox, oy, residual)
+}
+
+@derive(Copy)
+pub struct SkyCuaGrid { pub rows: u64, pub cols: u64, pub width: u64, pub height: u64 }
+
+pub fn SkyCuaGrid.normalized(grid: SkyCuaGrid, j: u64, u: u64) -> Option<Point> {
+    if grid.cols == 0 || j / grid.cols >= grid.rows || u >= 64 { return .None }
+    let x = ((j % grid.cols).to_f64() + ((u % 8).to_f64() + 0.5) / 8.0) / grid.cols.to_f64()
+    let y = ((j / grid.cols).to_f64() + ((u / 8).to_f64() + 0.5) / 8.0) / grid.rows.to_f64()
+    .Some(Point { x, y })
+}
+
+// Pixels are local to this screenshot, never global desktop coordinates.
+pub fn SkyCuaGrid.pixel(grid: SkyCuaGrid, j: u64, u: u64) -> Option<(u64, u64)> {
+    if grid.width == 0 || grid.height == 0 || grid.width > 0xffffffff || grid.height > 0xffffffff { return .None }
+    let point = grid.normalized(j, u)?
+    let x = (point.x * grid.width.to_f64()).round_ties_even().to_u64()
+    let y = (point.y * grid.height.to_f64()).round_ties_even().to_u64()
+    .Some((std.num.min(x, grid.width - 1), std.num.min(y, grid.height - 1)))
+}
+
+pub enum SkyCuaDecision {
+    Act { dsl: str, op: str, h_op: f32, h_spatial: f32 },
+    Escalate { reason: str, h_op: f32, h_spatial: f32 },
+}
+
+@derive(Copy)
+pub struct SkyCuaPolicy {
+    pub domain: SkyCuaDomain, pub grid: SkyCuaGrid
+    pub max_op: f32 = 0.65f32 // nats
+    pub max_spatial: f32 = 0.60f32 // normalized by log(number of patches)
+}
+
+@derive(Copy, Eq)
+pub enum SkyCuaFailure { Interrupted, Reobserve, Escalate, Disable }
+
+pub fn skycua_failure(message: str) -> SkyCuaFailure {
+    match message {
+        "skycua:stopped" => .Interrupted,
+        "skycua:scope_changed" | "skycua:cancelled" => .Reobserve,
+        _ if message.starts_with("skycua:escalate:") => .Escalate,
+        _ => .Disable,
+    }
+}
+
+pub struct SkyCuaEndpoint { pub j: u64, pub u: u64, pub probabilities: Vec<f32> }
+
+// Payloads contain zero-based factor indices, never untrusted command text.
+@derive(Copy, Eq)
+pub enum SkyCuaPayload { None, Key(u64), Combo(u64), Scroll { direction: u64, amount: u64 } }
+
+pub fn skycua_key_name(raw: str) -> str {
+    match std.text.lower(raw) {
+        "arrowleft" => "left", "arrowright" => "right", "arrowup" => "up", "arrowdown" => "down",
+        "return" => "enter", "meta" => "cmd", "control" => "ctrl", "delete" => "forwarddelete",
+        _ => std.text.lower(raw),
+    }
+}
+
+priv fn sky_entropy(probabilities: [f32]) -> Option<f32> {
+    let entropy = 0.0f32
+    let total = 0.0f64
+    for p in probabilities {
+        if !p.is_finite() || p < 0.0 || p > 1.0 { return .None }
+        total += p.to_f64()
+        entropy -= p * std.num.max(p, std.f32.MIN_POSITIVE).ln()
+    }
+    if (total - 1.0).abs() > 0.0001 { return .None }
+    .Some(entropy)
+}
+
+priv fn SkyCuaPolicy.operation(policy: SkyCuaPolicy, scores: [f32]) -> Result<(u64, f32), SkyCuaDecision> {
+    let invalid: SkyCuaDecision = .Escalate { reason: "invalid_logits", h_op: 0.0, h_spatial: 0.0 }
+    if scores.len() != 17 || !policy.max_op.is_finite() || !policy.max_spatial.is_finite() { return .Err(move invalid) }
+    let raw = sky_argmax(scores) ?? return .Err(move invalid)
+    let mask = [skycua_supported(policy.domain, i) for i in 0..17]
+    let route = sky_distribution(scores.to_vec(), mask, []) ?? return .Err(move invalid)
+    let h_op = sky_entropy(route.probabilities) ?? return .Err(move invalid)
+    // The model masks before softmax. Also veto a disallowed raw winner so an
+    // unsupported or refused action cannot silently turn into a fallback click.
+    let reason = match route.j {
+        _ if raw != route.j => "unsupported_op",
+        7 => "needs_text_writer",
+        14 => "done_unverified",
+        15 => "refusal",
+        10 | 11 | 12 | 16 => "unsupported_op",
+        _ if h_op > policy.max_op => "high_op_entropy",
+        _ => "",
+    }
+    if !reason.is_empty() { return .Err(.Escalate { reason, h_op, h_spatial: 0.0 }) }
+    .Ok((route.j, h_op))
+}
+
+priv fn sky_point_count(domain: SkyCuaDomain, op: u64) -> u64 {
+    if op == 5 { return 2 }
+    if op < 5 || (op == 6 && domain != .Mobile) { return 1 }
+    0
+}
+
+priv fn skycua_safe_combo(c: u64) -> bool {
+    let combos = skycua_combos()
+    c < combos.len() && !combos[c].starts_with("Control+") && combos[c] != "Alt+F4"
+}
+
+priv fn sky_command(domain: SkyCuaDomain, op: u64, payload: SkyCuaPayload, points: Vec<str>) -> Option<str> {
+    if op == 8 && payload is .Key(k) && k < 63 && (domain != .Mobile || k == 0) {
+        return .Some("key ${skycua_key_name(skycua_keys()[k])}")
+    }
+    if op == 9 && payload is .Combo(c) && skycua_safe_combo(c) {
+        let parts = skycua_combos()[c].split("+")
+        let chord = std.text.join([skycua_key_name(part) for part in parts], "+")
+        return .Some("hotkey $chord")
+    }
+    if op == 6 && payload is .Scroll { direction, amount } && direction < 4 && amount < 8 {
+        if domain == .Mobile && amount != 2 { return .None }
+        let step = amount + 1
+        let delta = match skycua_directions()[direction] {
+            "up" => "0,$step", "down" => "0,-$step", "left" => "-$step,0", _ => "$step,0",
+        }
+        return .Some(if points.is_empty() { "scroll $delta" } else { "scroll $delta ${points[0]}" })
+    }
+    if payload != .None { return .None }
+    match op {
+        0 => .Some("click ${points[0]}"), 1 => .Some("dclick ${points[0]}"), 2 => .Some("rclick ${points[0]}"),
+        3 => .Some("longpress ${points[0]} 500"), 4 => .Some("hover ${points[0]}"), 5 => .Some("drag ${points[0]} ${points[1]}"),
+        13 => .Some("wait 500"), _ => .None,
+    }
+}
+
+priv fn SkyCuaPolicy.finish(policy: SkyCuaPolicy, index: u64, h_op: f32, payload: SkyCuaPayload, endpoints: Vec<SkyCuaEndpoint>) -> SkyCuaDecision {
+    let invalid: SkyCuaDecision = .Escalate { reason: "invalid_endpoint", h_op, h_spatial: 0.0 }
+    if endpoints.len() != sky_point_count(policy.domain, index) { return invalid }
+    let points: Vec<str> = []
+    let h_spatial = 0.0f32
+    for endpoint in endpoints {
+        let n = endpoint.probabilities.len()
+        let grid = policy.grid
+        if grid.cols == 0 || n % grid.cols != 0 || n / grid.cols != grid.rows || endpoint.j >= n { return invalid }
+        let entropy = sky_entropy(endpoint.probabilities) ?? return invalid
+        if sky_argmax(endpoint.probabilities) != .Some(endpoint.j) { return invalid }
+        h_spatial = std.num.max(h_spatial, std.num.clamp(entropy / std.num.max(2u64, n).to_f32().ln(), 0.0, 1.0))
+        let (x, y) = grid.pixel(endpoint.j, endpoint.u) ?? return invalid
+        points.push("$x,$y")
+    }
+    if h_spatial > policy.max_spatial { return .Escalate { reason: "high_spatial_entropy", h_op, h_spatial } }
+    if index == 9 && payload is .Combo(c) && c < 35 && !skycua_safe_combo(c) {
+        return .Escalate { reason: "macos_hotkey", h_op, h_spatial }
+    }
+    let dsl = sky_command(policy.domain, index, payload, points) ?? return .Escalate { reason: "invalid_argument", h_op, h_spatial }
+    .Act { dsl, op: skycua_ops()[index].clone(), h_op, h_spatial }
+}
+
+pub fn SkyCuaPolicy.decide(policy: SkyCuaPolicy, scores: [f32], payload: SkyCuaPayload, endpoints: Vec<SkyCuaEndpoint>) -> SkyCuaDecision {
+    match policy.operation(scores) {
+        .Err(decision) => decision,
+        .Ok((index, h_op)) => policy.finish(index, h_op, payload, endpoints),
+    }
+}
+
+priv fn SkyCuaArguments.payload(args: SkyCuaArguments, domain: SkyCuaDomain, op: u64, h: [f32]) -> Option<SkyCuaPayload> {
+    match op {
+        6 => .Some(.Scroll { direction: args.decode(domain, .Direction, h)?, amount: args.decode(domain, .Amount, h)? }),
+        8 => .Some(.Key(args.decode(domain, .Key, h)?)),
+        9 => .Some(.Combo(args.decode(domain, .Combo, h)?)),
+        _ => .Some(.None),
+    }
+}
+
+priv fn SkyCuaHeads.endpoint(heads: SkyCuaHeads, grid: SkyCuaGrid, op: u64, start: Option<u64>, h: [f32], visual: [f32],
+        keys: [f32], maps: [f32], pre: [f32], mask: [bool]) -> Option<SkyCuaEndpoint> {
+    let n = keys.len() / 512
+    if grid.cols == 0 || n % grid.cols != 0 || n / grid.cols != grid.rows || heads.point_embedding.len() != 18 * 5120 { return .None }
+    if visual.len() % 5120 != 0 || visual.len() / 5120 != n || pre.len() % 4608 != 0 || pre.len() / 4608 != n { return .None }
+    let row = if start.is_some() { 17u64 } else { op }
+    let q = [h[i] + heads.point_embedding[row * 5120 + i] for i in 0..5120]
+    if start is .Some(first) {
+        if first >= n { return .None }
+        let compressed = heads.start_projection.apply(visual[first * 5120..(first + 1) * 5120], 512, false)?
+        let offset = heads.start_up.apply(compressed, 5120, false)?
+        for i in 0..5120 { q[i] += offset[i] }
+    }
+    let pointer = skycua_pointer_logits(heads.pointer, q, keys)?
+    let route = if start.is_some() {
+        // UnifiedHeads.point_scores: conditioned end bypasses both scale and router.
+        sky_distribution(move pointer, mask, [])?
+    } else {
+        let weights = heads.router.weights(q)?
+        skycua_route(pointer, maps, weights, heads.pointer_scale, mask)?
+    }
+    let j = route.j
+    let local = skycua_neighbors(grid.rows, grid.cols, j, route.logits, route.z)?
+    let offsets = heads.offset.logits(q, visual[j * 5120..(j + 1) * 5120], pre[j * 4608..(j + 1) * 4608], local)?
+    let u = sky_argmax(offsets)?
+    .Some(SkyCuaEndpoint { j, u, probabilities: move route.probabilities })
+}
+
+// h [5120], final visual [N,5120], pre-projected keys [N,512], pre-softmax
+// layer-major attention maps [384,N], contiguous pre-merger rows [N,4,1152].
+pub fn SkyCuaHeads.forward(heads: SkyCuaHeads, policy: SkyCuaPolicy, h: [f32], visual: [f32], keys: [f32], maps: [f32],
+        pre: [f32], mask: [bool]) -> SkyCuaDecision {
+    let invalid: SkyCuaDecision = .Escalate { reason: "invalid_head", h_op: 0.0, h_spatial: 0.0 }
+    if h.len() != 5120 { return invalid }
+    let scores = heads.op_head.apply(h, 17) ?? return invalid
+    let (op, h_op) = match policy.operation(scores) {
+        .Err(decision) => return decision,
+        .Ok(choice) => choice,
+    }
+    let payload = heads.arguments.payload(policy.domain, op, h) ?? return .Escalate { reason: "invalid_argument", h_op, h_spatial: 0.0 }
+    let endpoints: Vec<SkyCuaEndpoint> = []
+    let start: Option<u64> = .None
+    for _ in 0..sky_point_count(policy.domain, op) {
+        let point = heads.endpoint(policy.grid, op, start, h, visual, keys, maps, pre, mask) ?? return .Escalate { reason: "invalid_spatial_head", h_op, h_spatial: 0.0 }
+        start = .Some(point.j)
+        endpoints.push(move point)
+    }
+    policy.finish(op, h_op, payload, endpoints)
+}
+
+// The checkpoint's 63 non-LoRA tensors: 61 heads plus the two slot tables.
+pub struct SkyCuaPolicyWeights { pub heads: SkyCuaHeads, pub latent_slots: Vec<f32>, pub action_slots: Vec<f32> }
+
+pub fn SkyCuaPolicyWeights.prompt_slots(weights: SkyCuaPolicyWeights) -> Option<Vec<f32>> {
+    if weights.latent_slots.len() != 32 * 5120 || weights.action_slots.len() != 5120 { return .None }
+    let slots = Vec.with_capacity<f32>(9 * 5120)
+    for i in 0..(8 * 5120) { slots.push(weights.latent_slots[i]) }
+    for v in weights.action_slots { slots.push(v) }
+    .Some(move slots)
+}
+
+priv fn sky_valid_point(text: str, width: u64, height: u64) -> bool {
+    let pair = text.split(",")
+    if pair.len() != 2 { return false }
+    let x = std.num.parse_u64(pair[0]) ?? return false
+    let y = std.num.parse_u64(pair[1]) ?? return false
+    x < width && y < height && text == "$x,$y"
+}
+
+/// The child is not an authority for executable text. Compare against the
+/// canonical renderer, not the larger agent DSL (scripts, IDs, etc.).
+pub fn skycua_valid_command(text: str, width: u64, height: u64) -> bool {
+    if width == 0 || height == 0 || text.is_empty() || text.len() > 128 || text.contains("\n") || text.contains("\r") { return false }
+    let parts = text.split(" ")
+    if parts.len() < 2 || parts.len() > 3 { return false }
+    match parts[0] {
+        "key" | "hotkey" => {
+            let key = parts[0] == "key"
+            for i in 0u64..(if key { 63u64 } else { 35u64 }) {
+                let payload: SkyCuaPayload = if key { .Key(i) } else { .Combo(i) }
+                if sky_command(.Desktop,if key { 8 } else { 9 },payload,[]) is .Some(cmd) && cmd == text { return true }
+            }
+            false
+        },
+        "scroll" => {
+            let points: Vec<str> = []
+            if parts.len() == 3 {
+                if !sky_valid_point(parts[2],width,height) { return false }
+                points.push(parts[2].clone())
+            }
+            for direction in 0u64..4 {
+                for amount in 0u64..8 {
+                    let domain: SkyCuaDomain = if points.is_empty() { .Mobile } else { .Desktop }
+                    if sky_command(domain,6,.Scroll { direction,amount },points) is .Some(cmd) && cmd == text { return true }
+                }
+            }
+            false
+        },
+        "wait" => text == "wait 500",
+        "click" | "dclick" | "rclick" | "hover" => parts.len() == 2 && sky_valid_point(parts[1],width,height),
+        "longpress" => parts.len() == 3 && parts[2] == "500" && sky_valid_point(parts[1],width,height),
+        "drag" => parts.len() == 3 && sky_valid_point(parts[1],width,height) && sky_valid_point(parts[2],width,height),
+        _ => false,
+    }
+}
