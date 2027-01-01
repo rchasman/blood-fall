@@ -119,7 +119,7 @@ priv struct WaitCycle {
     priv cadence: u64 = 60
     priv backoff: u64 = 4
     priv unknown: bool = false
-    priv saw_transition: bool = false
+    priv negative_ax: Option<u64> = .None
     priv unbound_match: Option<u64> = .None
 }
 
@@ -185,10 +185,13 @@ priv fn wait_probe_expect(probe: WaitProbe, mut c: WaitCycle) -> Wake needs { Ag
     c.unknown = snap.is_none()
     if spent > c.limit { return wait_timeout(c) }
     if snap is .Some(live) {
-        if agent_match_count(live, needle) > prior { return .Expected(observation, spent, c.revision, c.saw_transition) }
-        // Only a successful negative read followed by a match establishes a transition.
-        c.saw_transition = true
-    }
+        if agent_match_count(live, needle) > prior {
+            let changed = c.negative_ax is .Some(previous) && previous < c.revision
+            return .Expected(observation, spent, c.revision, changed)
+        }
+        // An unrelated revision before the negative read cannot verify this match.
+        c.negative_ax = .Some(c.revision)
+    } else { c.negative_ax = .None }
     .Pending
 }
 
@@ -499,6 +502,9 @@ priv fn agent_poll(mut run: RunState, mut step: Step) -> StepOutcome needs { Age
 }
 
 priv fn agent_steer(mut run: RunState, mut step: Step, utterance: str) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
+    // Close the interrupted line under its original request before a reflex
+    // can change focus or append another undo entry.
+    if step.typing.is_some() { stream_type_close(mut run, mut step, false) }
     run.auth.grants.revoke_all()
     run.auth.request_id += 1
     run.turn.loops.reset()
@@ -535,6 +541,39 @@ priv fn agent_hold_for_speech(mut run: RunState, mut step: Step) -> StepOutcome 
     }
 }
 
+// The matching guard captures the transition. Only a *later* observation on
+// this clock can confirm it. A quiet AX revision alone is not a result.
+priv fn settle_causal(receipt: u64, captured: u64, observation: u64, target: Snapshot, live: Snapshot) -> bool needs {} {
+    receipt < captured && captured < observation && target.pid > 0 && target.window_id != 0 && agent_target_surface(target, live)
+}
+
+priv fn settle_confirm(step: Step, revision: u64, budget: u64) -> Wake needs { Desktop, Clock } {
+    let .Some(live) = Desktop.focused_context() else { return .FocusChanged }
+    let locked = wait_focus(step.snap, live)
+    if !(locked is .Pending) { return locked }
+    if Desktop.ax_change_count() != revision { return .Pending }
+    // A preview/no-post action has no delivery receipt to verify. Keep its
+    // existing observation pacing separate from delivered-input settlement.
+    if !step.delivered_input { return .Matched(revision) }
+    let observation = Clock.now_ms()
+    if !settle_causal(step.last_act_ms, step.transition_ms, observation, step.snap, live) || budget == 0 { return .Pending }
+    for offset in 0..step.actions.len() {
+        let action = step.actions[step.actions.len() - 1 - offset]
+        if action.causes_ui_change() { break }
+        let .Expect(expected) = action else { continue }
+        let snap: Option<Snapshot> = try Desktop.peek_snapshot(step.settle_limit, budget)
+        let .Some(confirm) = snap else { return .Unknown }
+        let focus = wait_focus(step.snap, confirm)
+        if !(focus is .Pending) { return focus }
+        let needle = std.text.lower(expected)
+        if agent_target_surface(step.snap, confirm) && agent_match_count(confirm, needle) > agent_match_count(step.snap, needle) && Desktop.ax_change_count() == revision {
+            return .Matched(revision)
+        }
+        break
+    }
+    .Pending
+}
+
 /// Lets the screen finish reacting to an input while still listening for the user.
 priv fn agent_settle(mut run: RunState, mut step: Step) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
     for offset in 0..step.actions.len() {
@@ -554,11 +593,10 @@ priv fn agent_settle(mut run: RunState, mut step: Step) -> StepOutcome needs { A
         if elapsed >= SETTLE_MS { break }
         // An event during delivery can satisfy the conservative floor, never the fast path.
         let revision = if cur > act { Desktop.ax_change_count() } else { step.receipt_ax }
-        if cur > act && step.verified_ax == .Some(revision) {
-            let .Some(live) = Desktop.focused_context() else { return agent_look_receipt(mut run, "Lost focus after verification") }
-            let locked = wait_focus(step.snap, live)
-            if !(locked is .Pending) { return wait_interruption(mut run, mut step, locked) }
-            if Desktop.ax_change_count() == revision { return agent_poll(mut run, mut step) }
+        if cur > act && !step.delivered_input && step.verified_ax == .Some(revision) {
+            let checked = settle_confirm(step, revision, 0)
+            if checked is .Matched(_) { return agent_poll(mut run, mut step) }
+            if !(checked is .Pending) { return wait_interruption(mut run, mut step, checked) }
         }
         if elapsed >= floor_ms { break }
         let now = Clock.now_ms()
@@ -566,8 +604,16 @@ priv fn agent_settle(mut run: RunState, mut step: Step) -> StepOutcome needs { A
         if spent >= floor_ms { break }
         let slice = agent_remaining(run, std.num.min(25u64, floor_ms - spent))
         if slice == 0 { break }
-        if revision > step.receipt_ax {
-            if Desktop.wait_ax_quiet(step.receipt_ax, 45, slice) { return agent_poll(mut run, mut step) }
+        if revision > step.receipt_ax && (!step.delivered_input || step.verified_ax == .Some(revision)) {
+            if Desktop.wait_ax_quiet(step.receipt_ax, 45, slice) {
+                if !step.delivered_input { return agent_poll(mut run, mut step) }
+                let after = Clock.now_ms()
+                let remaining = floor_ms - std.num.min(floor_ms, after - std.num.min(after, act))
+                let checked = settle_confirm(step, revision, agent_remaining(run, std.num.min(25u64, remaining)))
+                if checked is .Matched(_) { return agent_poll(mut run, mut step) }
+                if !(checked is .Pending) { return wait_interruption(mut run, mut step, checked) }
+                step.verified_ax = .None
+            }
             if Clock.now_ms() > now { continue }
         }
         Clock.sleep_ms(slice)

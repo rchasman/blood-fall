@@ -1,0 +1,624 @@
+namespace fall.macos
+
+// Emit each tensor while evaluating the independent scalar graph. No model loader,
+// Metal indexing helpers or production math enter the reference calculation.
+priv struct OmniVisionFixture {
+    header: Vec<u8>
+    payload: Vec<u8>
+    seed: u64
+    mirrored_blocks: bool
+}
+
+priv fn omni_vision_text(mut bytes: Vec<u8>, name: str) {
+    bytes.push_u64_le(name.len())
+    for i in 0u64..name.len() { bytes.push(name.byte(i)) }
+}
+
+priv fn omni_vision_fixture_tensor(mut f: OmniVisionFixture, name: str, dims: [u64], center: f32) -> Vec<f32> {
+    while f.payload.len() % 32 != 0 { f.payload.push(0) }
+    omni_vision_text(mut f.header, name)
+    f.header.push_u32_le(dims.len().to_u32())
+    let count = 1u64
+    for dim in dims { f.header.push_u64_le(dim); count *= dim }
+    let half = dims.len() > 1
+    f.header.push_u32_le(if half { 1u32 } else { 0u32 })
+    f.header.push_u64_le(f.payload.len())
+    let values: Vec<f32> = []
+    for _i in 0u64..count {
+        f.seed = f.seed * 48271 % 2147483647
+        // Dyadic values are represented exactly even in the F16 payload.
+        let value = center + ((f.seed % 63).to_f32() - 31.0f32) / 128.0f32
+        if half { f.payload.push_u16_le(value.to_f16().to_bits()) }
+        else { f.payload.push_u32_le(value.to_bits()) }
+        values.push(value)
+    }
+    values
+}
+
+priv fn omni_vision_scalar_norm(mut f: OmniVisionFixture, name: str, x: [f32], d: u64) -> Vec<f32> {
+    let scale = omni_vision_fixture_tensor(mut f, "$name.weight", [d], 1.0f32)
+    let bias = omni_vision_fixture_tensor(mut f, "$name.bias", [d], 0.0f32)
+    let result: Vec<f32> = []
+    for row in 0u64..(x.len() / d) {
+        let mean = 0.0f32
+        for i in 0u64..d { mean += x[row * d + i] }
+        mean /= d.to_f32()
+        let variance = 0.0f32
+        for i in 0u64..d {
+            let delta = x[row * d + i] - mean
+            variance += delta * delta
+        }
+        let sigma = (variance / d.to_f32() + 1e-6f32).sqrt()
+        for i in 0u64..d { result.push((x[row * d + i] - mean) / sigma * scale[i] + bias[i]) }
+    }
+    result
+}
+
+priv fn omni_vision_scalar_linear(mut f: OmniVisionFixture, name: str, x: [f32], d: u64, width: u64) -> Vec<f32> {
+    let weights = omni_vision_fixture_tensor(mut f, "$name.weight", [d, width], 0.0f32)
+    let bias = omni_vision_fixture_tensor(mut f, "$name.bias", [width], 0.0f32)
+    let result: Vec<f32> = []
+    for row in 0u64..(x.len() / d) {
+        for j in 0u64..width {
+            let sum = bias[j]
+            for i in 0u64..d { sum += weights[j * d + i] * x[row * d + i] }
+            result.push(sum)
+        }
+    }
+    result
+}
+
+priv fn omni_vision_scalar_ffn(mut f: OmniVisionFixture, up: str, down: str, x: [f32], d: u64, hidden: u64, width: u64) -> Vec<f32> {
+    let h = omni_vision_scalar_linear(mut f, up, x, d, hidden)
+    for i in 0u64..h.len() {
+        let z = h[i]
+        // (1 + tanh(a)) / 2 = sigmoid(2a).
+        let a = 0.7978845608f32 * (z + 0.044715f32 * z * z * z)
+        h[i] = z / (1.0f32 + (-2.0f32 * a).exp())
+    }
+    omni_vision_scalar_linear(mut f, down, h, hidden, width)
+}
+
+priv fn omni_vision_scalar_attention(mut f: OmniVisionFixture, name: str, x: [f32], windowed: bool) -> Vec<f32> {
+    let norm = omni_vision_scalar_norm(mut f, "$name.ln1", x, 8)
+    let q = omni_vision_scalar_linear(mut f, "$name.attn_q", norm, 8, 8)
+    let k = omni_vision_scalar_linear(mut f, "$name.attn_k", norm, 8, 8)
+    let v = omni_vision_scalar_linear(mut f, "$name.attn_v", norm, 8, 8)
+    let n = x.len() / 8
+    let context = Vec.filled(x.len(), 0.0f32)
+    for row in 0u64..n {
+        // Mask by spatial coordinates in the original 8x4 raster, not by
+        // contiguous groups of four tokens. Transformer blocks remain global.
+        let keys: Vec<u64> = []
+        for key in 0u64..n {
+            if !windowed || (key / 16 == row / 16 && key % 8 / 2 == row % 8 / 2) { keys.push(key) }
+        }
+        for head in [0u64, 4u64] {
+            let scores: Vec<f32> = []
+            let peak = -1e30f32
+            for key in keys {
+                let dot = 0.0f32
+                for i in head..(head + 4) { dot += q[row * 8 + i] * k[key * 8 + i] }
+                scores.push(dot * 0.5f32)
+                peak = peak.max(dot * 0.5f32)
+            }
+            let total = 0.0f32
+            for j in 0u64..keys.len() { scores[j] = (scores[j] - peak).exp(); total += scores[j] }
+            for i in head..(head + 4) {
+                let sum = 0.0f32
+                for j in 0u64..keys.len() { sum += scores[j] * v[keys[j] * 8 + i] }
+                context[row * 8 + i] = sum / total
+            }
+        }
+    }
+    let result = omni_vision_scalar_linear(mut f, "$name.attn_out", context, 8, 8)
+    for i in 0u64..x.len() { result[i] += x[i] }
+    result
+}
+
+priv fn omni_vision_scalar_block(mut f: OmniVisionFixture, name: str, x: [f32]) -> Vec<f32> {
+    let residual = omni_vision_scalar_attention(mut f, name, x, false)
+    let norm = omni_vision_scalar_norm(mut f, "$name.ln2", residual, 8)
+    // The published ViT names the expansion down and the contraction up.
+    // Only the negative fixture swaps those labels, retaining the same shapes.
+    let expansion = if f.mirrored_blocks { "$name.ffn_up" } else { "$name.ffn_down" }
+    let contraction = if f.mirrored_blocks { "$name.ffn_down" } else { "$name.ffn_up" }
+    let y = omni_vision_scalar_ffn(mut f, expansion, contraction, norm, 8, 12, 8)
+    for i in 0u64..y.len() { y[i] += residual[i] }
+    y
+}
+
+priv fn omni_vision_scalar_concat(x: [f32], width: u64) -> Vec<f32> {
+    let result: Vec<f32> = []
+    for y in 0u64..(x.len() / (16 * width)) {
+        for col in 0u64..(width / 2) {
+            for dy in 0u64..2 {
+                let start = ((2 * y + dy) * width + 2 * col) * 8
+                for i in start..(start + 16) { result.push(x[i]) }
+            }
+        }
+    }
+    result
+}
+
+priv fn omni_vision_scalar_merger(mut f: OmniVisionFixture, x: [f32]) -> Vec<f32> {
+    let residual = omni_vision_scalar_attention(mut f, "v.vit_merger", x, true)
+    let patches = omni_vision_scalar_concat(residual, 8)
+    let norm = omni_vision_scalar_norm(mut f, "v.vit_merger.ds_ln", patches, 32)
+    let y = omni_vision_scalar_ffn(mut f, "v.vit_merger.ds_ffn_up", "v.vit_merger.ds_ffn_down", norm, 32, 48, 8)
+    for i in 0u64..y.len() {
+        let j = i / 8 * 32 + i % 8
+        y[i] += (patches[j] + patches[j + 8] + patches[j + 16] + patches[j + 24]) * 0.25f32
+    }
+    y
+}
+
+priv fn omni_vision_scalar_patches(mut f: OmniVisionFixture, rgb: [u8]) -> Vec<f32> {
+    let weights = omni_vision_fixture_tensor(mut f, "v.patch_embd.weight", [14, 14, 3, 8], 0.0f32)
+    let bias = omni_vision_fixture_tensor(mut f, "v.patch_embd.bias", [8], 0.0f32)
+    let position = omni_vision_fixture_tensor(mut f, "v.position_embd.weight", [8, 100], 0.0f32)
+    let result: Vec<f32> = []
+    for y in 0u64..4 {
+        for x in 0u64..8 {
+            let id = (y * 10 / 4) * 10 + x * 10 / 8
+            for j in 0u64..8 {
+                let sum = bias[j] + position[id * 8 + j]
+                for c in 0u64..3 {
+                    for dy in 0u64..14 {
+                        for dx in 0u64..14 {
+                            let pixel = (14 * y + dy) * 112 + 14 * x + dx
+                            let value = rgb[pixel * 3 + c].to_f32() / 127.5f32 - 1.0f32
+                            sum += value * weights[((j * 3 + c) * 14 + dy) * 14 + dx]
+                        }
+                    }
+                }
+                result.push(sum)
+            }
+        }
+    }
+    result
+}
+
+priv fn omni_vision_fixture(rgb: [u8], mut expected: Vec<f32>) -> Vec<u8> {
+    omni_vision_fixture_layout(rgb, mut expected, false, [1])
+}
+
+priv fn omni_vision_fixture_layout(rgb: [u8], mut expected: Vec<f32>, mirrored_blocks: bool, indices: [u32]) -> Vec<u8> {
+    let f = OmniVisionFixture { header: [], payload: [], seed: 173, mirrored_blocks }
+    f.header.push_u32_le(0x46554747)
+    f.header.push_u32_le(3)
+    f.header.push_u64_le(75) // 3 patch + 3*16 block + 16 merger + 2 post norm + 6 projector
+    f.header.push_u64_le(1)
+    omni_vision_text(mut f.header, "clip.vision.wa_layer_indexes")
+    f.header.push_u32_le(9)
+    f.header.push_u32_le(5)
+    f.header.push_u64_le(indices.len())
+    for index in indices { f.header.push_u32_le(index) }
+    let patches = omni_vision_scalar_patches(mut f, rgb)
+    let first = omni_vision_scalar_block(mut f, "v.blk.0", patches)
+    let second = omni_vision_scalar_block(mut f, "v.blk.1", first)
+    // wa_layer_indexes=[1] means merge after layer 1, not before it.
+    let merged = omni_vision_scalar_merger(mut f, second)
+    let last = omni_vision_scalar_block(mut f, "v.blk.2", merged)
+    let post = omni_vision_scalar_norm(mut f, "v.post_ln", last, 8)
+    let concat = omni_vision_scalar_concat(post, 4)
+    let norm = omni_vision_scalar_norm(mut f, "mm.input_norm", concat, 32)
+    let h = omni_vision_scalar_linear(mut f, "mm.up", norm, 32, 32)
+    for i in 0u64..h.len() {
+        let z = h[i].to_f64()
+        h[i] = (0.5 * z * (1.0 + std.f64.erf(z / std.f64.sqrt(2.0)))).to_f32()
+    }
+    expected = omni_vision_scalar_linear(mut f, "mm.down", h, 32, 16)
+    while f.header.len() % 32 != 0 { f.header.push(0) }
+    for byte in f.payload { f.header.push(byte) }
+    move f.header
+}
+
+priv fn omni_vision_synthetic_parity(actual: [f32], expected: [f32]) -> bool needs { std.sys.Stdio } {
+    if actual.len() != 32 || expected.len() != 32 { return false }
+    let dot = 0.0
+    let aa = 0.0
+    let bb = 0.0
+    let worst = 0.0f64
+    for i in 0u64..actual.len() {
+        let a = actual[i].to_f64()
+        let b = expected[i].to_f64()
+        if !a.is_finite() || !b.is_finite() { return false }
+        dot += a * b
+        aa += a * a
+        bb += b * b
+        worst = worst.max((a - b).abs())
+    }
+    if aa == 0.0 || bb == 0.0 { return false }
+    let cosine = dot / (aa * bb).sqrt()
+    let ratio = (aa / bb).sqrt()
+    std.sys.Stdio.eprintln("omni_vision synthetic parity: cosine=$cosine norm_ratio=$ratio max_abs=$worst")
+    cosine > 0.9999 && (ratio - 1.0).abs() < 1e-3 && worst < 5e-5
+}
+
+priv fn omni_vision_test_close(mut model: OmniVisionMetal) needs { MetalSystem, std.Unsafe, std.sys.Stdio } {
+    model.omni_vision_close() catch { MetalError { message } => std.sys.Stdio.eprintln(message) }
+}
+
+priv fn omni_vision_test_shape() -> OmniVisionShape {
+    OmniVisionShape { width: 8, height: 4, patch: 14, d: 8, ff: 12, heads: 2, blocks: 3, split: 1, table: 10, out: 16 }
+}
+
+test "omni_vision synthetic parity with three GGUF blocks and two spatial reductions" {
+    provide { std.Unsafe, std.sys.Host } { provide { MetalSystem } {
+        let rgb = [((i * 83 + i * i / 7) % 256).to_u8() for i in 0u64..(112 * 56 * 3)]
+        let bgra: Vec<u8> = []
+        for i in 0u64..(112 * 56) {
+            bgra.push(rgb[3 * i + 2])
+            bgra.push(rgb[3 * i + 1])
+            bgra.push(rgb[3 * i])
+            bgra.push((i % 256).to_u8())
+        }
+        let expected: Vec<f32> = []
+        let bytes = omni_vision_fixture(rgb, mut expected)
+        let model = omni_vision_from_bytes(bytes, omni_vision_test_shape())?
+        defer omni_vision_test_close(mut model)
+        let first = model.omni_vision_encode(rgb, 3)?
+        assert omni_vision_synthetic_parity(first, expected)
+        let second = model.omni_vision_encode(bgra, 4)?
+        assert omni_vision_synthetic_parity(second, expected)
+    } }
+}
+
+// Keep every mutation structurally valid so only the model contract can reject it.
+priv fn omni_vision_fixture_rejected(bytes: [u8]) -> bool needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let .Ok(file) = fall.core.gguf_parse_prefix(bytes, bytes.len()) else { return false }
+    if file.tensor_count() != 75 { return false }
+    let model = omni_vision_from_bytes(bytes, omni_vision_test_shape()) catch { MetalError { .. } => return true }
+    model.omni_vision_close()?
+    false
+}
+
+test "omni_vision rejects wrong GGUF dtype, patch dimensions and merger index" {
+    provide { std.Unsafe, std.sys.Host } { provide { MetalSystem } {
+        let expected: Vec<f32> = []
+        let bytes = omni_vision_fixture(Vec.filled(112 * 56 * 3, 75u8), mut expected)
+        // One array KV: header, string length and key, value type, element type, count.
+        let index = 24u64 + 8 + "clip.vision.wa_layer_indexes".len() + 4 + 4 + 8
+        let patch_dims = index + 4 + 8 + "v.patch_embd.weight".len() + 4
+        let bias_dtype = patch_dims + 4 * 8 + 4 + 8 + 8 + "v.patch_embd.bias".len() + 4 + 8
+        assert bytes[index] == 1 && bytes[patch_dims] == 14 && bytes[bias_dtype] == 0
+        bytes[bias_dtype] = 1
+        assert omni_vision_fixture_rejected(bytes)?
+        bytes[bias_dtype] = 0
+        bytes[patch_dims] = 13
+        assert omni_vision_fixture_rejected(bytes)?
+        bytes[patch_dims] = 14
+        bytes[index] = 2
+        assert omni_vision_fixture_rejected(bytes)?
+        bytes[index] = 1
+        // A float array of the same byte length is not an integer layer list.
+        bytes[index - 12] = 6
+        assert omni_vision_fixture_rejected(bytes)?
+        bytes[index - 12] = 5
+        // Keep a well-formed KV, but remove the required merger key.
+        bytes[32] = 120
+        assert omni_vision_fixture_rejected(bytes)?
+        let rgb = Vec.filled(112 * 56 * 3, 75u8)
+        assert omni_vision_fixture_rejected(omni_vision_fixture_layout(rgb, mut expected, false, []))?
+        assert omni_vision_fixture_rejected(omni_vision_fixture_layout(rgb, mut expected, false, [1, 2]))?
+        assert omni_vision_fixture_rejected(omni_vision_fixture_layout(rgb, mut expected, false, [3]))?
+        assert omni_vision_fixture_rejected(omni_vision_fixture_layout(rgb, mut expected, false, [0xffffffff]))?
+        assert omni_vision_fixture_rejected(omni_vision_fixture_layout(rgb, mut expected, true, [1]))?
+    } }
+}
+
+priv fn omni_vision_upload_floats(gpu: MetalGpu, values: [f32]) -> MetalBuf needs { MetalSystem } fails { MetalError } {
+    let bytes: Vec<u8> = []
+    for value in values { bytes.push_u32_le(value.to_bits()) }
+    let buffer = gpu.buffer(bytes.len())?
+    errdefer buffer.release()
+    buffer.write(0, bytes)?
+    buffer
+}
+
+priv fn omni_vision_window_output(gpu: MetalGpu, pipe: MetalPipe, v: [f32], width: u32, heads: u32, dim: u32) -> Vec<f32> needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    // Zero logits make all four weights exactly 1/4, even in the partial SIMD tail.
+    let zeros = omni_vision_upload_floats(gpu, Vec.filled(v.len(), 0.0f32))?
+    defer zeros.release()
+    let value = omni_vision_upload_floats(gpu, v)?
+    defer value.release()
+    let output = gpu.buffer(value.length)?
+    defer output.release()
+    let enc = gpu.begin_serial()?
+    enc.pipeline(pipe)
+    enc.buffer(0, zeros, 0)?
+    enc.buffer(1, zeros, 0)?
+    enc.buffer(2, value, 0)?
+    enc.buffer(3, output, 0)?
+    enc.u32s(4, [width, heads, dim])?
+    enc.dispatch(v.len().to_u32() / (4 * heads * dim), heads, 1, 128, 1, 1)?
+    enc.commit()
+    let _ = enc.wait()?
+    let actual = Vec.filled(v.len(), 0.0f32)
+    output.read_f32(0, mut actual)?
+    actual
+}
+
+test "omni_vision Metal merger attention confines a perturbation to its 2x2 window" {
+    provide { std.Unsafe, std.sys.Host } { provide { MetalSystem } {
+        let gpu = MetalGpu.open_safe_math(omni_vision_msl())?
+        defer gpu.close()
+        let pipe = gpu.pipeline("omni_vision_window_attention", [])?
+        defer pipe.release()
+        let width = 6u32
+        let heads = 2u32
+        let dim = 72u32
+        let stride = (heads * dim).to_u64()
+        let tokens = width.to_u64() * 4
+        let v = Vec.filled(tokens * stride, 0.0f32)
+        let before = omni_vision_window_output(gpu, pipe, v, width, heads, dim)?
+        // Patch 9 is the lower right corner of {2, 3, 8, 9} in a 6x4 grid.
+        for c in 0u64..stride { v[9 * stride + c] = 4.0f32 * (c + 1).to_f32() }
+        let after = omni_vision_window_output(gpu, pipe, v, width, heads, dim)?
+        for row in 0u64..tokens {
+            let local = row == 2 || row == 3 || row == 8 || row == 9
+            for c in 0u64..stride {
+                let i = row * stride + c
+                assert before[i] == 0.0f32
+                if local { assert after[i] == (c + 1).to_f32() }
+                else { assert after[i] == before[i] }
+            }
+        }
+    } }
+}
+
+test "omni_vision attention rescales across 65 keys with 72 channels and a partial query group" {
+    provide { std.Unsafe, std.sys.Host } { provide { MetalSystem } {
+        let gpu = MetalGpu.open_safe_math(omni_vision_msl())?
+        defer gpu.close()
+        let pipe = gpu.pipeline("omni_vision_attention", [])?
+        defer pipe.release()
+        // Two independent heads. Positive queries and disjoint key ranges force a
+        // new maximum in the second tile and again in the singleton final tile.
+        let q: Vec<f32> = []
+        let k: Vec<f32> = []
+        let v: Vec<f32> = []
+        for row in 0u64..65 {
+            for c in 0u64..144 {
+                q.push(0.25f32 + ((row * 13 + c * 7) % 29).to_f32() / 32.0f32)
+                k.push((row / 32).to_f32() * 0.5f32 + ((row * 11 + c * 5) % 23).to_f32() / 64.0f32)
+                v.push(((row * 17 + c * 31) % 103).to_f32() / 32.0f32 - 1.5f32)
+            }
+        }
+        let query = omni_vision_upload_floats(gpu, q)?
+        defer query.release()
+        let key = omni_vision_upload_floats(gpu, k)?
+        defer key.release()
+        let value = omni_vision_upload_floats(gpu, v)?
+        defer value.release()
+        let output = gpu.buffer(query.length)?
+        defer output.release()
+        let enc = gpu.begin_serial()?
+        enc.pipeline(pipe)
+        enc.buffer(0, query, 0)?
+        enc.buffer(1, key, 0)?
+        enc.buffer(2, value, 0)?
+        enc.buffer(3, output, 0)?
+        enc.u32s(4, [65, 2, 72])?
+        enc.dispatch(17, 2, 1, 128, 1, 1)?
+        enc.commit()
+        let _ = enc.wait()?
+        let actual = Vec.filled(q.len(), 0.0f32)
+        output.read_f32(0, mut actual)?
+        // Full, untiled softmax in f64. No online maximum or accumulator rescale.
+        for row in 0u64..65 {
+            for head in [0u64, 72u64] {
+                let scores: Vec<f64> = []
+                let mass = 0.0
+                for j in 0u64..65 {
+                    let dot = 0.0
+                    for c in head..(head + 72) { dot += q[row * 144 + c].to_f64() * k[j * 144 + c].to_f64() }
+                    let score = (dot / 72.0f64.sqrt()).exp()
+                    scores.push(score)
+                    mass += score
+                }
+                for j in 0u64..64 { assert scores[64] > scores[j] }
+                for c in head..(head + 72) {
+                    let sum = 0.0
+                    for j in 0u64..65 { sum += scores[j] * v[j * 144 + c].to_f64() }
+                    assert (actual[row * 144 + c].to_f64() - sum / mass).abs() < 1e-5
+                }
+            }
+        }
+    } }
+}
+
+test "omni_vision nonsquare 6x4 merge preserves unique patch and channel order and mean" {
+    provide { std.Unsafe, std.sys.Host } { provide { MetalSystem } {
+        let gpu = MetalGpu.open_safe_math(omni_vision_msl())?
+        defer gpu.close()
+        let pipe = gpu.pipeline("omni_vision_merge", [])?
+        defer pipe.release()
+        let bytes: Vec<u8> = []
+        for i in 0u64..24 {
+            for c in 0u64..131 { bytes.push_u32_le((i * 1000 + c).to_f32().to_bits()) }
+        }
+        let input = gpu.buffer(bytes.len())?
+        defer input.release()
+        let concat = gpu.buffer(bytes.len())?
+        defer concat.release()
+        let mean = gpu.buffer(bytes.len() / 4)?
+        defer mean.release()
+        input.write(0, bytes)?
+        let enc = gpu.begin_serial()?
+        enc.pipeline(pipe)
+        enc.buffer(0, input, 0)?
+        enc.buffer(1, concat, 0)?
+        enc.buffer(2, mean, 0)?
+        enc.u32s(3, [6, 131])?
+        enc.dispatch(2, 6, 1, 128, 1, 1)?
+        enc.commit()
+        let _ = enc.wait()?
+        let joined = Vec.filled(24 * 131, 0.0f32)
+        let averages = Vec.filled(6 * 131, 0.0f32)
+        concat.read_f32(0, mut joined)?
+        mean.read_f32(0, mut averages)?
+        let order = [0u64, 1, 6, 7, 2, 3, 8, 9, 4, 5, 10, 11, 12, 13, 18, 19, 14, 15, 20, 21, 16, 17, 22, 23]
+        for i in 0u64..24 {
+            for c in 0u64..131 { assert joined[i * 131 + c] == (order[i] * 1000 + c).to_f32() }
+        }
+        for i in 0u64..6 {
+            for c in 0u64..131 { assert averages[i * 131 + c] == (order[4 * i] * 1000 + 3500 + c).to_f32() }
+        }
+    } }
+}
+
+test "omni_vision change gate compares ten slow steps to the last KV commit, not probes" {
+    let gate = omni_vision_change_gate(9)
+    let frame = OmniVisionTiles { bgra: Vec.filled(32 * 32 * 4, 40u8), width: 32, height: 32 }
+    assert gate.omni_vision_probe(frame, 1, 2)
+    gate.omni_vision_commit(frame, 1, 2)
+    for step in 1u64..11 {
+        for i in 0u64..frame.bgra.len() { frame.bgra[i] = (40 + step).to_u8() }
+        assert gate.omni_vision_probe(frame, 1, 2) == (step == 10)
+    }
+    assert gate.omni_vision_probe(frame, 1, 2)
+    gate.omni_vision_commit(frame, 1, 2)
+    assert !gate.omni_vision_probe(frame, 1, 2)
+    gate.omni_vision_invalidate()
+    assert gate.omni_vision_probe(frame, 1, 2)
+    gate.omni_vision_commit(frame, 1, 2)
+    assert gate.omni_vision_probe(frame, 1, 3)
+    assert gate.omni_vision_probe(frame, 1, 2)
+    gate.omni_vision_commit(frame, 1, 2)
+    assert gate.omni_vision_probe(frame, 4, 2)
+}
+
+test "omni_vision change gate detects a one-tile caret and a partial edge badge" {
+    let gate = omni_vision_change_gate(8)
+    let frame = OmniVisionTiles { bgra: Vec.filled(65 * 65 * 4, 0u8), width: 65, height: 65 }
+    gate.omni_vision_commit(frame, 7, 8)
+    for i in 0u64..(65 * 65) { frame.bgra[i * 4 + 3] = 255 }
+    assert !gate.omni_vision_probe(frame, 7, 8)
+    for y in 16u64..24 {
+        for c in 0u64..3 { frame.bgra[(y * 65 + 35) * 4 + c] = 255 }
+    }
+    assert gate.omni_vision_probe(frame, 7, 8)
+    gate.omni_vision_commit(frame, 7, 8)
+    frame.bgra[(65 * 65 - 1) * 4 + 2] = 255
+    assert gate.omni_vision_probe(frame, 7, 8)
+}
+
+test "omni_vision purge wipes frame, all scratch, output, CPU readback and KV baseline" {
+    provide { std.Unsafe, std.sys.Host } { provide { MetalSystem } {
+        let frame = OmniVisionTiles { bgra: Vec.filled(112 * 56 * 4, 75u8), width: 112, height: 56 }
+        let expected: Vec<f32> = []
+        let bytes = omni_vision_fixture(Vec.filled(112 * 56 * 3, 75u8), mut expected)
+        let model = omni_vision_from_bytes(bytes, omni_vision_test_shape())?
+        defer omni_vision_test_close(mut model)
+        let output = model.omni_vision_encode(frame.bgra, 4)?
+        assert omni_vision_synthetic_parity(output, expected)
+        model.gate.omni_vision_commit(frame, 11, 17)
+        assert !model.gate.omni_vision_probe(frame, 11, 17)
+        let buffers = [model.pixels, model.x, model.tmp, model.hidden, model.q, model.k, model.v, model.output]
+        for b in buffers { b.write(0, Vec.filled(b.length, 165u8))? }
+        model.omni_vision_purge_privacy()?
+        assert model.gate.omni_vision_probe(frame, 11, 17)
+        assert model.readback == Vec.filled(32, 0.0f32)
+        for b in buffers {
+            let after = Vec.filled(b.length, 255u8)
+            b.read(0, mut after)?
+            assert after == Vec.filled(b.length, 0u8)
+        }
+        let again = model.omni_vision_encode(frame.bgra, 4)?
+        assert omni_vision_synthetic_parity(again, expected)
+        model.omni_vision_close()?
+        let encode_failed = try {
+            let _ = model.omni_vision_encode(frame.bgra, 4)?
+            false
+        } catch { MetalError { message } => message == "Vision encoder closed" }
+        assert encode_failed
+        let purge_failed = try {
+            model.omni_vision_purge_privacy()?
+            false
+        } catch { MetalError { message } => message == "Vision encoder closed" }
+        assert purge_failed
+        // Unlike the deferred cleanup, propagate any error on repeated close.
+        model.omni_vision_close()?
+    } }
+}
+
+test "omni_vision failed purge sweeps later buffers and blocks encode until a successful retry" {
+    provide { std.Unsafe, std.sys.Host } { provide { MetalSystem } {
+        let rgb = Vec.filled(112 * 56 * 3, 75u8)
+        let expected: Vec<f32> = []
+        let bytes = omni_vision_fixture(rgb, mut expected)
+        let model = omni_vision_from_bytes(bytes, omni_vision_test_shape())?
+        defer omni_vision_test_close(mut model)
+        // Native tests normally run from the workspace; also accept the package directory.
+        let source = "pkg/macos/src/omni_vision_metal_tests.blood"
+        let path = if std.sys.Fs.exists(source) ?? false { source } else { "src/omni_vision_metal_tests.blood" }
+        let (mapped, _) = model.gpu.map_file(path)?
+        defer mapped.release()
+        model.output.write(0, Vec.filled(model.output.length, 165u8))?
+        // The read-only mapping fails the MetalBuf write preflight. Restore pool
+        // ownership before any assertion, retry, encode, or deferred close.
+        let saved = model.pool.buffers[0]
+        model.pool.buffers[0] = mapped
+        let rejected = try {
+            model.omni_vision_purge_privacy()?
+            false
+        } catch { MetalError { message } => message == "Mapped Metal buffer is read-only" }
+        model.pool.buffers[0] = saved
+        assert rejected
+        let after = Vec.filled(model.output.length, 255u8)
+        model.output.read(0, mut after)?
+        assert after == Vec.filled(model.output.length, 0u8)
+        let blocked = try {
+            let _ = model.omni_vision_encode(rgb, 3)?
+            false
+        } catch { MetalError { message } => message == "Vision privacy purge incomplete" }
+        assert blocked
+        model.omni_vision_purge_privacy()?
+        let restored = model.omni_vision_encode(rgb, 3)?
+        assert omni_vision_synthetic_parity(restored, expected)
+    } }
+}
+
+test "omni_vision real GGUF 448x448 produces 64x2048 finite nonzero embeddings" {
+    provide { std.sys.Host } {
+        let path = std.sys.Env.var("BLOODFALL_MINICPM_VISION_GGUF") ?? ""
+        if path.is_empty() {
+            let message = "SKIPPED omni_vision real GGUF (set BLOODFALL_MINICPM_VISION_GGUF)"
+            std.sys.Stdio.eprintln(message)
+            std.r#test.skip(message)
+            return
+        }
+        provide { std.Unsafe, MetalSystem } {
+            let passed = try {
+                let model = omni_vision_open(path)?
+                defer omni_vision_test_close(mut model)
+                assert model.shape.split == 6 && model.shape.blocks == 27
+                let pixels = [((i * 37 + i / 1344) % 256).to_u8() for i in 0u64..(448 * 448 * 3)]
+                let embeddings = model.omni_vision_encode(pixels, 3)?
+                assert embeddings.len() == 64 * 2048
+                let variation = 0.0
+                for row in 0u64..64 {
+                    let energy = 0.0
+                    for j in 0u64..2048 {
+                        let x = embeddings[row * 2048 + j].to_f64()
+                        assert x.is_finite()
+                        energy += x * x
+                        variation += (x - embeddings[j].to_f64()).abs()
+                    }
+                    assert energy > 0.0
+                }
+                assert variation > 0.0
+                let size = model.weights.length
+                model.omni_vision_close()?
+                std.sys.Stdio.eprintln("omni_vision real GGUF: $size bytes, 64x2048 finite nonzero embeddings with spatial variation")
+                true
+            } catch { MetalError { message } => {
+                std.sys.Stdio.eprintln("omni_vision real GGUF: $message")
+                false
+            } }
+            assert passed
+        }
+    }
+}

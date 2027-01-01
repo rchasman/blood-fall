@@ -1,0 +1,332 @@
+namespace fall.macos
+
+// GGUF dimensions run fastest first. Only validated offsets reach a Metal binding.
+@derive(Copy)
+priv struct OmniAudioPair { weight: u64, bias: u64 }
+
+priv struct OmniAudioBlock {
+    attn_ln: OmniAudioPair, query: OmniAudioPair, key: OmniAudioPair, value: OmniAudioPair, out: OmniAudioPair
+    mlp_ln: OmniAudioPair, up: OmniAudioPair, down: OmniAudioPair
+}
+
+priv struct OmniAudioLayout {
+    conv1: OmniAudioPair, conv2: OmniAudioPair, positions: u64
+    blocks: Vec<OmniAudioBlock>, post: OmniAudioPair, linear1: OmniAudioPair, linear2: OmniAudioPair
+}
+
+priv fn omni_audio_tensor(file: fall.core.GgufFile, name: str, dtype: u32, shape: [u64]) -> u64 fails { MetalError } {
+    let t = file.find_tensor(name) ?? fail MetalError { message: "Missing audio tensor: $name" }
+    if t.dtype != dtype || t.n_dims.to_u64() != shape.len() || t.offset % 4 != 0 {
+        fail MetalError { message: "Invalid audio tensor type, rank or alignment: $name" }
+    }
+    let dims = [t.d0, t.d1, t.d2, t.d3]
+    for i in 0..shape.len() {
+        if dims[i] != shape[i] { fail MetalError { message: "Invalid audio tensor dimensions: $name" } }
+    }
+    t.offset
+}
+
+priv fn omni_audio_norm_weights(file: fall.core.GgufFile, name: str, d: u64) -> OmniAudioPair fails { MetalError } {
+    OmniAudioPair {
+        weight: omni_audio_tensor(file, "$name.weight", fall.core.GGUF_TYPE_F32, [d])?,
+        bias: omni_audio_tensor(file, "$name.bias", fall.core.GGUF_TYPE_F32, [d])?,
+    }
+}
+
+priv fn omni_audio_dense_weights(file: fall.core.GgufFile, name: str, input: u64, output: u64) -> OmniAudioPair fails { MetalError } {
+    OmniAudioPair {
+        weight: omni_audio_tensor(file, "$name.weight", fall.core.GGUF_TYPE_F16, [input, output])?,
+        bias: omni_audio_tensor(file, "$name.bias", fall.core.GGUF_TYPE_F32, [output])?,
+    }
+}
+
+priv fn omni_audio_conv_weights(file: fall.core.GgufFile, name: str, input: u64, d: u64) -> OmniAudioPair fails { MetalError } {
+    OmniAudioPair {
+        weight: omni_audio_tensor(file, "$name.weight", fall.core.GGUF_TYPE_F16, [3u64, input, d])?,
+        bias: omni_audio_tensor(file, "$name.bias", fall.core.GGUF_TYPE_F32, [1u64, d])?,
+    }
+}
+
+priv fn omni_audio_layout(file: fall.core.GgufFile, c: fall.core.OmniEncAudioConfig, out_dim: u64) -> OmniAudioLayout fails { MetalError } {
+    // Seven encoder tensors, fifteen per block, and all four projector tensors.
+    if file.tensor_count() != 11 + 15 * c.encoder_layers { fail MetalError { message: "Unexpected audio GGUF tensor count" } }
+    let d = c.d_model
+    let f = c.encoder_ffn_dim
+    let blocks: Vec<OmniAudioBlock> = []
+    for i in 0..c.encoder_layers {
+        let prefix = "encoder.blocks.$i"
+        let key = omni_audio_tensor(file, "$prefix.attn.key.weight", fall.core.GGUF_TYPE_F16, [d, d])?
+        blocks.push(OmniAudioBlock {
+            attn_ln: omni_audio_norm_weights(file, "$prefix.attn_ln", d)?,
+            query: omni_audio_dense_weights(file, "$prefix.attn.query", d, d)?,
+            // The bias argument is unused for the bias-free key projection.
+            key: OmniAudioPair { weight: key, bias: 0 },
+            value: omni_audio_dense_weights(file, "$prefix.attn.value", d, d)?,
+            out: omni_audio_dense_weights(file, "$prefix.attn.out", d, d)?,
+            mlp_ln: omni_audio_norm_weights(file, "$prefix.mlp_ln", d)?,
+            up: omni_audio_dense_weights(file, "$prefix.mlp.0", d, f)?,
+            down: omni_audio_dense_weights(file, "$prefix.mlp.2", f, d)?,
+        })
+    }
+    OmniAudioLayout {
+        conv1: omni_audio_conv_weights(file, "encoder.conv1", c.n_mel, d)?,
+        conv2: omni_audio_conv_weights(file, "encoder.conv2", d, d)?,
+        positions: omni_audio_tensor(file, "encoder.positional_embedding", fall.core.GGUF_TYPE_F32, [d, 1500u64])?,
+        blocks: move blocks, post: omni_audio_norm_weights(file, "encoder.ln_post", d)?,
+        linear1: omni_audio_dense_weights(file, "audio_projector.linear1", d, out_dim)?,
+        linear2: omni_audio_dense_weights(file, "audio_projector.linear2", out_dim, out_dim)?,
+    }
+}
+
+priv fn omni_audio_header(weights: MetalBuf) -> fall.core.GgufFile needs { MetalSystem } fails { MetalError } {
+    let len = std.num.min(weights.length, 65536u64)
+    while len <= 16 * 1024 * 1024 {
+        let bytes = Vec.filled(len, 0u8)
+        weights.read(0, mut bytes)?
+        match fall.core.gguf_parse_prefix(bytes, weights.length) {
+            .Ok(file) => return move file,
+            .Err(message) => fail MetalError { message: move message },
+            .NeedMore(next) => { len = next },
+        }
+    }
+    fail MetalError { message: "Oversize audio GGUF metadata" }
+}
+
+// The vectors own the allocations (including partial opens). Dispatch only sees
+// named handles so binding order does not depend on allocation order.
+@derive(Copy)
+priv struct OmniAudioKernels {
+    conv: MetalPipe, position: MetalPipe, norm: MetalPipe, linear: MetalPipe, attention: MetalPipe, pool: MetalPipe
+}
+
+priv struct OmniAudioBuffers {
+    mel: MetalBuf, wide: MetalBuf, hidden: MetalBuf, temp: MetalBuf
+    q: MetalBuf, k: MetalBuf, v: MetalBuf, expanded: MetalBuf
+}
+
+priv fn omni_audio_pipeline(gpu: MetalGpu, mut pipes: Vec<MetalPipe>, name: str, threads: u64) -> MetalPipe needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let p = gpu.pipeline(name, [])?
+    pipes.push(p)
+    if p.info(1) != 32 || p.info(0) < threads { fail MetalError { message: "Unsupported Metal thread geometry for $name" } }
+    p
+}
+
+priv fn omni_audio_buffer(gpu: MetalGpu, mut scratch: Vec<MetalBuf>, elements: u64) -> MetalBuf needs { MetalSystem } fails { MetalError } {
+    let b = gpu.buffer(elements * 4)?
+    scratch.push(b)
+    b
+}
+
+/// Owns one read-only GGUF mapping and a serial queue. Close once after use.
+pub struct OmniAudioMetal {
+    priv gpu: MetalGpu, priv weights: MetalBuf, priv layout: OmniAudioLayout
+    priv kernels: OmniAudioKernels, priv buffers: OmniAudioBuffers
+    priv pipes: Vec<MetalPipe>, priv scratch: Vec<MetalBuf>
+    priv mel_bytes: Vec<u8>, priv readback: Vec<f32>, priv purge_pending: bool
+    priv config: fall.core.OmniEncAudioConfig, priv out_dim: u64
+}
+
+pub fn OmniAudioMetal.open(path: str) -> OmniAudioMetal needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    omni_audio_open(path, .None, 2048)?
+}
+
+priv fn omni_audio_release_pipes(pipes: [MetalPipe]) needs { MetalSystem } {
+    for p in pipes { p.release() }
+}
+
+priv fn omni_audio_release_buffers(buffers: [MetalBuf]) needs { MetalSystem } {
+    for b in buffers { b.release() }
+}
+
+// The test fixture supplies a smaller, trusted geometry. Never size scratch from unchecked metadata.
+priv fn omni_audio_open(path: str, fixture: Option<fall.core.OmniEncAudioConfig>, out_dim: u64) -> OmniAudioMetal needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let gpu = MetalGpu.open_safe_math(omni_audio_msl())?
+    errdefer gpu.close()
+    let (weights, _) = gpu.map_file(path)?
+    errdefer weights.release()
+    let file = omni_audio_header(weights)?
+    let config = match fixture {
+        .Some(c) => {
+            if file.kv_str("general.architecture") != .Some("whisper") ||
+               file.kv_u32("encoder_layers") != .Some(c.encoder_layers.to_u32()) || file.kv_u32("d_model") != .Some(c.d_model.to_u32()) ||
+               file.kv_u32("encoder_attention_heads") != .Some(c.encoder_attention_heads.to_u32()) ||
+               file.kv_u32("encoder_ffn_dim") != .Some(c.encoder_ffn_dim.to_u32()) || file.kv_u32("audio_pool_step") != .Some(c.audio_pool_step.to_u32()) ||
+               file.kv_u32("n_mel") != .Some(c.n_mel.to_u32()) || file.kv_u32("n_fft") != .Some(c.n_fft.to_u32()) {
+                fail MetalError { message: "Invalid synthetic audio configuration" }
+            }
+            c
+        },
+        .None => match fall.core.OmniEncAudioConfig.parse(file) {
+            .Ok(c) => c,
+            .Err(message) => fail MetalError { message: move message },
+        },
+    }
+    if config.d_model != 64 * config.encoder_attention_heads { fail MetalError { message: "Audio attention needs 64 channels per head" } }
+    let layout = omni_audio_layout(file, config, out_dim)?
+    let pipes: Vec<MetalPipe> = []
+    errdefer omni_audio_release_pipes(pipes)
+    let kernels = OmniAudioKernels {
+        conv: omni_audio_pipeline(gpu, mut pipes, "omni_audio_conv", 128)?,
+        position: omni_audio_pipeline(gpu, mut pipes, "omni_audio_position", 256)?,
+        norm: omni_audio_pipeline(gpu, mut pipes, "omni_audio_norm", 32)?,
+        linear: omni_audio_pipeline(gpu, mut pipes, "omni_audio_linear", 128)?,
+        attention: omni_audio_pipeline(gpu, mut pipes, "omni_audio_attention", 32)?,
+        pool: omni_audio_pipeline(gpu, mut pipes, "omni_audio_pool", 256)?,
+    }
+    let scratch: Vec<MetalBuf> = []
+    errdefer omni_audio_release_buffers(scratch)
+    let mel = 3000 * config.n_mel
+    let rows = 1500u64
+    let h = rows * config.d_model
+    let buffers = OmniAudioBuffers {
+        mel: omni_audio_buffer(gpu, mut scratch, mel)?,
+        // The projector reuses conv1 storage. Pooling reuses the residual stream.
+        wide: omni_audio_buffer(gpu, mut scratch, std.num.max(2 * h, rows * out_dim))?,
+        hidden: omni_audio_buffer(gpu, mut scratch, std.num.max(h, rows / config.audio_pool_step * out_dim))?,
+        temp: omni_audio_buffer(gpu, mut scratch, h)?,
+        q: omni_audio_buffer(gpu, mut scratch, h)?,
+        k: omni_audio_buffer(gpu, mut scratch, h)?,
+        v: omni_audio_buffer(gpu, mut scratch, h)?,
+        expanded: omni_audio_buffer(gpu, mut scratch, rows * std.num.max(config.encoder_ffn_dim, out_dim))?,
+    }
+    OmniAudioMetal { gpu, weights, layout: move layout, config, out_dim, kernels, buffers: move buffers,
+        pipes: move pipes, scratch: move scratch,
+        mel_bytes: Vec.with_capacity<u8>(mel * 4), readback: [], purge_pending: false }
+}
+
+// linear mode values match the epilogue in omni_audio_msl.
+priv const OMNI_AUDIO_PLAIN: u32 = 0
+priv const OMNI_AUDIO_GELU: u32 = 1
+priv const OMNI_AUDIO_RELU: u32 = 2
+priv const OMNI_AUDIO_KEY: u32 = 3
+priv const OMNI_AUDIO_RESIDUAL: u32 = 4
+
+priv fn OmniAudioMetal.product(s: OmniAudioMetal, e: MetalEnc, pair: OmniAudioPair, x: MetalBuf, y: MetalBuf,
+                              rows: u32, input: u32, output: u32, mode: u32, stride: u32) needs { MetalSystem } fails { MetalError } {
+    let n = rows
+    if stride != 0 {
+        e.pipeline(s.kernels.conv)
+        n = (rows + stride - 1) / stride
+    } else {
+        e.pipeline(s.kernels.linear)
+    }
+    e.buffer(0, x, 0)?
+    e.buffer(1, s.weights, pair.weight)?
+    e.buffer(2, s.weights, pair.bias)?
+    e.buffer(3, y, 0)?
+    e.u32s(4, [rows, input, output, if stride != 0 { stride } else { mode }])?
+    e.dispatch((output + 31) / 32, (n + 31) / 32, 1, 128, 1, 1)?
+}
+
+priv fn OmniAudioMetal.norm(s: OmniAudioMetal, e: MetalEnc, pair: OmniAudioPair, n: u32) needs { MetalSystem } fails { MetalError } {
+    e.pipeline(s.kernels.norm)
+    e.buffer(0, s.buffers.hidden, 0)?
+    e.buffer(1, s.weights, pair.weight)?
+    e.buffer(2, s.weights, pair.bias)?
+    e.buffer(3, s.buffers.temp, 0)?
+    e.u32s(4, [n, s.config.d_model.to_u32()])?
+    e.dispatch(n, 1, 1, 32, 1, 1)?
+}
+
+priv fn OmniAudioMetal.forward(s: OmniAudioMetal, frames: u32, tokens: u32) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let n = (frames + 1) / 2
+    let d = s.config.d_model.to_u32()
+    let heads = s.config.encoder_attention_heads.to_u32()
+    let f = s.config.encoder_ffn_dim.to_u32()
+    let width = s.out_dim.to_u32()
+    let wide = s.buffers.wide
+    let hidden = s.buffers.hidden
+    let temp = s.buffers.temp
+    let q = s.buffers.q
+    let k = s.buffers.k
+    let v = s.buffers.v
+    let expanded = s.buffers.expanded
+    let e = s.gpu.begin_serial()?
+    s.product(e, s.layout.conv1, s.buffers.mel, wide, frames, s.config.n_mel.to_u32(), d, OMNI_AUDIO_GELU, 1)?
+    s.product(e, s.layout.conv2, wide, hidden, frames, d, d, OMNI_AUDIO_GELU, 2)?
+    e.pipeline(s.kernels.position)
+    e.buffer(0, hidden, 0)?
+    e.buffer(1, s.weights, s.layout.positions)?
+    e.u32s(2, [n, d])?
+    e.dispatch((n * d + 255) / 256, 1, 1, 256, 1, 1)?
+
+    for block in s.layout.blocks {
+        s.norm(e, block.attn_ln, n)?
+        s.product(e, block.query, temp, q, n, d, d, OMNI_AUDIO_PLAIN, 0)?
+        s.product(e, block.key, temp, k, n, d, d, OMNI_AUDIO_KEY, 0)?
+        s.product(e, block.value, temp, v, n, d, d, OMNI_AUDIO_PLAIN, 0)?
+        // After Q/K/V the normalized input is dead. Reuse it for attention output.
+        e.pipeline(s.kernels.attention)
+        e.buffer(0, q, 0)?
+        e.buffer(1, k, 0)?
+        e.buffer(2, v, 0)?
+        e.buffer(3, temp, 0)?
+        e.u32s(4, [n, d, heads])?
+        e.dispatch(n, heads, 1, 32, 1, 1)?
+        s.product(e, block.out, temp, hidden, n, d, d, OMNI_AUDIO_RESIDUAL, 0)?
+        s.norm(e, block.mlp_ln, n)?
+        s.product(e, block.up, temp, expanded, n, d, f, OMNI_AUDIO_GELU, 0)?
+        s.product(e, block.down, expanded, hidden, n, f, d, OMNI_AUDIO_RESIDUAL, 0)?
+    }
+    s.norm(e, s.layout.post, n)?
+    // Project every CNN row before dropping the incomplete pooling window.
+    s.product(e, s.layout.linear1, temp, expanded, n, d, width, OMNI_AUDIO_RELU, 0)?
+    s.product(e, s.layout.linear2, expanded, wide, n, width, width, OMNI_AUDIO_PLAIN, 0)?
+    e.pipeline(s.kernels.pool)
+    e.buffer(0, wide, 0)?
+    e.buffer(1, hidden, 0)?
+    e.u32s(2, [tokens, width, s.config.audio_pool_step.to_u32()])?
+    e.dispatch((tokens * width + 255) / 256, 1, 1, 256, 1, 1)?
+    e.commit()
+    let _ = e.wait()?
+}
+
+/// Post-mel input only: finite log-mel features [80][frames], 1..3000 frames.
+/// Extract log-mel separately. Returns caller-owned row-major [tokens][2048].
+/// Pass the flat vector to batched prefill or one row at a time to step_embedding.
+pub fn OmniAudioMetal.encode(mut s: OmniAudioMetal, mel: [f32], frames: u64) -> Vec<f32> needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    if s.purge_pending { fail MetalError { message: "Audio privacy purge incomplete" } }
+    if frames == 0 || frames > 3000 || mel.len() != frames * s.config.n_mel {
+        fail MetalError { message: "Invalid audio mel shape" }
+    }
+    for x in mel { if !x.is_finite() { fail MetalError { message: "Nonfinite audio mel input" } } }
+    let tokens = s.config.audio_tokens_for_mel_frames(frames)
+    if tokens == 0 { return [] }
+    // Wipe the previous live range before shortening or replacing either vector.
+    std.mem.volatile_zero_slice(mut s.mel_bytes)
+    s.mel_bytes.clear()
+    for x in mel { s.mel_bytes.push_u32_le(x.to_bits()) }
+    s.buffers.mel.write(0, s.mel_bytes)?
+    s.forward(frames.to_u32(), tokens.to_u32())?
+    std.mem.volatile_zero_slice(mut s.readback)
+    s.readback = Vec.filled(tokens * s.out_dim, 0.0f32)
+    s.buffers.hidden.read_f32(0, mut s.readback)?
+    for x in s.readback { if !x.is_finite() { fail MetalError { message: "Nonfinite audio embedding" } } }
+    s.readback.clone()
+}
+
+/// All submissions already wait synchronously. Fence the serial queue again at
+/// the privacy boundary, then attempt every wipe even if the fence or a wipe fails.
+pub fn OmniAudioMetal.purge_privacy(mut s: OmniAudioMetal) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    s.purge_pending = true
+    let first_error: Option<str> = try {
+        let fence = s.gpu.begin_serial()?
+        fence.commit()
+        let _ = fence.wait()?
+        .None
+    } catch { MetalError { message } => .Some(move message) }
+    std.mem.volatile_zero_slice(mut s.mel_bytes)
+    std.mem.volatile_zero_slice(mut s.readback)
+    for b in s.scratch { b.zero_best_effort(mut first_error) }
+    if first_error is .Some(message) { fail MetalError { message } }
+    s.purge_pending = false
+}
+
+/// Always release the resources, including when the final wipe reports an error.
+pub fn OmniAudioMetal.close(mut s: OmniAudioMetal) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    defer s.gpu.close()
+    defer s.weights.release()
+    defer omni_audio_release_pipes(s.pipes)
+    defer omni_audio_release_buffers(s.scratch)
+    s.purge_privacy()?
+}
