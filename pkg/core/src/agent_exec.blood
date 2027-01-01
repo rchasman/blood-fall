@@ -314,8 +314,20 @@ priv fn agent_execute(mut run: RunState, mut step: Step, action: Action, origin:
     }
     run.auth.nonce += 1
     let expected: Option<WindowInfo> = if action is .ArrangeWindow { window_id, .. } { find_window_by_id(run.scene.windows, window_id) } else { .None }
-    let out = AgentExecutor.execute(action, step.snap, step.frame, run.mode, origin, run.auth.nonce, expected, run.auth.epochs, mut run.auth.grants, run.auth.started_ms, mut run.auth.undo, run.auth.request_id)
-    if out.delivery != .NotSent { motion_input(mut run.scene.motion, out.delivered_ms) }
+    let epochs = run.auth.epochs
+    if std.mem.replace(mut step.object_bound, .None) is .Some((id, bound_ms)) {
+        epochs.object_id = id
+        epochs.object_bound_ms = bound_ms
+    }
+    let out = AgentExecutor.execute(action, step.snap, step.frame, run.mode, origin, run.auth.nonce, expected, epochs, mut run.auth.grants, run.auth.started_ms, mut run.auth.undo, run.auth.request_id)
+    if out.delivery != .NotSent {
+        motion_input(mut run.scene.motion, out.delivered_ms)
+        // The frame-to-input tracker includes model time. We just re-sensed,
+        // so only predict the measured cost of dispatching pointer input.
+        if !out.prompted && (action is .Click(_) || action is .Hover(_)) {
+            run.object_latency_ms = std.num.min(100u64, out.duration_ms.to_u64())
+        }
+    }
     if step.first_input && out.delivery != .NotSent {
         step.first_input = false
         if step.frame is .Some(f) { latency_record(mut run.scene.latency, f.captured_ms, out.delivered_ms) }
@@ -402,15 +414,15 @@ priv fn agent_log_action(mut run: RunState, action: Action, out: ExecOutcome) ->
     status
 }
 
-priv fn agent_applied(mut run: RunState, action: Action) needs { Clock } {
+priv fn agent_applied(mut run: RunState, action: Action, binding: str = "") needs { Clock } {
     if action is .Say(text) {
         run.transcript.events.push(.Said { text: text.clone(), at_ms: Clock.now_ms() })
         let n = run.transcript.result.executed.len()
         let continues = n > 0 && run.transcript.result.executed[n - 1].starts_with("say ")
         run.transcript.result.reply = if continues { "${run.transcript.result.reply} $text" } else { text.clone() }
     }
-    run.transcript.result.executed.push(action.describe())
-    run.transcript.result.labels.push(action_log_label(action))
+    run.transcript.result.executed.push(if binding.is_empty() { action.describe() } else { binding.clone() })
+    run.transcript.result.labels.push(if binding.is_empty() { action_log_label(action) } else { binding.clone() })
 }
 
 pub fn run_dsl_readonly(lines: str, mode: Mode) -> Vec<ExecOutcome> needs { Desktop, Clock, Ui } {
@@ -564,4 +576,64 @@ priv fn agent_form_hold(mut run: RunState, step: Step, action: Action) -> Option
     }
     run.last_held_commit = .Some((move target, move signature))
     .Some("Press held. ${std.text.join(lines, "; ")}. Correct the fields or repeat the press to accept.")
+}
+
+priv fn agent_object_receipt(raw: Action, bound: Action) -> str needs {} {
+    match bound {
+        .Click(t) | .Hover(t) => "${raw.describe()} -> ${t.describe()}",
+        .Drag { from, to } => "${raw.describe()} -> ${from.describe()} to ${to.describe()}",
+        _ => "",
+    }
+}
+
+priv fn agent_object_id(action: Action) -> Option<u64> needs {} {
+    if gate_primary(action) is .Some(.Object(id)) { return .Some(id) }
+    if gate_destination(action) is .Some(.Object(id)) { return .Some(id) }
+    .None
+}
+
+priv fn agent_object_point(run: RunState, shown: ObjectSnapshot, mapper: CoordinateMapper, target: Target, now: u64) -> Result<Target, str> needs {} {
+    let .Object(id) = target else { return .Ok(target) }
+    for published in shown.objects {
+        if published.id != id { continue }
+        let pt = objects_resolve_target(run.objects, id, shown.epoch, now, run.object_latency_ms)?
+        // The normal gate maps picture pixels to screen points, including
+        // mixed object/pixel drags. Never send screen units through it twice.
+        if screen_to_picture(mapper, pt) is .Some(pic) { return .Ok(.Point(pic)) }
+    }
+    .Err("obj $id lost")
+}
+
+priv fn agent_bind_objects(mut run: RunState, mut step: Step, action: Action, id: u64) -> Result<Action, str> needs { Desktop, Clock } {
+    let .Some(shown) = step.objects_snap else { return .Err("obj $id lost") }
+    let .Some(frame) = step.frame else { return .Err("obj $id lost") }
+    if !run.live_canvas_sensor || run.object_focus != prompt_focus_key(step.snap) || run.objects.epoch != shown.epoch || !frame.privacy_complete || frame.redacted_count != 0 { return .Err("obj $id lost") }
+    // Both endpoints must come from the same observation, before admission.
+    if !agent_canvas_tick(mut run, shown.view, Clock.now_ms()) { return .Err("obj $id lost") }
+    let now = Clock.now_ms()
+    step.object_bound = .Some((id, now))
+    let mapper = frame.mapper()
+    match action {
+        .Click(t) => .Ok(.Click(agent_object_point(run, shown, mapper, t, now)?)),
+        .Hover(t) => .Ok(.Hover(agent_object_point(run, shown, mapper, t, now)?)),
+        .Drag { from, to } => .Ok(.Drag { from: agent_object_point(run, shown, mapper, from, now)?, to: agent_object_point(run, shown, mapper, to, now)? }),
+        _ => .Err("obj $id lost"),
+    }
+}
+
+priv fn agent_mark_object(mut run: RunState, step: Step, pic: Point) -> StepOutcome needs {} {
+    let missing = "No object near ${pic.x.to_i64()},${pic.y.to_i64()}"
+    let .Some(shown) = step.objects_snap else { return agent_look_receipt(mut run, missing) }
+    let .Some(frame) = step.frame else { return agent_look_receipt(mut run, missing) }
+    if !run.live_canvas_sensor || run.objects.epoch != shown.epoch || run.object_focus != prompt_focus_key(step.snap) ||
+        pic.x < 0.0 || pic.y < 0.0 || pic.x >= frame.width.to_f64() || pic.y >= frame.height.to_f64() { return agent_look_receipt(mut run, missing) }
+    let mapper = frame.mapper()
+    let pt = mapper.picture_to_screen(pic)
+    let selected = if run.objects.prev_ms == shown.captured_ms { objects_mark(mut run.objects, pt) }
+        else { objects_mark_shown(mut run.objects, step.shown_objects, pt) }
+    let .Some(obj) = selected else { return agent_look_receipt(mut run, missing) }
+    run.objects_snap = .Some(objects_snapshot(run.objects))
+    let center = obj_screen(shown.view, shown.cols, shown.rows, obj.x, obj.y)
+    let .Some(p) = screen_to_picture(mapper, center) else { return agent_look_receipt(mut run, missing) }
+    agent_look_receipt(mut run, "Marked obj ${obj.id} at ${obj_round(p.x)},${obj_round(p.y)}")
 }

@@ -1,6 +1,9 @@
 namespace fall.macos
 
 pub extern service CaptureApi {
+    @indirect fn image_data(f: u64, allocator: u64, @ptr bytes: [u8], length: i64) -> u64
+    @indirect fn image_source(f: u64, data: u64, options: u64) -> u64
+    @indirect fn image_at(f: u64, source: u64, index: u64, options: u64) -> u64
     @indirect fn trace_write(f: u64, fd: i32, @ptr bytes: [u8], length: u64) -> i64
     @indirect fn bitmap(f: u64, data: u64, w: u64, h: u64, bits: u64, stride: u64, space: u64, flags: u32) -> u64
     @indirect fn interpolation(f: u64, ctx: u64, quality: i32)
@@ -64,7 +67,7 @@ priv fn capture_draw(ctx: u64, image: u64, w: u64, h: u64) needs { CaptureSystem
 // Four samples per axis let us average the middle half of each cell, without
 // copying the full stream image or blending colors across cell boundaries.
 priv fn capture_sense_rgb(rt: ObjcRt, image: u64, bounds: fall.core.Rect, view: fall.core.Rect,
-    cols: u32, rows: u32) -> Option<Vec<u8>> needs { CaptureSystem } {
+    cols: u32, rows: u32, canvas: bool = false) -> Option<Vec<u8>> needs { CaptureSystem } {
     if !capture_valid_rect(bounds) || !capture_valid_rect(view) || view.x < bounds.x - 1.0 || view.y < bounds.y - 1.0 ||
         view.x + view.width > bounds.x + bounds.width + 1.0 || view.y + view.height > bounds.y + bounds.height + 1.0 { return .None }
     let x0 = std.num.max(bounds.x, view.x)
@@ -73,8 +76,16 @@ priv fn capture_sense_rgb(rt: ObjcRt, image: u64, bounds: fall.core.Rect, view: 
     let y1 = std.num.min(bounds.y + bounds.height, view.y + view.height)
     if x1 <= x0 || y1 <= y0 { return .None }
     let clamped = fall.core.Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }
-    let w = cols.to_u64() * 4
-    let h = rows.to_u64() * 4
+    // Ordinary sense samples the middle 2x2 of a 4x4 cell. Canvas uses the
+    // entire cell, and replicates the final sample on an odd-sized edge.
+    let step = if !canvas { 4u64 } else if view.width > 640.0 { 2u64 } else { 1u64 }
+    let inset = if canvas { 0u64 } else { 1u64 }
+    let w = cols.to_u64() * step
+    let h = rows.to_u64() * step
+    if step == 2 {
+        if view.width <= (w - 1).to_f64() { w -= 1 }
+        if view.height <= (h - 1).to_f64() { h -= 1 }
+    }
     let sx = w.to_f64() / clamped.width
     let sy = h.to_f64() / clamped.height
     let target = CgRect { x: (bounds.x - clamped.x) * sx, y: (clamped.y + clamped.height - bounds.y - bounds.height) * sy,
@@ -87,18 +98,28 @@ priv fn capture_sense_rgb(rt: ObjcRt, image: u64, bounds: fall.core.Rect, view: 
     CaptureApi.draw(sys_sym("CGContextDrawImage"), ctx, move target, image)
     let rgba = capture_bytes(LibDl.call_ptr_ptr(sys_sym("CGBitmapContextGetData"), ctx), w * h * 4)
     if rgba.is_empty() { return .None }
-    let rgb: Vec<u8> = []
+    let rgb = std.bytes.Bytes.with_capacity(cols.to_u64() * rows.to_u64() * 3)
     for row in 0..rows.to_u64() {
+        let y = row * step + inset
+        let dy = if y + 1 < h { w * 4 } else { 0u64 }
         for col in 0..cols.to_u64() {
-            let i = ((row * 4 + 1) * w + col * 4 + 1) * 4
+            let x = col * step + inset
+            let i = (y * w + x) * 4
+            if step == 1 {
+                rgb.push_byte(rgba[i])
+                rgb.push_byte(rgba[i + 1])
+                rgb.push_byte(rgba[i + 2])
+                continue
+            }
+            let dx = if x + 1 < w { 4u64 } else { 0u64 }
             for channel in i..(i + 3) {
-                let below = channel + w * 4
-                let sum = rgba[channel].to_u32() + rgba[channel + 4].to_u32() + rgba[below].to_u32() + rgba[below + 4].to_u32()
-                rgb.push((sum / 4).to_u8())
+                let below = channel + dy
+                let sum = rgba[channel].to_u32() + rgba[channel + dx].to_u32() + rgba[below].to_u32() + rgba[below + dx].to_u32()
+                rgb.push_byte((sum / 4).to_u8())
             }
         }
     }
-    .Some(move rgb)
+    .Some(std.bytes.Bytes.into_vec(move rgb))
 }
 
 priv fn capture_tiles_and_chroma(rgba: [u8], w: u64, h: u64) -> (Vec<u8>, Vec<u8>) {
@@ -950,6 +971,120 @@ priv fn capture_velocity_jpeg(rt: ObjcRt, image: u64, width: u32, height: u32) -
     capture_jpeg(rt, output, 0.65)
 }
 
+priv fn capture_decode_jpeg(rt: ObjcRt, jpeg: [u8]) -> u64 needs { CaptureSystem } {
+    if jpeg.len() < 4 || jpeg[0] != 255 || jpeg[1] != 216 { return 0 }
+    let data = CaptureApi.image_data(sys_sym("CFDataCreate"), 0, jpeg, jpeg.len().to_i64())
+    if data == 0 { return 0 }
+    defer rt.cf_release_safe(data)
+    let source = CaptureApi.image_source(sys_sym("CGImageSourceCreateWithData"), data, 0)
+    if source == 0 { return 0 }
+    defer rt.cf_release_safe(source)
+    CaptureApi.image_at(sys_sym("CGImageSourceCreateImageAtIndex"), source, 0, 0)
+}
+
+// Top-left image pixels, not global screen points. Always draw into a new bitmap.
+pub fn capture_annotate_objects_jpeg(jpeg: Vec<u8>, boxes: Vec<(u64, fall.core.Rect)>, quality: f64) -> Vec<u8> needs { CaptureSystem, std.Unsafe } {
+    if jpeg.is_empty() || boxes.is_empty() { return jpeg.clone() }
+    let rt = ObjcRt.open()
+    rt.with_pool() {
+        let image = capture_decode_jpeg(rt, jpeg)
+        if image == 0 { return [] }
+        defer capture_release_image(image)
+        let (w, h) = capture_size(image)
+        if w == 0 || h == 0 || w > 33554432 / h { return [] }
+        let ctx = capture_bitmap(rt, w, h, false)
+        if ctx == 0 { return [] }
+        defer rt.cf_release_safe(ctx)
+        capture_draw(ctx, image, w, h)
+        let fill = sys_sym("CGContextFillRect")
+        let color = sys_sym("CGContextSetRGBFillColor")
+        // Intersect the complements, rather than filling one even-odd path:
+        // overlapping sprites must stay protected from adjacent tags too.
+        let add = sys_sym("CGContextAddRect")
+        let clip = sys_sym("CGContextEOClip")
+        for (_, rect) in boxes {
+            if !capture_valid_rect(rect) { continue }
+            CaptureApi.paint_rect(add, ctx, CgRect { x: 0.0, y: 0.0, w: w.to_f64(), h: h.to_f64() })
+            CaptureApi.paint_rect(add, ctx, CgRect { x: rect.x, y: h.to_f64() - rect.y - rect.height, w: rect.width, h: rect.height })
+            LibDl.call_ptr_void(clip, ctx)
+        }
+        let tags: Vec<(str, fall.core.Rect)> = []
+        for (id, rect) in boxes {
+            if !capture_valid_rect(rect) || rect.x >= w.to_f64() || rect.y >= h.to_f64() ||
+                rect.x + rect.width <= 0.0 || rect.y + rect.height <= 0.0 { continue }
+            let left = ax_floor(std.num.max(0.0, rect.x))
+            let top = ax_floor(std.num.max(0.0, rect.y))
+            let right = -ax_floor(-std.num.min(w.to_f64(), rect.x + rect.width))
+            let bottom = -ax_floor(-std.num.min(h.to_f64(), rect.y + rect.height))
+            // Dark three-pixel underlay and a one-pixel crimson core.
+            for pad in [1.0f64, 0.0] {
+                if pad > 0.0 { CaptureApi.color(color, ctx, 0.06, 0.04, 0.08, 1.0) }
+                else { CaptureApi.color(color, ctx, 1.0, 42.0 / 255.0, 79.0 / 255.0, 1.0) }
+                for x in [left - 3.0, right + 2.0] {
+                    for y in [top - 3.0, bottom + 2.0] {
+                        let dx = if x < left { 0.0 } else { 7.0 }
+                        let dy = if y < top { 0.0 } else { 7.0 }
+                        CaptureApi.paint_rect(fill, ctx, CgRect { x: x - dx - pad, y: h.to_f64() - y - 1.0 - pad, w: 8.0 + pad * 2.0, h: 1.0 + pad * 2.0 })
+                        CaptureApi.paint_rect(fill, ctx, CgRect { x: x - pad, y: h.to_f64() - y + dy - 8.0 - pad, w: 1.0 + pad * 2.0, h: 8.0 + pad * 2.0 })
+                    }
+                }
+            }
+            let text = "0$id"
+            let width = 8.0 * text.len().to_f64() + 2.0
+            let placed = false
+            for x in [left, right - width] {
+                if placed || x < 0.0 || x + width > w.to_f64() { continue }
+                for y in [top - 19.0, bottom + 5.0] {
+                    if y < 0.0 || y + 14.0 > h.to_f64() { continue }
+                    let tag = fall.core.Rect { x, y, width, height: 14.0 }
+                    if !capture_tag_clear(tag, boxes, tags) { continue }
+                    tags.push((text.clone(), tag))
+                    placed = true
+                    break
+                }
+            }
+        }
+        // Draw last so a later bracket cannot cut through an earlier digit.
+        for (text, tag) in tags {
+            capture_object_tag(ctx, fill, color, h.to_f64(), tag, text)
+        }
+        let output = LibDl.call_ptr_ptr(sys_sym("CGBitmapContextCreateImage"), ctx)
+        if output == 0 { return [] }
+        defer capture_release_image(output)
+        capture_jpeg(rt, output, quality)
+    }
+}
+
+priv fn capture_tag_overlaps(tag: fall.core.Rect, box: fall.core.Rect) -> bool {
+    tag.x < box.x + box.width && tag.x + tag.width > box.x && tag.y < box.y + box.height && tag.y + tag.height > box.y
+}
+
+priv fn capture_tag_clear(tag: fall.core.Rect, boxes: Vec<(u64, fall.core.Rect)>, tags: Vec<(str, fall.core.Rect)>) -> bool {
+    for (_, box) in boxes { if capture_valid_rect(box) && capture_tag_overlaps(tag, box) { return false } }
+    for (_, prior) in tags { if capture_tag_overlaps(tag, prior) { return false } }
+    true
+}
+
+priv fn capture_object_tag(ctx: u64, fill: u64, color: u64, h: f64, tag: fall.core.Rect, text: str) needs { CaptureApi } {
+    // Three bits per row, most significant row first. O uses the zero glyph.
+    let digits: Vec<u64> = [0x7b6f, 0x2c97, 0x73e7, 0x73cf, 0x5bc9, 0x79cf, 0x79ef, 0x7249, 0x7bef, 0x7bcf]
+    let x = tag.x
+    let y = tag.y
+    let width = tag.width
+    CaptureApi.color(color, ctx, 0.06, 0.04, 0.08, 1.0)
+    CaptureApi.paint_rect(fill, ctx, CgRect { x, y: h - y - 14.0, w: width, h: 14.0 })
+    CaptureApi.color(color, ctx, 1.0, 1.0, 1.0, 1.0)
+    for byte in std.bytes.of_str(text) {
+        let glyph = digits[byte.to_u64() - 48]
+        for bit in 0..15 {
+            if ((glyph >> (14 - bit)) & 1) == 0 { continue }
+            CaptureApi.paint_rect(fill, ctx, CgRect { x: x + 2.0 + (bit % 3).to_f64() * 2.0,
+                y: h - y - 4.0 - (bit / 3).to_f64() * 2.0, w: 2.0, h: 2.0 })
+        }
+        x += 8.0
+    }
+}
+
 priv fn capture_draw_marker(ctx: u64, w: u64, h: u64, bounds: fall.core.Rect, click: fall.core.Point, ring: bool) needs { CaptureSystem } {
     let x = (click.x - bounds.x) * w.to_f64() / bounds.width
     let y = h.to_f64() - (click.y - bounds.y) * h.to_f64() / bounds.height
@@ -1223,7 +1358,8 @@ priv fn capture_frame_from_source(rt: ObjcRt, display: u32, deadline: u64, width
     if !safe { capture_publish_skip(skip) }
     else if !capture_motion_ready(rt, display) { vision_purge(rt, "motion_not_ready"); capture_publish_skip("motion_not_ready") }
     else if capture_cancelled(source.cancel) { capture_publish_skip("cancelled") }
-    else { vision_publish(rt, vision_epoch, privacy, id, area, output, move memo) }
+    // Retain the approved source, before marker drawing or JPEG encoding.
+    else { vision_publish(rt, vision_epoch, privacy, id, area, image, move memo, captured_ms) }
     if now_frame {
         let ctx = fall.core.HistoryAdmitContext { now_ms: source.start, window_key: "", enabled: stream_history_enabled(rt),
             pre_scan_complete: before.complete, post_scan_complete: after.complete,
