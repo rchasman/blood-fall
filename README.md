@@ -313,7 +313,17 @@ Without a saved selection, Blood Fall reads the process environment, then `~/.co
 
 ### MCP over stdio
 
-Replace `<you>` with your macOS account name in the client configuration:
+Register `blood-fall mcp` with your coding agents, then restart or reload each client:
+
+```sh
+blood-fall connect all --dry-run  # Preview changes without writing files
+blood-fall connect all            # Update detected clients only
+blood-fall connect codex          # Set up one client, creating its config if needed
+```
+
+Choose `claude`, `codex`, `cursor`, `fx` or `opencode`. With no target, `connect` defaults to `all`. It looks for each client's configuration directory or file, skips missing clients and leaves unrelated settings intact. Run it again after moving the executable to update its path.
+
+For manual setup in a client that uses `mcpServers`, replace `<you>` with your macOS account name:
 
 ```json
 {
