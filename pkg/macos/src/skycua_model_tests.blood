@@ -47,11 +47,9 @@ priv fn sky_eval_cases(raw: str) -> Vec<SkyEvalCase> fails { std.json.Bad } {
 }
 
 priv fn sky_eval_error(c: SkyEvalCase, dsl: str) -> f64 {
-    if !dsl.starts_with("click ") { return -1.0 }
-    let parts = dsl.replace("click ", "").split(",")
-    if parts.len() != 2 { return -1.0 }
-    let x = (std.num.parse_u64(parts[0]) ?? return -1.0).to_f64()
-    let y = (std.num.parse_u64(parts[1]) ?? return -1.0).to_f64()
+    let (px,py) = sky_eval_click(dsl) ?? return -1.0
+    let x = px.to_f64()
+    let y = py.to_f64()
     // The source dataset mixes screenshot pixels and Chrome screen pixels.
     let dx = x-c.x.to_f64()
     let dy = y-c.y.to_f64()
@@ -138,7 +136,10 @@ test "skycua_model isolated host smoke" {
                 assert sys_now_ms() < deadline
                 match fall.core.Model.poll_stream(id) {
                     .Delta("") => continue,
-                    .Delta(text) => { std.sys.Stdio.eprintln(text); assert text == "click 226,203"; received = true },
+                    .Delta(text) => { std.sys.Stdio.eprintln(text); assert text == "click 226,203"
+                        let .Some(attention) = host.take_attention(id) else { fail NotFound {} }
+                        assert attention.patch_probs.len() == 1040 && attention.offset_probs.len() == 64 && host.take_attention(id).is_none()
+                        received = true },
                     .Failed(reason) => { std.sys.Stdio.eprintln(reason); assert false; break },
                     .Done(result) => { assert received && result.normal_stop; break },
                 }
@@ -405,4 +406,161 @@ test "skycua_review Metal projection guards exact merger rows and FFN columns in
         } catch { MetalError { message } => message == "Invalid SkyCUA projection extent" }
         assert rejected
     }
+}
+
+
+test "skycua_model IPC v2 accepts a full grid and rejects malformed binary attention" {
+    let field = fall.core.SkyCuaAttention { grid: fall.core.SkyCuaGrid { rows: 26, cols: 40, width: 1280, height: 835 },
+        top_patch: 0, offset_probs: Vec.filled(64,0.0f32), patch_probs: Vec.filled(1040,0.0f32) }
+    field.offset_probs[0] = 1.0
+    field.patch_probs[0] = 1.0
+    let bytes = skycua_encode_attention(field)
+    assert bytes.len() > 4096
+    let .Some(decoded) = skycua_read_attention(bytes,1280,835) else { fail NotFound {} }
+    assert decoded.grid.rows == 26 && decoded.grid.cols == 40 && decoded.patch_probs == field.patch_probs && decoded.offset_probs == field.offset_probs
+    assert skycua_read_attention(bytes[0..bytes.len()-1],1280,835).is_none()
+    field.offset_probs[0] = std.f32.NAN
+    assert skycua_read_attention(skycua_encode_attention(field),1280,835).is_none()
+    field.offset_probs[0] = 1.0
+    field.patch_probs[1] = -0.001
+    assert skycua_read_attention(skycua_encode_attention(field),1280,835).is_none()
+    field.patch_probs[1] = 0.02
+    assert skycua_read_attention(skycua_encode_attention(field),1280,835).is_none()
+    field.grid.rows = 1
+    field.grid.cols = 2049
+    field.patch_probs = Vec.filled(2049,0.0f32)
+    field.patch_probs[0] = 1.0
+    assert skycua_read_attention(skycua_encode_attention(field),1280,835).is_none()
+}
+
+// For piecewise-uniform patches, window mass is bilinear between crossings
+// of a cell edge by either crop edge. Test both adjacent integer positions.
+priv fn sky_crop_axis(size: u64, cells: u64, span: u64) -> Vec<u64> {
+    let axis: Vec<u64> = [0,size-span]
+    for i in 1..cells {
+        let edge = i*size/cells
+        for p in [edge,edge+1] {
+            if p <= size-span { axis.push(p) }
+            if p >= span && p <= size { axis.push(p-span) }
+        }
+    }
+    move axis
+}
+
+priv fn sky_saccade_crop(field: fall.core.SkyCuaAttention) -> (u64,u64,f64) {
+    let g = field.grid
+    let xs = sky_crop_axis(g.width,g.cols,512)
+    let ys = sky_crop_axis(g.height,g.rows,320)
+    let dx = g.width.to_f64()/g.cols.to_f64()
+    let dy = g.height.to_f64()/g.rows.to_f64()
+    let best = -1.0f64
+    let left = 0u64
+    let top = 0u64
+    for x in xs {
+        for y in ys {
+            let mass = 0.0f64
+            for j in 0..field.patch_probs.len() {
+                let x0 = (j%g.cols).to_f64()*dx
+                let y0 = (j/g.cols).to_f64()*dy
+                let w = ((x0+dx).min(x.to_f64()+512.0)-x0.max(x.to_f64())).max(0.0)
+                let h = ((y0+dy).min(y.to_f64()+320.0)-y0.max(y.to_f64())).max(0.0)
+                mass += field.patch_probs[j].to_f64()*w*h/(dx*dy)
+            }
+            if mass > best { best = mass; left = x; top = y }
+        }
+    }
+    (left,top,best)
+}
+
+priv fn sky_eval_click(dsl: str) -> Option<(u64,u64)> {
+    if !dsl.starts_with("click ") { return .None }
+    let parts = dsl.replace("click ", "").split(",")
+    if parts.len() != 2 { return .None }
+    .Some((std.num.parse_u64(parts[0]) ?? return .None,std.num.parse_u64(parts[1]) ?? return .None))
+}
+
+priv fn sky_saccade_refine(mut engine: SkyCuaEngine, jpeg: [u8], c: SkyEvalCase, left: u64, top: u64, op: str) -> Option<str> needs { SkyCuaFiles, CaptureSystem, std.Unsafe, std.sys.Stdio } {
+    let crop = capture_crop_jpeg(jpeg,left.to_u32(),top.to_u32(),512,320)?
+    defer std.mem.volatile_zero_slice(mut crop)
+    let field: Option<fall.core.SkyCuaAttention> = .None
+    let .Ok(.Act { dsl, op: refined, h_spatial, .. }) = engine.decide_field(crop,c.prompt,.Browser,512*320,mut field) else { return .None }
+    let .Some(f) = field else { return .None }
+    let effective = (h_spatial*f.patch_probs.len().to_f32().ln()).exp()
+    let x = f.top_patch%f.grid.cols
+    let y = f.top_patch/f.grid.cols
+    let border = (x == 0 && left > 0) || (y == 0 && top > 0) ||
+        (x+1 == f.grid.cols && left+512 < c.width) || (y+1 == f.grid.rows && top+320 < c.height)
+    std.sys.Stdio.eprintln("SkyCUA refine $dsl effective=$effective interior_border=$border")
+    if refined != op || effective > 4.0 || border { return .None }
+    let (px,py) = sky_eval_click(dsl)?
+    .Some("click ${left+px},${top+py}")
+}
+
+// Run the real-weight gate with BLOOD_JOBS=1 so separate test processes do not
+// compete for GPU memory or inflate one another's timings.
+test "skycua_model offline saccade Web six" {
+    provide { std.sys.Host, std.Unsafe, MetalSystem, SkyCuaFileApi } { provide { CaptureSystem } {
+        let dir = std.sys.Env.var("BLOODFALL_SKYCUA_DIR") ?? ""
+        let dataset = std.sys.Env.var("BLOODFALL_SKYCUA_DATASET") ?? ""
+        if std.sys.Env.var("BLOODFALL_SKYCUA_SACCADE_BENCH") != .Some("1") || dir.is_empty() || dataset.is_empty() {
+            std.r#test.skip("Set SACCADE_BENCH, SKYCUA_DIR and SKYCUA_DATASET and use --release"); return
+        }
+        let cases = sky_eval_cases(std.sys.Fs.read_text(dataset)?)?
+        assert cases.len() >= 6
+        let .Ok(engine) = skycua_engine_open(dir) else { fail NotFound {} }
+        defer sky_eval_close(mut engine)
+        let baseline: Vec<u64> = []
+        let elapsed: Vec<u64> = []
+        let recall = 0u64
+        let label_recall = 0u64
+        let fallback = 0u64
+        let total_error = 0.0f64
+        for i in 0u64..6 {
+            let c = cases[i]
+            let jpeg = std.sys.Fs.read(c.jpg)?
+            assert c.width >= 512 && c.height >= 320
+            let before = std.perf.now_ns()
+            let .Ok(.Act { dsl: full, .. }) = engine.decide_jpeg(jpeg,c.prompt,.Browser,SKYCUA_PIXELS) else { fail NotFound {} }
+            baseline.push(std.perf.now_ns()-before)
+            let (fx,fy) = sky_eval_click(full) ?? fail NotFound {}
+            let start = std.perf.now_ns()
+            let coarse: Option<fall.core.SkyCuaAttention> = .None
+            // Draw exactly 320x208; preprocessing rounds to complete 2x2
+            // patch blocks (10x7 tokens). Never pretend it produced 65.
+            let .Ok(first) = engine.decide_field(jpeg,c.prompt,.Browser,320*208,mut coarse,0.65,1.0,[],true) else { fail NotFound {} }
+            let selected: Option<str> = .None
+            if coarse is .Some(field) {
+                let (left,top,mass) = sky_saccade_crop(field)
+                // Reference click and crop share the JPEG pixel coordinate space.
+                if fx >= left && fx < left+512 && fy >= top && fy < top+320 { recall += 1 }
+                // Same mixed-coordinate label convention as sky_eval_error.
+                let sx = (c.x.to_f64()-80.0)*c.width.to_f64()/1440.0
+                let sy = (c.y.to_f64()-40.0)*c.height.to_f64()/960.0
+                if (c.x >= left && c.x < left+512 && c.y >= top && c.y < top+320) ||
+                   (sx >= left.to_f64() && sx < (left+512).to_f64() && sy >= top.to_f64() && sy < (top+320).to_f64()) { label_recall += 1 }
+                if mass >= 0.90 && first is .Act { op, .. } { selected = sky_saccade_refine(mut engine,jpeg,c,left,top,op) }
+                std.sys.Stdio.eprintln("SkyCUA coarse tokens=${field.patch_probs.len()} crop=$left,$top mass=$mass")
+            }
+            let result = match selected {
+                .Some(command) => move command,
+                .None => {
+                    fallback += 1
+                    let .Ok(.Act { dsl, .. }) = engine.decide_jpeg(jpeg,c.prompt,.Browser,SKYCUA_PIXELS) else { fail NotFound {} }
+                    move dsl
+                },
+            }
+            elapsed.push(std.perf.now_ns()-start)
+            let (rx,ry) = sky_eval_click(result) ?? fail NotFound {}
+            let dx = rx.to_f64()-fx.to_f64()
+            let dy = ry.to_f64()-fy.to_f64()
+            let error = (dx*dx+dy*dy).sqrt()
+            total_error += error
+            std.sys.Stdio.eprintln("SkyCUA saccade ${c.label}: $result full=$full delta_px=$error label_error_px=${sky_eval_error(c,result)} ms=${elapsed[i].to_f64()/1e6} full_ms=${baseline[i].to_f64()/1e6}")
+        }
+        baseline.sort()
+        elapsed.sort()
+        let full_ms = (baseline[2]+baseline[3]).to_f64()/2e6
+        let ms = (elapsed[2]+elapsed[3]).to_f64()/2e6
+        std.sys.Stdio.eprintln("SkyCUA saccade crop_recall_vs_label=$label_recall/6 crop_recall_vs_full=$recall/6 fallback=$fallback/6 mean_delta_px=${total_error/6.0} p50_ms=$ms full_p50_ms=$full_ms ratio=${ms/full_ms}")
+    } }
 }

@@ -107,12 +107,59 @@ test "qwen4_backbone real Venus GGUF greedy llama.cpp golden" {
         std.sys.Stdio.eprintln("Venus warm prefill 35: ${(std.sys.Clock.now()-warm).to_f64()/1000000.0} ms")
         s.purge_privacy()?
         let vision = Vec.filled(260*2048, 0.03125f32)
+        let ids = prompt.clone()
+        let triples: Vec<u32> = []
+        for i in 0u32..35 { triples.append_move([i,i,i]) }
+        for i in 0u32..260 { ids.push(248056); triples.append_move([35u32,35+i/20,35+i%20]) }
+        for i in 0u32..5 { ids.push(prompt[30+i.to_u64()]); triples.append_move([55+i,55+i,55+i]) }
         let start300 = std.sys.Clock.now()
         let _ = s.prefill_tokens(prompt)?
         let .Ok(_) = s.prefill_visual_embeddings(vision, 13, 20) else { assert false; return }
         let _ = s.prefill_tokens(prompt[30..35])?
         assert s.committed_len() == 300 && s.next_pos() == 60
         std.sys.Stdio.eprintln("Venus warm prefill 300 (35 text + 260 synthetic visual + 5 text): ${(std.sys.Clock.now()-start300).to_f64()/1000000.0} ms")
+        let ref_id = qwen4_backbone_argmax(s.logits()?)
+        // Interleave the warm batches before the long single-token stress
+        // test, rotating the first chunk size to avoid a fixed order bias.
+        let chunks = [64u64,128,256]
+        let samples: Vec<Vec<u64>> = [[],[],[]]
+        let outputs: Vec<Vec<f32>> = []
+        for run in 0u64..3 {
+            for j in 0u64..3 {
+                let index = (j+run)%3
+                s.chunk = chunks[index]
+                s.purge_privacy()?
+                let begin_batch = std.perf.now_ns()
+                let winner = venus_forward(mut s,ids,vision,triples,{ => false })?
+                samples[index].push(std.perf.now_ns()-begin_batch)
+                assert ref_id == .Some(winner)
+                outputs.push(s.logits()?)
+            }
+        }
+        for j in 0u64..3 {
+            samples[j].sort_by(|a,b| a.cmp(b))
+            std.sys.Stdio.eprintln("Venus mixed 300 chunk=${chunks[j]} p50_ms=${samples[j][1].to_f64()/1e6}")
+        }
+        for chunk in [7u64,1] {
+            s.chunk = chunk
+            s.purge_privacy()?
+            let winner = venus_forward(mut s,ids,vision,triples,{ => false })?
+            assert ref_id == .Some(winner)
+            outputs.push(s.logits()?)
+        }
+        let serial = outputs[outputs.len()-1].clone()
+        let worst: f64 = 0.0
+        for logits in outputs {
+            let diff = 0.0; let norm = 0.0
+            for i in 0u64..logits.len() {
+                let v = serial[i].to_f64(); let d = logits[i].to_f64()-v
+                diff += d*d; norm += v*v
+            }
+            let rel = (diff/norm).sqrt()
+            assert rel <= 0.001
+            worst = worst.max(rel)
+        }
+        std.sys.Stdio.eprintln("Venus mixed 300 all chunk winners agree, max rel_l2=$worst")
     }
 }
 
@@ -537,6 +584,7 @@ test "qwen4_backbone review 63 64 65 chunk invariance and abort between batches"
         }
         s.purge_privacy()?
         let ids = Vec.filled(65,248056u32)
+        s.chunk = 64
         let checks = 0u64
         let result = try {
             let _ = venus_forward(mut s,ids,vision,pos,{ => checks += 1; checks == 2 })?
@@ -545,5 +593,53 @@ test "qwen4_backbone review 63 64 65 chunk invariance and abort between batches"
         assert result == "cancelled" && s.committed_len() == 64 && s.poisoned
         s.purge_privacy()?
         assert s.committed_len() == 0 && !s.poisoned
+    }
+}
+
+
+test "qwen4 mixed visual tokens preserve logits and deduplicate PLE across all chunk sizes" {
+    provide { std.sys.Host, std.Unsafe, MetalSystem, SkyCuaFileApi } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("ple.gguf")?
+        venus_test_rows(path)?
+        let gpu = MetalGpu.open("kernel void noop() {}")?
+        defer gpu.close()
+        let s = venus_test_model(gpu,path)?
+        defer s.release()
+        let ids = Vec.filled(258,248056u32)
+        ids[0] = 1; ids[257] = 3
+        let (sample,_) = venus_test_inputs()
+        let vision = Vec.with_capacity<f32>(256*2048)
+        let pos: Vec<u32> = [0,0,0]
+        for i in 0u64..256 {
+            for j in 0u64..2048 { vision.push(sample[(i%11)*2048+j]) }
+            pos.append_move([1u32,1+(i/16).to_u32(),1+(i%16).to_u32()])
+        }
+        pos.append_move([17u32,17,17])
+        let _ = s.step_token(1)?
+        let _ = s.prefill_vision(vision,pos[3..771])?
+        let expected = s.step_token(3)?
+        let logits = s.logits()?
+        for chunk in [1u64,7,64,128,256] {
+            s.purge_privacy()?
+            s.chunk = chunk
+            assert venus_forward(mut s,ids,vision,pos,{ => false })? == expected
+            assert s.logits()? == logits && s.committed_len() == 258 && s.next_pos() == 18
+            assert s.ple_reads() <= 32
+        }
+        s.purge_privacy()?
+        let mixed = venus_forward(mut s,ids,vision,pos,{ => false },257,1)?
+        assert s.ple_reads() <= 32
+        let uninterrupted = s.logits()?
+        assert mixed == expected && uninterrupted == logits
+        venus_restore_image(mut s)?
+        assert s.committed_len() == 257 && s.next_pos() == 17
+        assert s.step_token(3)? == expected && s.logits()? == uninterrupted
+        s.restore()?
+        assert s.committed_len() == 1 && s.image_mark is .None
+        let _ = venus_forward(mut s,ids[1..258],vision,pos[3..774],{ => false },256)?
+        s.purge_privacy()?
+        assert s.image_mark is .None && s.mark is .None
     }
 }

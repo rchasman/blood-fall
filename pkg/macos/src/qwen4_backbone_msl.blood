@@ -9,9 +9,7 @@ inline float sigmoid4(float x) { return 1.0f / (1.0f + precise::exp(-x)); }
 inline float silu4(float x) { return x * sigmoid4(x); }
 struct Q8Raw { half d; packed_char4 q[8]; };
 struct Q8 { half d[8]; uint2 q[32]; };
-struct Q4 { half d, m; uchar s[12]; uchar4 q[32]; };
-struct Q5 { half d, m; uchar s[12]; uchar4 high[8], q[32]; };
-static_assert(sizeof(Q8Raw)==34 && sizeof(Q8)==272 && sizeof(Q4)==144 && sizeof(Q5)==176, "GGML stride");
+static_assert(sizeof(Q8Raw)==34 && sizeof(Q8)==272, "GGML stride");
 
 // Reorder eight adjacent blocks in place at load. Source alignment is
 // only two bytes. Every lane reads its inputs before any lane overwrites
@@ -29,49 +27,69 @@ inline float4 read4(device const Q8 *w, uint i) {
     device const Q8 &b=w[i/64];
     return float(b.d[(i/8)%8])*float4(as_type<char4>(b.q[(i/2)%32][i%2]));
 }
-inline float4 read4(device const float4 *w, uint i) { return w[i]; }
-inline uchar4 fifth(device const Q4 &b, uint j, uint g) { return uchar4(0); }
-inline uchar4 fifth(device const Q5 &b, uint j, uint g) { return ((b.high[j] >> uchar(g)) & uchar(1)) << 4; }
-template<typename Block> inline float4 read4(device const Block *w, uint i) {
-    device const Block &b = w[i/64];
-    uint g = (i/8)%8, j = i%8, s = g%4;
-    uint a = b.s[s], m = b.s[s+4], z = b.s[s+8];
-    uint sc = g<4 ? a & 63 : (z & 15) | ((a>>6)<<4);
-    uint mn = g<4 ? m & 63 : (z>>4) | ((m>>6)<<4);
-    uchar4 v = b.q[(g/2)*8+j];
-    uchar4 q = ((g&1) ? v>>4 : v & uchar(15)) | fifth(b,j,g);
-    return (float(b.d)*float(sc))*float4(q) - float(b.m)*float(mn);
-}
-
-// One SIMD group per output row, decoding each scale and vector once for
-// up to eight tokens. Route tiles group tokens that share weights.
 struct Mat { uint rows, cols, count, op; };
-// op 0: ordinary; 1: SiLU(previous) * projection; 2: routed gate;
-// 3: routed up times SiLU(gate); 4: routed down; 5: HC up with 260 input stride. Routes retain token/rank order.
-template<typename W, uint N> inline void product(device const W *w, device const float4 *x,
-    device float *y, device const uint *perm, device const uint4 *tiles,
-    constant Mat &p, uint2 tg, uint lane) {
-    uint row=tg.x, width=p.cols/4, expert=0, first=tg.y*N, n=min(N,p.count-first);
-    bool routed=p.op>=2 && p.op<=4;
-    if (routed) {
-        uint4 tile=tiles[tg.y]; expert=tile.x; first=tile.y; n=tile.z; if (!n) return;
-    }
-    uint base=(expert*p.rows+row)*width;
-    float sums[N]={}; uint dst[N], src[N];
-    for (uint j=0;j<n;++j) {
-        uint r=routed ? perm[first+j] : first+j;
-        dst[j]=r*p.rows+row; src[j]=(routed && p.op!=4 ? r/8 : r)*(p.op==5 ? 65 : width);
-    }
-    for (uint i=lane;i<width;i+=32) {
-        float4 v=read4(w,base+i);
-        for (uint j=0;j<n;++j) sums[j]+=dot(v,x[src[j]+i]);
-    }
-    for (uint j=0;j<n;++j) {
-        float a=simd_sum(sums[j]);
-        if (!lane) y[dst[j]]=(p.op==1 || p.op==3) ? silu4(y[dst[j]])*a : a;
+inline void store_rows(device float *y, float4 v, uint row, uint rows, bool gated) {
+    if(rows%4==0) {
+        device float4 *dst=(device float4*)y;
+        if(gated) {
+            float4 a=*dst;
+            v*=a*(1.0f/(1.0f+precise::exp(-a)));
+        }
+        *dst=v;
+    } else {
+        for(uint r=0;r<4 && row+r<rows;++r) y[r]=gated ? silu4(y[r])*v[r] : v[r];
     }
 }
-#define MAT(name,T,N) kernel void name(device const T *w [[buffer(0)]], device const float4 *x [[buffer(1)]], device float *y [[buffer(2)]], device const uint *perm [[buffer(3)]], device const uint4 *tiles [[buffer(4)]], constant Mat &p [[buffer(5)]], uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) { product<T,N>(w,x,y,perm,tiles,p,tg,lane); }
+// Tiled 16x8 SIMD GEMM. Each subgroup owns four rows and reuses the same
+// activation pair for all four. Preserve the q8_pair lane order and FP32 scale.
+kernel void q8m(device const Q8 *w [[buffer(0)]], device const float4 *x [[buffer(1)]],
+    device float *y [[buffer(2)]], constant Mat &p [[buffer(5)]], uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    uint row=tg.x*16+sg*4, blocks=p.cols/256, first=tg.y*8;
+    if(row>=p.rows) return;
+    uint stride=p.op==5 ? 65 : p.cols/4;
+    float4 sums[8]={};
+    for(uint i=0;i<blocks;++i) {
+        float4 a[4],b[4],scale;
+        #pragma clang loop unroll(full)
+        for(uint r=0;r<4;++r) {
+            device const Q8 &block=w[min(row+r,p.rows-1)*blocks+i];
+            uint2 words=block.q[lane];
+            a[r]=float4(as_type<char4>(words.x)); b[r]=float4(as_type<char4>(words.y));
+            scale[r]=float(block.d[lane/4]);
+        }
+        #pragma clang loop unroll(full)
+        for(uint j=0;j<8;++j) {
+            uint idx=min(first+j,p.count-1)*stride+i*64+2*lane;
+            float4 l=x[idx], h=x[idx+1];
+            #pragma clang loop unroll(full)
+            for(uint r=0;r<4;++r) sums[j][r]+=scale[r]*(dot(l,a[r])+dot(h,b[r]));
+        }
+    }
+    float4 result=0;
+    #pragma clang loop unroll(full)
+    for(uint j=0;j<8;++j) {
+        float4 out=simd_sum(sums[j]);
+        if(lane==j) result=out;
+    }
+    if(lane<8 && first+lane<p.count) store_rows(y+(first+lane)*p.rows+row,result,row,p.rows,p.op==1);
+}
+kernel void fpm(device const float4 *w [[buffer(0)]], device const float4 *x [[buffer(1)]],
+    device float *y [[buffer(2)]], constant Mat &p [[buffer(5)]], uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    uint width=p.cols/4, first=8*tg.y;
+    float sums[8]={};
+    for(uint i=lane;i<width;i+=32) {
+        float4 v=w[tg.x*width+i];
+        #pragma clang loop unroll(full)
+        for(uint j=0;j<8;++j) if(first+j<p.count) sums[j]+=dot(v,x[(first+j)*width+i]);
+    }
+    #pragma clang loop unroll(full)
+    for(uint j=0;j<8;++j) if(first+j<p.count) {
+        float v=simd_sum(sums[j]);
+        if(!lane) y[(first+j)*p.rows+tg.x]=v;
+    }
+}
 // One lane reads both nibbles of four packed bytes. Adjacent subblocks
 // share a scale/min decode and a single high-bit load for Q5_K.
 struct K4 { uint4 header; uint q[32]; };
@@ -80,22 +98,82 @@ static_assert(sizeof(K4)==144 && sizeof(K5)==176, "packed K stride");
 inline uint high_pair(device const K4 &w, uint l) { return 0; }
 inline uint high_pair(device const K5 &w, uint l) { return w.high[l%8]>>(2*(l/8)); }
 
+template<typename Block> inline void unpack_pair(device const Block &b, uint lane, uint g, uint2 shift,
+    thread float4 &low, thread float4 &high) {
+    uint4 h=b.header;
+    float2 dm=float2(as_type<half2>(h.x));
+    uint2 a=uint2(h.y)>>shift, m=uint2(h.z)>>shift, z=uint2(h.w)>>shift;
+    float2 scale=dm.x*float2(g<2 ? a&63u : (z&15u)|((a&192u)>>2));
+    float2 bias=dm.y*float2(g<2 ? m&63u : ((z>>4)&15u)|((m&192u)>>2));
+    uint pair=high_pair(b,lane), bits=b.q[lane];
+    uint lo=(bits&0x0f0f0f0fu)|((pair&0x01010101u)<<4);
+    uint hi=((bits>>4)&0x0f0f0f0fu)|((pair&0x02020202u)<<3);
+    low=float4(as_type<uchar4>(lo))*scale.x-bias.x;
+    high=float4(as_type<uchar4>(hi))*scale.y-bias.y;
+}
+
+// Sixteen rows per threadgroup. A bounded grid walks the exact active tile
+// count written by group_routes. No host synchronization or padded tiles.
+template<typename Block, uint N> inline void k_tile(device const Block *w, device const float4 *x, device float *y,
+    device const uint *perm, constant Mat &p, uint4 tile, uint row, uint lane, bool routed) {
+    uint blocks=p.cols/256, g=lane/8, j=g*16+lane%8;
+    uint2 shift=uint2(0,8)+(g%2)*16;
+    uint base=(tile.x*p.rows+row)*blocks;
+    float4 sums[N]={}; uint ids[N], src[N];
+    #pragma clang loop unroll(full)
+    for(uint k=0;k<N;++k) {
+        uint index=tile.y+min(k,tile.z-1);
+        ids[k]=routed ? perm[index] : index;
+        src[k]=(routed && p.op!=4 ? ids[k]/8 : ids[k])*blocks*64+j;
+    }
+    for(uint i=0;i<blocks;++i) {
+        float4 lo[4],hi[4];
+        #pragma clang loop unroll(full)
+        for(uint r=0;r<4;++r) unpack_pair(w[base+i+(row+r<p.rows ? r*blocks : 0)],lane,g,shift,lo[r],hi[r]);
+        #pragma clang loop unroll(full)
+        for(uint k=0;k<N;++k) {
+            float4 a=x[src[k]+i*64], b=x[src[k]+i*64+8];
+            #pragma clang loop unroll(full)
+            for(uint r=0;r<4;++r) { sums[k][r]+=dot(a,lo[r]); sums[k][r]+=dot(b,hi[r]); }
+        }
+    }
+    // Scatter one route per lane, so the fused SiLU and store issue once
+    // per tile rather than serially for eight lane-zero writes.
+    float4 result=0;
+    uint dst=0;
+    #pragma clang loop unroll(full)
+    for(uint k=0;k<N;++k) {
+        float4 v=simd_sum(sums[k]);
+        if(lane==k) { result=v; dst=ids[k]; }
+    }
+    if(lane<tile.z) store_rows(y+dst*p.rows+row,result,row,p.rows,p.op==3);
+}
+template<typename Block> inline void k_batch(device const Block *w, device const float4 *x, device float *y,
+    device const uint *perm, device const uint4 *tiles, constant Mat &p, uint2 tg, uint sg, uint lane, uint step) {
+    uint row=tg.x*16+sg*4;
+    if(row>=p.rows) return;
+    bool routed=p.op>=2 && p.op<=4;
+    uint used=routed ? tiles[0].x : (p.count+7)/8;
+    for(uint t=tg.y;t<used;t+=step) {
+        uint4 tile=routed ? tiles[t+1] : uint4(0,t*8,min(8u,p.count-t*8),0);
+        if(tile.z<=2) k_tile<Block,2>(w,x,y,perm,p,tile,row,lane,routed);
+        else if(tile.z<=4) k_tile<Block,4>(w,x,y,perm,p,tile,row,lane,routed);
+        else k_tile<Block,8>(w,x,y,perm,p,tile,row,lane,routed);
+    }
+}
+#define BATCH(name,T) kernel void name(device const T *w [[buffer(0)]], device const float4 *x [[buffer(1)]], device float *y [[buffer(2)]], device const uint *perm [[buffer(3)]], device const uint4 *tiles [[buffer(4)]], constant Mat &p [[buffer(5)]], uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint2 grid [[threadgroups_per_grid]]) { k_batch(w,x,y,perm,tiles,p,tg,sg,lane,grid.y); }
+BATCH(q4m,K4)
+BATCH(q5m,K5)
+
 template<typename Block> inline float k_dot(device const Block *w, device const float4 *x, uint blocks, uint lane) {
     uint g=lane/8, j=g*16+lane%8;
     uint2 shift=uint2(0,8)+(g%2)*16;
     float acc=0;
     for(uint i=0;i<blocks;++i) {
-        device const Block &b=w[i];
-        uint4 h=b.header;
-        float2 dm=float2(as_type<half2>(h.x));
-        uint2 a=uint2(h.y)>>shift, m=uint2(h.z)>>shift, z=uint2(h.w)>>shift;
-        float2 scale=dm.x*float2(g<2 ? a&63u : (z&15u)|((a&192u)>>2));
-        float2 bias=dm.y*float2(g<2 ? m&63u : ((z>>4)&15u)|((m&192u)>>2));
-        uint pair=high_pair(b,lane), bits=b.q[lane];
-        uint lo=(bits&0x0f0f0f0fu)|((pair&0x01010101u)<<4);
-        uint hi=((bits>>4)&0x0f0f0f0fu)|((pair&0x02020202u)<<3);
-        acc+=dot(x[i*64+j],float4(as_type<uchar4>(lo))*scale.x-bias.x);
-        acc+=dot(x[i*64+j+8],float4(as_type<uchar4>(hi))*scale.y-bias.y);
+        float4 low,high;
+        unpack_pair(w[i],lane,g,shift,low,high);
+        acc+=dot(x[i*64+j],low);
+        acc+=dot(x[i*64+j+8],high);
     }
     return acc;
 }
@@ -143,28 +221,51 @@ inline float2 q8_pair(device const Q8 *w, device const float4 *x, uint tiles, ui
 }
 // The narrow 8192 -> 260 projection would otherwise launch only 130
 // SIMD groups. Split K eight ways, reducing and applying both HC gates here.
-kernel void hc_down(device const Q8 *w [[buffer(0)]], device const float4 *x [[buffer(1)]],
-    device float *lo [[buffer(2)]], device float *inject [[buffer(3)]], uint row [[threadgroup_position_in_grid]],
-    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float partial[8];
-    float acc=0;
+// Preserve the split-K reduction tree in prefill too. Using the general
+// GEMM here changes router decisions on long prompts. Reuse each weight
+// across the eight tokens before the two-stage reduction.
+template<uint N> inline void hc_tile(device const Q8 *w, device const float4 *x,
+    device float *lo, device float *inject, uint2 tg, uint sg, uint lane, uint count,
+    threadgroup float *partial) {
+    uint row=tg.x, first=tg.y*N;
+    float acc[N]={};
     #pragma clang loop unroll(full)
     for (uint i=sg;i<32;i+=8) {
         device const Q8 &block=w[row*32+i];
         uint2 words=block.q[lane];
-        acc+=float(block.d[lane/4])*(dot(x[i*64+2*lane],float4(as_type<char4>(words.x)))+
-            dot(x[i*64+2*lane+1],float4(as_type<char4>(words.y))));
-    }
-    float a=simd_sum(acc);
-    if (!lane) partial[sg]=a;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (!sg) {
-        float v=simd_sum(lane<8 ? partial[lane] : 0.0f)*0.25f;
-        if (!lane) {
-            if (row<256) lo[row]=silu4(v);
-            else inject[row-256]=2*sigmoid4(v);
+        float4 a=float4(as_type<char4>(words.x)), b=float4(as_type<char4>(words.y));
+        float d=float(block.d[lane/4]);
+        #pragma clang loop unroll(full)
+        for(uint j=0;j<N;++j) if(N==1 || first+j<count) {
+            uint at=(first+j)*2048+i*64+2*lane;
+            acc[j]+=d*(dot(x[at],a)+dot(x[at+1],b));
         }
     }
+    #pragma clang loop unroll(full)
+    for(uint j=0;j<N;++j) {
+        float a=simd_sum(acc[j]);
+        if(!lane) partial[j*8+sg]=a;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if(sg<N && (N==1 || first+sg<count)) {
+        float v=simd_sum(lane<8 ? partial[sg*8+lane] : 0.0f)*0.25f;
+        if(!lane) {
+            if(row<256) lo[(first+sg)*260+row]=silu4(v);
+            else inject[(first+sg)*4+row-256]=2*sigmoid4(v);
+        }
+    }
+}
+kernel void hc_down(device const Q8 *w [[buffer(0)]], device const float4 *x [[buffer(1)]],
+    device float *lo [[buffer(2)]], device float *inject [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float scratch[8];
+    hc_tile<1>(w,x,lo,inject,tg,sg,lane,1,scratch);
+}
+kernel void hc_batch(device const Q8 *w [[buffer(0)]], device const float4 *x [[buffer(1)]],
+    device float *lo [[buffer(2)]], device float *inject [[buffer(3)]], constant uint &n [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float scratch[64];
+    hc_tile<8>(w,x,lo,inject,tg,sg,lane,n,scratch);
 }
 kernel void q8v(device const Q8 *w [[buffer(0)]], device const float4 *x [[buffer(1)]],
     device float *y [[buffer(2)]], constant Mat &p [[buffer(4)]], uint group [[threadgroup_position_in_grid]],
@@ -174,15 +275,10 @@ kernel void q8v(device const Q8 *w [[buffer(0)]], device const float4 *x [[buffe
     float2 v=q8_pair(w+row*blocks,x,blocks,lane,row+1<p.rows);
     if (!lane) for (uint i=0;i<2 && row+i<p.rows;++i) y[row+i]=p.op==1 ? silu4(y[row+i])*v[i] : v[i];
 }
-MAT(q8m,Q8,8)
-MAT(q4m,Q4,8)
-MAT(q5m,Q5,8)
-MAT(fpm,float4,8)
-
 kernel void embed(device const Q8 *table [[buffer(0)]], device const uint *ids [[buffer(1)]], device const float4 *vision [[buffer(2)]],
-    device float4 *res [[buffer(3)]], constant uint &visual [[buffer(4)]], uint2 g [[thread_position_in_grid]]) {
+    device float4 *res [[buffer(3)]], uint2 g [[thread_position_in_grid]]) {
     uint i=g.x%512;
-    res[g.y*2048+g.x]=visual ? vision[g.y*512+i] : read4(table,ids[g.y]*512+i);
+    res[g.y*2048+g.x]=(ids[g.y]&0x80000000u) ? vision[(ids[g.y]&0x7fffffffu)*512+i] : read4(table,ids[g.y]*512+i);
 }
 inline float norm2(device const float *x, uint d, uint lane) {
     float sum=0;
@@ -209,11 +305,8 @@ kernel void grouped(device const float *x [[buffer(0)]], device const float *w [
     #pragma clang loop unroll(full)
     for(uint j=0;j<8;++j) y[j*256+tid]=values[j]*inv*w[j*256+tid];
 }
-kernel void low(device float *lo [[buffer(0)]], device float *inject [[buffer(1)]], constant uint &width [[buffer(2)]],
-    uint2 g [[thread_position_in_grid]]) {
-    uint i=g.y*width+g.x;
-    if(g.x<256) lo[i]=silu4(lo[i]*0.25f);
-    if(g.x<4 && width==260) inject[4*g.y+g.x]=2*sigmoid4(lo[g.y*260+256+g.x]*0.25f);
+kernel void low(device float *lo [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    lo[i]=silu4(lo[i]*0.25f);
 }
 kernel void collapse(device const float *x [[buffer(0)]], device const float *gate [[buffer(1)]], device float *y [[buffer(2)]],
     uint2 g [[thread_position_in_grid]]) {
@@ -237,7 +330,7 @@ kernel void ple_gate(device const float *k [[buffer(0)]], device const float *q 
 // One thread owns a channel and its history for the entire batch. GDN
 // skips the unfiltered z tail. PLE adds both branches to the residual.
 kernel void causal(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]], device float *history [[buffer(2)]],
-    device float *out [[buffer(3)]], device const float *gated [[buffer(4)]], constant uint2 &p [[buffer(5)]], uint i [[thread_position_in_grid]]) {
+    device float *out [[buffer(3)]], device const float *gated [[buffer(4)]], device float *snapshot [[buffer(5)]], constant uint4 &p [[buffer(6)]], uint i [[thread_position_in_grid]]) {
     uint dilation=p.y, len=3*dilation, stride=dilation==1?12288:8192;
     float hist[9];
     for(uint k=0;k<len;++k) hist[k]=history[k*8192+i];
@@ -248,6 +341,7 @@ kernel void causal(device const float *x [[buffer(0)]], device const float *w [[
         if(dilation==1) out[j]=v; else out[j]+=gated[j]+v;
         for(uint k=1;k<len;++k) hist[k-1]=hist[k];
         hist[len-1]=a;
+        if(t+1==p.z) for(uint k=0;k<len;++k) snapshot[k*8192+i]=hist[k];
     }
     for(uint k=0;k<len;++k) history[k*8192+i]=hist[k];
 }
@@ -268,15 +362,16 @@ kernel void prepare(device const float *conv [[buffer(0)]], device const float *
     }
 }
 kernel void delta(device float4 *state [[buffer(0)]], device const float4 *q [[buffer(1)]], device const float4 *k [[buffer(2)]],
-    device const float *conv [[buffer(3)]], device const float2 *rates [[buffer(4)]], device float *y [[buffer(5)]], constant uint &count [[buffer(6)]],
+    device const float *conv [[buffer(3)]], device const float2 *rates [[buffer(4)]], device float *y [[buffer(5)]], device float4 *snapshot [[buffer(6)]], constant uint2 &p [[buffer(7)]],
     uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint l [[thread_index_in_simdgroup]]) {
     uint h=tg.y, row=h*128+tg.x*4+sg, at=row*32+l;
     float4 s=state[at];
-    for(uint t=0;t<count;++t) {
+    for(uint t=0;t<p.x;++t) {
         uint i=(t*16+h%16)*32+l;
         float4 key=k[i]; float2 r=rates[t*32+h];
         float err=r.y*(conv[t*8192+4096+row]-r.x*simd_sum(dot(s,key)));
         s=s*r.x+key*err;
+        if(t+1==p.y) snapshot[at]=s;
         float v=simd_sum(dot(s,q[i]));
         if(!l) y[t*4096+row]=v;
     }
@@ -399,14 +494,14 @@ kernel void route(device const float *logits [[buffer(0)]],
 // owns two disjoint ranges. The second pass preserves input rank order.
 kernel void group_routes(device const uint *ids [[buffer(0)]],
     device uint *perm [[buffer(1)]], device uint4 *tiles [[buffer(2)]],
-    constant uint2 &p [[buffer(3)]], uint e [[thread_index_in_threadgroup]],
+    constant uint &routes [[buffer(3)]], uint e [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-    threadgroup uint local[512];
+    threadgroup uint local[2048];
     threadgroup uint2 totals[8];
-    for (uint i = e; i < p.x; i += 256) local[i] = ids[i];
+    for (uint i = e; i < routes; i += 256) local[i] = ids[i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint n = 0;
-    for (uint i = 0; i < p.x; ++i) n += local[i] == e;
+    for (uint i = 0; i < routes; ++i) n += local[i] == e;
     uint2 mine = uint2(n,(n+7)/8);
     uint2 at = simd_prefix_exclusive_sum(mine);
     if (lane == 31) totals[sg] = at+mine;
@@ -416,9 +511,9 @@ kernel void group_routes(device const uint *ids [[buffer(0)]],
     at += simd_broadcast(prefix,sg);
     uint used = simd_broadcast(prefix.y,8);
     uint dst = at.x;
-    if (n) for (uint i = 0; i < p.x; ++i) if (local[i] == e) perm[dst++] = i;
-    for (uint j = 0; j < mine.y; ++j) tiles[at.y+j] = uint4(e,at.x+8*j,min(8u,n-8*j),0);
-    for (uint j = used+e; j < p.y; j += 256) tiles[j] = uint4(0);
+    if (n) for (uint i = 0; i < routes; ++i) if (local[i] == e) perm[dst++] = i;
+    for (uint j = 0; j < mine.y; ++j) tiles[1+at.y+j] = uint4(e,at.x+8*j,min(8u,n-8*j),0);
+    if (!e) tiles[0] = uint4(used,0,0,0);
 }
 kernel void reduce_moe(device const float *down [[buffer(0)]], device const float *prob [[buffer(1)]], device const float *shared [[buffer(2)]],
     device const float *router [[buffer(3)]], device float *out [[buffer(4)]], uint2 g [[thread_position_in_grid]]) {
