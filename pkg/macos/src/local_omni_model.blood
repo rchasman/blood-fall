@@ -1,0 +1,593 @@
+namespace fall.macos
+
+pub const LOCAL_OMNI_MODEL: str = "local-omni"
+priv const LOCAL_OMNI_BIT: u64 = 1u64 << 63
+
+pub struct LocalOmniConfig {
+    pub backbone_path: str
+    pub vision_path: str = ""
+    pub kv_capacity: u32 = 16384
+    pub seed: u64 = 1
+    pub worker_exe: str = ""
+}
+
+pub fn local_omni_resolve_paths() -> Result<LocalOmniConfig, str> needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let dir = "$home/.cache/blood-fall/models"
+    let backbone = std.sys.Env.var("BLOODFALL_DUPLEX_MODEL") ?? ""
+    if backbone.is_empty() { backbone = std.sys.Env.var("BLOODFALL_MINICPM_GGUF") ?? "" }
+    if backbone.is_empty() { backbone = "$dir/MiniCPM-o-5_5-Q4_K_M.gguf" }
+    let vision = std.sys.Env.var("BLOODFALL_MINICPM_VISION_GGUF") ?? ""
+    if vision.is_empty() { vision = "$dir/MiniCPM-o-5_5-vision-F16.gguf" }
+    for path in [backbone.clone(), vision.clone()] {
+        let info = std.sys.Fs.stat(path) ?? return .Err("Missing local-omni model: $path")
+        if info.kind != .File || info.len == 0 { return .Err("Invalid local-omni model: $path") }
+    }
+    .Ok(LocalOmniConfig { backbone_path: move backbone, vision_path: move vision })
+}
+
+priv struct LocalOmniOutput {
+    tail: str = ""
+    full: str = ""
+    ttft: u64 = 0
+}
+
+priv fn local_omni_lines(mut output: LocalOmniOutput, text: str, eos: bool) -> str {
+    output.tail.push(text)
+    let end = output.tail.len()
+    if !eos {
+        while end > 0 && output.tail.byte(end - 1) != 10 { end -= 1 }
+    }
+    if end == 0 { return "" }
+    let delta = output.tail[0..end].clone()
+    output.tail = output.tail[end..output.tail.len()].clone()
+    output.full.push(delta)
+    move delta
+}
+
+priv struct LocalOmniJob {
+    id: u64
+    messages: Vec<fall.core.ModelMessage>
+    budget: u64
+}
+
+@derive(Copy)
+priv struct LocalOmniTiming {
+    vision_ms: u64 = 0
+    prefill_ms: u64 = 0
+    decode_ms: u64 = 0
+    total_ms: u64 = 0
+    dynamic_tokens: u64 = 0
+    restored: bool = false
+}
+
+priv struct LocalOmniMailbox {
+    wake: std.sync.Sink<bool>
+    stopped: bool = false
+    dead: bool = false
+    vision_epoch: u64 = 0
+    stop_epoch: u64 = 0
+    caller_epoch: u64 = 0
+    purge_requested_epoch: u64 = 0
+    counter: u64 = 0
+    pending: Option<LocalOmniJob> = .None
+    streams: Map<u64, Vec<fall.core.StreamPoll>>
+    timing: LocalOmniTiming = LocalOmniTiming {}
+}
+
+pub struct LocalOmniHandle {
+    priv box: std.sync.Shared<std.sync.Mutex<LocalOmniMailbox>>
+}
+
+priv fn local_omni_mailbox(move wake: std.sync.Sink<bool>) -> LocalOmniHandle {
+    LocalOmniHandle { box: std.sync.Shared.new_mutex(LocalOmniMailbox { wake, streams: Map.new<u64, Vec<fall.core.StreamPoll>>() }) }
+}
+
+priv fn local_omni_release(move h: LocalOmniHandle) {
+    std.sync.Shared.release_mutex_with(move h.box) { move state => std.sync.Sink.release(move state.wake) }
+}
+
+// Scope/vision invalidations and input stops have independent counters. Never
+// combine them with max(): a frequent source could mask the other indefinitely.
+priv fn local_omni_vision_epoch() -> u64 needs { InputSystem } {
+    let rt = ObjcRt.open()
+    rt.with_pool() { stream_with(rt) { mut state => state.vision_epoch } }
+}
+
+priv fn local_omni_invalidate(mut state: LocalOmniMailbox) {
+    state.pending = .None
+    state.streams = Map.new<u64, Vec<fall.core.StreamPoll>>()
+    state.purge_requested_epoch += 1
+    let _ = state.wake.try_send(true)
+}
+
+pub fn LocalOmniHandle.request_purge(h: LocalOmniHandle, epoch: u64) {
+    std.sync.Shared.with_mutex(h.box) { mut state =>
+        if epoch > state.caller_epoch {
+            state.caller_epoch = epoch
+            local_omni_invalidate(mut state)
+        }
+    }
+}
+
+priv fn local_omni_observe(mut state: LocalOmniMailbox, vision: u64, stop: u64) {
+    if vision > state.vision_epoch || stop > state.stop_epoch {
+        state.vision_epoch = std.num.max(state.vision_epoch, vision)
+        state.stop_epoch = std.num.max(state.stop_epoch, stop)
+        local_omni_invalidate(mut state)
+    }
+}
+
+priv fn local_omni_check_privacy(h: LocalOmniHandle) needs { InputSystem, std.Unsafe } {
+    let vision = local_omni_vision_epoch()
+    let stop = input_stop_epoch()
+    std.sync.Shared.with_mutex(h.box) { mut state => local_omni_observe(mut state, vision, stop) }
+}
+
+priv fn local_omni_submit(h: LocalOmniHandle, messages: Vec<fall.core.ModelMessage>, budget: u64, stop: u64) -> u64 fails { fall.core.ModelError } {
+    let input = messages.clone()
+    let id = std.sync.Shared.with_mutex(h.box) { mut state =>
+        local_omni_observe(mut state, 0, stop)
+        if state.stopped || state.dead || state.pending.is_some() || state.counter == LOCAL_OMNI_BIT - 1 { 0u64 } else {
+            state.counter += 1
+            let key = LOCAL_OMNI_BIT | state.counter
+            state.pending = .Some(LocalOmniJob { id: key, messages: move input, budget })
+            state.streams.insert(key, [])
+            let _ = state.wake.try_send(true)
+            key
+        }
+    }
+    if id == 0 { fail fall.core.ModelError { code: -1, message: "Local-omni worker busy, closed or unavailable" } }
+    id
+}
+
+priv fn local_omni_active(h: LocalOmniHandle, id: u64) -> bool {
+    std.sync.Shared.with_mutex(h.box) { mut state => state.streams.contains(id) }
+}
+
+priv fn local_omni_publish(h: LocalOmniHandle, id: u64, move event: fall.core.StreamPoll) {
+    std.sync.Shared.with_mutex(h.box) { mut state =>
+        if state.streams.remove(id) is .Some(events) {
+            events.push(move event)
+            state.streams.insert(id, move events)
+        }
+    }
+}
+
+priv fn local_omni_poll(h: LocalOmniHandle, id: u64) -> fall.core.StreamPoll needs { fall.core.Input } {
+    let stop = fall.core.Input.stop_epoch()
+    std.sync.Shared.try_with_mutex(h.box) { mut state =>
+        local_omni_observe(mut state, 0, stop)
+        if state.streams.remove(id) is .Some(events) {
+            let event: fall.core.StreamPoll = events.remove(0) ?? .Delta("")
+            if event is .Delta(_) { state.streams.insert(id, move events) }
+            move event
+        } else { fall.core.StreamPoll.Failed("Inactive local-omni stream") }
+    } ?? .Delta("")
+}
+
+pub layer Model.LocalOmni(handle: view LocalOmniHandle, strict_local: bool): fall.core.Model needs { fall.core.Model, fall.core.Clock, fall.core.Input } {
+    fn start_stream(config: fall.core.AgentConfig, messages: Vec<fall.core.ModelMessage>, use_planner: bool) -> u64 fails { fall.core.ModelError } {
+        let local = if use_planner { config.planner_model.trim() == LOCAL_OMNI_MODEL } else { config.fast_model.trim() == LOCAL_OMNI_MODEL }
+        if strict_local || local {
+            let budget = if use_planner { 4000u64 } else if config.motion_max_tokens > 0 { config.motion_max_tokens }
+                else if strict_local { 700u64 } else { 256u64 }
+            return local_omni_submit(handle, messages, budget, fall.core.Input.stop_epoch())?
+        }
+        let id = fall.core.Model.start_stream(config, messages, use_planner)?
+        if (id & LOCAL_OMNI_BIT) != 0 {
+            fall.core.Model.cancel_stream(id)
+            fail fall.core.ModelError { code: -1, message: "Reserved local-omni stream ID" }
+        }
+        id
+    }
+    fn try_poll_stream(stream_id: u64) -> fall.core.StreamPoll {
+        if strict_local || (stream_id & LOCAL_OMNI_BIT) != 0 { return local_omni_poll(handle, stream_id) }
+        fall.core.Model.try_poll_stream(stream_id)
+    }
+    fn poll_stream(stream_id: u64) -> fall.core.StreamPoll {
+        if !strict_local && (stream_id & LOCAL_OMNI_BIT) == 0 { return fall.core.Model.poll_stream(stream_id) }
+        let deadline = fall.core.Clock.now_ms() + 8
+        loop {
+            let event = local_omni_poll(handle, stream_id)
+            if !(event is .Delta("")) || fall.core.Clock.now_ms() >= deadline { return move event }
+            // Clock.Live pumps UI before sleeping.
+            if fall.core.Clock.now_ms() < deadline { fall.core.Clock.sleep_ms(1) }
+        }
+    }
+    fn cancel_stream(stream_id: u64) {
+        if !strict_local && (stream_id & LOCAL_OMNI_BIT) == 0 { fall.core.Model.cancel_stream(stream_id); return }
+        std.sync.Shared.with_mutex(handle.box) { mut state =>
+            let _ = state.streams.remove(stream_id)
+            if state.pending is .Some(job) && job.id == stream_id { state.pending = .None }
+        }
+    }
+    fn start_decide(req: fall.core.DecideRequest) -> u64 {
+        if strict_local { return 0 }
+        fall.core.Model.start_decide(req)
+    }
+    fn poll_decide(id: u64) -> fall.core.DecidePoll {
+        if strict_local { return .Unavailable }
+        fall.core.Model.poll_decide(id)
+    }
+    fn cancel_decide(id: u64) {
+        if !strict_local { fall.core.Model.cancel_decide(id) }
+    }
+}
+
+@derive(Copy)
+priv struct LocalOmniControls {
+    start: u32
+    end: u32
+    image: u32
+    end_image: u32
+    think: u32
+    end_think: u32
+}
+
+priv fn local_omni_controls(tok: fall.core.HybridMoeTok) -> Option<LocalOmniControls> {
+    .Some(LocalOmniControls {
+        start: tok.encode_control("<|im_start|>") ?? return .None,
+        end: tok.encode_control("<|im_end|>") ?? return .None,
+        image: tok.encode_control("<image>") ?? return .None,
+        end_image: tok.encode_control("</image>") ?? return .None,
+        think: tok.encode_control("<think>") ?? return .None,
+        end_think: tok.encode_control("</think>") ?? return .None,
+    })
+}
+
+priv struct LocalOmniSession {
+    tok: fall.core.HybridMoeTok
+    controls: LocalOmniControls
+    capacity: u64
+    prefix: Vec<u32> = []
+    checkpoint: u64 = 0
+    seq: u64 = 1
+    epoch: u64 = 1
+    generation: u64 = 1
+    purged: u64 = 0
+    dirty: bool = false
+}
+
+priv fn local_omni_tokenizer(cfg: LocalOmniConfig) -> Option<LocalOmniSession> needs { std.sys.Fs, ScriptApi, LibDl } {
+    let path = agent_realpath(cfg.backbone_path) ?? return .None
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return .None
+    defer std.sys.Fs.close(move fd) ?? ()
+    let info = std.sys.Fs.stat_fd(fd) ?? return .None
+    if info.kind != .File || info.len == 0 || cfg.kv_capacity == 0 { return .None }
+    let size = std.num.min(info.len, 65536u64)
+    while size <= 128 * 1024 * 1024 && size <= info.len {
+        let prefix = std.sys.Fs.read_exact_at(fd, 0, size) ?? return .None
+        match fall.core.gguf_parse_prefix_kquant_stream(prefix.view_of(), info.len) {
+            .Ok(header) => {
+                let model = fall.core.HybridMoeConfig.parse(header).ok() ?? return .None
+                let tok = fall.core.HybridMoeTok.from_gguf(header).ok() ?? return .None
+                let controls = local_omni_controls(tok) ?? return .None
+                let capacity = std.num.min(model.context_length, std.num.min(16384u64, cfg.kv_capacity.to_u64()))
+                return .Some(LocalOmniSession { tok, controls, capacity })
+            },
+            .Err(_) => return .None,
+            .NeedMore(next) => { if next <= size { return .None }; size = next },
+        }
+    }
+    .None
+}
+
+priv struct LocalOmniPrompt {
+    system: Vec<u32> = []
+    tokens: Vec<u32> = []
+    images: Vec<(u64, Vec<u8>)> = []
+}
+
+priv fn local_omni_image(mut p: LocalOmniPrompt, s: LocalOmniSession, label: str, jpeg: Vec<u8>, fallback: str = "") {
+    if jpeg.is_empty() { return }
+    if !label.is_empty() || !fallback.is_empty() {
+        p.tokens.append_move(s.tok.encode_untrusted(if label.is_empty() { fallback } else { label }))
+    }
+    p.tokens.append_move(s.tok.encode_untrusted("("))
+    p.tokens.push(s.controls.image)
+    p.images.push((p.tokens.len(), jpeg.clone()))
+    p.tokens.push(s.controls.end_image)
+    p.tokens.append_move(s.tok.encode_untrusted(")"))
+}
+
+priv fn local_omni_prompt(s: LocalOmniSession, messages: Vec<fall.core.ModelMessage>) -> Option<LocalOmniPrompt> {
+    let p = LocalOmniPrompt {}
+    let c = s.controls
+    p.system.push(c.start)
+    p.system.append_move(s.tok.encode_untrusted("system\n"))
+    let has_system = !messages.is_empty() && messages[0].role == "system"
+    if has_system {
+        if !messages[0].jpeg.is_empty() || !messages[0].crop_jpeg.is_empty() || !messages[0].prior.is_empty() { return .None }
+        p.system.append_move(s.tok.encode_untrusted(messages[0].text))
+    }
+    p.system.push(c.end)
+    for i in 0..messages.len() {
+        if i == 0 && has_system { continue }
+        let m = messages[i]
+        if m.role != "user" && m.role != "assistant" { return .None }
+        p.tokens.append_move(s.tok.encode_untrusted("\n"))
+        p.tokens.push(c.start)
+        p.tokens.append_move(s.tok.encode_untrusted("${m.role}\n"))
+        for j in 0..std.num.min(2u64, m.prior.len()) {
+            local_omni_image(mut p, s, m.prior[j].label, m.prior[j].jpeg, "EARLIER frame; context only, never use for coordinates")
+        }
+        local_omni_image(mut p, s, "", m.jpeg)
+        local_omni_image(mut p, s, m.crop_label, m.crop_jpeg, "Zoomed region crop")
+        p.tokens.append_move(s.tok.encode_untrusted(m.text))
+        p.tokens.push(c.end)
+    }
+    p.tokens.append_move(s.tok.encode_untrusted("\n"))
+    p.tokens.push(c.start)
+    p.tokens.append_move(s.tok.encode_untrusted("assistant\n"))
+    p.tokens.push(c.think)
+    p.tokens.append_move(s.tok.encode_untrusted("\n\n"))
+    p.tokens.push(c.end_think)
+    p.tokens.append_move(s.tok.encode_untrusted("\n\n"))
+    .Some(move p)
+}
+
+// A fault can leave partially committed KV even when the request itself
+// failed. A plain cancellation only needs the next checkpoint restore.
+priv fn local_omni_purge(mut w: DuplexWorker, mut s: LocalOmniSession, h: LocalOmniHandle) needs { DuplexWorkerSystem } {
+    std.mem.volatile_zero_slice(mut s.prefix)
+    s.prefix.clear()
+    s.epoch += 1
+    s.seq += 1
+    if w.purge_checked(s.epoch, s.seq) == .Acked {
+        s.generation += 1
+        s.dirty = false
+    } else {
+        std.sync.Shared.with_mutex(h.box) { mut state =>
+            state.dead = true
+            local_omni_invalidate(mut state)
+        }
+    }
+}
+
+priv fn local_omni_live(h: LocalOmniHandle, id: u64) -> bool needs { InputSystem, std.Unsafe } {
+    local_omni_check_privacy(h)
+    local_omni_active(h, id)
+}
+
+priv fn local_omni_replay(mut w: DuplexWorker, mut s: LocalOmniSession, h: LocalOmniHandle, id: u64, tokens: [u32]) -> bool needs { DuplexWorkerSystem, InputSystem, std.Unsafe } {
+    let at = 0u64
+    while at < tokens.len() {
+        if !local_omni_live(h, id) { return false }
+        let end = std.num.min(at + 256, tokens.len())
+        s.seq += 1
+        if w.replay_suffix(s.generation, s.epoch, tokens[at..end].to_vec(), s.seq) is .None {
+            local_omni_purge(mut w, mut s, h)
+            return false
+        }
+        at = end
+    }
+    true
+}
+
+priv fn local_omni_prefix(mut w: DuplexWorker, mut s: LocalOmniSession, h: LocalOmniHandle, id: u64, system: Vec<u32>) -> bool needs { DuplexWorkerSystem, InputSystem, std.Unsafe } {
+    if s.prefix == system {
+        s.seq += 1
+        if w.restore_checkpoint(s.generation, s.epoch, s.checkpoint, s.seq) { return true }
+        local_omni_purge(mut w, mut s, h)
+        return false
+    }
+    // An interrupted first prefill also dirties KV, even without a checkpoint.
+    if s.dirty {
+        s.seq += 1
+        std.mem.volatile_zero_slice(mut s.prefix)
+        s.prefix.clear()
+        if !w.reset_session(s.generation, s.epoch, s.seq) {
+            local_omni_purge(mut w, mut s, h)
+            return false
+        }
+    }
+    s.dirty = true
+    if !local_omni_replay(mut w, mut s, h, id, system) || !local_omni_live(h, id) { return false }
+    s.checkpoint += 1
+    s.seq += 1
+    if !w.create_checkpoint(s.generation, s.epoch, s.checkpoint, s.seq) {
+        local_omni_purge(mut w, mut s, h)
+        return false
+    }
+    s.prefix = system.clone()
+    true
+}
+
+priv fn local_omni_turn(mut w: DuplexWorker, mut s: LocalOmniSession, h: LocalOmniHandle, job: LocalOmniJob) -> fall.core.StreamPoll needs { DuplexWorkerSystem, CaptureSystem, std.Unsafe } {
+    let started = sys_now_ms()
+    let p = local_omni_prompt(s, job.messages) ?? return .Failed("Invalid local-omni chat messages")
+    let timing = LocalOmniTiming { dynamic_tokens: p.tokens.len() + p.images.len() * 64, restored: p.system == s.prefix }
+    let total = p.system.len() + timing.dynamic_tokens
+    if total >= s.capacity { return .Failed("Local-omni context capacity exceeded") }
+    let budget = std.num.min(job.budget, s.capacity - total)
+    if !local_omni_live(h, job.id) || !local_omni_prefix(mut w, mut s, h, job.id, p.system) { return .Failed("Local-omni system checkpoint failed") }
+    let at = 0u64
+    for (offset, jpeg) in p.images {
+        if !local_omni_replay(mut w, mut s, h, job.id, p.tokens[at..offset]) { return .Failed("Local-omni image prefix failed") }
+        if !local_omni_live(h, job.id) { return .Failed("Cancelled") }
+        let before = sys_now_ms()
+        let pixels = capture_jpeg_to_rgb_448(jpeg) ?? return .Failed("Invalid local-omni JPEG")
+        if !local_omni_live(h, job.id) {
+            std.mem.volatile_zero_slice(mut pixels)
+            return .Failed("Cancelled")
+        }
+        s.seq += 1
+        let request: fall.core.DuplexIpcRequest = .IngestVisionFrame { slot_generation: s.generation, privacy_epoch: s.epoch, seq: s.seq,
+            width: 448, height: 448, channels: 3, display_id: 1, window_id: s.seq, rgb_bytes: move pixels }
+        let .Some(.MediaIngested { injected_tokens: 64, skipped_unchanged: false, .. }) = duplex_worker_exchange_full(mut w, move request)
+            else {
+                local_omni_purge(mut w, mut s, h)
+                return .Failed("Local-omni vision ingestion failed")
+            }
+        timing.vision_ms += sys_now_ms() - before
+        at = offset
+    }
+    // Only continuation slices accept an empty prompt. Seed generation with
+    // the last prefix token, without replaying it twice.
+    let last = p.tokens.len() - 1
+    if !local_omni_replay(mut w, mut s, h, job.id, p.tokens[at..last]) { return .Failed("Local-omni prefill failed") }
+    let decode = sys_now_ms()
+    timing.prefill_ms = decode - started - timing.vision_ms
+    let seed: Vec<u32> = [p.tokens[last]]
+    let generated = 0u64
+    let output = LocalOmniOutput {}
+    let normal = false
+    while generated < budget {
+        if !local_omni_live(h, job.id) { return .Failed("Cancelled") }
+        s.seq += 1
+        let limit = std.num.min(32u64, budget - generated)
+        let .Some(.SlotProposal { text, context_tokens, finish_reason, .. }) = w.step_slot(s.generation, s.seq, s.epoch, DUPLEX_PHASE_RAW_DSL, limit.to_u32(), std.mem.take(mut seed))
+            else {
+                local_omni_purge(mut w, mut s, h)
+                return .Failed("Local-omni decode failed")
+            }
+        if context_tokens < total + generated || context_tokens > total + generated + limit {
+            local_omni_purge(mut w, mut s, h)
+            return .Failed("Invalid local-omni token count")
+        }
+        if finish_reason == .MaxTokens && context_tokens == total + generated {
+            local_omni_purge(mut w, mut s, h)
+            return .Failed("Local-omni decode stalled")
+        }
+        if !local_omni_live(h, job.id) { return .Failed("Cancelled") }
+        generated = context_tokens - total
+        normal = finish_reason == .Eos
+        let delta = local_omni_lines(mut output, text, normal)
+        if !delta.is_empty() {
+            if output.ttft == 0 { output.ttft = sys_now_ms() - started }
+            local_omni_publish(h, job.id, .Delta(move delta))
+        }
+        if finish_reason != .MaxTokens { break }
+    }
+    let end = sys_now_ms()
+    timing.decode_ms = end - decode
+    timing.total_ms = end - started
+    std.sync.Shared.with_mutex(h.box) { mut state => if state.streams.contains(job.id) { state.timing = timing } }
+    .Done(fall.core.ModelStreamResult { full_text: move output.full, ttft_ms: output.ttft.to_f64(), total_ms: timing.total_ms.to_f64(),
+        normal_stop: normal, model: LOCAL_OMNI_MODEL, usage: fall.core.ModelUsage { input_tokens: total, output_tokens: generated,
+            cached_tokens: if timing.restored { p.system.len() } else { 0 }, served_model: LOCAL_OMNI_MODEL } })
+}
+
+pub struct LocalOmniHost {
+    priv handle: LocalOmniHandle
+    priv thread: std.sys.Thread<(DuplexWorker, u64)>
+}
+
+pub fn LocalOmniHost.handle(h: LocalOmniHost) -> view LocalOmniHandle from { h } { h.handle }
+
+priv fn local_omni_finish(move result: (DuplexWorker, u64)) needs { DuplexWorkerSystem } {
+    let (worker, epoch) = move result
+    if worker.generation != 0 { let _ = worker.purge_checked(epoch + 1, worker.last_seq + 1) }
+    let _ = duplex_worker_close(move worker)
+}
+
+pub fn LocalOmniHost.close(move h: LocalOmniHost) needs { DuplexWorkerSystem } {
+    std.sync.Shared.with_mutex(h.handle.box) { mut state =>
+        state.stopped = true
+        state.pending = .None
+        state.streams = Map.new<u64, Vec<fall.core.StreamPoll>>()
+        let _ = state.wake.try_send(true)
+    }
+    let worker = std.sys.Thread.join(move h.thread)
+    local_omni_release(move h.handle)
+    local_omni_finish(move worker)
+}
+
+priv fn local_omni_start(move worker: DuplexWorker, cfg: LocalOmniConfig, move session: LocalOmniSession) -> Result<LocalOmniHost, str> needs { DuplexWorkerSystem, std.sys.Threads, LocalOmniApi, std.Unsafe } {
+    let paths = DuplexWorkerPaths { backbone: cfg.backbone_path.clone(), vision: cfg.vision_path.clone() }
+    if worker.load_model_media(paths, session.seq, session.epoch, session.capacity.to_u32(), cfg.seed) is .None {
+        local_omni_finish((move worker, session.epoch))
+        return .Err("Cannot load local-omni backbone or vision tower")
+    }
+    let wake = std.sync.Channel.new<bool>(1)
+    let handle = local_omni_mailbox(wake.sink())
+    provide { InputSystem } {
+        let vision = local_omni_vision_epoch()
+        let stop = input_stop_epoch()
+        std.sync.Shared.with_mutex(handle.box) { mut state => state.vision_epoch = vision; state.stop_epoch = stop }
+    }
+    let input = LocalOmniInput { worker, session, handle: LocalOmniHandle { box: handle.box.share() }, wake }
+    let slot = match std.hot.try_box_new_shared(move input) {
+        .Ok(id) => id,
+        .Err(unused) => {
+            local_omni_release(move handle)
+            local_omni_finish(local_omni_unwrap(move unused))
+            return .Err("Cannot allocate local-omni worker")
+        },
+    }
+    match std.sys.Thread.spawn(slot, { move id =>
+        LocalOmniApi.run(std.ffi.CFn.raw(LocalOmniApi.entry()), id)
+        local_omni_unwrap(std.hot.box_into_inner<LocalOmniInput>(id))
+    }) {
+        .Ok(thread) => .Ok(LocalOmniHost { handle, thread }),
+        .Err(err) => {
+            local_omni_release(move handle)
+            local_omni_finish(local_omni_unwrap(std.hot.box_into_inner<LocalOmniInput>(err.arg)))
+            .Err("Cannot start local-omni thread")
+        },
+    }
+}
+
+priv const LOCAL_OMNI_BUILD: str = "local-omni-v9.8"
+
+pub fn local_omni_open(config: LocalOmniConfig) -> Result<LocalOmniHost, str> needs { DuplexWorkerSystem, std.sys.Fs, std.sys.Threads, std.Unsafe } {
+    let session = local_omni_tokenizer(config) ?? return .Err("Cannot load local-omni GGUF tokenizer or required control tokens")
+    let worker = duplex_worker_new(60000, 15000)
+    let spawned = if config.worker_exe.is_empty() {
+        duplex_worker_spawn_model(mut worker, LOCAL_OMNI_BUILD, DuplexWorkerPaths { backbone: config.backbone_path.clone(), vision: config.vision_path.clone() })
+    } else if duplex_worker_argv(config.worker_exe, LOCAL_OMNI_BUILD, config.backbone_path) is .Some(args) {
+        duplex_worker_spawn_args(mut worker, args, "", config.vision_path) && duplex_worker_handshake(mut worker, LOCAL_OMNI_BUILD)
+    } else { false }
+    if !spawned {
+        let _ = duplex_worker_close(move worker)
+        return .Err("Cannot start sandboxed local-omni worker")
+    }
+    provide { LocalOmniApi } { local_omni_start(move worker, config, move session) }
+}
+
+priv shareable extern service LocalOmniApi {
+    @c_symbol("bf_local_omni_thread") fn entry() -> std.ffi.CFn<fn(u64) -> ()>
+    @indirect fn run(entry: u64, id: u64)
+}
+
+@c_fn("bf_local_omni_thread")
+pub fn local_omni_thread(id: u64) {
+    let .Some(input) = std.hot.try_box_take<LocalOmniInput>(id) else { return }
+    defer std.hot.box_put(id, move input)
+    provide { std.Unsafe } { provide { DuplexWorkerSystem } { provide { CaptureSystem } {
+        loop {
+            // Explicit purges and submissions wake immediately. Sample the
+            // process-wide privacy counters even when no turn is in flight.
+            let _ = input.wake.recv_timeout(8_000_000)
+            local_omni_check_privacy(input.handle)
+            let (stop, requested, next) = std.sync.Shared.with_mutex(input.handle.box) { mut state =>
+                (state.stopped || state.dead, state.purge_requested_epoch, std.mem.take(mut state.pending))
+            }
+            if stop { break }
+            if requested != input.session.purged {
+                local_omni_purge(mut input.worker, mut input.session, input.handle)
+                input.session.purged = requested
+            }
+            if move next is .Some(job) {
+                let result = local_omni_turn(mut input.worker, mut input.session, input.handle, job)
+                local_omni_check_privacy(input.handle)
+                local_omni_publish(input.handle, job.id, move result)
+            }
+        }
+    } } }
+}
+
+priv struct LocalOmniInput {
+    worker: DuplexWorker
+    session: LocalOmniSession
+    handle: LocalOmniHandle
+    wake: std.sync.Channel<bool>
+}
+
+priv fn local_omni_unwrap(move input: LocalOmniInput) -> (DuplexWorker, u64) {
+    std.mem.volatile_zero_slice(mut input.session.prefix)
+    local_omni_release(move input.handle)
+    std.sync.Channel.release(move input.wake)
+    (move input.worker, input.session.epoch)
+}
