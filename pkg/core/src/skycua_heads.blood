@@ -439,8 +439,49 @@ priv fn SkyCuaArguments.payload(args: SkyCuaArguments, domain: SkyCuaDomain, op:
     }
 }
 
+@derive(Copy)
+pub struct SkyCuaSuppressRect { pub x0: f32, pub y0: f32, pub x1: f32, pub y1: f32 }
+
+pub fn SkyCuaSuppressRect.clip(r: SkyCuaSuppressRect, bounds: Rect) -> SkyCuaSuppressRect {
+    SkyCuaSuppressRect { x0: r.x0.max(bounds.x.to_f32()), y0: r.y0.max(bounds.y.to_f32()),
+        x1: r.x1.min((bounds.x + bounds.width).to_f32()), y1: r.y1.min((bounds.y + bounds.height).to_f32()) }
+}
+
+// Rasterize in screenshot space each turn. Small handles may not include a
+// patch center, so intersect half-open cells rather than sampling centers.
+priv fn SkyCuaGrid.suppressed(grid: SkyCuaGrid, j: u64, regions: [SkyCuaSuppressRect]) -> bool {
+    let col = j % grid.cols
+    let row = j / grid.cols
+    let dx = grid.width.to_f32() / grid.cols.to_f32()
+    let dy = grid.height.to_f32() / grid.rows.to_f32()
+    for r in regions {
+        if r.x0 < r.x1 && r.y0 < r.y1 && r.x1 > col.to_f32()*dx && r.x0 < (col+1).to_f32()*dx &&
+           r.y1 > row.to_f32()*dy && r.y0 < (row+1).to_f32()*dy { return true }
+    }
+    false
+}
+
+// The router and offset features use original logits and z scores. Only the
+// selection probabilities change, after measuring evidence on the raw field.
+priv fn sky_retry(mut route: SkyCuaRoute, grid: SkyCuaGrid, regions: [SkyCuaSuppressRect]) -> bool {
+    let removed = 0.0f64
+    let best = route.logits.len()
+    for j in 0..route.logits.len() {
+        if grid.suppressed(j, regions) {
+            removed += route.probabilities[j].to_f64()
+            route.probabilities[j] = 0.0
+        } else if route.logits[j].is_finite() && (best == route.logits.len() || route.logits[j] > route.logits[best]) { best = j }
+    }
+    if best == route.logits.len() || 1.0 - removed < 0.15 || route.logits[route.j] - route.logits[best] > 2.5 { return false }
+    let total = 0.0f32
+    for p in route.probabilities { total += p }
+    for j in 0..route.probabilities.len() { route.probabilities[j] /= total }
+    route.j = best
+    true
+}
+
 priv fn SkyCuaHeads.endpoint(heads: SkyCuaHeads, grid: SkyCuaGrid, op: u64, start: Option<u64>, h: [f32], visual: [f32],
-        keys: [f32], maps: [f32], pre: [f32], mask: [bool]) -> Option<SkyCuaEndpoint> {
+        keys: [f32], maps: [f32], pre: [f32], mask: [bool], suppressed: [SkyCuaSuppressRect], mut field: Option<SkyCuaAttention>) -> Option<SkyCuaEndpoint> {
     let n = keys.len() / 512
     if grid.cols == 0 || n % grid.cols != 0 || n / grid.cols != grid.rows || heads.point_embedding.len() != 18 * 5120 { return .None }
     if visual.len() % 5120 != 0 || visual.len() / 5120 != n || pre.len() % 4608 != 0 || pre.len() / 4608 != n { return .None }
@@ -460,17 +501,30 @@ priv fn SkyCuaHeads.endpoint(heads: SkyCuaHeads, grid: SkyCuaGrid, op: u64, star
         let weights = heads.router.weights(q)?
         skycua_route(pointer, maps, weights, heads.pointer_scale, mask)?
     }
+    if start.is_none() && !suppressed.is_empty() && !sky_retry(mut route, grid, suppressed) { return .None }
     let j = route.j
     let local = skycua_neighbors(grid.rows, grid.cols, j, route.logits, route.z)?
     let offsets = heads.offset.logits(q, visual[j * 5120..(j + 1) * 5120], pre[j * 4608..(j + 1) * 4608], local)?
     let u = sky_argmax(offsets)?
+    if start.is_none() {
+        let offsets_route = sky_distribution(move offsets, [], [])?
+        field = .Some(SkyCuaAttention { grid, top_patch: j, offset_probs: move offsets_route.probabilities, patch_probs: route.probabilities.clone() })
+    }
     .Some(SkyCuaEndpoint { j, u, probabilities: move route.probabilities })
 }
 
 // h [5120], final visual [N,5120], pre-projected keys [N,512], pre-softmax
 // layer-major attention maps [384,N], contiguous pre-merger rows [N,4,1152].
 pub fn SkyCuaHeads.forward(heads: SkyCuaHeads, policy: SkyCuaPolicy, h: [f32], visual: [f32], keys: [f32], maps: [f32],
-        pre: [f32], mask: [bool]) -> SkyCuaDecision {
+        pre: [f32], mask: [bool], suppressed: [SkyCuaSuppressRect] = []) -> SkyCuaDecision {
+    let field: Option<SkyCuaAttention> = .None
+    heads.forward_field(policy, h, visual, keys, maps, pre, mask, suppressed, mut field)
+}
+
+pub fn SkyCuaHeads.forward_field(heads: SkyCuaHeads, policy: SkyCuaPolicy, h: [f32], visual: [f32], keys: [f32], maps: [f32],
+        pre: [f32], mask: [bool], suppressed: [SkyCuaSuppressRect], mut field: Option<SkyCuaAttention>) -> SkyCuaDecision {
+    field = .None
+    if suppressed.len() > 2 { return .Escalate { reason: "suppressed_exhausted", h_op: 0.0, h_spatial: 0.0 } }
     let invalid: SkyCuaDecision = .Escalate { reason: "invalid_head", h_op: 0.0, h_spatial: 0.0 }
     if h.len() != 5120 { return invalid }
     let scores = heads.op_head.apply(h, 17) ?? return invalid
@@ -482,11 +536,16 @@ pub fn SkyCuaHeads.forward(heads: SkyCuaHeads, policy: SkyCuaPolicy, h: [f32], v
     let endpoints: Vec<SkyCuaEndpoint> = []
     let start: Option<u64> = .None
     for _ in 0..sky_point_count(policy.domain, op) {
-        let point = heads.endpoint(policy.grid, op, start, h, visual, keys, maps, pre, mask) ?? return .Escalate { reason: "invalid_spatial_head", h_op, h_spatial: 0.0 }
+        let reason = if suppressed.is_empty() || start.is_some() { "invalid_spatial_head" } else { "suppressed_exhausted" }
+        let point = heads.endpoint(policy.grid, op, start, h, visual, keys, maps, pre, mask, suppressed, mut field) ?? return .Escalate { reason, h_op, h_spatial: 0.0 }
         start = .Some(point.j)
         endpoints.push(move point)
     }
-    policy.finish(op, h_op, payload, endpoints)
+    let decision = policy.finish(op, h_op, payload, endpoints)
+    if !suppressed.is_empty() && decision is .Escalate { reason: "high_spatial_entropy", h_spatial, .. } {
+        return .Escalate { reason: "suppressed_exhausted", h_op, h_spatial }
+    }
+    move decision
 }
 
 // The checkpoint's 63 non-LoRA tensors: 61 heads plus the two slot tables.
@@ -543,4 +602,96 @@ pub fn skycua_valid_command(text: str, width: u64, height: u64) -> bool {
         "drag" => parts.len() == 3 && sky_valid_point(parts[1],width,height) && sky_valid_point(parts[2],width,height),
         _ => false,
     }
+}
+
+@derive(Copy)
+pub struct SkyCuaHandleBox { pub id: u64, pub x0: f32, pub y0: f32, pub x1: f32, pub y1: f32 }
+
+@derive(Copy)
+pub struct SkyCuaHandleBinding {
+    pub handle_id: u64, pub mass: f32, pub margin: f32
+    pub second_peak: Option<(f32, f32, f32)>
+}
+
+pub struct SkyCuaAttention {
+    pub grid: SkyCuaGrid, pub top_patch: u64, pub offset_probs: Vec<f32>, pub patch_probs: Vec<f32>
+}
+
+pub fn SkyCuaAttention.bind(field: SkyCuaAttention, x: f32, y: f32, snapshot: ObjectSnapshot, mapper: CoordinateMapper) -> Option<SkyCuaHandleBinding> {
+    let grid = field.grid
+    if grid.width != mapper.image_width.to_u64() || grid.height != mapper.image_height.to_u64() { return .None }
+    let boxes: Vec<SkyCuaHandleBox> = []
+    for (id, r) in objects_overlay_boxes(snapshot, mapper) {
+        boxes.push(SkyCuaHandleBox { id, x0: r.x.to_f32(), y0: r.y.to_f32(), x1: (r.x+r.width).to_f32(), y1: (r.y+r.height).to_f32() })
+    }
+    skycua_bind_handle(field.patch_probs, field.top_patch, field.offset_probs, x, y, grid.rows, grid.cols, grid.width, grid.height, boxes)
+}
+
+priv fn SkyCuaHandleBox.overlap(b: SkyCuaHandleBox, x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
+    (b.x1.min(x1) - b.x0.max(x0)).max(0.0) * (b.y1.min(y1) - b.y0.max(y0)).max(0.0)
+}
+
+priv fn SkyCuaHandleBox.mass(b: SkyCuaHandleBox, probs: [f32], top: u64, offsets: [f32], cols: u64, dx: f32, dy: f32) -> f32 {
+    let mass = 0.0f32
+    for j in 0..probs.len() {
+        if probs[j] == 0.0 { continue }
+        let x = (j % cols).to_f32()*dx
+        let y = (j / cols).to_f32()*dy
+        let area = b.overlap(x, y, x+dx, y+dy)
+        if area == 0.0 { continue }
+        if j != top { mass += probs[j] * area / (dx*dy); continue }
+        for u in 0u64..64 {
+            let sx = x + (u%8).to_f32()*dx/8.0
+            let sy = y + (u/8).to_f32()*dy/8.0
+            mass += probs[j] * offsets[u] * b.overlap(sx, sy, sx+dx/8.0, sy+dy/8.0) / (dx*dy/64.0)
+        }
+    }
+    mass
+}
+
+pub fn skycua_bind_handle(patch_probs: [f32], top_patch: u64, offset_probs: [f32], pred_x: f32, pred_y: f32,
+        grid_rows: u64, grid_cols: u64, img_w: u64, img_h: u64, handles: [SkyCuaHandleBox]) -> Option<SkyCuaHandleBinding> {
+    let n = patch_probs.len()
+    if top_patch >= n || grid_cols == 0 || n % grid_cols != 0 || n/grid_cols != grid_rows || img_w == 0 || img_h == 0 ||
+       !pred_x.is_finite() || !pred_y.is_finite() || offset_probs.len() != 64 || sky_entropy(patch_probs).is_none() || sky_entropy(offset_probs).is_none() { return .None }
+    let dx = img_w.to_f32()/grid_cols.to_f32()
+    let dy = img_h.to_f32()/grid_rows.to_f32()
+    let cap = img_w.to_f32()*img_h.to_f32()*0.25
+    let max_mass = 0.0f32
+    let candidates: Vec<(SkyCuaHandleBox, f32, f32)> = []
+    for b in handles {
+        let area = (b.x1-b.x0)*(b.y1-b.y0)
+        if !(b.x1 > b.x0 && b.y1 > b.y0 && area < cap) { continue }
+        let mass = b.mass(patch_probs,top_patch,offset_probs,grid_cols,dx,dy)
+        let contains = b.x0 <= pred_x+4.0 && b.x1 >= pred_x-4.0 && b.y0 <= pred_y+4.0 && b.y1 >= pred_y-4.0
+        if contains { max_mass = max_mass.max(mass) }
+        candidates.push((b, mass, if contains { area } else { cap }))
+    }
+    let best: Option<SkyCuaHandleBox> = .None
+    let smallest = cap
+    let mass = 0.0f32
+    for (b, m, area) in candidates {
+        if area < smallest && m >= 0.60*max_mass { best = .Some(b); smallest = area; mass = m }
+    }
+    let winner = best?
+    if mass < 0.50 { return .None }
+    // A competing object need not contain the predicted click.
+    let runner = 0.0f32
+    for (b, m, _) in candidates {
+        if winner.overlap(b.x0,b.y0,b.x1,b.y1) == 0.0 { runner = runner.max(m) }
+    }
+    let margin = mass - runner
+    if margin < 0.20 { return .None }
+    let second_peak: Option<(f32,f32,f32)> = .None
+    let peak = 0.0f32
+    for j in 0..n {
+        let x = j % grid_cols
+        let y = j / grid_cols
+        if (x.to_i64()-(top_patch%grid_cols).to_i64()).abs() <= 1 && (y.to_i64()-(top_patch/grid_cols).to_i64()).abs() <= 1 { continue }
+        if patch_probs[j] > peak {
+            peak = patch_probs[j]
+            second_peak = .Some(((x.to_f32()+0.5)*dx, (y.to_f32()+0.5)*dy, peak))
+        }
+    }
+    .Some(SkyCuaHandleBinding { handle_id: winner.id, mass, margin, second_peak })
 }

@@ -26,6 +26,10 @@ priv fn local_venus_pixels() -> Result<u64,str> needs { std.sys.Env } {
 
 pub struct LocalVenusEngine {
     priv vision: SkyCuaVisionMetal, priv backbone: Qwen4Backbone, priv tok: fall.core.Qwen4Tok
+    priv scope_epoch: u64 = 0
+    priv image: LocalVenusImageKey = LocalVenusImageKey {}
+    priv restore_ns: u64 = 0
+    priv timing: str = ""
     priv prefix: Vec<u32> = [], priv closed: bool = false, priv poisoned: bool = false
 }
 
@@ -58,6 +62,9 @@ pub fn LocalVenusEngine.purge_privacy(mut e: LocalVenusEngine) -> Result<(),str>
     if e.closed { return .Err("closed") }
     std.mem.volatile_zero_slice(mut e.prefix)
     e.prefix.clear()
+    e.scope_epoch += 1
+    e.image.clear_key()
+    e.restore_ns = 0; e.timing = ""
     e.vision.purge_privacy() catch { MetalError { .. } => { e.poisoned = true } }
     e.backbone.purge_privacy() catch { MetalError { .. } => { e.poisoned = true } }
     if e.poisoned { return .Err("privacy_purge") }
@@ -138,40 +145,94 @@ priv fn local_venus_layout(tok: fall.core.Qwen4Tok, messages: [fall.core.ModelMe
     local_venus_fit(base,reserve,images,cap)
 }
 
-priv struct LocalVenusFrames { grids: Vec<fall.core.Qwen4Grid> = [], merged: Vec<Vec<f32>> = [], count: u64 = 0 }
+priv fn local_venus_frame(mut frames: LocalVenusFrames, jpeg: [u8], max_pixels: u64) -> Option<SkyCuaPixels> needs { CaptureSystem, std.Unsafe } {
+    let start = std.perf.now_ns()
+    let rt = ObjcRt.open()
+    rt.with_pool() {
+        let image = capture_decode_jpeg(rt,jpeg)
+        if image == 0 { return .None }
+        defer capture_release_image(image)
+        let (w,h) = capture_size(image)
+        if w == 0 || h == 0 || w > 33554432/h { return .None }
+        let (tw,th) = skycua_target(w,h,max_pixels)
+        let rgba = Vec.filled(tw*th*4,0u8)
+        defer std.mem.volatile_zero_slice(mut rgba)
+        let ctx = capture_bitmap(rt,tw,th,false,bytes_addr(rgba))
+        if ctx == 0 { return .None }
+        defer rt.cf_release_safe(ctx)
+        CaptureApi.interpolation(sys_sym("CGContextSetInterpolationQuality"),ctx,3)
+        capture_draw(ctx,image,tw,th)
+        frames.jpeg_ns += std.perf.now_ns()-start
+        let rgb = Vec.with_capacity<u8>(tw*th*3)
+        defer std.mem.volatile_zero_slice(mut rgb)
+        for i in 0u64..(tw*th) { rgb.push(rgba[4*i]); rgb.push(rgba[4*i+1]); rgb.push(rgba[4*i+2]) }
+        let .Ok(frame) = skycua_preprocess(rgb,tw.to_u32(),th.to_u32()) else { return .None }
+        .Some(move frame)
+    }
+}
 
-priv fn LocalVenusFrames.add(mut frames: LocalVenusFrames, mut vision: SkyCuaVisionMetal, jpeg: [u8], cap: u64) -> Result<(),str> needs { CaptureSystem, MetalSystem, SkyCuaFileApi, std.Unsafe } {
-    let .Some((frame,_,_)) = skycua_pixels(jpeg,cap) else { return .Err("invalid_image") }
-    defer std.mem.volatile_zero_slice(mut frame.pixels)
+// Store the canonical float bits, not a lossy fingerprint. All earlier
+// frames, image delimiters and labels contribute to the continuation key.
+priv struct LocalVenusImageKey {
+    epoch: u64 = 0, prefix_len: u64 = 0, ids: Vec<u32> = [], pixels: Vec<SkyCuaPixels> = []
+}
+
+priv fn LocalVenusImageKey.clear_key(mut k: LocalVenusImageKey) {
+    std.mem.volatile_zero_slice(mut k.ids); k.ids.clear()
+    for i in 0u64..k.pixels.len() { std.mem.volatile_zero_slice(mut k.pixels[i].pixels) }
+    k.pixels.clear(); k.epoch = 0; k.prefix_len = 0
+}
+
+priv fn local_venus_matches(k: LocalVenusImageKey, epoch: u64, prefix_len: u64, ids: [u32], pixels: [SkyCuaPixels]) -> bool {
+    if pixels.is_empty() || k.epoch != epoch || k.prefix_len != prefix_len || k.ids != ids || k.pixels.len() != pixels.len() { return false }
+    for i in 0u64..pixels.len() {
+        let a = k.pixels[i]; let b = pixels[i]
+        if a.grid_h != b.grid_h || a.grid_w != b.grid_w || a.pixels.len() != b.pixels.len() { return false }
+        for j in 0u64..a.pixels.len() { if a.pixels[j].to_bits() != b.pixels[j].to_bits() { return false } }
+    }
+    true
+}
+
+priv struct LocalVenusFrames {
+    jpeg_ns: u64 = 0, preprocess_ns: u64 = 0, vision_ns: u64 = 0, grids: Vec<fall.core.Qwen4Grid> = [],
+    pixels: Vec<SkyCuaPixels> = [], count: u64 = 0
+}
+
+priv fn LocalVenusFrames.add(mut frames: LocalVenusFrames, jpeg: [u8], cap: u64) -> Result<(),str> needs { CaptureSystem, std.Unsafe } {
+    let start = std.perf.now_ns()
+    let prior = frames.jpeg_ns
+    let .Some(frame) = local_venus_frame(mut frames,jpeg,cap) else { return .Err("invalid_image") }
     let rows = frame.grid_h.to_u64()/2
     let cols = frame.grid_w.to_u64()/2
     frames.count += rows*cols+2
+    frames.pixels.push(move frame)
     if frames.count >= 2048 { return .Err("context_overflow") }
-    frames.merged.push(vision.encode_merged_only(frame.pixels,frame.grid_h,frame.grid_w)?)
-    vision.purge_privacy() catch { MetalError { .. } => return .Err("privacy_purge") }
+    frames.preprocess_ns += std.perf.now_ns()-start-(frames.jpeg_ns-prior)
     frames.grids.push(fall.core.Qwen4Grid { rows, cols })
     .Ok(())
 }
 
-priv fn LocalVenusEngine.prefill(mut e: LocalVenusEngine, p: fall.core.Qwen4Prompt, frames: LocalVenusFrames, cached: bool, abort: () -> bool) -> u32 needs { SkyCuaFiles, std.Unsafe } fails { MetalError } {
+priv fn LocalVenusEngine.prefill(mut e: LocalVenusEngine, p: fall.core.Qwen4Prompt, merged: [f32], cached: bool,
+    image_hit: bool, image_end: u64, abort: () -> bool) -> u32 needs { SkyCuaFiles, std.Unsafe } fails { MetalError } {
     let prefix = p.static_prefix_tokens()
-    if cached { e.backbone.restore()? }
+    let at = if cached { prefix.len() } else { 0u64 }
+    e.restore_ns = 0
+    if image_hit {
+        let restore = std.perf.now_ns()
+        venus_restore_image(mut e.backbone)?
+        e.restore_ns = std.perf.now_ns()-restore
+        at = image_end
+    } else if cached { e.backbone.restore()? }
     else if !prefix.is_empty() {
-        let _ = venus_forward(mut e.backbone,prefix,[],[],abort)?
-        e.backbone.checkpoint()?
         for id in prefix { e.prefix.push(id) }
     }
-    let at = prefix.len()
-    for i in 0u64..p.images.len() {
-        let slot = p.images[i]
-        let _ = venus_forward(mut e.backbone,p.input_ids[at..slot.image_start],[],[],abort)?
-        at = slot.image_start+slot.image_count
-        let triples = Vec.with_capacity<u32>(3*slot.image_count)
-        defer std.mem.volatile_zero_slice(mut triples)
-        for j in slot.image_start..at { triples.push(p.pos_t[j]); triples.push(p.pos_h[j]); triples.push(p.pos_w[j]) }
-        let _ = venus_forward(mut e.backbone,p.input_ids[slot.image_start..at],frames.merged[i],triples,abort)?
+    let triples = Vec.with_capacity<u32>(3*(p.total_prompt_tokens-at))
+    defer std.mem.volatile_zero_slice(mut triples)
+    if !merged.is_empty() {
+        for j in at..p.total_prompt_tokens { triples.push(p.pos_t[j]); triples.push(p.pos_h[j]); triples.push(p.pos_w[j]) }
     }
-    let next = venus_forward(mut e.backbone,p.input_ids[at..p.total_prompt_tokens],[],[],abort)?
+    let capture = if merged.is_empty() { 0u64 } else { image_end-at }
+    let next = venus_forward(mut e.backbone,p.input_ids[at..p.total_prompt_tokens],merged,triples,abort,capture,if at == 0 { prefix.len() } else { 0u64 })?
     if e.backbone.committed_len() != p.total_prompt_tokens || e.backbone.next_pos() != p.next_pos.to_u64() {
         fail MetalError { message: "Venus position mismatch" }
     }
@@ -181,24 +242,51 @@ priv fn LocalVenusEngine.prefill(mut e: LocalVenusEngine, p: fall.core.Qwen4Prom
 priv fn local_venus_turn(mut e: LocalVenusEngine, messages: [fall.core.ModelMessage], max_tokens: u64, thinking: bool, cap: u64, abort: () -> bool) -> Result<LocalVenusReply,str> needs { SkyCuaFiles, CaptureSystem, std.Unsafe } {
     if cap < 1024 || cap > SKYCUA_PIXELS || max_tokens == 0 { return .Err("invalid_request") }
     if abort() { return .Err("cancelled") }
+    let start = std.perf.now_ns()
     let (skip,pixels) = local_venus_layout(e.tok,messages,max_tokens,thinking,cap)?
     let dropped = 0u64
     let frames = LocalVenusFrames {}
-    defer { for i in 0u64..frames.merged.len() { std.mem.volatile_zero_slice(mut frames.merged[i]) } }
+    defer { for i in 0u64..frames.pixels.len() { std.mem.volatile_zero_slice(mut frames.pixels[i].pixels) } }
     for msg in messages {
         for prior in msg.prior {
             if dropped < skip { dropped += 1; continue }
-            if abort() { return .Err("cancelled") }; frames.add(mut e.vision,prior.jpeg,pixels)?
+            if abort() { return .Err("cancelled") }; frames.add(prior.jpeg,pixels)?
         }
-        if !msg.jpeg.is_empty() { if abort() { return .Err("cancelled") }; frames.add(mut e.vision,msg.jpeg,pixels)? }
-        if !msg.crop_jpeg.is_empty() { if abort() { return .Err("cancelled") }; frames.add(mut e.vision,msg.crop_jpeg,pixels)? }
+        if !msg.jpeg.is_empty() { if abort() { return .Err("cancelled") }; frames.add(msg.jpeg,pixels)? }
+        if !msg.crop_jpeg.is_empty() { if abort() { return .Err("cancelled") }; frames.add(msg.crop_jpeg,pixels)? }
     }
     let .Ok(p) = fall.core.qwen4_prompt(e.tok,messages,frames.grids,thinking,.LlamaGolden,skip) else { return .Err("context_overflow") }
     defer local_venus_clear_prompt(mut p)
     if max_tokens > 2048-p.total_prompt_tokens { return .Err("context_overflow") }
     let cached = !e.prefix.is_empty() && e.prefix == p.static_prefix_tokens()
-    if !cached && e.backbone.committed_len() != 0 { e.purge_privacy()? }
-    let token = e.prefill(p,frames,cached,abort) catch { MetalError { message } => return .Err(move message) }
+    let image_end = 0u64
+    for slot in p.images { image_end = slot.image_start+slot.image_count+1 }
+    let image_hit = e.backbone.image_mark.is_some() && local_venus_matches(e.image,e.scope_epoch,p.static_prefix_tokens().len(),p.input_ids[0..image_end],frames.pixels)
+    let merged = Vec.with_capacity<f32>(if image_hit { 0u64 } else { (frames.count-2*frames.grids.len())*2048 })
+    defer std.mem.volatile_zero_slice(mut merged)
+    if !image_hit {
+        e.image.clear_key(); e.backbone.image_mark = .None
+        if !cached && e.backbone.committed_len() != 0 { e.purge_privacy()? }
+        let encode = std.perf.now_ns()
+        for frame in frames.pixels {
+            if abort() { return .Err("cancelled") }
+            let v = e.vision.encode_merged_only(frame.pixels,frame.grid_h,frame.grid_w)?
+            defer std.mem.volatile_zero_slice(mut v)
+            for value in v { merged.push(value) }
+            e.vision.purge_privacy() catch { MetalError { .. } => return .Err("privacy_purge") }
+        }
+        frames.vision_ns = std.perf.now_ns()-encode
+    }
+    let prefill = std.perf.now_ns()
+    let token = e.prefill(p,merged,cached,image_hit,image_end,abort) catch { MetalError { message } => return .Err(move message) }
+    if !image_hit && image_end > 0 {
+        e.image.epoch = e.scope_epoch; e.image.prefix_len = p.static_prefix_tokens().len()
+        for id in p.input_ids[0..image_end] { e.image.ids.push(id) }
+        e.image.pixels = std.mem.take(mut frames.pixels)
+    }
+    let decode = std.perf.now_ns()
+    let ple = e.backbone.ple_ns; let pread = e.backbone.pread_ns
+    let upload = e.backbone.upload_ns; let gpu = e.backbone.last_gpu_ns
     let stream = fall.core.Qwen4Utf8Stream.new()
     let filter = fall.core.Qwen4ThinkFilter.new(thinking)
     let text = ""
@@ -219,13 +307,19 @@ priv fn local_venus_turn(mut e: LocalVenusEngine, messages: [fall.core.ModelMess
     if stream.finish().is_err() { return .Err("bad_output") }
     let .Ok(tail) = filter.finish() else { return .Err("bad_output") }
     text.push(tail)
+    let end = std.perf.now_ns()
+    let setup = prefill-start-frames.jpeg_ns-frames.preprocess_ns-frames.vision_ns
+    let host = (decode-prefill).to_f64()-(ple+upload+gpu+e.restore_ns).to_f64()
+    e.timing = "jpeg_decode_ms=${frames.jpeg_ns.to_f64()/1e6} preprocess_ms=${frames.preprocess_ns.to_f64()/1e6} vision_ms=${frames.vision_ns.to_f64()/1e6} setup_ms=${setup.to_f64()/1e6} prompt_toks=${p.total_prompt_tokens} image_toks=${frames.count-2*frames.grids.len()} ple_pread_ms=${pread.to_f64()/1e6} ple_prepare_ms=${(ple-pread).to_f64()/1e6} prefill_upload_ms=${upload.to_f64()/1e6} prefill_gpu_ms=${gpu.to_f64()/1e6} restore_ms=${e.restore_ns.to_f64()/1e6} prefill_host_ms=${host/1e6} decode_toks=$count decode_ms=${(end-decode).to_f64()/1e6} total_ms=${(end-start).to_f64()/1e6}"
     .Ok(LocalVenusReply { text: std.mem.take(mut text), input_tokens: p.total_prompt_tokens, output_tokens: count,
-        cached_tokens: if cached { e.prefix.len() } else { 0 }, normal_stop: true })
+        cached_tokens: if image_hit { image_end } else if cached { e.prefix.len() } else { 0 }, normal_stop: true })
 }
 
 pub fn LocalVenusEngine.generate_turn(mut e: LocalVenusEngine, messages: [fall.core.ModelMessage], max_tokens: u64, enable_thinking: bool,
-        max_pixels: u64 = LOCAL_VENUS_PIXELS) -> Result<LocalVenusReply,str> needs { SkyCuaFiles, CaptureSystem, std.Unsafe } {
-    e.generate_checked(messages,max_tokens,enable_thinking,max_pixels,{ => false })
+        max_pixels: u64 = LOCAL_VENUS_PIXELS) -> Result<LocalVenusReply,str> needs { SkyCuaFiles, CaptureSystem, std.Unsafe, std.sys.Stdio } {
+    let result = e.generate_checked(messages,max_tokens,enable_thinking,max_pixels,{ => false })
+    if result.is_ok() { std.sys.Stdio.eprintln(e.timing) }
+    move result
 }
 
 priv fn LocalVenusEngine.generate_checked(mut e: LocalVenusEngine, messages: [fall.core.ModelMessage], max_tokens: u64, enable_thinking: bool,
