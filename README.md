@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/banner.png" width="960" alt="BLOOD-FALL">
 
-  <p><strong>Voice-first macOS desktop agent. 100% Pure Blood 0.0.28. #1 on Realtime-Bench 1.5 (66.7% Pass@1, 100% Work, 93.3% Web, 53.3% Pass^3).</strong></p>
+  <p><strong>Voice-first macOS desktop agent. 100% Pure Blood 0.0.30. #1 on Realtime-Bench 1.5 (66.7% Pass@1, 100% Work, 93.3% Web, 53.3% Pass^3).</strong></p>
 
   <p>
     <a href="https://blood-fall.vercel.app/">Website</a> ·
@@ -17,7 +17,7 @@
   <p>
     <a href="https://github.com/rchasman/blood-fall/actions/workflows/ci.yml"><img src="https://github.com/rchasman/blood-fall/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
     <a href="docs/realtime-bench-1.5-report.md"><img src="https://img.shields.io/badge/Realtime--Bench%201.5-%231%20%C2%B7%2066.7%25%20Pass%401-dc1f3a" alt="Realtime-Bench 1.5: #1 · 66.7% Pass@1"></a>
-    <a href="https://blood-lang.org/"><img src="https://img.shields.io/badge/Blood-0.0.28-dc1f3a" alt="Blood 0.0.28"></a>
+    <a href="https://blood-lang.org/"><img src="https://img.shields.io/badge/Blood-0.0.30-dc1f3a" alt="Blood 0.0.30"></a>
     <img src="https://img.shields.io/badge/0-non--Blood%20files-dc1f3a" alt="0 non-Blood files">
     <img src="https://img.shields.io/badge/0-vendored%20dylibs-dc1f3a" alt="0 vendored dylibs">
     <img src="https://img.shields.io/badge/9.4%20MB-app-dc1f3a" alt="9.4 MB app">
@@ -222,7 +222,7 @@ For MCP, use `list_windows` to find the target. Pass its `window_number` to `run
 - **Compile-time checks:** `pkg/core` and `pkg/sim` declare `caps: []` for zero ambient capabilities. The `Guide` and `DryRun` paths omit `Input` from `needs`. A call to `Input.perform` there is a compile error.
 - **Single use:** `Input.perform` requires a linear `Approval` token for the exact action. Consumption occurs before checks for expiry, input epoch, action digest and target fingerprint. A stale token cannot be reused. `GrantStore` and `UndoJournal` bound standing grants and reversible actions in RAM.
 
-## Built-in Blood 0.0.28 packages
+## Built-in Blood 0.0.30 packages
 
 | Package | Use in blood-fall |
 | --- | --- |
@@ -259,7 +259,7 @@ blood-fall eval --live-omlx
 
 ## Quick Start
 
-Use an Apple Silicon Mac with macOS 15.0+, Xcode Command Line Tools and Blood 0.0.26. For local vision with oMLX, start the server with a vision model.
+Use an Apple Silicon Mac with macOS 15.0+, Xcode Command Line Tools (Apple Clang 17+) and Blood 0.0.30. For local vision with oMLX, start the server with a vision model.
 
 ```bash
 git clone https://github.com/rchasman/blood-fall.git
@@ -358,7 +358,7 @@ Set `BLOODFALL_EVAL_CAPTURE=<absolute-path>` to append opt-in redacted `0600` JS
 
 Thank you to the people who built these projects and shared their work.
 
-- [**Blood (`anomalyco/blood`)**](https://github.com/anomalyco/blood): [Blood](https://blood-lang.org/) `0.0.26` provides typed effects, linear ownership and a built-in model checker.
+- [**Blood (`anomalyco/blood`)**](https://github.com/anomalyco/blood): [Blood](https://blood-lang.org/) `0.0.30` provides typed effects, linear ownership and a built-in model checker.
 - [**whisper.blood (`Heman10x-NGU/whisper.blood`)**](https://github.com/Heman10x-NGU/whisper.blood) (MIT): Hemant’s Metal kernels and inference pipeline power Whisper Lite.
 - [**handy-computer/transcribe.cpp**](https://github.com/handy-computer/transcribe.cpp) (MIT): GGUF model conversions and algorithm reference for Qwen3-ASR and Silero VAD. BloodFall does not bundle the native libraries.
 - [**Hex (`anomalyco/hex`, `blood` branch)**](https://github.com/anomalyco/hex/tree/blood): We adapted the pure Blood `declick` filter for transient repair, CoreAudio detection of active media processes, screen vocabulary biasing, the mic watchdog and AirPods stereo handling.
