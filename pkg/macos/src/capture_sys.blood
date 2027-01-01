@@ -7,6 +7,7 @@ pub extern service CaptureApi {
     @indirect fn trace_write(f: u64, fd: i32, @ptr bytes: [u8], length: u64) -> i64
     @indirect fn bitmap(f: u64, data: u64, w: u64, h: u64, bits: u64, stride: u64, space: u64, flags: u32) -> u64
     @indirect fn interpolation(f: u64, ctx: u64, quality: i32)
+    @indirect fn crop(f: u64, image: u64, move rect: CgRect) -> u64
     @indirect fn draw(f: u64, ctx: u64, move rect: CgRect, image: u64)
     @indirect fn destination(f: u64, data: u64, kind: u64, count: u64, options: u64) -> u64
     @indirect fn add(f: u64, dst: u64, image: u64, options: u64)
@@ -982,8 +983,119 @@ priv fn capture_decode_jpeg(rt: ObjcRt, jpeg: [u8]) -> u64 needs { CaptureSystem
     CaptureApi.image_at(sys_sym("CGImageSourceCreateImageAtIndex"), source, 0, 0)
 }
 
-/// Resize the full capture to the vision tower's square input, top row first, packed RGB.
-pub fn capture_jpeg_to_rgb_448(jpeg: [u8]) -> Option<Vec<u8>> needs { CaptureSystem, std.Unsafe } {
+pub fn capture_crop_jpeg(jpeg: [u8], x: u32, y: u32, width: u32, height: u32) -> Option<Vec<u8>> needs { CaptureSystem, std.Unsafe } {
+    if width == 0 || height == 0 { return .None }
+    let rt = ObjcRt.open()
+    rt.with_pool() {
+        let image = capture_decode_jpeg(rt, jpeg)
+        if image == 0 { return .None }
+        defer capture_release_image(image)
+        let (iw, ih) = capture_size(image)
+        let w = width.to_u64()
+        let h = height.to_u64()
+        if x.to_u64() + w > iw || y.to_u64() + h > ih || iw > 33554432 / ih { return .None }
+        // CGImage rectangles use the same top-left pixel origin as the JPEG.
+        let rect = CgRect { x: x.to_f64(), y: y.to_f64(), w: w.to_f64(), h: h.to_f64() }
+        let part = CaptureApi.crop(sys_sym("CGImageCreateWithImageInRect"), image, move rect)
+        if part == 0 { return .None }
+        defer capture_release_image(part)
+        let rgba = Vec.filled(w * h * 4, 0u8)
+        defer std.mem.volatile_zero_slice(mut rgba)
+        let ctx = capture_bitmap(rt, w, h, false, bytes_addr(rgba))
+        if ctx == 0 { return .None }
+        defer rt.cf_release_safe(ctx)
+        capture_draw(ctx, part, w, h)
+        let output = LibDl.call_ptr_ptr(sys_sym("CGBitmapContextCreateImage"), ctx)
+        if output == 0 { return .None }
+        defer capture_release_image(output)
+        let encoded = capture_jpeg(rt, output, 0.90)
+        if encoded.is_empty() { return .None }
+        .Some(move encoded)
+    }
+}
+
+pub struct CaptureOmniTile {
+    pub width: u32
+    pub height: u32
+    pub rgb: Vec<u8>
+}
+
+pub struct CaptureOmniGrid {
+    pub overview: CaptureOmniTile
+    pub cols: u32
+    pub rows: u32
+    pub slices: Vec<CaptureOmniTile>
+}
+
+// Match Python round(length / 56), including ties to even.
+priv fn capture_omni_units(length: u64) -> u64 {
+    let units = length / 56
+    let tail = length % 56
+    if tail > 28 || (tail == 28 && units % 2 == 1) { return units + 1 }
+    std.num.max(1u64, units)
+}
+
+// MiniCPM resizes to 448² area, then rounds each side to 56 pixels.
+// Keep the 16-patch blocks within a single 64-token backbone prefill.
+priv fn capture_omni_resize(w: u64, h: u64) -> (u64, u64) {
+    let aspect = w.to_f64() / h.to_f64()
+    let height = std.num.max(1u64, (448.0 / aspect.sqrt()).to_u64())
+    let width = (height.to_f64() * aspect).to_u64()
+    let x = capture_omni_units(width)
+    let y = capture_omni_units(height)
+    if x * y > 64 {
+        if x >= y { x = 64 / y } else { y = 64 / x }
+    }
+    (x * 56, y * 56)
+}
+
+priv fn capture_omni_grid(w: u64, h: u64, limit: u32) -> (u64, u64) {
+    // Bound scratch even for a caller-supplied, untrusted slice budget.
+    let count = std.num.min(std.num.min(limit.to_u64(), 64u64), (w * h + 448 * 448 - 1) / (448 * 448))
+    if count <= 1 { return (0, 0) }
+    let best = 0.0
+    let cols = 1u64
+    for c in 1u64..(count + 1) {
+        if count % c != 0 { continue }
+        let a = (w * (count / c)).to_f64()
+        let b = (h * c).to_f64()
+        let score = if a < b { a / b } else { b / a }
+        if score > best { best = score; cols = c }
+    }
+    (cols, count / cols)
+}
+
+// Resample once across all tile boundaries. Bitmap memory is already top-down.
+priv fn capture_omni_tiles(rt: ObjcRt, image: u64, w: u64, h: u64, cols: u64, rows: u64) -> Option<Vec<CaptureOmniTile>> needs { CaptureSystem, std.Unsafe } {
+    let (sw, sh) = capture_omni_resize(w * rows, h * cols)
+    let stride = sw * cols
+    let rgba = Vec.filled(stride * sh * rows * 4, 0u8)
+    defer std.mem.volatile_zero_slice(mut rgba)
+    let ctx = capture_bitmap(rt, stride, sh * rows, false, bytes_addr(rgba))
+    if ctx == 0 { return .None }
+    defer rt.cf_release_safe(ctx)
+    CaptureApi.interpolation(sys_sym("CGContextSetInterpolationQuality"), ctx, 3)
+    capture_draw(ctx, image, stride, sh * rows)
+    let tiles: Vec<CaptureOmniTile> = []
+    for r in 0..rows {
+        for c in 0..cols {
+            let rgb = std.bytes.Bytes.with_capacity(sw * sh * 3)
+            for y in 0..sh {
+                let start = ((r * sh + y) * stride + c * sw) * 4
+                for x in 0..sw {
+                    let i = start + x * 4
+                    rgb.push_byte(rgba[i])
+                    rgb.push_byte(rgba[i + 1])
+                    rgb.push_byte(rgba[i + 2])
+                }
+            }
+            tiles.push(CaptureOmniTile { width: sw.to_u32(), height: sh.to_u32(), rgb: std.bytes.Bytes.into_vec(move rgb) })
+        }
+    }
+    .Some(move tiles)
+}
+
+pub fn capture_jpeg_prepare_omni(jpeg: [u8], max_slices: u32) -> Option<CaptureOmniGrid> needs { CaptureSystem, std.Unsafe } {
     let rt = ObjcRt.open()
     rt.with_pool() {
         let image = capture_decode_jpeg(rt, jpeg)
@@ -991,57 +1103,127 @@ pub fn capture_jpeg_to_rgb_448(jpeg: [u8]) -> Option<Vec<u8>> needs { CaptureSys
         defer capture_release_image(image)
         let (w, h) = capture_size(image)
         if w == 0 || h == 0 || w > 33554432 / h { return .None }
-        let side = 448u64
-        let rgba = Vec.filled(side * side * 4, 0u8)
-        defer std.mem.volatile_zero_slice(mut rgba)
-        let ctx = capture_bitmap(rt, side, side, false, bytes_addr(rgba))
-        if ctx == 0 { return .None }
-        defer rt.cf_release_safe(ctx)
-        CaptureApi.interpolation(sys_sym("CGContextSetInterpolationQuality"), ctx, 3)
-        capture_draw(ctx, image, side, side)
-        let rgb = std.bytes.Bytes.with_capacity(side * side * 3)
-        for pixel in 0..(side * side) {
-            let i = pixel * 4
-            rgb.push_byte(rgba[i])
-            rgb.push_byte(rgba[i + 1])
-            rgb.push_byte(rgba[i + 2])
+        let (cols, rows) = capture_omni_grid(w, h, max_slices)
+        let single = capture_omni_tiles(rt, image, w, h, 1, 1) ?? return .None
+        let overview = single.pop() ?? return .None
+        let slices: Vec<CaptureOmniTile> = []
+        if cols > 0 {
+            let .Some(tiles) = capture_omni_tiles(rt, image, w, h, cols, rows) else {
+                std.mem.volatile_zero_slice(mut overview.rgb)
+                return .None
+            }
+            slices = move tiles
         }
-        .Some(std.bytes.Bytes.into_vec(move rgb))
+        .Some(CaptureOmniGrid { overview, cols: cols.to_u32(), rows: rows.to_u32(), slices })
     }
 }
 
-test "capture JPEG resizes a rectangular frame to packed top-down RGB448" {
-    provide { std.Unsafe } { provide { CaptureSystem } {
-        assert capture_jpeg_to_rgb_448([0u8, 1, 2, 3]).is_none()
+priv fn capture_omni_quadrants() -> Vec<u8> needs { CaptureSystem, std.Unsafe } {
+    let rt = ObjcRt.open()
+    let pool = LibDl.call_void_ptr(rt.pool_push)
+    defer LibDl.call_ptr_void(rt.pool_pop, pool)
+    let backing = Vec.filled(1280 * 800 * 4, 0u8)
+    defer std.mem.volatile_zero_slice(mut backing)
+    let ctx = capture_bitmap(rt, 1280, 800, false, bytes_addr(backing))
+    if ctx == 0 { return [] }
+    defer rt.cf_release_safe(ctx)
+    let colors: Vec<(f64, f64, f64, f64, f64)> = [(0.0, 400.0, 1.0, 0.0, 0.0), (640.0, 400.0, 0.0, 1.0, 0.0),
+        (0.0, 0.0, 0.0, 0.0, 1.0), (640.0, 0.0, 1.0, 1.0, 0.0)]
+    for (x, y, r, g, b) in colors {
+        CaptureApi.color(sys_sym("CGContextSetRGBFillColor"), ctx, r, g, b, 1.0)
+        CaptureApi.paint_rect(sys_sym("CGContextFillRect"), ctx, CgRect { x, y, w: 640.0, h: 400.0 })
+    }
+    let image = LibDl.call_ptr_ptr(sys_sym("CGBitmapContextCreateImage"), ctx)
+    if image == 0 { return [] }
+    defer capture_release_image(image)
+    capture_jpeg(rt, image, 1.0)
+}
+
+priv fn capture_omni_color(tile: CaptureOmniTile, x: u64, y: u64, quadrant: u64) -> bool {
+    let i = (y * tile.width.to_u64() + x) * 3
+    let r = tile.rgb[i]
+    let g = tile.rgb[i + 1]
+    let b = tile.rgb[i + 2]
+    match quadrant {
+        0 => r > 220 && g < 32 && b < 32,
+        1 => r < 32 && g > 220 && b < 32,
+        2 => r < 32 && g < 32 && b > 220,
+        _ => r > 220 && g > 220 && b < 32,
+    }
+}
+
+test "capture_sys same-frame JPEG crops preserve top-left quadrant coordinates" {
+    provide { std.Unsafe, CaptureSystem } {
+        let jpeg = capture_omni_quadrants()
+        assert capture_crop_jpeg(jpeg, 0, 0, 0, 1).is_none()
+        assert capture_crop_jpeg(jpeg, 4294967295, 0, 2, 1).is_none()
+        assert capture_crop_jpeg(jpeg, 0, 799, 1, 2).is_none()
         let rt = ObjcRt.open()
-        let pool = LibDl.call_void_ptr(rt.pool_push)
-        defer LibDl.call_ptr_void(rt.pool_pop, pool)
-        let backing = [0u8 for _ in 0..(64 * 32 * 4)]
-        defer std.mem.volatile_zero_slice(mut backing)
-        let ctx = capture_bitmap(rt, 64, 32, false, bytes_addr(backing))
-        assert ctx != 0
-        defer rt.cf_release_safe(ctx)
-        let color = sys_sym("CGContextSetRGBFillColor")
-        let fill = sys_sym("CGContextFillRect")
-        CaptureApi.color(color, ctx, 1.0, 0.0, 0.0, 1.0)
-        CaptureApi.paint_rect(fill, ctx, CgRect { x: 0.0, y: 16.0, w: 64.0, h: 16.0 })
-        CaptureApi.color(color, ctx, 0.0, 0.0, 1.0, 1.0)
-        CaptureApi.paint_rect(fill, ctx, CgRect { x: 0.0, y: 0.0, w: 64.0, h: 16.0 })
-        let image = LibDl.call_ptr_ptr(sys_sym("CGBitmapContextCreateImage"), ctx)
+        for q in 0u64..4 {
+            let assert .Some(crop) = capture_crop_jpeg(jpeg, (q % 2 * 640).to_u32(), (q / 2 * 400).to_u32(), 640, 400)
+            let image = capture_decode_jpeg(rt, crop)
+            assert image != 0
+            defer capture_release_image(image)
+            assert capture_size(image) == (640u64, 400u64)
+            let assert .Some(grid) = capture_jpeg_prepare_omni(crop, 1)
+            assert grid.cols == 0 && grid.rows == 0 && grid.slices.is_empty()
+            assert capture_omni_color(grid.overview, 280, 168, q)
+        }
+    }
+}
+
+test "capture_sys omni aspect grid partitions a single top-down canvas without seams" {
+    provide { std.Unsafe, CaptureSystem } {
+        assert capture_jpeg_prepare_omni([0u8, 1, 2, 3], 4).is_none()
+        assert capture_omni_resize(1920, 1080) == (560u64, 336u64)
+        assert capture_omni_resize(2, 1) == (560u64, 336u64)
+        assert capture_omni_resize(1080, 1920) == (336u64, 560u64)
+        assert capture_omni_resize(448, 448) == (448u64, 448u64)
+        assert capture_omni_resize(392, 504) == (392u64, 504u64)
+        for i in 1u64..2049 {
+            let (w, h) = capture_omni_resize(i, 101)
+            assert w >= 56 && h >= 56 && w % 56 == 0 && h % 56 == 0 && (w / 14) * (h / 14) <= 1024
+        }
+        let jpeg = capture_omni_quadrants()
+        let rt = ObjcRt.open()
+        let image = capture_decode_jpeg(rt, jpeg)
         assert image != 0
         defer capture_release_image(image)
-        let jpeg = capture_jpeg(rt, image, 1.0)
-        defer std.mem.volatile_zero_slice(mut jpeg)
-        let assert .Some(rgb) = capture_jpeg_to_rgb_448(jpeg)
-        defer std.mem.volatile_zero_slice(mut rgb)
-        assert rgb.len() == 448 * 448 * 3
-        assert rgb[0] > 220 && rgb[1] < 32 && rgb[2] < 32
-        let last = rgb.len() - 3
-        assert rgb[last] < 32 && rgb[last + 1] < 32 && rgb[last + 2] > 220
-        // A nearest-neighbour upscale has no mixed pixels at the seam.
-        let seam = 224 * 448 * 3
-        assert rgb[seam] > 48 && rgb[seam + 2] > 48
-    } }
+        for (limit, sw, sh) in [(2u32, 392u64, 504u64), (4u32, 560u64, 336u64)] {
+            let assert .Some(grid) = capture_jpeg_prepare_omni(jpeg, limit)
+            assert grid.cols == 2 && grid.rows == limit / 2 && grid.slices.len() == limit.to_u64()
+            assert grid.overview.width == 560 && grid.overview.height == 336
+            let w = sw * 2
+            let h = sh * grid.rows.to_u64()
+            let canvas = Vec.filled(w * h * 4, 0u8)
+            defer std.mem.volatile_zero_slice(mut canvas)
+            let ctx = capture_bitmap(rt, w, h, false, bytes_addr(canvas))
+            assert ctx != 0
+            defer rt.cf_release_safe(ctx)
+            CaptureApi.interpolation(sys_sym("CGContextSetInterpolationQuality"), ctx, 3)
+            capture_draw(ctx, image, w, h)
+            for q in 0u64..4 {
+                assert capture_omni_color(grid.overview, 140 + q % 2 * 280, 84 + q / 2 * 168, q)
+                let i = if limit == 2 { q % 2 } else { q }
+                let y = if limit == 2 { sh / 4 + q / 2 * sh / 2 } else { sh / 2 }
+                assert capture_omni_color(grid.slices[i], sw / 2, y, q)
+            }
+            // Both sides of every join must equal the uncut reference, including filtered edge pixels.
+            for i in 0..grid.slices.len() {
+                let tile = grid.slices[i]
+                assert tile.width.to_u64() == sw && tile.height.to_u64() == sh && tile.rgb.len() == sw * sh * 3
+                for k in 0..(sw + sh) {
+                    for edge in 0u64..2 {
+                        let x = if k < sw { k } else { edge * (sw - 1) }
+                        let y = if k < sw { edge * (sh - 1) } else { k - sw }
+                        let src = ((i / 2 * sh + y) * w + i % 2 * sw + x) * 4
+                        let dst = (y * sw + x) * 3
+                        for c in 0u64..3 { assert tile.rgb[dst + c] == canvas[src + c] }
+                    }
+                }
+            }
+        }
+    }
 }
 
 // Top-left image pixels, not global screen points. Always draw into a new bitmap.
