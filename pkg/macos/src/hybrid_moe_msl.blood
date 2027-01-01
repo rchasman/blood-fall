@@ -951,6 +951,105 @@ kernel void hybrid_moe_gemm_q6(device const HybridMoeQ6 *w [[buffer(0)]],
     hybrid_moe_gemm_quant(w,x,y,p,tile,row,tid,lane,sg,threads);
 }
 
+// 128 threads stage two 16-weight strips per output row. Keep K first
+// so the four SIMD groups can load the decoded weights without a transpose.
+struct HybridMoeSimdTile { float wt[32][64], xt[32][32]; };
+
+static inline void hybrid_moe_simd_unpack(device const HybridMoeQ4 &b, uint sub,
+    uint strip, threadgroup HybridMoeSimdTile &tile, uint r) {
+    uint s = sub%4;
+    uint a = b.scales[s], m = b.scales[s+4], ext = b.scales[s+8];
+    uint sc = sub < 4 ? a & 63u : (ext & 15u) | ((a >> 6) << 4);
+    uint mn = sub < 4 ? m & 63u : (ext >> 4) | ((m >> 6) << 4);
+    float d = float(b.d)*sc, bias = float(b.dmin)*mn;
+    #pragma clang loop unroll(full)
+    for (uint j = 0; j < 4; ++j) {
+        uchar4 q = b.qs[(sub/2)*8+strip*4+j];
+        float4 v = float4((q >> (4*(sub%2))) & uchar(15))*d-bias;
+        for (uint i = 0; i < 4; ++i) tile.wt[strip*16+j*4+i][r] = v[i];
+    }
+}
+
+static inline void hybrid_moe_simd_unpack(device const HybridMoeQ6 &b, uint sub,
+    uint strip, threadgroup HybridMoeSimdTile &tile, uint r) {
+    uint h = sub/4, k = sub%4;
+    float d = float(b.d)*float(b.scales[sub*2+strip]);
+    #pragma clang loop unroll(full)
+    for (uint j = 0; j < 4; ++j) {
+        uchar4 low = uchar4(b.ql[h*16+(k%2)*8+strip*4+j]);
+        uchar4 high = uchar4(b.qh[h*8+strip*4+j]);
+        uchar4 q = ((low >> (4*(k/2))) & uchar(15)) | (((high >> (2*k)) & uchar(3)) << 4);
+        float4 v = (float4(q)-32.0f)*d;
+        for (uint i = 0; i < 4; ++i) tile.wt[strip*16+j*4+i][r] = v[i];
+    }
+}
+
+template<typename W>
+static inline void hybrid_moe_simd_product(device const W *w, device const float4 *x,
+    device float *y, constant HybridMoeGemm &p, threadgroup HybridMoeSimdTile &tile,
+    uint2 tg, uint tid, uint sg) {
+    uint r = tid%64, strip = tid/64, row = tg.x*64+r, first = tg.y*32;
+    uint t0 = (sg/2)*16, r0 = (sg%2)*32;
+    simdgroup_float8x8 acc[2][4];
+    for (uint i = 0; i < 2; ++i)
+        for (uint j = 0; j < 4; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float,8,8>(0.0f);
+    for (uint base = 0; base < p.cols; base += 32) {
+        if (row < p.rows) {
+            hybrid_moe_simd_unpack(w[ulong(row)*(p.cols/256)+base/256],(base/32)%8,strip,tile,r);
+        } else {
+            for (uint j = 0; j < 16; ++j) tile.wt[strip*16+j][r] = 0;
+        }
+        for (uint t = tid/8; t < 32; t += 16) {
+            float4 v = 0;
+            if (first+t < p.count) v = x[ulong(first+t)*(p.cols/4)+base/4+tid%8];
+            *(threadgroup packed_float4 *)&tile.xt[t][(tid%8)*4] = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (uint q = 0; q < 32; q += 8) {
+            simdgroup_float8x8 a0, a1;
+            simdgroup_load(a0,&tile.xt[t0][q],32);
+            simdgroup_load(a1,&tile.xt[t0+8][q],32);
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 4; ++j) {
+                simdgroup_float8x8 b;
+                simdgroup_load(b,&tile.wt[q][r0+j*8],64);
+                simdgroup_multiply_accumulate(acc[0][j],a0,b,acc[0][j]);
+                simdgroup_multiply_accumulate(acc[1][j],a1,b,acc[1][j]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    // K staging is dead. Reuse it for the masked, optionally fused store.
+    for (uint i = 0; i < 2; ++i)
+        for (uint j = 0; j < 4; ++j)
+            simdgroup_store(acc[i][j],&tile.wt[t0+i*8][r0+j*8],64);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (row >= p.rows) return;
+    for (uint t = strip; t < 32 && first+t < p.count; t += 2) {
+        ulong idx = ulong(first+t)*p.rows+row;
+        float v = tile.wt[t][r];
+        y[idx] = p.silu_mul ? hybrid_moe_bb_silu(y[idx])*v : v;
+    }
+}
+
+kernel void hybrid_moe_simd_q4(device const HybridMoeQ4 *w [[buffer(0)]],
+    device const float4 *x [[buffer(1)]], device float *y [[buffer(2)]],
+    constant HybridMoeGemm &p [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup HybridMoeSimdTile tile;
+    hybrid_moe_simd_product(w,x,y,p,tile,tg,tid,sg);
+}
+
+kernel void hybrid_moe_simd_q6(device const HybridMoeQ6 *w [[buffer(0)]],
+    device const float4 *x [[buffer(1)]], device float *y [[buffer(2)]],
+    constant HybridMoeGemm &p [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup HybridMoeSimdTile tile;
+    hybrid_moe_simd_product(w,x,y,p,tile,tg,tid,sg);
+}
+
 // History is channel-major, samples are token-major. Sliding three registers
 // also retains the correct old suffix when there are only one or two samples.
 kernel void hybrid_moe_batch_conv(device const float *x [[buffer(0)]],
@@ -1089,6 +1188,153 @@ kernel void hybrid_moe_batch_router(device const float *logits [[buffer(0)]],
         if (!lane) { ids[rank] = prev; probs[rank] = a; }
     }
     if (!lane) for (uint r = 0; r < p.y; ++r) probs[r] /= total;
+}
+
+// One 256-thread group. Scan both route and tile counts so each expert
+// owns two disjoint ranges. The second pass preserves input rank order.
+kernel void hybrid_moe_group_routes(device const uint *ids [[buffer(0)]],
+    device uint *perm [[buffer(1)]], device uint4 *tiles [[buffer(2)]],
+    constant uint2 &p [[buffer(3)]], uint e [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup uint local[512];
+    threadgroup uint2 totals[8];
+    for (uint i = e; i < p.x; i += 256) local[i] = ids[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint n = 0;
+    for (uint i = 0; i < p.x; ++i) n += local[i] == e;
+    uint2 mine = uint2(n,(n+7)/8);
+    uint2 at = simd_prefix_exclusive_sum(mine);
+    if (lane == 31) totals[sg] = at+mine;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint2 block = lane < 8 ? totals[lane] : uint2(0);
+    uint2 prefix = simd_prefix_exclusive_sum(block);
+    at += simd_broadcast(prefix,sg);
+    uint used = simd_broadcast(prefix.y,8);
+    uint dst = at.x;
+    if (n) for (uint i = 0; i < p.x; ++i) if (local[i] == e) perm[dst++] = i;
+    for (uint j = 0; j < mine.y; ++j) tiles[at.y+j] = uint4(e,at.x+8*j,min(8u,n-8*j),0);
+    for (uint j = used+e; j < p.y; j += 256) tiles[j] = uint4(0);
+}
+
+struct HybridMoeGroup { uint rows, cols, k; };
+
+// Decode each row4 pair of nibbles and its affine scale once, then reuse
+// the FP32 vectors across the tile. Preserve row4's SIMD lane ownership.
+static inline void hybrid_moe_group_row4(device const HybridMoeQ4Vec *w,
+    device const float4 *x, thread const uint *offset, uint n, uint blocks,
+    uint lane, thread float4 *acc) {
+    uint group = (lane/4)%4;
+    uint2 shift = uint2(0,8)+(group%2)*16;
+    for (uint i = lane/16; i < blocks; i += 2) {
+        uint xi = i*64+group*16+(lane%4)*2;
+        #pragma clang loop unroll(full)
+        for (uint r = 0; r < 4; ++r) {
+            device const HybridMoeQ4Vec &b = w[r*blocks+i];
+            uint4 h = b.header;
+            uint2 packed = b.weights[lane%16];
+            float2 dm = float2(as_type<half2>(h.x));
+            uint2 a = uint2(h.y) >> shift, m = uint2(h.z) >> shift, ext = uint2(h.w) >> shift;
+            float2 sc = float2(group < 2 ? a & 63u : (ext & 15u) | ((a & 192u) >> 2));
+            float2 mn = float2(group < 2 ? m & 63u : ((ext >> 4) & 15u) | ((m & 192u) >> 2));
+            uint2 low = packed & 0x0f0f0f0fu, high = packed & 0xf0f0f0f0u;
+            float2 scale = dm.x*sc*float2(1.0f,1.0f/16.0f), bias = dm.y*mn;
+            float4 l0 = float4(as_type<uchar4>(low.x))*scale.x-bias.x;
+            float4 l1 = float4(as_type<uchar4>(low.y))*scale.x-bias.x;
+            float4 h0 = float4(as_type<uchar4>(high.x))*scale.y-bias.y;
+            float4 h1 = float4(as_type<uchar4>(high.y))*scale.y-bias.y;
+            #pragma clang loop unroll(full)
+            for (uint t = 0; t < 8; ++t) if (t < n) {
+                uint j = offset[t]+xi;
+                acc[t][r] += dot(x[j],l0)+dot(x[j+1],l1)+dot(x[j+8],h0)+dot(x[j+9],h1);
+            }
+        }
+    }
+}
+
+static inline void hybrid_moe_group_row4(device const HybridMoeQ6 *w,
+    device const float4 *x, thread const uint *offset, uint n, uint blocks,
+    uint lane, thread float4 *acc) {
+    uint h = (lane/8)%2, j = lane%8;
+    for (uint i = lane/16; i < blocks; i += 2) {
+        #pragma clang loop unroll(full)
+        for (uint r = 0; r < 4; ++r) {
+            device const HybridMoeQ6 &b = w[r*blocks+i];
+            uchar4 high = uchar4(b.qh[h*8+j]);
+            float part[8] = {};
+            #pragma clang loop unroll(full)
+            for (uint k = 0; k < 4; ++k) {
+                uchar4 low = uchar4(b.ql[h*16+(k%2)*8+j]);
+                uchar4 q = ((low >> (4*(k/2))) & uchar(15)) | (((high >> (2*k)) & uchar(3)) << 4);
+                float4 v = float4(q)-32.0f;
+                float sc = float(b.scales[h*8+2*k+j/4]);
+                uint xi = i*64+h*32+k*8+j;
+                #pragma clang loop unroll(full)
+                for (uint t = 0; t < 8; ++t) if (t < n) part[t] += sc*dot(x[offset[t]+xi],v);
+            }
+            for (uint t = 0; t < 8; ++t) acc[t][r] += float(b.d)*part[t];
+        }
+    }
+}
+
+kernel void hybrid_moe_group_gate_up_q4(device const HybridMoeQ4Vec *gate [[buffer(0)]],
+    device const HybridMoeQ4Vec *up [[buffer(1)]], device const float4 *x [[buffer(2)]],
+    device const uint *perm [[buffer(3)]], device const uint4 *tiles [[buffer(4)]],
+    device float4 *y [[buffer(5)]], constant HybridMoeGroup &p [[buffer(6)]],
+    uint3 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    uint4 tile = tiles[tg.z];
+    if (!tile.z) return;
+    uint blocks = p.cols/256, offset[8];
+    ulong base = (ulong(tile.x)*p.rows+tg.x*4)*blocks;
+    // Use constant indices throughout so the compiler can keep accumulators
+    // in registers rather than materializing per-thread arrays in memory.
+    #pragma clang loop unroll(full)
+    for (uint t = 0; t < 8; ++t) if (t < tile.z) offset[t] = (perm[tile.y+t]/p.k)*(p.cols/4);
+    float4 gates[8] = {}, ups[8] = {};
+    hybrid_moe_group_row4(gate+base,x,offset,tile.z,blocks,lane,gates);
+    hybrid_moe_group_row4(up+base,x,offset,tile.z,blocks,lane,ups);
+    #pragma clang loop unroll(full)
+    for (uint t = 0; t < 8; ++t) if (t < tile.z) {
+        float4 g = simd_sum(gates[t]), u = simd_sum(ups[t]);
+        if (!lane) {
+            float4 s = float4(hybrid_moe_bb_silu(g.x),hybrid_moe_bb_silu(g.y),
+                              hybrid_moe_bb_silu(g.z),hybrid_moe_bb_silu(g.w));
+            y[perm[tile.y+t]*(p.rows/4)+tg.x] = s*u;
+        }
+    }
+}
+
+template<typename W>
+static inline void hybrid_moe_group_down(device const W *w, device const float4 *x,
+    device const uint *perm, uint4 tile, device float4 *y, constant HybridMoeGroup &p,
+    uint group, uint lane) {
+    if (!tile.z) return;
+    uint blocks = p.cols/256, offset[8];
+    ulong base = (ulong(tile.x)*p.rows+group*4)*blocks;
+    #pragma clang loop unroll(full)
+    for (uint t = 0; t < 8; ++t) if (t < tile.z) offset[t] = perm[tile.y+t]*(p.cols/4);
+    float4 acc[8] = {};
+    hybrid_moe_group_row4(w+base,x,offset,tile.z,blocks,lane,acc);
+    #pragma clang loop unroll(full)
+    for (uint t = 0; t < 8; ++t) if (t < tile.z) {
+        float4 sum = simd_sum(acc[t]);
+        if (!lane) y[perm[tile.y+t]*(p.rows/4)+group] = sum;
+    }
+}
+
+kernel void hybrid_moe_group_down_q4(device const HybridMoeQ4Vec *w [[buffer(0)]],
+    device const float4 *x [[buffer(1)]], device const uint *perm [[buffer(2)]],
+    device const uint4 *tiles [[buffer(3)]], device float4 *y [[buffer(4)]],
+    constant HybridMoeGroup &p [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    hybrid_moe_group_down(w,x,perm,tiles[tg.z],y,p,tg.x,lane);
+}
+
+kernel void hybrid_moe_group_down_q6(device const HybridMoeQ6 *w [[buffer(0)]],
+    device const float4 *x [[buffer(1)]], device const uint *perm [[buffer(2)]],
+    device const uint4 *tiles [[buffer(3)]], device float4 *y [[buffer(4)]],
+    constant HybridMoeGroup &p [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    hybrid_moe_group_down(w,x,perm,tiles[tg.z],y,p,tg.x,lane);
 }
 
 // One owner per [token, rank, row], including the down projection. Never

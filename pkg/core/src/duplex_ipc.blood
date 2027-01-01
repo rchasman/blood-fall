@@ -14,7 +14,11 @@ pub enum DuplexFinishReason { Eos, MaxTokens, ToolCall, Aborted }
 @derive(Eq)
 pub enum DuplexIpcRequest {
     Handshake { build_id: str }
-    LoadModel { model_path: str, seq: u64, privacy_epoch: u64 = 1, kv_capacity: u32 = 16384, seed: u64 = 1 }
+    LoadModel { model_path: str, seq: u64, privacy_epoch: u64 = 1, kv_capacity: u32 = 16384, seed: u64 = 1,
+        audio_model_path: str = "", vision_model_path: str = "" }
+    IngestAudioMel { slot_generation: u64, privacy_epoch: u64, seq: u64, mel_frames: u32, first_frame: u32, mel_le_bytes: Vec<u8> }
+    IngestVisionFrame { slot_generation: u64, privacy_epoch: u64, seq: u64, width: u32, height: u32,
+        channels: u8, display_id: u32, window_id: u64, rgb_bytes: Vec<u8> }
     StepSlot { slot_generation: u64, seq: u64, privacy_epoch: u64, prompt_tokens: Vec<u32>, phase: u8 = 0, max_new_tokens: u32 = 64 }
     RestoreCheckpoint { checkpoint_id: u64, seq: u64, slot_generation: u64 = 1, privacy_epoch: u64 = 1 }
     PurgePrivacy { privacy_epoch: u64, seq: u64 }
@@ -45,6 +49,36 @@ pub enum DuplexIpcResponseV2 {
     CheckpointDropped { checkpoint_id: u64, seq: u64 }
     SessionReset { seq: u64 }
     SuffixReplayed { context_tokens: u64, seq: u64 }
+    MediaIngested { slot_generation: u64, privacy_epoch: u64, seq: u64, injected_tokens: u32,
+        skipped_unchanged: bool, context_tokens: u32 }
+}
+
+// A u32 frame count times 320 always fits in u64. Check the wire budget
+// before scanning the exponent of each little-endian IEEE 754 sample.
+priv const duplex_ipc_mel_header: u64 = 37
+priv const duplex_ipc_pixels_header: u64 = 50
+
+pub fn duplex_ipc_valid_mel(mel_frames: u32, bytes: [u8]) -> bool needs {} {
+    let size = mel_frames.to_u64() * 80 * 4
+    if size == 0 || size > duplex_ipc_limit - duplex_ipc_mel_header || size != bytes.len() { return false }
+    for i in 0u64..(size / 4) {
+        if (std.bytes.load_u32_le(bytes, i * 4) & 0x7f800000) == 0x7f800000 { return false }
+    }
+    true
+}
+
+pub fn duplex_ipc_valid_pixels(width: u32, height: u32, channels: u8, bytes: [u8]) -> bool needs {} {
+    if width == 0 || height == 0 || (channels != 3 && channels != 4) { return false }
+    // Two u32 dimensions fit in u64. Bound the area before multiplying again.
+    let area = width.to_u64() * height.to_u64()
+    if area > 4000000u64 / channels.to_u64() { return false }
+    bytes.len() == area * channels.to_u64()
+}
+
+priv fn duplex_ipc_copy_bytes(bytes: [u8]) -> Vec<u8> needs {} {
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    out.push_bytes(bytes)
+    std.bytes.Bytes.into_vec(move out)
 }
 
 pub fn duplex_ipc_payload_length(header: [u8]) -> Option<u64> needs {} {
@@ -119,16 +153,52 @@ priv fn duplex_ipc_checkpoint(frame: [u8], mut pos: u64, tag: u8) -> Option<Dupl
     }
 }
 
+priv fn duplex_ipc_load(frame: [u8], mut pos: u64, tag: u8) -> Option<DuplexIpcRequest> needs {} {
+    let model_path = duplex_ipc_text(frame, mut pos) ?? return .None
+    let seq = duplex_ipc_number(frame, mut pos) ?? return .None
+    if tag == 2 { return .Some(.LoadModel { model_path, seq }) }
+    let privacy_epoch = duplex_ipc_number(frame, mut pos) ?? return .None
+    let kv_capacity = duplex_ipc_word(frame, mut pos) ?? return .None
+    let seed = duplex_ipc_number(frame, mut pos) ?? return .None
+    if tag == 11 { return .Some(.LoadModel { model_path, seq, privacy_epoch, kv_capacity, seed }) }
+    let audio_model_path = duplex_ipc_text(frame, mut pos) ?? return .None
+    let vision_model_path = duplex_ipc_text(frame, mut pos) ?? return .None
+    .Some(.LoadModel { model_path, seq, privacy_epoch, kv_capacity, seed, audio_model_path, vision_model_path })
+}
+
+// Media blobs are final, u32 byte-counted fields. Validate the borrowed
+// frame slice before copying it into the owned request.
+priv fn duplex_ipc_media(frame: [u8], mut pos: u64, tag: u8) -> Option<DuplexIpcRequest> needs {} {
+    let slot_generation = duplex_ipc_number(frame, mut pos) ?? return .None
+    let privacy_epoch = duplex_ipc_number(frame, mut pos) ?? return .None
+    let seq = duplex_ipc_number(frame, mut pos) ?? return .None
+    if tag == 14 {
+        let mel_frames = duplex_ipc_word(frame, mut pos) ?? return .None
+        let first_frame = duplex_ipc_word(frame, mut pos) ?? return .None
+        let count = duplex_ipc_word(frame, mut pos) ?? return .None
+        if count.to_u64() != frame.len() - pos || !duplex_ipc_valid_mel(mel_frames, frame[pos..frame.len()]) { return .None }
+        let mel_le_bytes = duplex_ipc_copy_bytes(frame[pos..frame.len()])
+        pos = frame.len()
+        return .Some(.IngestAudioMel { slot_generation, privacy_epoch, seq, mel_frames, first_frame, mel_le_bytes })
+    }
+    let width = duplex_ipc_word(frame, mut pos) ?? return .None
+    let height = duplex_ipc_word(frame, mut pos) ?? return .None
+    let channels = duplex_ipc_byte(frame, mut pos) ?? return .None
+    let display_id = duplex_ipc_word(frame, mut pos) ?? return .None
+    let window_id = duplex_ipc_number(frame, mut pos) ?? return .None
+    let count = duplex_ipc_word(frame, mut pos) ?? return .None
+    if count.to_u64() != frame.len() - pos || !duplex_ipc_valid_pixels(width, height, channels, frame[pos..frame.len()]) { return .None }
+    let rgb_bytes = duplex_ipc_copy_bytes(frame[pos..frame.len()])
+    pos = frame.len()
+    .Some(.IngestVisionFrame { slot_generation, privacy_epoch, seq, width, height, channels, display_id, window_id, rgb_bytes })
+}
+
 pub fn duplex_ipc_decode_request(frame: [u8]) -> Option<DuplexIpcRequest> needs {} {
     let tag = duplex_ipc_tag(frame) ?? return .None
     let pos = 5u64
     let request: DuplexIpcRequest = match tag {
         1 => .Handshake { build_id: duplex_ipc_text(frame, mut pos) ?? return .None },
-        2 => {
-            let model_path = duplex_ipc_text(frame, mut pos) ?? return .None
-            let seq = duplex_ipc_number(frame, mut pos) ?? return .None
-            .LoadModel { model_path, seq }
-        },
+        2 => duplex_ipc_load(frame, mut pos, tag) ?? return .None,
         3 => {
             let slot_generation = duplex_ipc_number(frame, mut pos) ?? return .None
             let seq = duplex_ipc_number(frame, mut pos) ?? return .None
@@ -160,14 +230,10 @@ pub fn duplex_ipc_decode_request(frame: [u8]) -> Option<DuplexIpcRequest> needs 
             let seq = duplex_ipc_number(frame, mut pos) ?? return .None
             .ReplaySuffix { slot_generation, privacy_epoch, suffix_tokens, seq }
         },
-        11 => {
-            let model_path = duplex_ipc_text(frame, mut pos) ?? return .None
-            let seq = duplex_ipc_number(frame, mut pos) ?? return .None
-            let privacy_epoch = duplex_ipc_number(frame, mut pos) ?? return .None
-            let kv_capacity = duplex_ipc_word(frame, mut pos) ?? return .None
-            let seed = duplex_ipc_number(frame, mut pos) ?? return .None
-            .LoadModel { model_path, seq, privacy_epoch, kv_capacity, seed }
-        },
+        11 => duplex_ipc_load(frame, mut pos, tag) ?? return .None,
+        14 => duplex_ipc_media(frame, mut pos, tag) ?? return .None,
+        15 => duplex_ipc_media(frame, mut pos, tag) ?? return .None,
+        16 => duplex_ipc_load(frame, mut pos, tag) ?? return .None,
         12 => {
             let slot_generation = duplex_ipc_number(frame, mut pos) ?? return .None
             let seq = duplex_ipc_number(frame, mut pos) ?? return .None
@@ -258,6 +324,15 @@ pub fn duplex_ipc_decode_full_response(frame: [u8]) -> Option<DuplexIpcResponseV
             let context_tokens = duplex_ipc_number(frame, mut pos) ?? return .None
             .SuffixReplayed { context_tokens, seq: duplex_ipc_number(frame, mut pos) ?? return .None }
         },
+        141 => {
+            let slot_generation = duplex_ipc_number(frame, mut pos) ?? return .None
+            let privacy_epoch = duplex_ipc_number(frame, mut pos) ?? return .None
+            let seq = duplex_ipc_number(frame, mut pos) ?? return .None
+            let injected_tokens = duplex_ipc_word(frame, mut pos) ?? return .None
+            let skipped_unchanged = duplex_ipc_flag(frame, mut pos) ?? return .None
+            let context_tokens = duplex_ipc_word(frame, mut pos) ?? return .None
+            .MediaIngested { slot_generation, privacy_epoch, seq, injected_tokens, skipped_unchanged, context_tokens }
+        },
         _ => return .Some(.Base(duplex_ipc_base_response(frame, tag) ?? return .None)),
     }
     if pos != frame.len() { return .None }
@@ -313,10 +388,13 @@ pub fn duplex_ipc_encode_request(request: DuplexIpcRequest) -> Option<std.bytes.
             duplex_ipc_put_text(mut out, build_id)
             .Some(move out)
         },
-        .LoadModel { model_path, seq, privacy_epoch, kv_capacity, seed } => {
-            let extended = privacy_epoch != 1 || kv_capacity != 16384 || seed != 1
-            let size = model_path.len() + if extended { 33u64 } else { 13u64 }
-            let out = duplex_ipc_start(if extended { 11u8 } else { 2u8 }, size) ?? return .None
+        .LoadModel { model_path, seq, privacy_epoch, kv_capacity, seed, audio_model_path, vision_model_path } => {
+            let media = !audio_model_path.is_empty() || !vision_model_path.is_empty()
+            let extended = media || privacy_epoch != 1 || kv_capacity != 16384 || seed != 1
+            let tag = if media { 16u8 } else if extended { 11u8 } else { 2u8 }
+            let extra = if media { 8 + audio_model_path.len() + vision_model_path.len() } else { 0u64 }
+            let size = model_path.len() + extra + if extended { 33u64 } else { 13u64 }
+            let out = duplex_ipc_start(tag, size) ?? return .None
             duplex_ipc_put_text(mut out, model_path)
             out.push_u64_le(seq)
             if extended {
@@ -324,6 +402,37 @@ pub fn duplex_ipc_encode_request(request: DuplexIpcRequest) -> Option<std.bytes.
                 out.push_u32_le(kv_capacity)
                 out.push_u64_le(seed)
             }
+            if media {
+                duplex_ipc_put_text(mut out, audio_model_path)
+                duplex_ipc_put_text(mut out, vision_model_path)
+            }
+            .Some(move out)
+        },
+        .IngestAudioMel { slot_generation, privacy_epoch, seq, mel_frames, first_frame, mel_le_bytes } => {
+            if !duplex_ipc_valid_mel(mel_frames, mel_le_bytes) { return .None }
+            let out = duplex_ipc_start(14, duplex_ipc_mel_header + mel_le_bytes.len()) ?? return .None
+            out.push_u64_le(slot_generation)
+            out.push_u64_le(privacy_epoch)
+            out.push_u64_le(seq)
+            out.push_u32_le(mel_frames)
+            out.push_u32_le(first_frame)
+            out.push_u32_le(mel_le_bytes.len().to_u32())
+            out.push_bytes(mel_le_bytes)
+            .Some(move out)
+        },
+        .IngestVisionFrame { slot_generation, privacy_epoch, seq, width, height, channels, display_id, window_id, rgb_bytes } => {
+            if !duplex_ipc_valid_pixels(width, height, channels, rgb_bytes) { return .None }
+            let out = duplex_ipc_start(15, duplex_ipc_pixels_header + rgb_bytes.len()) ?? return .None
+            out.push_u64_le(slot_generation)
+            out.push_u64_le(privacy_epoch)
+            out.push_u64_le(seq)
+            out.push_u32_le(width)
+            out.push_u32_le(height)
+            out.push_byte(channels)
+            out.push_u32_le(display_id)
+            out.push_u64_le(window_id)
+            out.push_u32_le(rgb_bytes.len().to_u32())
+            out.push_bytes(rgb_bytes)
             .Some(move out)
         },
         .StepSlot { slot_generation, seq, privacy_epoch, prompt_tokens, phase, max_new_tokens } => {
@@ -428,5 +537,15 @@ pub fn duplex_ipc_encode_full_response(response: DuplexIpcResponseV2) -> Option<
         .CheckpointDropped { checkpoint_id, seq } => duplex_ipc_pair(136, checkpoint_id, seq),
         .SessionReset { seq } => duplex_ipc_seq_frame(137, seq),
         .SuffixReplayed { context_tokens, seq } => duplex_ipc_pair(138, context_tokens, seq),
+        .MediaIngested { slot_generation, privacy_epoch, seq, injected_tokens, skipped_unchanged, context_tokens } => {
+            let out = duplex_ipc_start(141, 34) ?? return .None
+            out.push_u64_le(slot_generation)
+            out.push_u64_le(privacy_epoch)
+            out.push_u64_le(seq)
+            out.push_u32_le(injected_tokens)
+            out.push_byte(if skipped_unchanged { 1u8 } else { 0u8 })
+            out.push_u32_le(context_tokens)
+            .Some(move out)
+        },
     }
 }

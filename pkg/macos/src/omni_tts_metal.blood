@@ -1,0 +1,399 @@
+namespace fall.macos
+
+// Geometry is fixed at the public boundary. Only the two-layer fixture can
+// substitute smaller dimensions; never size a dispatch from untrusted metadata.
+@derive(Copy)
+priv struct OmniTtsConfig {
+    layers: u32 = 20, hidden: u32 = 768, inter: u32 = 3072, heads: u32 = 12
+    context: u32 = 4096, input: u32 = 2048, texts: u32 = 248144, tokens: u32 = 32000, codes: u32 = 6562
+    adjacent: bool = true, layer_norm: bool = false, external: bool = true
+}
+
+@derive(Copy)
+priv struct OmniTtsProjector { w1: u64, b1: u64, w2: u64, b2: u64 }
+
+priv struct OmniTtsBlock {
+    attn_norm: u64, q: u64, k: u64, v: u64, out: u64
+    ffn_norm: u64, gate: u64, up: u64, down: u64
+}
+
+priv struct OmniTtsLayout {
+    text: u64, code: u64, head: u64, norm: u64, blocks: Vec<OmniTtsBlock>
+    projection: OmniTtsProjector, scale: u64, bias: u64
+}
+
+priv fn omni_tts_header(mapping: MetalBuf) -> fall.core.GgufFile needs { MetalSystem } fails { MetalError } {
+    let size = std.num.min(mapping.length, 65536u64)
+    while size <= 16 * 1024 * 1024 {
+        let bytes = Vec.filled(size, 0u8)
+        mapping.read(0, mut bytes)?
+        match fall.core.gguf_parse_prefix(bytes, mapping.length) {
+            .Ok(file) => return move file,
+            .Err(message) => fail MetalError { message: move message },
+            .NeedMore(next) => { size = next },
+        }
+    }
+    fail MetalError { message: "Oversize TTS GGUF header" }
+}
+
+// The shared GGUF parser already checks payload bounds and duplicate names.
+// Matrices are input-major within each output row, vectors are FP32.
+priv fn omni_tts_offset(file: fall.core.GgufFile, name: str, width: u32, rows: u32 = 0) -> u64 fails { MetalError } {
+    let t = file.find_tensor(name) ?? fail MetalError { message: "Missing TTS tensor: $name" }
+    let valid = if rows == 0 { t.n_dims == 1 && t.dtype == fall.core.GGUF_TYPE_F32 }
+        else { t.n_dims == 2 && t.dtype == fall.core.GGUF_TYPE_F16 && t.d1 == rows.to_u64() }
+    if !valid || t.d0 != width.to_u64() || t.offset % 4 != 0 {
+        fail MetalError { message: "Invalid TTS tensor type, dimensions or alignment: $name" }
+    }
+    t.offset
+}
+
+priv fn omni_tts_projector(file: fall.core.GgufFile, prefix: str, c: OmniTtsConfig) -> OmniTtsProjector fails { MetalError } {
+    OmniTtsProjector {
+        w1: omni_tts_offset(file, "${prefix}linear1.weight", c.input, c.hidden)?,
+        b1: omni_tts_offset(file, "${prefix}linear1.bias", c.hidden)?,
+        w2: omni_tts_offset(file, "${prefix}linear2.weight", c.hidden, c.hidden)?,
+        b2: omni_tts_offset(file, "${prefix}linear2.bias", c.hidden)?,
+    }
+}
+
+priv fn omni_tts_layout(file: fall.core.GgufFile, proj: fall.core.GgufFile, c: OmniTtsConfig) -> OmniTtsLayout fails { MetalError } {
+    if proj.kv_str("general.architecture") != .Some("minicpmo-projector") || proj.tensor_count() != 4 {
+        fail MetalError { message: "Invalid MiniCPM-o TTS projector GGUF" }
+    }
+    if file.kv_str("general.architecture") != .Some("llama") || file.tensor_count() != 17 + 9 * c.layers.to_u64() ||
+       file.kv_u32("llama.block_count") != .Some(c.layers) || file.kv_u32("llama.context_length") != .Some(c.context) ||
+       file.kv_u32("llama.embedding_length") != .Some(c.hidden) || file.kv_u32("llama.feed_forward_length") != .Some(c.inter) ||
+       file.kv_u32("llama.attention.head_count") != .Some(c.heads) || file.kv_u32("llama.attention.head_count_kv") != .Some(c.heads) ||
+       file.kv_u32("llama.attention.key_length") != .Some(64u32) || file.kv_u32("llama.attention.value_length") != .Some(64u32) ||
+       file.kv_u32("llama.rope.dimension_count") != .Some(64u32) || file.kv_f32("llama.rope.freq_base") != .Some(10000.0f32) ||
+       file.kv_f32("llama.attention.layer_norm_rms_epsilon") != .Some(1e-6f32) {
+        fail MetalError { message: "Invalid MiniCPM-o Llama TTS metadata or tensor count" }
+    }
+    let h = c.hidden
+    let separate = omni_tts_projector(proj, "", c)?
+    let semantic = omni_tts_projector(file, "projector_semantic.", c)?
+    // Validate the entire export, including the unused generic and speaker tables.
+    let _ = omni_tts_offset(file, "token_embd.weight", h, c.tokens)?
+    let _ = omni_tts_projector(file, "projector_spk.", c)?
+    let _ = omni_tts_offset(file, "projector_spk_norm.weight", h)?
+    let _ = omni_tts_offset(file, "projector_spk_norm.bias", h)?
+    let blocks: Vec<OmniTtsBlock> = []
+    for i in 0u32..c.layers {
+        let p = "blk.$i"
+        blocks.push(OmniTtsBlock {
+            attn_norm: omni_tts_offset(file, "$p.attn_norm.weight", h)?,
+            q: omni_tts_offset(file, "$p.attn_q.weight", h, h)?,
+            k: omni_tts_offset(file, "$p.attn_k.weight", h, h)?,
+            v: omni_tts_offset(file, "$p.attn_v.weight", h, h)?,
+            out: omni_tts_offset(file, "$p.attn_output.weight", h, h)?,
+            ffn_norm: omni_tts_offset(file, "$p.ffn_norm.weight", h)?,
+            gate: omni_tts_offset(file, "$p.ffn_gate.weight", h, c.inter)?,
+            up: omni_tts_offset(file, "$p.ffn_up.weight", h, c.inter)?,
+            down: omni_tts_offset(file, "$p.ffn_down.weight", c.inter, h)?,
+        })
+    }
+    OmniTtsLayout {
+        text: omni_tts_offset(file, "emb_text.weight", h, c.texts)?,
+        code: omni_tts_offset(file, "emb_code.0.weight", h, c.codes)?,
+        head: omni_tts_offset(file, "head_code.0.weight", h, c.codes)?,
+        norm: omni_tts_offset(file, "output_norm.weight", h)?, blocks: move blocks,
+        projection: if c.external { separate } else { semantic },
+        scale: omni_tts_offset(file, "projector_semantic_norm.weight", h)?,
+        bias: omni_tts_offset(file, "projector_semantic_norm.bias", h)?,
+    }
+}
+
+@derive(Copy)
+priv struct OmniTtsKernels {
+    linear: MetalPipe, embed: MetalPipe, rms: MetalPipe, rope: MetalPipe, attention: MetalPipe, swiglu: MetalPipe
+}
+
+priv struct OmniTtsBuffers {
+    input: MetalBuf, hidden: MetalBuf, temp: MetalBuf, q: MetalBuf, k: MetalBuf, v: MetalBuf
+    cache_k: MetalBuf, cache_v: MetalBuf, gate: MetalBuf, up: MetalBuf, logits: MetalBuf
+}
+
+/// Single-stream decoder. Both mappings stay read-only, separate from the
+/// writable allocation list swept on every privacy boundary.
+pub struct OmniTtsMetal {
+    priv gpu: MetalGpu, priv weights: MetalBuf, priv projector: MetalBuf
+    priv config: OmniTtsConfig, priv layout: OmniTtsLayout, priv capacity: u32, priv position: u32
+    priv kernels: OmniTtsKernels, priv buffers: OmniTtsBuffers, priv pipes: Vec<MetalPipe>, priv scratch: Vec<MetalBuf>
+    priv upload: Vec<u8>, priv readback: Vec<f32>, priv purge_pending: bool
+}
+
+priv fn omni_tts_pipe(gpu: MetalGpu, mut pipes: Vec<MetalPipe>, name: str, threads: u64) -> MetalPipe needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let p = gpu.pipeline(name, [])?
+    pipes.push(p)
+    if p.info(1) != 32 || p.info(0) < threads { fail MetalError { message: "Unsupported thread geometry for $name" } }
+    p
+}
+
+priv fn omni_tts_buffer(gpu: MetalGpu, mut scratch: Vec<MetalBuf>, bytes: u64) -> MetalBuf needs { MetalSystem } fails { MetalError } {
+    let b = gpu.buffer(bytes)?
+    scratch.push(b)
+    b
+}
+
+priv fn omni_tts_release_pipes(pipes: [MetalPipe]) needs { MetalSystem } {
+    for p in pipes { p.release() }
+}
+
+priv fn omni_tts_release_buffers(buffers: [MetalBuf]) needs { MetalSystem } {
+    for b in buffers { b.release() }
+}
+
+/// Adjacent pairs are the Llama GGUF layout. Set adjacent=false for split halves.
+/// Select external=false to run the embedded semantic MLP instead of the companion file.
+@derive(Copy)
+pub struct OmniTtsOptions {
+    pub adjacent: bool = true, pub layer_norm: bool = false, pub external: bool = true
+}
+
+pub fn OmniTtsMetal.omni_tts_open(path: str, projector: str, capacity: u32,
+                                  options: OmniTtsOptions = OmniTtsOptions {}) -> OmniTtsMetal needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    omni_tts_open_configured(path, projector, capacity, OmniTtsConfig {
+        adjacent: options.adjacent, layer_norm: options.layer_norm, external: options.external,
+    })?
+}
+
+priv fn omni_tts_open_configured(path: str, projector: str, capacity: u32, c: OmniTtsConfig) -> OmniTtsMetal needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    if capacity == 0 || capacity > c.context || c.hidden != 64 * c.heads { fail MetalError { message: "Invalid TTS capacity or head width" } }
+    let gpu = MetalGpu.open_safe_math(omni_tts_msl())?
+    errdefer gpu.close()
+    let (weights, _) = gpu.map_file(path)?
+    errdefer weights.release()
+    let (projection, _) = gpu.map_file(projector)?
+    errdefer projection.release()
+    let layout = omni_tts_layout(omni_tts_header(weights)?, omni_tts_header(projection)?, c)?
+    let pipes: Vec<MetalPipe> = []
+    errdefer omni_tts_release_pipes(pipes)
+    let kernels = OmniTtsKernels {
+        linear: omni_tts_pipe(gpu, mut pipes, "omni_tts_linear", 128)?,
+        embed: omni_tts_pipe(gpu, mut pipes, "omni_tts_embed", 32)?,
+        rms: omni_tts_pipe(gpu, mut pipes, "omni_tts_rms", 32)?,
+        rope: omni_tts_pipe(gpu, mut pipes, "omni_tts_rope", 32)?,
+        attention: omni_tts_pipe(gpu, mut pipes, "omni_tts_attention", 32)?,
+        swiglu: omni_tts_pipe(gpu, mut pipes, "omni_tts_swiglu", 128)?,
+    }
+    let scratch: Vec<MetalBuf> = []
+    errdefer omni_tts_release_buffers(scratch)
+    let cache = c.layers.to_u64() * capacity.to_u64() * c.hidden.to_u64() * 2
+    let row = c.hidden.to_u64() * 4
+    let wide = c.inter.to_u64() * 4
+    let buffers = OmniTtsBuffers {
+        input: omni_tts_buffer(gpu, mut scratch, c.input.to_u64() * 4)?,
+        hidden: omni_tts_buffer(gpu, mut scratch, row)?, temp: omni_tts_buffer(gpu, mut scratch, row)?,
+        q: omni_tts_buffer(gpu, mut scratch, row)?, k: omni_tts_buffer(gpu, mut scratch, row)?,
+        v: omni_tts_buffer(gpu, mut scratch, row)?, cache_k: omni_tts_buffer(gpu, mut scratch, cache)?,
+        cache_v: omni_tts_buffer(gpu, mut scratch, cache)?, gate: omni_tts_buffer(gpu, mut scratch, wide)?,
+        up: omni_tts_buffer(gpu, mut scratch, wide)?, logits: omni_tts_buffer(gpu, mut scratch, c.codes.to_u64() * 4)?,
+    }
+    OmniTtsMetal { gpu, weights, projector: projection, config: c, layout: move layout, capacity, position: 0,
+        kernels: move kernels, buffers: move buffers, pipes: move pipes, scratch: move scratch,
+        upload: Vec.with_capacity<u8>(c.input.to_u64() * 4), readback: Vec.filled(c.codes.to_u64(), 0.0f32), purge_pending: false }
+}
+
+// Modes 0/1 are bias-free products (overwrite/add). Modes 2/3 select the
+// two biased projector layers, with ReLU only on the first.
+priv fn OmniTtsMetal.omni_tts_linear(d: OmniTtsMetal, e: MetalEnc, x: MetalBuf, w: u64, y: MetalBuf,
+                                     input: u32, output: u32, mode: u32 = 0, bias: u64 = 0) needs { MetalSystem } fails { MetalError } {
+    let source = if mode >= 2 && d.config.external { d.projector } else { d.weights }
+    e.pipeline(d.kernels.linear)
+    e.buffer(0, x, 0)?
+    e.buffer(1, source, w)?
+    e.buffer(2, source, bias)?
+    e.buffer(3, y, 0)?
+    e.u32s(4, [input, output, mode])?
+    e.dispatch((output + 3) / 4, 1, 1, 128, 1, 1)?
+}
+
+priv fn OmniTtsMetal.omni_tts_embedding(d: OmniTtsMetal, e: MetalEnc, id: u32, condition: bool) needs { MetalSystem } fails { MetalError } {
+    let h = d.config.hidden
+    if condition {
+        let p = d.layout.projection
+        d.omni_tts_linear(e, d.buffers.input, p.w1, d.buffers.q, d.config.input, h, 2, p.b1)?
+        d.omni_tts_linear(e, d.buffers.q, p.w2, d.buffers.temp, h, h, 3, p.b2)?
+    }
+    let table = if condition { d.layout.text } else { d.layout.code }
+    let mode = if !condition { 0u32 } else if d.config.layer_norm { 2u32 } else { 1u32 }
+    e.pipeline(d.kernels.embed)
+    e.buffer(0, d.weights, table + id.to_u64() * h.to_u64() * 2)?
+    e.buffer(1, d.buffers.temp, 0)?
+    e.buffer(2, d.weights, d.layout.scale)?
+    e.buffer(3, d.weights, d.layout.bias)?
+    e.buffer(4, d.buffers.hidden, 0)?
+    e.u32s(5, [h, mode])?
+    e.dispatch(1, 1, 1, 32, 1, 1)?
+}
+
+priv fn OmniTtsMetal.omni_tts_rms(d: OmniTtsMetal, e: MetalEnc, scale: u64) needs { MetalSystem } fails { MetalError } {
+    e.pipeline(d.kernels.rms)
+    e.buffer(0, d.buffers.hidden, 0)?
+    e.buffer(1, d.weights, scale)?
+    e.buffer(2, d.buffers.temp, 0)?
+    e.u32s(3, [d.config.hidden])?
+    e.dispatch(1, 1, 1, 32, 1, 1)?
+}
+
+priv fn OmniTtsMetal.omni_tts_attention(d: OmniTtsMetal, e: MetalEnc, base: u32) needs { MetalSystem } fails { MetalError } {
+    let h = d.config.hidden
+    let b: view OmniTtsBuffers = d.buffers
+    e.pipeline(d.kernels.rope)
+    e.buffer(0, b.q, 0)?
+    e.buffer(1, b.k, 0)?
+    e.buffer(2, b.v, 0)?
+    e.buffer(3, b.cache_k, 0)?
+    e.buffer(4, b.cache_v, 0)?
+    e.u32s(5, [h, base, d.position, if d.config.adjacent { 1u32 } else { 0u32 }])?
+    e.dispatch(d.config.heads, 1, 1, 32, 1, 1)?
+    // QKV projections have consumed the RMS row. Reuse it for attention.
+    e.pipeline(d.kernels.attention)
+    e.buffer(0, b.q, 0)?
+    e.buffer(1, b.cache_k, 0)?
+    e.buffer(2, b.cache_v, 0)?
+    e.buffer(3, b.temp, 0)?
+    e.u32s(4, [h, base, d.position])?
+    e.dispatch(d.config.heads, 1, 1, 32, 1, 1)?
+}
+
+priv fn OmniTtsMetal.omni_tts_forward(d: OmniTtsMetal, id: u32, condition: bool) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let h = d.config.hidden
+    let f = d.config.inter
+    let b: view OmniTtsBuffers = d.buffers
+    let e = d.gpu.begin_serial()?
+    d.omni_tts_embedding(e, id, condition)?
+    for i in 0..d.layout.blocks.len() {
+        let l: view OmniTtsBlock = d.layout.blocks[i]
+        d.omni_tts_rms(e, l.attn_norm)?
+        d.omni_tts_linear(e, b.temp, l.q, b.q, h, h)?
+        d.omni_tts_linear(e, b.temp, l.k, b.k, h, h)?
+        d.omni_tts_linear(e, b.temp, l.v, b.v, h, h)?
+        d.omni_tts_attention(e, i.to_u32() * d.capacity)?
+        d.omni_tts_linear(e, b.temp, l.out, b.hidden, h, h, 1)?
+        d.omni_tts_rms(e, l.ffn_norm)?
+        d.omni_tts_linear(e, b.temp, l.gate, b.gate, h, f)?
+        d.omni_tts_linear(e, b.temp, l.up, b.up, h, f)?
+        e.pipeline(d.kernels.swiglu)
+        e.buffer(0, b.gate, 0)?
+        e.buffer(1, b.up, 0)?
+        e.u32s(2, [f])?
+        e.dispatch((f + 127) / 128, 1, 1, 128, 1, 1)?
+        d.omni_tts_linear(e, b.gate, l.down, b.hidden, f, h, 1)?
+    }
+    d.omni_tts_rms(e, d.layout.norm)?
+    d.omni_tts_linear(e, b.temp, d.layout.head, b.logits, h, d.config.codes)?
+    e.commit()
+    let _ = e.wait()?
+}
+
+priv fn OmniTtsMetal.omni_tts_check(d: OmniTtsMetal) fails { MetalError } {
+    if d.purge_pending { fail MetalError { message: "TTS privacy purge incomplete" } }
+    if d.position >= d.capacity { fail MetalError { message: "TTS KV capacity exhausted" } }
+}
+
+// A failed submission or nonfinite readback may leave a partially written
+// position. Require a successful purge instead of admitting it to the prefix.
+priv fn OmniTtsMetal.omni_tts_step(mut d: OmniTtsMetal, id: u32, condition: bool) -> Vec<f32> needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    d.purge_pending = true
+    d.omni_tts_forward(id, condition)?
+    d.buffers.logits.read_f32(0, mut d.readback)?
+    for x in d.readback { if !x.is_finite() { fail MetalError { message: "Nonfinite TTS logits" } } }
+    d.position += 1
+    d.purge_pending = false
+    d.readback.clone()
+}
+
+/// Append one text + projected LLM hidden row. Returned logits are caller-owned.
+pub fn OmniTtsMetal.omni_tts_step_condition(mut d: OmniTtsMetal, text: u32, hidden: [f32]) -> Vec<f32> needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    d.omni_tts_check()?
+    if text >= d.config.texts || hidden.len() != d.config.input.to_u64() { fail MetalError { message: "Invalid TTS text ID or hidden width" } }
+    for x in hidden { if !x.is_finite() { fail MetalError { message: "Nonfinite TTS hidden state" } } }
+    std.mem.volatile_zero_slice(mut d.upload)
+    d.upload.clear()
+    for x in hidden { d.upload.push_u32_le(x.to_bits()) }
+    d.buffers.input.write(0, d.upload)?
+    d.omni_tts_step(text, true)?
+}
+
+/// Append one code embedding. The last row is EOS, not an audio code.
+pub fn OmniTtsMetal.omni_tts_step_codec(mut d: OmniTtsMetal, code: u32) -> Vec<f32> needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    d.omni_tts_check()?
+    if code >= d.config.codes { fail MetalError { message: "Invalid TTS codec ID" } }
+    d.omni_tts_step(code, false)?
+}
+
+pub fn omni_tts_is_eos(code: u32) -> bool { code == 6561 }
+
+/// Generation boundary: never forward the EOS row to the codec or vocoder.
+pub fn omni_tts_sample_codec(logits: [f32], k: u32, temperature: f32, draw: f32) -> Option<u32> fails { MetalError } {
+    if logits.len() != 6562 { fail MetalError { message: "Invalid TTS speech head width" } }
+    let code = omni_tts_sample(logits, k, temperature, draw)?
+    if omni_tts_is_eos(code) { return .None }
+    .Some(code)
+}
+
+/// Stable top-k softmax. The caller supplies a uniform draw in [0,1) and
+/// must stop on EOS before sending codes to the vocoder. k=1 is greedy.
+pub fn omni_tts_sample(logits: [f32], k: u32, temperature: f32, draw: f32) -> u32 fails { MetalError } {
+    let n = k.to_u64()
+    if n == 0 || n > logits.len() || logits.len() > 6562 || !temperature.is_finite() || temperature < 0.0f32 ||
+       !draw.is_finite() || draw < 0.0f32 || draw >= 1.0f32 {
+        fail MetalError { message: "Invalid TTS sampling parameters" }
+    }
+    let best = 0u64
+    for i in 0..logits.len() {
+        if !logits[i].is_finite() { fail MetalError { message: "Nonfinite TTS sampling logit" } }
+        if logits[i] > logits[best] { best = i }
+    }
+    if n == 1 || temperature == 0.0f32 { return best.to_u32() }
+    // Keep indices only. Strict comparison preserves the lower ID on ties.
+    let ids = Vec.with_capacity<u64>(n)
+    defer std.mem.volatile_zero_slice(mut ids)
+    for i in 0..logits.len() {
+        if ids.len() == n && logits[i] <= logits[ids[n - 1]] { continue }
+        if ids.len() < n { ids.push(i) }
+        let j = ids.len() - 1
+        while j > 0 && logits[i] > logits[ids[j - 1]] {
+            ids[j] = ids[j - 1]
+            j -= 1
+        }
+        ids[j] = i
+    }
+    let peak = logits[best].to_f64()
+    let total = 0.0f64
+    for id in ids { total += ((logits[id].to_f64() - peak) / temperature.to_f64()).exp() }
+    let remaining = draw.to_f64() * total
+    for id in ids {
+        remaining -= ((logits[id].to_f64() - peak) / temperature.to_f64()).exp()
+        if remaining < 0.0 { return id.to_u32() }
+    }
+    ids[n - 1].to_u32()
+}
+
+/// Fence first, then visit every CPU and GPU allocation even on failure.
+pub fn OmniTtsMetal.omni_tts_purge_privacy(mut d: OmniTtsMetal) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    d.purge_pending = true
+    d.position = 0
+    let first_error: Option<str> = try {
+        let fence = d.gpu.begin_serial()?
+        fence.commit()
+        let _ = fence.wait()?
+        .None
+    } catch { MetalError { message } => .Some(move message) }
+    std.mem.volatile_zero_slice(mut d.upload)
+    std.mem.volatile_zero_slice(mut d.readback)
+    for b in d.scratch { b.zero_best_effort(mut first_error) }
+    if first_error is .Some(message) { fail MetalError { message } }
+    d.purge_pending = false
+}
+
+pub fn OmniTtsMetal.omni_tts_close(mut d: OmniTtsMetal) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    defer d.gpu.close()
+    defer d.weights.release()
+    defer d.projector.release()
+    defer omni_tts_release_pipes(d.pipes)
+    defer omni_tts_release_buffers(d.scratch)
+    d.omni_tts_purge_privacy()?
+}

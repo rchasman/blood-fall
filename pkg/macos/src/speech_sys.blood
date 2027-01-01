@@ -53,6 +53,12 @@ pub struct SpeechStage {
     previous_text: str = "", previous_end_ms: u64 = 0, pub pending_text: str = "", pub pending_epoch: u64 = 0
 }
 
+priv fn speech_fits(text: str) -> bool {
+    let count = 0u64
+    for _ in text.chars() { count += 1; if count > 240 { return false } }
+    true
+}
+
 priv fn speech_clean(text: str) -> str {
     let clean = ""
     let count = 0u64
@@ -98,8 +104,7 @@ fn SpeechStage.bind_confirm(mut st: SpeechStage, token: u64, text: str, epoch: u
     st.update_privacy(privacy, now_ms)
     // Unlike a status message, key details must never be clipped.
     if !privacy.allows_speech() || epoch != st.epoch { return .None }
-    let count = 0u64
-    for _ in text.chars() { count += 1; if count > 240 { return .None } }
+    if !speech_fits(text) { return .None }
     st.last_spoken_text = ""
     let .Some((_, clean)) = st.commit_final(text, epoch, privacy, now_ms) else { return .None }
     st.min_play_ms = std.num.min(2000u64, std.num.max(250u64, clean.len() * 25))
@@ -259,6 +264,7 @@ pub fn SpeechStage.matches_recent_tts(st: SpeechStage, text: str, now_ms: u64) -
 pub struct SpeechPcmReceipt {
     pub utterance_id: u64 = 0, pub played_ms: u64 = 0, pub heard_ms: u64 = 0,
     pub finished: bool = false, pub failed: bool = false,
+    pub accepted_frames: u64 = 0, pub rendered_frames: u64 = 0,
     pub terminal_ms: u64 = 0, pub heard_complete_at_ms: u64 = 0,
 }
 
@@ -269,6 +275,7 @@ struct SpeechPcmState {
     generation: u64 = 0, ring_generation: u64 = 0, rate: u32 = 0,
     utterance: u64 = 0, terminal_received: bool = false, all_enqueued: bool = false,
     enqueued: u64 = 0, completed: u64 = 0, rendered: u64 = 0,
+    route_start: u64 = 0, prior_us: u64 = 0,
     latency_ms: u64 = 0, progress_ms: u64 = 0, receipt: SpeechPcmReceipt = .{},
 }
 
@@ -296,8 +303,9 @@ priv fn SpeechPcmState.observe(mut p: SpeechPcmState, span: AudioPlaybackSnapsho
     if rendered > p.rendered {
         p.progress_ms = now_ms
         p.rendered = rendered
+        p.receipt.rendered_frames = rendered
         p.latency_ms = span.device_latency_ms
-        p.receipt.played_ms = rendered * 1000 / p.rate.to_u64()
+        p.receipt.played_ms = (p.prior_us + (rendered - p.route_start) * 1_000_000 / p.rate.to_u64()) / 1000
         if p.receipt.played_ms > p.latency_ms {
             p.receipt.heard_ms = std.num.max(p.receipt.heard_ms, p.receipt.played_ms - p.latency_ms)
         }
@@ -325,15 +333,180 @@ priv fn SpeechPcmState.pump(mut p: SpeechPcmState, q: SpeechPcmQueue, capture: u
         if !chunk.samples.is_empty() {
             if !audio_playback_enqueue(capture, p.receipt.utterance_id, chunk.samples.view_of()) { return }
             p.enqueued += chunk.samples.len()
+            p.receipt.accepted_frames = p.enqueued
             p.progress_ms = now_ms
         }
         p.all_enqueued = chunk.all_enqueued
     }
-    if p.terminal_received && p.all_enqueued && p.enqueued != 0 && p.rendered >= p.enqueued {
+    p.check_completion(now_ms)
+}
+
+priv fn SpeechPcmState.check_completion(mut p: SpeechPcmState, now_ms: u64) {
+    if !p.receipt.finished && !p.receipt.failed && p.terminal_received && p.all_enqueued && p.enqueued != 0 && p.rendered == p.enqueued {
         p.receipt.finished = true
         p.receipt.terminal_ms = now_ms
         p.receipt.heard_complete_at_ms = now_ms + p.latency_ms
     }
+}
+
+@derive(Copy, Eq)
+pub struct SpeechNativeBinding {
+    pub utterance_id: u64 = 0, pub generation: u64 = 0,
+    pub stop_epoch: u64 = 0, pub privacy_epoch: u64 = 0,
+}
+
+// Single producer. S lends this whole value to one push/drain at a time.
+// The FIFO contains only device-rate frames, never source PCM. An input chunk
+// is consumed in full or not at all, even if the device takes just a prefix.
+struct SpeechNativeBridge {
+    key: SpeechNativeBinding, capture: u64, input_rate: u32,
+    filter: Option<fall.core.AudioResampler> = .None, p: SpeechPcmState = .{},
+    cap_frames: u64 = 0, pending: Vec<f32> = [], head: u64 = 0, count: u64 = 0, started: bool = false,
+    busy_since: Option<u64> = .None,
+}
+
+priv fn SpeechNativeBridge.purge(mut b: SpeechNativeBridge) {
+    if move std.mem.take(mut b.filter) is .Some(filter) { filter.purge() }
+    for i in 0..b.pending.len() { b.pending[i] = 0.0f32 }
+    b.head = 0
+    b.count = 0
+}
+
+priv fn SpeechNativeBridge.fail(mut b: SpeechNativeBridge, now_ms: u64) -> bool {
+    b.purge()
+    b.p.receipt.utterance_id = b.key.utterance_id
+    b.p.receipt.failed = true
+    b.p.receipt.finished = false
+    b.p.receipt.terminal_ms = now_ms
+    b.p.receipt.heard_complete_at_ms = 0
+    false
+}
+
+priv fn SpeechNativeBridge.append(mut b: SpeechNativeBridge, move samples: Vec<f32>) {
+    for i in 0..samples.len() {
+        b.pending[(b.head + b.count) % b.pending.len()] = samples[i]
+        b.count += 1
+        samples[i] = 0.0f32
+    }
+}
+
+priv fn SpeechNativeBridge.convert(mut b: SpeechNativeBridge, pcm: [f32], terminal: bool) -> bool {
+    if pcm.len() == 0 && !terminal { return true }
+    if b.p.terminal_received { return false }
+    let .Some(filter) = move std.mem.take(mut b.filter) else { return false }
+    defer b.filter = .Some(move filter)
+    // Only the withheld FIR tail may use the extra storage. finish() adds
+    // at most tail_headroom() frames, already reserved outside cap_frames.
+    if b.count > b.cap_frames || filter.output_frames(pcm.len(), false) > b.cap_frames - b.count { return false }
+    if pcm.len() != 0 { b.append(filter.push(pcm)) }
+    if terminal {
+        b.append(filter.finish())
+        b.p.terminal_received = true
+    }
+    true
+}
+
+// One capture claim covers generation, read cursor, span ledger and enqueue.
+// In particular, queued_ms rounds UP: a 399.94 ms queue still has one slot.
+priv fn SpeechNativeBridge.publish(mut b: SpeechNativeBridge, mut ring: AudioPlaybackRing, gate: u64, now_ms: u64) needs { InputSystem, std.Unsafe, AudioApi } {
+    if ring.generation != b.p.ring_generation || ring.sample_rate != b.p.rate { b.p.receipt.failed = true; return }
+    // Publication and cancellation consume the same single-use permit. Check
+    // before taking even one span: it may belong to a replacement stream.
+    if std.hot.try_box_into_inner<SpeechNativeBinding>(gate) != .Some(b.key) || input_stop_epoch() != b.key.stop_epoch {
+        b.p.receipt.failed = true
+        return
+    }
+    let queued = 0u64
+    while ring.progress() is .Some(span) {
+        b.p.observe(span, now_ms)
+        if b.p.receipt.failed { return }
+        if !span.flushed && span.rendered_frames < span.total_frames {
+            // The first partial span stays at the head. Its start and rendered
+            // prefix give the exact read cursor behind audio_playback_queued_ms.
+            queued = ring.write - ring.pending[0].start - span.rendered_frames
+            break
+        }
+    }
+    // A late poll can observe the entire terminal span in one snapshot.
+    // Check the deadline after reading it, but before crediting any new writes.
+    b.p.check_completion(now_ms)
+    if !b.p.receipt.finished && draw_age(now_ms, b.p.progress_ms) >= SPEECH_START_TIMEOUT_MS {
+        b.p.receipt.failed = true
+        return
+    }
+    while b.count != 0 && queued < b.cap_frames {
+        let n = std.num.min(b.count, std.num.min(b.cap_frames - queued, b.pending.len() - b.head))
+        if !ring.enqueue(b.key.utterance_id, b.pending.view_of()[b.head..(b.head + n)]) { break }
+        for i in b.head..(b.head + n) { b.pending[i] = 0.0f32 }
+        b.head = (b.head + n) % b.pending.len()
+        b.count -= n
+        queued += n
+        b.p.enqueued += n
+        b.p.receipt.accepted_frames = b.p.enqueued
+        b.p.progress_ms = now_ms
+    }
+    b.p.all_enqueued = b.p.terminal_received && b.count == 0
+    b.p.check_completion(now_ms)
+}
+
+// A single busy poll says nothing about render progress. Bound continuous
+// contention separately so it cannot keep a dead capture alive forever.
+priv fn SpeechNativeBridge.busy(mut b: SpeechNativeBridge, now_ms: u64, consumed: bool) -> bool {
+    let since = b.busy_since ?? now_ms
+    b.busy_since = .Some(since)
+    if !b.p.receipt.finished && draw_age(now_ms, since) >= SPEECH_START_TIMEOUT_MS { return b.fail(now_ms) }
+    consumed
+}
+
+fn SpeechNativeBridge.step(mut b: SpeechNativeBridge, key: SpeechNativeBinding, gate: u64, pcm: [f32], terminal: bool, now_ms: u64) -> bool needs { InputSystem, std.Unsafe, AudioApi } {
+    if b.p.receipt.failed || key != b.key || key.generation == 0 || key.stop_epoch != input_stop_epoch() { return b.fail(now_ms) }
+    let .Some((rate, generation)) = speech_pcm_output(b.capture) else { return b.busy(now_ms, false) }
+    if rate == 0 || (b.p.ring_generation != 0 && generation != b.p.ring_generation) { return b.fail(now_ms) }
+    if b.p.rate != rate {
+        // Never reinterpret an old route's pending or in-flight device frames.
+        if b.count != 0 || b.p.enqueued != b.p.rendered { return b.fail(now_ms) }
+        if move std.mem.take(mut b.filter) is .Some(filter) {
+            let valid = filter.retarget(b.input_rate, rate)
+            b.filter = .Some(move filter)
+            if !valid { return b.fail(now_ms) }
+            b.p.prior_us += (b.p.rendered - b.p.route_start) * 1_000_000 / b.p.rate.to_u64()
+            b.p.route_start = b.p.rendered
+        } else { b.filter = fall.core.AudioResampler.new(b.input_rate, rate) }
+        b.head = 0
+        let .Some(active) = b.filter else { return b.fail(now_ms) }
+        b.cap_frames = rate.to_u64() * fall.core.VOICE_PLAYBACK_LOOKAHEAD_CAP_MS / 1000
+        b.pending = Vec.filled(b.cap_frames + active.tail_headroom(), 0.0f32)
+        b.p.rate = rate
+        b.p.ring_generation = generation
+        b.p.receipt.utterance_id = key.utterance_id
+    }
+    for sample in pcm { if !sample.is_finite() { return b.fail(now_ms) } }
+    let consumed = b.convert(pcm, terminal)
+    let started = b.started || (consumed && pcm.len() != 0)
+    if b.p.terminal_received && !started { return b.fail(now_ms) }
+    match std.hot.try_box_claim<AudioCapture>(b.capture) {
+        .Busy => {
+            let buffered = b.busy(now_ms, consumed)
+            if buffered { b.started = started }
+            return buffered
+        },
+        .Invalid => return b.fail(now_ms),
+        .Claimed(capture) => {
+            defer std.hot.box_put(b.capture, move capture)
+            if !capture.vpio || capture.duplex_status != .FullDuplexVpio { b.p.receipt.failed = true }
+            else { b.publish(mut capture.playback, gate, now_ms) }
+        },
+    }
+    if b.p.receipt.failed || key.stop_epoch != input_stop_epoch() { return b.fail(now_ms) }
+    b.busy_since = .None
+    b.started = started
+    consumed
+}
+
+// A replacement has no playback credit until the old route is flushed. Only
+// one request may wait for capture; a newer one supersedes the previous one.
+struct SpeechReplacement {
+    id: u64, text: str, epoch: u64, privacy: SpeechPrivacyGate, token: Option<u64>,
 }
 
 // The HUD publishes one process-lifetime slot. Only this owner sends messages
@@ -342,7 +515,180 @@ struct SpeechLive {
     stage: SpeechStage, synth: u64 = 0, utterance: u64 = 0, unavailable: bool = false,
     capture_id: u64 = 0, flush_pending: bool = false,
     queue: SpeechPcmQueue = .{}, queue_ready: bool = false, pcm: SpeechPcmState = .{},
-    terminals: Vec<SpeechPcmReceipt> = [],
+    terminals: Vec<SpeechPcmReceipt> = [], replacement: Option<SpeechReplacement> = .None,
+    native: Option<SpeechNativeBridge> = .None, native_key: SpeechNativeBinding = .{},
+    native_gate: u64 = 0, native_retiring: SpeechNativeBinding = .{},
+    native_receipt: SpeechPcmReceipt = .{}, native_serial: u64 = 0,
+    native_flush: u64 = 0, native_flushing: bool = false, fallback_only: bool = false,
+}
+
+fn SpeechLive.bind_native(mut live: SpeechLive, utterance_id: u64, text: str, input_rate: u32, epoch: u64, privacy: SpeechPrivacyGate, now_ms: u64) -> Option<SpeechNativeBinding> {
+    if utterance_id == 0 || live.capture_id == 0 || live.flush_pending || live.native_flush != 0 || live.replacement.is_some() ||
+        live.native_retiring.generation != 0 || live.native_key.generation != 0 || live.pcm.generation != 0 || live.stage.speaking() { return .None }
+    if !speech_fits(text) { return .None }
+    let .Some((rate, generation)) = speech_pcm_output(live.capture_id) else { return .None }
+    if rate == 0 || generation == 0 { return .None }
+    if live.stage.commit_final(text, epoch, privacy, now_ms).is_none() { return .None }
+    live.stage.active_id = utterance_id
+    live.native_serial += 1
+    let key = SpeechNativeBinding { utterance_id, generation: live.native_serial, stop_epoch: epoch, privacy_epoch: privacy.privacy_epoch }
+    live.native_key = key
+    live.native_receipt = SpeechPcmReceipt { utterance_id }
+    live.native = .Some(SpeechNativeBridge { key, capture: live.capture_id, input_rate,
+        p: .{ ring_generation: generation, progress_ms: now_ms, receipt: live.native_receipt } })
+    .Some(key)
+}
+
+// Taking the bridge out of S makes it impossible for a second producer to
+// enter. Cancellation revokes the in-flight generation before scheduling a
+// checked flush. The producer scrubs its borrowed buffers on return.
+priv fn SpeechLive.release_permit(mut live: SpeechLive) {
+    if live.native_gate == 0 { return }
+    let _ = std.hot.try_box_into_inner<SpeechNativeBinding>(live.native_gate)
+    live.native_gate = 0
+}
+
+priv fn SpeechLive.revoke_native(mut live: SpeechLive) {
+    live.release_permit()
+    if move std.mem.take(mut live.native) is .Some(b) { b.purge() }
+    live.native_key = .{}
+    live.fallback_only = false
+}
+
+fn SpeechLive.cancel_native(mut live: SpeechLive, now_ms: u64) {
+    if live.native_key.generation == 0 { return }
+    // A publisher that already won the permit holds the capture. Its checked
+    // flush must retry, and its frame counts must reach the failure receipt.
+    if live.native_gate != 0 { live.native_retiring = live.native_key }
+    live.revoke_native()
+    live.native_receipt.failed = true
+    live.native_receipt.finished = false
+    live.native_receipt.terminal_ms = now_ms
+    live.native_receipt.heard_complete_at_ms = 0
+    if live.native_retiring.generation == 0 { live.terminals.push(live.native_receipt) }
+    live.native_flush = live.capture_id
+}
+
+fn SpeechLive.native_matches(live: SpeechLive, key: SpeechNativeBinding) -> bool {
+    key.generation != 0 && live.native_key == key && live.stage.active_id == key.utterance_id &&
+        live.stage.epoch == key.stop_epoch && live.stage.privacy_epoch == key.privacy_epoch
+}
+
+fn SpeechLive.can_fallback(live: SpeechLive, key: SpeechNativeBinding) -> bool {
+    if !live.native_matches(key) || live.native_receipt.accepted_frames != 0 { return false }
+    if live.fallback_only { return true }
+    let .Some(b) = live.native else { return false }
+    !b.started && !b.p.receipt.failed
+}
+
+pub fn speech_native_begin_live(utterance_id: u64, text: str, input_rate: u32, epoch: u64, privacy: SpeechPrivacyGate, now_ms: u64) -> Option<SpeechNativeBinding> needs { UiSystem, std.Unsafe } {
+    if epoch != input_stop_epoch() || !privacy.allows_speech() { return .None }
+    let key: Option<SpeechNativeBinding> = .None
+    let rt = ObjcRt.open()
+    rt.with_pool() {
+        speech_with() { mut live =>
+            if epoch != input_stop_epoch() || input_shortcut_edges().held || !speech_privacy_live(rt).allows_speech() { return }
+            key = live.bind_native(utterance_id, text, input_rate, epoch, privacy, now_ms)
+        }
+    }
+    key
+}
+
+// The fallback consumes the binding once. Do not submit the text again after
+// even a short input fragment held entirely in the FIR's lookahead.
+pub fn speech_native_fallback_live(key: SpeechNativeBinding) -> bool needs { UiSystem, std.Unsafe } {
+    let dispatched = false
+    let rt = ObjcRt.open()
+    rt.with_pool() {
+        speech_with() { mut live =>
+            if !live.can_fallback(key) || key.stop_epoch != input_stop_epoch() { return }
+            let output = live.av_output() ?? return
+            live.revoke_native()
+            let text = live.stage.last_spoken_text.clone()
+            live.dispatch(rt, key.utterance_id, text, key.stop_epoch, key.privacy_epoch, output)
+            dispatched = live.stage.speaking()
+        }
+    }
+    dispatched
+}
+
+fn SpeechLive.return_native(mut live: SpeechLive, move done: SpeechNativeBridge, now_ms: u64) -> bool {
+    if live.native_retiring == done.key {
+        let failed = done.p.receipt
+        failed.failed = true
+        failed.finished = false
+        failed.terminal_ms = live.native_receipt.terminal_ms
+        failed.heard_complete_at_ms = 0
+        live.terminals.push(failed)
+        live.native_retiring = .{}
+        done.purge()
+        return false
+    }
+    if live.native_key != done.key { done.purge(); return false }
+    live.release_permit()
+    // A pre-audio failure ends the producer, not the utterance. Keep the
+    // original binding until a single AV handoff, cancellation or timeout.
+    if done.p.receipt.failed && done.p.receipt.accepted_frames == 0 && !done.started && live.native_matches(done.key) {
+        done.purge()
+        live.fallback_only = true
+        return false
+    }
+    live.native_receipt = done.p.receipt
+    let valid = live.native_matches(done.key) && !done.p.receipt.failed
+    live.native = .Some(move done)
+    if !valid {
+        let _ = live.stage.cancel(now_ms)
+        live.cancel_native(now_ms)
+        return false
+    }
+    live.stage.apply_pcm(live.native_receipt, now_ms)
+    if live.native_receipt.finished && now_ms >= live.native_receipt.heard_complete_at_ms {
+        live.terminals.push(live.native_receipt)
+        live.revoke_native()
+    }
+    true
+}
+
+// True consumes the entire chunk (including terminal). Submit at most 400 ms
+// at a time. On backpressure, drain and retry the same unconsumed chunk.
+pub fn speech_native_push_pcm(key: SpeechNativeBinding, pcm: [f32], terminal: bool, now_ms: u64) -> bool needs { InputSystem, LibDl, std.Unsafe, AudioApi } {
+    let job: Option<SpeechNativeBridge> = .None
+    let gate = 0u64
+    speech_with() { mut live =>
+        // A delayed HUD drain or callback must not cancel a newer owner.
+        if live.native_key.generation == 0 || key.generation < live.native_key.generation { return }
+        if !live.native_matches(key) {
+            let _ = live.stage.cancel(now_ms)
+            live.cancel_native(now_ms)
+            return
+        }
+        if live.native.is_none() { return }
+        job = std.mem.take(mut live.native)
+        gate = std.hot.box_new_shared(key)
+        live.native_gate = gate
+    }
+    let .Some(b) = move job else { return false }
+    let consumed = b.step(key, gate, pcm, terminal, now_ms)
+    let back: Option<SpeechNativeBridge> = .Some(move b)
+    let current = false
+    speech_with() { mut live =>
+        let .Some(done) = move std.mem.take(mut back) else { return }
+        current = live.return_native(move done, now_ms)
+    }
+    if move back is .Some(stale) { stale.purge() }
+    current && consumed
+}
+
+pub fn speech_native_drain(key: SpeechNativeBinding, now_ms: u64) -> bool needs { InputSystem, LibDl, std.Unsafe, AudioApi } {
+    speech_native_push_pcm(key, [], false, now_ms)
+}
+
+pub fn speech_native_flush(key: SpeechNativeBinding, now_ms: u64) -> bool needs { LibDl, std.Unsafe, AudioApi } {
+    speech_audio_access() { mut live =>
+        if key.generation == 0 || live.native_key != key { return }
+        let _ = live.stage.cancel(now_ms)
+        live.cancel_native(now_ms)
+    }
 }
 
 // A cancelled writer may still call its block after stop returns. Quarantine
@@ -364,7 +710,12 @@ fn speech_pcm_release_pair(synth: u64, utterance: u64, terminal: bool) needs { L
 }
 
 fn SpeechLive.begin_pcm(mut live: SpeechLive, rt: ObjcRt, utterance_id: u64, now_ms: u64) -> u64 needs { LibDl, ObjcApi, std.Unsafe } {
-    let .Some((rate, ring_generation)) = speech_pcm_output(live.capture_id) else { return 0 }
+    let output = speech_pcm_output(live.capture_id) ?? return 0
+    live.begin_pcm_on(rt, utterance_id, now_ms, output)
+}
+
+priv fn SpeechLive.begin_pcm_on(mut live: SpeechLive, rt: ObjcRt, utterance_id: u64, now_ms: u64, output: (u32, u64)) -> u64 needs { LibDl, ObjcApi, std.Unsafe } {
+    let (rate, ring_generation) = output
     if rate == 0 || utterance_id == 0 { return 0 }
     if !live.queue_ready {
         live.queue = speech_pcm_queue_new(rt)
@@ -385,6 +736,7 @@ fn SpeechLive.next_receipt(mut live: SpeechLive) -> Option<SpeechPcmReceipt> {
         let receipt = live.terminals.remove(0) catch { NotFound { .. } => return .None }
         return .Some(receipt)
     }
+    if live.native_key.generation != 0 && !live.native_receipt.finished { return .Some(live.native_receipt) }
     if live.pcm.generation == 0 || live.pcm.receipt.finished { return .None }
     .Some(live.pcm.receipt)
 }
@@ -498,9 +850,34 @@ priv fn speech_access(work: (mut SpeechLive) -> ()) -> bool needs { LibDl } {
     true
 }
 
+// Only one caller may own a deferred native flush. While it is outside S,
+// native_flush blocks both routes, including AV fallback and replacement.
 @inline
-priv fn speech_with(work: (mut SpeechLive) -> ()) needs { LibDl } {
-    let _ = speech_access(work)
+priv fn speech_audio_access(work: (mut SpeechLive) -> ()) -> bool needs { LibDl, std.Unsafe, AudioApi } {
+    let capture = 0u64
+    let busy = false
+    let retiring = false
+    let ok = speech_access() { mut live =>
+        work(mut live)
+        retiring = live.native_retiring.generation != 0
+        if live.native_flush == 0 { return }
+        if live.native_flushing { busy = true; return }
+        live.native_flushing = true
+        capture = live.native_flush
+    }
+    if !ok || busy { return false }
+    if capture == 0 { return !retiring }
+    let flushed = audio_playback_flush_checked(capture) != .Busy
+    let saved = speech_access() { mut live =>
+        live.native_flushing = false
+        if flushed { live.native_flush = 0 }
+    }
+    saved && flushed && !retiring
+}
+
+@inline
+priv fn speech_with(work: (mut SpeechLive) -> ()) needs { LibDl, std.Unsafe, AudioApi } {
+    let _ = speech_audio_access(work)
 }
 
 fn SpeechLive.prepare(mut live: SpeechLive, rt: ObjcRt) -> bool needs { LibDl, ObjcApi } {
@@ -527,7 +904,7 @@ priv fn speech_stop(synth: u64) needs { LibDl, ObjcApi } {
 fn speech_set_capture_live(id: u64) needs { LibDl, CoreSysApi, ObjcApi, AudioApi, std.Unsafe } {
     speech_with() { mut live =>
         if live.capture_id == id { return }
-        if live.pcm.generation != 0 { let _ = live.flush(sys_now_ms()) }
+        if live.pcm.generation != 0 || live.native_key.generation != 0 { let _ = live.flush(sys_now_ms()) }
         live.flush_pending = false
         live.capture_id = id
     }
@@ -546,15 +923,17 @@ priv fn SpeechLive.flush_ring(mut live: SpeechLive) -> bool needs { std.Unsafe, 
 }
 
 fn SpeechLive.stop_backend(mut live: SpeechLive, now_ms: u64) needs { LibDl, ObjcApi, std.Unsafe, AudioApi } {
-    if live.pcm.generation != 0 { live.end_pcm(true, now_ms) }
+    if live.native_key.generation != 0 { live.cancel_native(now_ms) }
+    else if live.pcm.generation != 0 { live.end_pcm(true, now_ms) }
     else { speech_stop(live.synth) }
 }
 
 fn SpeechLive.flush(mut live: SpeechLive, now_ms: u64) -> bool needs { LibDl, ObjcApi, std.Unsafe, AudioApi } {
+    live.discard_replacement(now_ms)
     let _ = live.stage.cancel(now_ms)
     let pcm = live.pcm.generation != 0
     live.stop_backend(now_ms)
-    if pcm { return !live.flush_pending }
+    if pcm || live.native_flush != 0 { return !live.flush_pending }
     live.flush_ring()
 }
 
@@ -569,7 +948,7 @@ fn SpeechLive.privacy_flush(mut live: SpeechLive, privacy_epoch: u64, now_ms: u6
 
 fn speech_privacy_flush_live(privacy_epoch: u64, now_ms: u64) -> bool needs { LibDl, ObjcApi, std.Unsafe, AudioApi } {
     let flushed = true
-    let ok = speech_access() { mut live => flushed = live.privacy_flush(privacy_epoch, now_ms) }
+    let ok = speech_audio_access() { mut live => flushed = live.privacy_flush(privacy_epoch, now_ms) }
     ok && flushed
 }
 
@@ -626,40 +1005,49 @@ priv fn speech_stage_live(text: str, epoch: u64, privacy: SpeechPrivacyGate, now
 
 priv fn speech_pending_live() -> str needs { LibDl } {
     let text = ""
-    speech_with() { mut live => text = live.stage.pending_text.clone() }
+    let _ = speech_access() { mut live => text = live.stage.pending_text.clone() }
     text
 }
 
-priv fn SpeechLive.dispatch(mut live: SpeechLive, rt: ObjcRt, id: u64, clean: str, epoch: u64, privacy_epoch: u64) needs { UiSystem, std.Unsafe } {
+// Resolve the route before consuming a replacement or a one-shot fallback.
+// None means capture is busy. Never hold its lease over Q or AVFoundation.
+priv fn SpeechLive.av_output(mut live: SpeechLive) -> Option<(u32, u64)> needs { UiSystem, std.Unsafe } {
+    if live.capture_id != 0 {
+        match audio_capture_health_poll(live.capture_id) {
+            .Ready(health) => {
+                if health.duplex_status == .FullDuplexVpio { return speech_pcm_output(live.capture_id) }
+            },
+            .Busy => return .None,
+            .Closed => live.capture_id = 0,
+        }
+    }
+    .Some((0, 0))
+}
+
+priv fn SpeechLive.dispatch(mut live: SpeechLive, rt: ObjcRt, id: u64, clean: str, epoch: u64, privacy_epoch: u64, output: (u32, u64)) needs { UiSystem, std.Unsafe } {
     let now = sys_now_ms()
-    if live.flush_pending || privacy_epoch != live.stage.privacy_epoch || !live.prepare(rt) {
+    if live.native_flush != 0 || live.native_retiring.generation != 0 || live.flush_pending ||
+        privacy_epoch != live.stage.privacy_epoch || !live.prepare(rt) {
         live.reject(id, now)
         let _ = live.stage.cancel(now)
         return
     }
     let value = rt.ns_string(clean)
     let utterance = if value == 0 { 0u64 } else { rt.msg1(live.utterance, rt.sel("speechUtteranceWithString:"), value) }
-    if utterance == 0 || epoch != input_stop_epoch() || input_shortcut_edges().held || !speech_privacy_flags(rt).allows_speech() {
+    if utterance == 0 || epoch != input_stop_epoch() || input_shortcut_edges().held || !speech_privacy_live(rt).allows_speech() {
         live.reject(id, now)
         let _ = live.stage.cancel(now)
         return
     }
     // Only the initial routing decision may select the system speaker. A
     // stalled, flushed or retired writer never replays through speakUtterance:.
-    let duplex = false
-    if live.capture_id != 0 {
-        match audio_capture_health_poll(live.capture_id) {
-            .Ready(health) => duplex = health.duplex_status == .FullDuplexVpio,
-            .Busy => duplex = true,
-            .Closed => live.capture_id = 0,
-        }
-    }
-    if !duplex {
+    let (rate, _) = output
+    if rate == 0 {
         live.reject(id, now)
         rt.msg1_void(live.synth, rt.sel("speakUtterance:"), utterance)
         return
     }
-    let generation = live.begin_pcm(rt, id, now)
+    let generation = live.begin_pcm_on(rt, id, now, output)
     let block = speech_pcm_block(rt, live.queue, generation)
     if block == 0 || !speech_pcm_worker(rt, generation) {
         live.queue.invalidate(generation)
@@ -672,24 +1060,70 @@ priv fn SpeechLive.dispatch(mut live: SpeechLive, rt: ObjcRt, id: u64, clean: st
     rt.msg2_void(live.synth, rt.sel("writeUtterance:toBufferCallback:"), utterance, block)
 }
 
-fn speech_bind_confirm_prompt_live(token: u64, text: str, epoch: u64, privacy: SpeechPrivacyGate, now_ms: u64) -> bool needs { UiSystem, std.Unsafe } {
-    let bound = false
-    speech_with() { mut live =>
-        // An asynchronous stop on an older synth must not count as this prompt starting.
-        if privacy.privacy_epoch == live.stage.privacy_epoch {
-            if live.pcm.generation != 0 { live.end_pcm(true, now_ms) }
+priv fn SpeechLive.discard_replacement(mut live: SpeechLive, now_ms: u64) {
+    let .Some(request) = move std.mem.take(mut live.replacement) else { return }
+    if request.id == 0 { live.reject_next(now_ms) } else { live.reject(request.id, now_ms) }
+}
+
+// Phase two runs under a fresh S lease. A poll may win this race, but only
+// one caller can take the request. No new writer can bind during the flush.
+priv fn speech_resume_replacement(now_ms: u64) needs { UiSystem, std.Unsafe } {
+    let rt = ObjcRt.open()
+    rt.with_pool() {
+        speech_with() { mut live =>
+            if live.native_flush != 0 || live.native_retiring.generation != 0 || live.flush_pending || live.replacement.is_none() { return }
+            let output = live.av_output() ?? return
+            let .Some(request) = move std.mem.take(mut live.replacement) else { return }
+            if request.token is .Some(token) {
+                let id = live.stage.next_id
+                let clean = live.stage.bind_confirm(token, request.text, request.epoch, request.privacy, now_ms)
+                if clean is .Some(words) { live.dispatch(rt, id, words, request.epoch, request.privacy.privacy_epoch, output) }
+                else if live.stage.next_id == id { live.reject_next(now_ms) }
+                else { live.reject(id, now_ms) }
+            } else {
+                let id = if request.id == 0 { live.stage.next_id } else { request.id }
+                live.submit(rt, id, request.text, request.epoch, request.privacy, now_ms, output)
+            }
+        }
+    }
+}
+
+// Phase one invalidates the old owner. speech_audio_access performs the
+// checked capture flush outside S. Busy leaves the request for the HUD tick.
+priv fn speech_replace_live(id: u64, token: Option<u64>, text: str, epoch: u64, privacy: SpeechPrivacyGate, now_ms: u64) -> bool needs { UiSystem, std.Unsafe } {
+    let accepted = false
+    let ready = speech_audio_access() { mut live =>
+        if id == 0 && token.is_none() && (live.stage.pending_text != text || live.stage.pending_epoch != epoch) { return }
+        if token.is_some() && !live.stage.enabled { return }
+        accepted = true
+        let clean = if speech_fits(text) { speech_clean(text) } else { "" }
+        if privacy.privacy_epoch != live.stage.privacy_epoch || epoch != live.stage.epoch || !privacy.allows_speech() ||
+            clean.is_empty() || (token.is_none() && clean == live.stage.last_spoken_text) {
+            if !privacy.allows_speech() && privacy.privacy_epoch == live.stage.privacy_epoch { let _ = live.flush(now_ms) }
+            if token.is_some() && live.stage.bound_token.is_none() { live.stage.bound_token = token; live.stage.bound_failed = true }
+            if id == 0 { live.reject_next(now_ms) } else { live.reject(id, now_ms) }
+            return
+        }
+        // A retry of a ledger-owned request still waiting for capture must
+        // not produce both a rejection and a successful receipt for one ID.
+        if live.replacement is .Some(previous) && id != 0 && previous.id == id { return }
+        live.discard_replacement(now_ms)
+        let _ = live.stage.cancel(now_ms)
+        live.stop_backend(now_ms)
+        if token.is_some() {
+            // A pending prompt is a tombstone, never authority to approve.
+            live.stage.bound_token = token
+            live.stage.bound_failed = true
             live.release_synth()
         }
-        let id = live.stage.next_id
-        let clean = live.stage.bind_confirm(token, text, epoch, privacy, now_ms)
-        bound = live.stage.bound_token == .Some(token)
-        if clean is .Some(words) {
-            let rt = ObjcRt.open()
-            rt.with_pool() { live.dispatch(rt, id, words, epoch, privacy.privacy_epoch) }
-        } else if live.stage.next_id == id { live.reject_next(now_ms) }
-        else { live.reject(id, now_ms) }
+        live.replacement = .Some(SpeechReplacement { id, token, text: move clean, epoch, privacy })
     }
-    bound
+    if ready && accepted { speech_resume_replacement(now_ms) }
+    accepted
+}
+
+fn speech_bind_confirm_prompt_live(token: u64, text: str, epoch: u64, privacy: SpeechPrivacyGate, now_ms: u64) -> bool needs { UiSystem, std.Unsafe } {
+    speech_replace_live(0, .Some(token), text, epoch, privacy, now_ms)
 }
 
 priv fn speech_check_confirm_approval_live(token: u64, onset_ms: u64, at_ms: u64, physical_input: bool, speech_echo: bool) -> bool needs { LibDl } {
@@ -700,12 +1134,14 @@ priv fn speech_check_confirm_approval_live(token: u64, onset_ms: u64, at_ms: u64
 
 fn speech_deny_confirm_live(token: u64, onset_ms: u64, at_ms: u64, physical_input: bool) needs { LibDl, ObjcApi, AudioApi, std.Unsafe } {
     speech_with() { mut live =>
+        if live.replacement is .Some(request) && request.token == .Some(token) { live.discard_replacement(at_ms) }
         if live.stage.deny_confirm(token, onset_ms, at_ms, physical_input) { live.stop_backend(at_ms) }
     }
 }
 
 fn speech_retire_confirm_prompt_live(token: u64, now_ms: u64) needs { LibDl, ObjcApi } {
-    speech_with() { mut live =>
+    let _ = speech_access() { mut live =>
+        if live.replacement is .Some(request) && request.token == .Some(token) { live.discard_replacement(now_ms) }
         if !live.stage.retire_confirm(token, now_ms) { return }
         // The token-retirement caller holds no raw audio capability. Invalidate
         // immediately and let the already-running pump perform the checked flush.
@@ -721,41 +1157,26 @@ fn speech_retire_confirm_prompt_live(token: u64, now_ms: u64) needs { LibDl, Obj
 // PTT interrupts audio, but a press after completion may answer inside the tail.
 fn speech_interrupt_live(now_ms: u64) needs { LibDl, ObjcApi, AudioApi, std.Unsafe } {
     speech_with() { mut live =>
+        live.discard_replacement(now_ms)
         if live.stage.interrupt_playback(now_ms) { live.stop_backend(now_ms) }
     }
 }
 
-fn SpeechLive.submit(mut live: SpeechLive, rt: ObjcRt, id: u64, text: str, epoch: u64, privacy: SpeechPrivacyGate, now_ms: u64) needs { UiSystem, std.Unsafe } {
-    let replace = live.stage.speaking() || live.pcm.generation != 0
+fn SpeechLive.submit(mut live: SpeechLive, rt: ObjcRt, id: u64, text: str, epoch: u64, privacy: SpeechPrivacyGate, now_ms: u64, output: (u32, u64)) needs { UiSystem, std.Unsafe } {
     let .Some((_, clean)) = live.stage.commit_final(text, epoch, privacy, now_ms) else {
         if !privacy.allows_speech() && privacy.privacy_epoch == live.stage.privacy_epoch { let _ = live.flush(now_ms) }
         live.reject(id, now_ms)
         return
     }
-    if replace { live.stop_backend(now_ms) }
     live.stage.active_id = id
-    live.dispatch(rt, id, clean, epoch, privacy.privacy_epoch)
+    live.dispatch(rt, id, clean, epoch, privacy.privacy_epoch, output)
 }
 
 // A host with its own ledger must supply its SpeakImmediate ID rather than
 // guess the next local SpeechStage ID. False means no owner could accept it.
 pub fn speech_pcm_dispatch_live(utterance_id: u64, text: str, epoch: u64, privacy: SpeechPrivacyGate, now_ms: u64) -> bool needs { UiSystem, std.Unsafe } {
     if utterance_id == 0 { return false }
-    let rt = ObjcRt.open()
-    let accepted = false
-    rt.with_pool() {
-        speech_with() { mut live =>
-            accepted = true
-            // Never let a ledger credit the suffix of a clipped utterance.
-            let count = 0u64
-            for _ in text.chars() {
-                count += 1
-                if count > 240 { live.reject(utterance_id, now_ms); return }
-            }
-            live.submit(rt, utterance_id, text, epoch, privacy, now_ms)
-        }
-    }
-    accepted
+    speech_replace_live(utterance_id, .None, text, epoch, privacy, now_ms)
 }
 
 // Only consume the candidate still owned by this epoch. PTT can cancel it
@@ -763,19 +1184,33 @@ pub fn speech_pcm_dispatch_live(utterance_id: u64, text: str, epoch: u64, privac
 priv fn speech_speak_live(text: str, epoch: u64, privacy: SpeechPrivacyGate, now_ms: u64) needs { UiSystem, std.Unsafe } {
     if !privacy.allows_speech() { speech_flush_live(now_ms); return }
     if text.is_empty() { return }
-    let rt = ObjcRt.open()
-    rt.with_pool() {
-        speech_with() { mut live =>
-            if live.stage.pending_text != text || live.stage.pending_epoch != epoch { return }
-            let id = live.stage.next_id
-            live.submit(rt, id, text, epoch, privacy, now_ms)
-        }
-    }
+    let _ = speech_replace_live(0, .None, text, epoch, privacy, now_ms)
 }
 
-pub fn speech_poll_live(now_ms: u64) -> bool needs { LibDl, ObjcApi, std.Unsafe, AudioApi } {
+pub fn speech_poll_live(now_ms: u64) -> bool needs { UiSystem, std.Unsafe } {
     let protected = false
-    speech_with() { mut live =>
+    let retry = false
+    let native = SpeechNativeBinding {}
+    let ready = speech_audio_access() { mut live =>
+        if live.replacement.is_some() {
+            if live.flush_pending { let _ = live.flush_ring() }
+            protected = true
+            retry = true
+            return
+        }
+        if live.fallback_only {
+            if draw_age(now_ms, live.stage.started_at_ms) >= SPEECH_START_TIMEOUT_MS {
+                let _ = live.stage.cancel(now_ms)
+                live.cancel_native(now_ms)
+            }
+            protected = true
+            return
+        }
+        if live.native_key.generation != 0 || live.native_flush != 0 {
+            native = live.native_key
+            protected = true
+            return
+        }
         if live.flush_pending { let _ = live.flush_ring() }
         speech_pcm_pump_once(mut live, now_ms)
         protected = live.flush_pending || live.pcm.generation != 0 || !live.stage.pending_text.is_empty() || (live.stage.bound_token.is_some() && !live.stage.bound_failed)
@@ -786,6 +1221,8 @@ pub fn speech_poll_live(now_ms: u64) -> bool needs { LibDl, ObjcApi, std.Unsafe,
         if live.stage.poll_status(speaking, now_ms) { speech_stop(synth) }
         protected = protected || live.stage.speaking()
     }
+    if retry && ready { speech_resume_replacement(now_ms) }
+    if native.generation != 0 { let _ = speech_native_drain(native, now_ms) }
     protected
 }
 

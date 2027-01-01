@@ -234,6 +234,12 @@ priv struct HybridMoeBatchPipes {
     dense4: MetalPipe
     dense6: MetalPipe
     dense32: MetalPipe
+    simd4: MetalPipe
+    simd6: MetalPipe
+    group_routes: MetalPipe
+    group_gate_up: MetalPipe
+    group_down4: MetalPipe
+    group_down6: MetalPipe
     conv: MetalPipe
     prep: MetalPipe
     delta: MetalPipe
@@ -249,7 +255,11 @@ priv struct HybridMoeBatchPipes {
 priv fn HybridMoeBackboneArena.batch_pipelines(mut a: HybridMoeBackboneArena, g: MetalGpu) -> HybridMoeBatchPipes needs { MetalSystem, std.Unsafe } fails { MetalError } {
     HybridMoeBatchPipes {
         dense4: a.pipe(g, "hybrid_moe_gemm_q4", 256)?, dense6: a.pipe(g, "hybrid_moe_gemm_q6", 256)?,
-        dense32: a.pipe(g, "hybrid_moe_gemm_f32", 256)?, conv: a.pipe(g, "hybrid_moe_batch_conv")?,
+        dense32: a.pipe(g, "hybrid_moe_gemm_f32", 256)?,
+        simd4: a.pipe(g, "hybrid_moe_simd_q4", 128)?, simd6: a.pipe(g, "hybrid_moe_simd_q6", 128)?,
+        group_routes: a.pipe(g, "hybrid_moe_group_routes", 256)?, group_gate_up: a.pipe(g, "hybrid_moe_group_gate_up_q4")?,
+        group_down4: a.pipe(g, "hybrid_moe_group_down_q4")?, group_down6: a.pipe(g, "hybrid_moe_group_down_q6")?,
+        conv: a.pipe(g, "hybrid_moe_batch_conv")?,
         prep: a.pipe(g, "hybrid_moe_batch_prep")?, delta: a.pipe(g, "hybrid_moe_batch_delta")?,
         rope: a.pipe(g, "hybrid_moe_batch_rope")?, attn: a.pipe(g, "hybrid_moe_batch_attn_256", 256)?,
         router: a.pipe(g, "hybrid_moe_batch_router")?, expert4: a.pipe(g, "hybrid_moe_batch_expert_q4")?,
@@ -322,12 +332,19 @@ priv struct HybridMoeBackboneScratch {
     scores: MetalBuf
     ids: MetalBuf
     probs: MetalBuf
+    perm: MetalBuf
+    tiles: MetalBuf
     activations: MetalBuf
     shared_act: MetalBuf
     shared_score: MetalBuf
     routed: MetalBuf
     partials: MetalBuf
     logits: MetalBuf
+}
+
+// At most seven unused lanes per expert and at least one route per tile.
+priv fn hybrid_moe_tile_cap(routes: u32) -> u32 {
+    std.num.min(routes, (routes + 7 * 256) / 8)
 }
 
 priv fn HybridMoeBackboneArena.scratch(mut a: HybridMoeBackboneArena, g: MetalGpu, d: HybridMoeBackboneSpec) -> HybridMoeBackboneScratch needs { MetalSystem } fails { MetalError } {
@@ -342,6 +359,7 @@ priv fn HybridMoeBackboneArena.scratch(mut a: HybridMoeBackboneArena, g: MetalGp
     let kv = rows * (d.kv_heads * d.head_dim).to_u64()
     let channels = rows * d.channels().to_u64()
     let k = rows * d.top_k.to_u64()
+    let routes = if d.experts == 256 && d.top_k == 8 { k } else { 1u64 }
     let shared = rows * d.shared_dim.to_u64()
     let partials = HYBRID_MOE_KV_SHARDS.to_u64() * d.q_heads.to_u64() * 258
     if w > 0xffffffff || values > 0xffffffff || 2 * q > 0xffffffff || k > 0xffffffff || k > 0xffffffff / d.width.to_u64() {
@@ -355,6 +373,7 @@ priv fn HybridMoeBackboneArena.scratch(mut a: HybridMoeBackboneArena, g: MetalGp
         gate: a.alloc(g, std.num.max(values, q))?, alpha: a.alloc(g, h)?, beta_raw: a.alloc(g, h)?,
         decay: a.alloc(g, h)?, beta: a.alloc(g, h)?, recurrent: a.alloc(g, values)?,
         scores: a.alloc(g, std.num.max(128u64, rows * d.experts.to_u64()))?, ids: a.alloc(g, k)?, probs: a.alloc(g, k)?,
+        perm: a.alloc(g, routes)?, tiles: a.alloc(g, 4 * hybrid_moe_tile_cap(routes.to_u32()).to_u64())?,
         activations: a.alloc(g, k * d.ffn_dim.to_u64())?,
         shared_act: a.alloc(g, shared)?, shared_score: a.alloc(g, rows)?,
         routed: a.alloc(g, k * d.width.to_u64())?, partials: a.alloc(g, partials)?,
@@ -398,6 +417,8 @@ pub struct HybridMoeBackboneState {
     /// Next text RoPE position. Embeddings can advance or reset this independently.
     pub pos: u64
     priv readback: Vec<f32>
+    // Published output_norm rows in arena-owned scratch.norm, zero if invalid.
+    priv norm_rows: u64 = 0
     priv committed_len: u64
     pub rng_state: u64
     pub privacy_epoch: u64
@@ -425,12 +446,25 @@ pub fn HybridMoeBackboneState.new(move m: HybridMoeMetal, move spec: HybridMoeBa
     let ring = Vec.filled(HYBRID_MOE_CHECKPOINT_SLOTS, HybridMoeBackboneCheckpoint.default())
     let residency = m.gpu.resident(plan.segments)?
     HybridMoeBackboneState {
-        readback: Vec.filled(spec.vocab.to_u64(), 0.0f32), residency, pos: 0, committed_len: 0, rng_state: seed, privacy_epoch, metal: move m, spec: move spec, arena: move arena,
+        readback: Vec.filled(spec.vocab.to_u64(), 0.0f32),
+        residency, pos: 0, committed_len: 0, rng_state: seed, privacy_epoch, metal: move m, spec: move spec, arena: move arena,
         pipes: move pipes, scratch: move scratch, ring: move ring, serial: 0, purge_pending: false
     }
 }
 
+/// Copy the last output_norm row on demand, before vocabulary projection.
+/// The caller owns and must scrub the copy. Returns .None after restore, purge,
+/// a failed read, or a submission that may have overwritten the previous row.
+pub fn HybridMoeBackboneState.last_hidden(s: HybridMoeBackboneState) -> Option<Vec<f32>> needs { MetalSystem } {
+    if s.norm_rows == 0 || s.purge_pending { return .None }
+    let width = s.spec.width.to_u64()
+    let hidden = Vec.filled(width, 0.0f32)
+    s.scratch.norm.read_f32((s.norm_rows - 1) * width * 4, mut hidden) ?? return .None
+    .Some(move hidden)
+}
+
 pub fn HybridMoeBackboneState.release(mut s: HybridMoeBackboneState) needs { MetalSystem } {
+    s.norm_rows = 0
     std.mem.volatile_zero_slice(mut s.readback)
     s.metal.gpu.release_residency(s.residency)
     s.arena.release()
@@ -669,17 +703,21 @@ priv fn HybridMoeBackboneState.encode(s: HybridMoeBackboneState, e: MetalEnc, to
     }
 }
 
-// One group per weight row, one SIMD group per eight input tokens. The
-// shared expert's up pass consumes its gate in place after a barrier.
+// K-quant rows are validated as complete 256-column blocks. Small batches
+// and F32 use the original row kernel. Both paths can consume a gate in place.
 priv fn HybridMoeBackboneWeight.gemm(w: HybridMoeBackboneWeight, e: MetalEnc, p: HybridMoeBatchPipes,
     x: MetalBuf, y: MetalBuf, rows: u32, cols: u32, count: u32, multiply_gate: bool = false) needs { MetalSystem } fails { MetalError } {
-    e.pipeline(if w.dtype == fall.core.GGUF_TYPE_Q4_K { p.dense4 }
-        else if w.dtype == fall.core.GGUF_TYPE_Q6_K { p.dense6 } else { p.dense32 })
+    let q4 = w.dtype == fall.core.GGUF_TYPE_Q4_K
+    let q6 = w.dtype == fall.core.GGUF_TYPE_Q6_K
+    let tiled = count >= 8 && (q4 || q6)
+    e.pipeline(if tiled { if q4 { p.simd4 } else { p.simd6 } }
+        else if q4 { p.dense4 } else if q6 { p.dense6 } else { p.dense32 })
     w.bind(e, 0)?
     e.buffer(1, x, 0)?
     e.buffer(2, y, 0)?
     e.u32s(3, [rows, cols, count, if multiply_gate { 1u32 } else { 0u32 }])?
-    e.dispatch(rows, 1, 1, ((count + 7) / 8) * 32, 1, 1)?
+    if tiled { e.dispatch((rows + 63) / 64, (count + 31) / 32, 1, 128, 1, 1)? }
+    else { e.dispatch(rows, 1, 1, ((count + 7) / 8) * 32, 1, 1)? }
 }
 
 priv fn HybridMoeBackboneState.batch_delta(s: HybridMoeBackboneState, e: MetalEnc, a: HybridMoeBackboneDelta,
@@ -792,6 +830,41 @@ priv fn HybridMoeBackboneWeight.batch_expert(w: HybridMoeBackboneWeight, e: Meta
     e.dispatch(if q4 { (rows + 3) / 4 } else { rows }, k, count, 32, 1, 1)?
 }
 
+// The permutation only changes execution order. Scatter into route order
+// so the existing residual still sums ranks deterministically per token.
+priv fn HybridMoeBackboneState.grouped_experts(s: HybridMoeBackboneState, e: MetalEnc, l: HybridMoeLayerWeights, count: u32) needs { MetalSystem } fails { MetalError } {
+    let d = s.spec
+    let p = s.pipes.batch
+    let t = s.scratch
+    let routes = count * d.top_k
+    let cap = hybrid_moe_tile_cap(routes)
+    e.pipeline(p.group_routes)
+    e.buffer(0, t.ids, 0)?
+    e.buffer(1, t.perm, 0)?
+    e.buffer(2, t.tiles, 0)?
+    e.u32s(3, [routes, cap])?
+    e.dispatch(1, 1, 1, 256, 1, 1)?
+    e.barrier()
+    e.pipeline(p.group_gate_up)
+    l.gate.bind(e, 0)?
+    l.up.bind(e, 1)?
+    e.buffer(2, t.norm, 0)?
+    e.buffer(3, t.perm, 0)?
+    e.buffer(4, t.tiles, 0)?
+    e.buffer(5, t.activations, 0)?
+    e.u32s(6, [d.ffn_dim, d.width, d.top_k])?
+    e.dispatch(d.ffn_dim / 4, 1, cap, 32, 1, 1)?
+    e.barrier()
+    e.pipeline(if l.down.dtype == fall.core.GGUF_TYPE_Q4_K { p.group_down4 } else { p.group_down6 })
+    l.down.bind(e, 0)?
+    e.buffer(1, t.activations, 0)?
+    e.buffer(2, t.perm, 0)?
+    e.buffer(3, t.tiles, 0)?
+    e.buffer(4, t.routed, 0)?
+    e.u32s(5, [d.width, d.ffn_dim, d.top_k])?
+    e.dispatch(d.width / 4, 1, cap, 32, 1, 1)?
+}
+
 priv fn HybridMoeBackboneState.batch_ffn(s: HybridMoeBackboneState, e: MetalEnc, l: HybridMoeLayerWeights, count: u32) needs { MetalSystem } fails { MetalError } {
     let d = s.spec
     let p = s.pipes.batch
@@ -808,12 +881,18 @@ priv fn HybridMoeBackboneState.batch_ffn(s: HybridMoeBackboneState, e: MetalEnc,
     e.dispatch(count, 1, 1, 32, 1, 1)?
     l.shared_up.gemm(e, p, t.norm, t.shared_act, d.shared_dim, d.width, count, true)?
     e.barrier()
-    l.gate.batch_expert(e, p, t, d.ffn_dim, d.width, d.top_k, count, 0)?
     l.shared_down.gemm(e, p, t.shared_act, t.projected, d.width, d.shared_dim, count)?
-    e.barrier()
-    l.up.batch_expert(e, p, t, d.ffn_dim, d.width, d.top_k, count, 1)?
-    e.barrier()
-    l.down.batch_expert(e, p, t, d.width, d.ffn_dim, d.top_k, count, 2)?
+    if d.experts == 256 && d.top_k == 8 && count <= 64 && d.ffn_dim % 4 == 0 && d.width % 4 == 0 &&
+        l.gate.dtype == fall.core.GGUF_TYPE_Q4_K && l.up.dtype == fall.core.GGUF_TYPE_Q4_K &&
+        (l.down.dtype == fall.core.GGUF_TYPE_Q4_K || l.down.dtype == fall.core.GGUF_TYPE_Q6_K) {
+        s.grouped_experts(e, l, count)?
+    } else {
+        l.gate.batch_expert(e, p, t, d.ffn_dim, d.width, d.top_k, count, 0)?
+        e.barrier()
+        l.up.batch_expert(e, p, t, d.ffn_dim, d.width, d.top_k, count, 1)?
+        e.barrier()
+        l.down.batch_expert(e, p, t, d.width, d.ffn_dim, d.top_k, count, 2)?
+    }
     e.barrier()
 }
 
@@ -892,6 +971,7 @@ priv fn hybrid_moe_check_serial(mut metal: HybridMoeBackboneState, token: u32) n
     if metal.pos != 0 || token >= metal.spec.vocab { fail MetalError { message: "Invalid serial probe" } }
     // An unpublished serial command writes only the inactive state and KV tail.
     let serial = metal.metal.gpu.begin_serial()?
+    metal.norm_rows = 0
     let rec = 0u64
     let kv = 0u64
     metal.encode(serial, .Some(token), 0, false, true, mut rec, mut kv, metal.spec.layers.len())?
@@ -922,6 +1002,8 @@ priv fn HybridMoeBackboneState.advance(mut s: HybridMoeBackboneState, token: Opt
 }
 
 priv fn HybridMoeBackboneState.publish_n(mut s: HybridMoeBackboneState, position: u32, count: u64) {
+    // Both encoders finish in norm, including fused greedy and non-readout chunks.
+    s.norm_rows = count
     // No fallible operations after this point. A failed command only touched
     // inactive recurrent buffers and the uncommitted tail of each KV cache.
     for i in 0..s.arena.rec.len() { s.arena.rec[i].publish() }
@@ -1013,6 +1095,7 @@ pub fn HybridMoeBackboneState.step_token_profiled(mut s: HybridMoeBackboneState,
 
 priv fn HybridMoeBackboneState.run_step(mut s: HybridMoeBackboneState, token: Option<u32>, position: u32, forced: bool,
     readout: bool, greedy: bool, profile: bool, now: () -> u64) -> (Vec<f32>, HybridMoeStepProfile) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    s.norm_rows = 0
     let t0 = now()
     let (first, last) = s.submit(token, position, forced, readout, greedy, profile)?
     let t1 = now()
@@ -1037,6 +1120,7 @@ pub fn HybridMoeBackboneState.step_embedding(mut s: HybridMoeBackboneState, emb:
     s.require_room(1, pos)?
     if emb.len() != s.spec.width.to_u64() { fail MetalError { message: "Invalid backbone embedding width" } }
     let bytes = Vec.with_capacity<u8>(emb.len() * 4)
+    defer std.mem.volatile_zero_slice(mut bytes)
     for value in emb {
         if !value.is_finite() { fail MetalError { message: "Nonfinite backbone embedding" } }
         bytes.push_u32_le(value.to_bits())
@@ -1090,6 +1174,7 @@ priv fn HybridMoeBackboneState.prefill_chunk(mut s: HybridMoeBackboneState, toke
     }
     let e = s.metal.gpu.begin()?
     s.encode_batch(e, tokens, count.to_u32(), position, readout)?
+    s.norm_rows = 0
     e.commit()
     let _ = e.wait()?
     let logits = if readout { s.read_logits()? } else { [] }
@@ -1203,6 +1288,8 @@ pub fn HybridMoeBackboneState.restore(mut s: HybridMoeBackboneState, checkpoint_
         r.saved_conv[slot].copy_to(0, r.conv_b, 0, r.conv_b.length)?
     }
     for i in 0..s.arena.rec.len() { s.arena.rec[i].publish() }
+    // A checkpoint restores the prefix, not the discarded continuation's tap.
+    s.norm_rows = 0
     s.committed_len = c.committed_len
     for i in 0..s.ring.len() {
         if s.ring[i].committed_len > c.committed_len { s.ring[i] = HybridMoeBackboneCheckpoint.default() }
@@ -1223,6 +1310,7 @@ pub fn HybridMoeBackboneState.purge_privacy(mut s: HybridMoeBackboneState, new_p
         .None
     } catch { MetalError { message } => .Some(move message) }
     std.mem.volatile_zero_slice(mut s.readback)
+    s.norm_rows = 0
     s.privacy_epoch = new_privacy_epoch
     for i in 0..s.ring.len() { s.ring[i] = HybridMoeBackboneCheckpoint.default() }
     s.pos = 0

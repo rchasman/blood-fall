@@ -1,0 +1,193 @@
+namespace fall.macos
+
+// Single thread for phase prefixes; all other kernels use groups of 128.
+// Conv uses ceil(rows/32) * ceil(output channels/32)
+// groups. Other grids count elements, samples (NSF and ISTFT), or STFT frames.
+priv fn omni_vocoder_msl() -> str {
+    r#"
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void omni_vocoder_conv(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
+                              device const float *b [[buffer(2)]], device float *out [[buffer(3)]],
+                              constant uint *p [[buffer(4)]], uint gid [[thread_position_in_grid]]) {
+    uint rows = p[1], channels = p[2], cols = p[3], taps = p[4];
+    uint tiles = (cols + 31) / 32, group = gid / 128, tid = gid % 128;
+    uint row0 = group / tiles * 32, col0 = group % tiles * 32;
+    if (row0 >= rows) return;
+    uint y = (tid / 64) * 16, z = (tid / 32 % 2) * 16;
+    threadgroup float a[32][32], weights[32][32];
+    simdgroup_float8x8 acc[2][2];
+    for (uint i = 0; i < 2; ++i)
+        for (uint j = 0; j < 2; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float,8,8>(0.0f);
+
+    // Gather only the current patch tile. The reduction axis follows GGUF
+    // [channel][tap] order so each SIMD group reads contiguous weights.
+    uint width = channels * taps, lane = tid % 32;
+    for (uint base = 0; base < width; base += 32) {
+        uint k = base + lane, c = k / taps, offset = k % taps * p[5] - p[8];
+        for (uint r = tid / 32; r < 32; r += 4) {
+            uint t = row0 + r, o = col0 + r, src = t * p[6] + offset;
+            // Unsigned underflow rejects left padding in the same bounds check.
+            a[r][lane] = t < rows && k < width && src < p[0] * p[7]
+                ? x[(src / p[7]) * channels + c] : 0.0f;
+            weights[r][lane] = o < cols && k < width ? w[o * width + k] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (uint k0 = 0; k0 < 32; k0 += 8) {
+            simdgroup_float8x8 a0, a1, w0, w1;
+            simdgroup_load(a0, &a[y][k0], 32);
+            simdgroup_load(a1, &a[y+8][k0], 32);
+            simdgroup_load(w0, &weights[z][k0], 32, ulong2(0), true);
+            simdgroup_load(w1, &weights[z+8][k0], 32, ulong2(0), true);
+            simdgroup_multiply_accumulate(acc[0][0], a0, w0, acc[0][0]);
+            simdgroup_multiply_accumulate(acc[0][1], a0, w1, acc[0][1]);
+            simdgroup_multiply_accumulate(acc[1][0], a1, w0, acc[1][0]);
+            simdgroup_multiply_accumulate(acc[1][1], a1, w1, acc[1][1]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint i = 0; i < 2; ++i)
+        for (uint j = 0; j < 2; ++j)
+            simdgroup_store(acc[i][j], &a[y+8*i][z+8*j], 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint o = col0 + lane;
+    if (o >= cols) return;
+    for (uint r = tid / 32; r < 32 && row0 + r < rows; r += 4) {
+        float v = a[r][lane] + b[o];
+        if (p[9] == 1 && v < 0.0f) v = exp(v) - 1.0f;
+        if (p[9] == 2) v = abs(v);
+        out[(row0 + r) * cols + o] = v;
+    }
+}
+
+kernel void omni_vocoder_point(device const float *x [[buffer(0)]], device float *out [[buffer(1)]],
+                               device const float *alpha [[buffer(2)]], constant uint *p [[buffer(3)]],
+                               uint gid [[thread_position_in_grid]]) {
+    if (gid >= p[0]) return;
+    // Reflection adds one row, so remap before reading the shorter input.
+    if (p[2] == 6) {
+        uint channels = p[1], row = gid / channels;
+        out[gid] = x[(row == 0 ? 1 : row - 1) * channels + gid % channels];
+        return;
+    }
+    float v = x[gid];
+    switch (p[2]) {
+        case 0: case 7: if (v < 0.0f) v *= as_type<float>(p[3]); break;
+        case 1: {
+            float a = alpha[gid % p[1]], s = sin(a * v);
+            v += s * s / (a + 1.0e-9f);
+            break;
+        }
+        case 2: v += out[gid]; break;
+        case 3: v /= 3.0f; break;
+        case 4: v = out[gid] + v / 3.0f; break;
+        case 5: break;
+    }
+    out[gid] = v;
+}
+
+// Counter-based open-interval uniforms. Indices 1..8 set the initial phases;
+// subsequent pairs belong to one (sample, harmonic), independent of dispatch.
+static inline float omni_vocoder_uniform(uint seed, uint index) {
+    uint x = seed + index;
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return (float(x >> 9) + 0.5f) / 8388608.0f;
+}
+
+// Integrate each complete ramp once, in order, with bounded phase. The
+// sample-parallel pass only needs the partial ramp inside its current segment.
+kernel void omni_vocoder_phase(device const float *f0 [[buffer(0)]], device float *prefix [[buffer(1)]],
+                               constant uint &frames [[buffer(2)]]) {
+    float cycles = 240.0f * f0[0] / 24000.0f;
+    prefix[0] = cycles;
+    for (uint j = 1; j < frames; ++j) {
+        cycles = fract(cycles + (f0[j-1] + f0[j]) / 100.0f);
+        prefix[j] = cycles;
+    }
+}
+
+kernel void omni_vocoder_nsf(device const float *f0 [[buffer(0)]], device const float *weight [[buffer(1)]],
+                             device const float *bias [[buffer(2)]], device float *out [[buffer(3)]],
+                             constant uint *p [[buffer(4)]], device const float *prefix [[buffer(5)]],
+                             uint gid [[thread_position_in_grid]]) {
+    uint frames = p[0], seed = p[1];
+    if (gid >= frames * 480) return;
+    float alpha = as_type<float>(p[2]), sigma = as_type<float>(p[3]);
+    // align_corners=false: the first 240 samples hold f0[0]. A complete
+    // 480-sample ramp integrates to 240*(left+right). Wrap after each ramp.
+    float hz = f0[0], cycles = float(min(gid + 1, 240u)) * hz / 24000.0f;
+    if (gid >= 240) {
+        uint segment = (gid - 240) / 480, n = (gid - 240) % 480 + 1;
+        cycles = prefix[segment];
+        float left = f0[segment], delta = f0[min(segment + 1, frames - 1)] - left;
+        hz = left + delta * ((float(n) - 0.5f) / 480.0f);
+        cycles += float(n) * (left + delta * (float(n) / 960.0f)) / 24000.0f;
+    }
+    bool voiced = hz > as_type<float>(p[4]);
+    float sum = bias[0];
+    for (uint h = 0; h < 9; ++h) {
+        uint i = 9 + 2 * (9 * gid + h);
+        float noise = sqrt(-2.0f * log(omni_vocoder_uniform(seed, i)))
+                    * cos(2.0f * M_PI_F * omni_vocoder_uniform(seed, i+1));
+        float phase = fract(cycles * float(h+1) + (h == 0 ? 0.0f : omni_vocoder_uniform(seed, h)));
+        float v = voiced ? alpha * sin(2.0f * M_PI_F * phase) + sigma * noise : alpha / 3.0f * noise;
+        sum += weight[h] * v;
+    }
+    out[gid] = tanh(sum);
+}
+
+static inline float omni_vocoder_hann(uint n) {
+    return 0.5f - 0.5f * cos(M_PI_F / 8.0f * float(n));
+}
+
+kernel void omni_vocoder_stft(device const float *source [[buffer(0)]], device float *out [[buffer(1)]],
+                              constant uint *p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+    uint samples = p[0];
+    if (gid > samples / 4 || samples == 0) return;
+    float windowed[16];
+    for (uint n = 0; n < 16; ++n) {
+        uint period = 2 * max(samples - 1, 1u);
+        uint t = abs(int(gid * 4 + n) - 8) % period;
+        windowed[n] = source[samples == 1 ? 0 : min(t, period - t)] * omni_vocoder_hann(n);
+    }
+    for (uint k = 0; k < 9; ++k) {
+        float re = 0.0f, im = 0.0f;
+        for (uint n = 0; n < 16; ++n) {
+            float angle = M_PI_F / 8.0f * float((k * n) % 16);
+            re += windowed[n] * cos(angle);
+            im -= windowed[n] * sin(angle);
+        }
+        out[gid * 18 + k] = re;
+        out[gid * 18 + 9 + k] = k == 0 || k == 8 ? 0.0f : im;
+    }
+}
+
+kernel void omni_vocoder_istft(device const float *x [[buffer(0)]], device float *pcm [[buffer(1)]],
+                               constant uint *p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+    if (gid >= p[0]) return;
+    uint t = gid + 8, last = min(t / 4, p[0] / 4);
+    float sum = 0.0f, norm = 0.0f;
+    for (uint frame = t / 4 - min(t / 4, 3u); frame <= last; ++frame) {
+        uint n = t - frame * 4;
+        float window = omni_vocoder_hann(n), v = 0.0f;
+        for (uint k = 0; k < 9; ++k) {
+            uint i = frame * 18 + k;
+            float mag = min(exp(x[i]), 100.0f), phase = sin(x[i+9]);
+            float angle = M_PI_F / 8.0f * float((k * n) % 16);
+            v += (k == 0 || k == 8 ? 1.0f : 2.0f) * mag * cos(angle + phase);
+        }
+        sum += window * v;
+        norm += window * window;
+    }
+    float limit = as_type<float>(p[1]);
+    pcm[gid] = clamp(sum / (16.0f * norm), -limit, limit);
+}
+"#
+}

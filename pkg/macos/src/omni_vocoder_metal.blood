@@ -1,0 +1,437 @@
+namespace fall.macos
+
+// All five exports are GGUF v3. Read only the table; the core parser checks
+// ranks, offsets, duplicate keys/names and payload bounds against the mapping.
+priv fn omni_vocoder_header(weights: MetalBuf) -> fall.core.GgufFile needs { MetalSystem } fails { MetalError } {
+    let size = std.num.min(weights.length, 65536u64)
+    while size <= 1048576 {
+        let bytes = Vec.filled(size, 0u8)
+        weights.read(0, mut bytes)?
+        match fall.core.gguf_parse_prefix(bytes, weights.length) {
+            .Ok(file) => return move file,
+            .NeedMore(next) => { size = next },
+            .Err(message) => fail MetalError { message: move message },
+        }
+    }
+    fail MetalError { message: "Oversize Token2Wav GGUF table" }
+}
+
+priv fn omni_vocoder_inventory(file: fall.core.GgufFile, arch: str, count: u64) fails { MetalError } {
+    if file.kv_str("general.architecture") != .Some(arch.clone()) || file.tensor_count() != count {
+        fail MetalError { message: "Expected $arch with $count tensors" }
+    }
+    let spans: Vec<fall.core.GgufTensor> = []
+    for name in file.tensor_names_in_order() {
+        let t = file.find_tensor(name) ?? fail MetalError { message: "Missing $name" }
+        if t.dtype != fall.core.GGUF_TYPE_F32 || t.offset % 4 != 0 { fail MetalError { message: "Expected aligned F32: $name" } }
+        for other in spans {
+            if t.offset < other.offset + other.byte_len && other.offset < t.offset + t.byte_len {
+                fail MetalError { message: "Overlapping Token2Wav tensor: $name" }
+            }
+        }
+        spans.push(t)
+    }
+}
+
+priv fn omni_vocoder_tensor(file: fall.core.GgufFile, name: str, shape: [u64]) -> u64 fails { MetalError } {
+    let t = file.find_tensor(name) ?? fail MetalError { message: "Missing Token2Wav tensor: $name" }
+    let dims = [t.d0, t.d1, t.d2, t.d3]
+    if t.n_dims.to_u64() != shape.len() { fail MetalError { message: "Wrong rank: $name" } }
+    for i in 0..shape.len() {
+        if dims[i] != shape[i] { fail MetalError { message: "Wrong shape: $name" } }
+    }
+    t.offset
+}
+
+@derive(Copy)
+priv struct OmniVocoderLayer {
+    weight: u64, bias: u64, kernel: u32, input: u32, output: u32
+}
+
+// GGUF's fastest dimension comes first. Rank two is a dense layer, equivalent
+// to a width-one convolution. Rank one is only used for normalization checks.
+priv fn omni_vocoder_layer(file: fall.core.GgufFile, name: str, shape: [u64]) -> OmniVocoderLayer fails { MetalError } {
+    let rank = shape.len()
+    let output = shape[rank - 1]
+    OmniVocoderLayer {
+        weight: omni_vocoder_tensor(file, "$name.weight", shape)?,
+        bias: omni_vocoder_tensor(file, "$name.bias", [output])?,
+        kernel: if rank == 3 { shape[0].to_u32() } else { 1 },
+        input: if rank >= 2 { shape[rank - 2].to_u32() } else { 1 }, output: output.to_u32(),
+    }
+}
+
+priv fn omni_vocoder_encoder(file: fall.core.GgufFile) fails { MetalError } {
+    omni_vocoder_inventory(file, "upsample_encoder_v2", 206)?
+    let _ = omni_vocoder_layer(file, "after_norm", [512])?
+    let _ = omni_vocoder_layer(file, "pre_lookahead_layer.conv1", [4, 512, 512])?
+    let _ = omni_vocoder_layer(file, "pre_lookahead_layer.conv2", [3, 512, 512])?
+    let _ = omni_vocoder_layer(file, "up_layer.conv", [5, 512, 512])?
+    for prefix in ["", "up_"] {
+        let _ = omni_vocoder_layer(file, "${prefix}embed.out.0", [512, 512])?
+        let _ = omni_vocoder_layer(file, "${prefix}embed.out.1", [512])?
+        let layers = if prefix.is_empty() { 6u64 } else { 4u64 }
+        for i in 0..layers {
+            let p = "${prefix}encoders.$i"
+            for suffix in ["u", "v"] { let _ = omni_vocoder_tensor(file, "$p.self_attn.pos_bias_$suffix", [64, 8])? }
+            for suffix in ["q", "k", "v", "out"] { let _ = omni_vocoder_layer(file, "$p.self_attn.linear_$suffix", [512, 512])? }
+            let _ = omni_vocoder_tensor(file, "$p.self_attn.linear_pos.weight", [512, 512])?
+            let _ = omni_vocoder_layer(file, "$p.feed_forward.w_1", [512, 2048])?
+            let _ = omni_vocoder_layer(file, "$p.feed_forward.w_2", [2048, 512])?
+            let _ = omni_vocoder_layer(file, "$p.norm_ff", [512])?
+            let _ = omni_vocoder_layer(file, "$p.norm_mha", [512])?
+        }
+    }
+}
+
+priv fn omni_vocoder_flow(file: fall.core.GgufFile) fails { MetalError } {
+    omni_vocoder_inventory(file, "flow_matching", 394)?
+    let _ = omni_vocoder_layer(file, "estimator.t_embedder.mlp.0", [256, 512])?
+    let _ = omni_vocoder_layer(file, "estimator.t_embedder.mlp.2", [512, 512])?
+    let _ = omni_vocoder_layer(file, "estimator.in_proj", [320, 512])?
+    for i in 0u64..16 {
+        let p = "estimator.blocks.$i"
+        for op in ["to_q", "to_k", "to_v", "proj"] { let _ = omni_vocoder_layer(file, "$p.attn.$op", [512, 512])? }
+        for op in ["q_norm", "k_norm"] { let _ = omni_vocoder_layer(file, "$p.attn.$op", [64])? }
+        let _ = omni_vocoder_layer(file, "$p.mlp.fc1", [512, 2048])?
+        let _ = omni_vocoder_layer(file, "$p.mlp.fc2", [2048, 512])?
+        let _ = omni_vocoder_layer(file, "$p.conv.block.1", [3, 512, 512])?
+        let _ = omni_vocoder_layer(file, "$p.conv.block.3", [512])?
+        let _ = omni_vocoder_layer(file, "$p.conv.block.6", [3, 512, 512])?
+        let _ = omni_vocoder_layer(file, "$p.adaLN_modulation.1", [512, 4608])?
+    }
+    let _ = omni_vocoder_layer(file, "estimator.final_layer.adaLN_modulation.1", [512, 1024])?
+    let _ = omni_vocoder_layer(file, "estimator.final_layer.linear", [512, 80])?
+}
+
+/// Validate the directory containing the five GGUFs, one mapping at a time.
+pub fn omni_vocoder_validate_bundle(dir: str) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let gpu = MetalGpu.open_safe_math(omni_vocoder_msl())?
+    defer gpu.close()
+    for stem in ["flow_extra", "encoder", "flow_matching", "causal_hift", "prompt_cache"] {
+        let (weights, _) = gpu.map_file("$dir/$stem.gguf")?
+        defer weights.release()
+        let file = omni_vocoder_header(weights)?
+        if stem == "flow_extra" {
+            omni_vocoder_inventory(file, "flow_extra", 5)?
+            let _ = omni_vocoder_tensor(file, "input_embedding.weight", [512, 6561])?
+            let _ = omni_vocoder_layer(file, "spk_embed_affine_layer", [192, 80])?
+            let _ = omni_vocoder_layer(file, "encoder_proj", [512, 80])?
+        } else if stem == "encoder" { omni_vocoder_encoder(file)? }
+        else if stem == "flow_matching" { omni_vocoder_flow(file)? }
+        else if stem == "causal_hift" { let _ = omni_vocoder_layout(file, 512)? }
+        else {
+            omni_vocoder_inventory(file, "t2w_prompt_cache", 5)?
+            let _ = omni_vocoder_tensor(file, "prompt_cache.spk_cb", [192, 1])?
+            let _ = omni_vocoder_tensor(file, "prompt_cache.conformer_cnn_cache", [512, 6, 1])?
+            let _ = omni_vocoder_tensor(file, "prompt_cache.conformer_att_cache", [128, 302, 8, 10])?
+            let _ = omni_vocoder_tensor(file, "prompt_cache.estimator_cnn_cache", [1024, 2, 80, 2])?
+            let _ = omni_vocoder_tensor(file, "prompt_cache.estimator_att_cache", [128, 302, 640, 2])?
+        }
+    }
+}
+
+priv struct OmniVocoderStep {
+    first: OmniVocoderLayer, second: OmniVocoderLayer, alpha1: u64, alpha2: u64, dilation: u32
+}
+priv struct OmniVocoderBlock { steps: Vec<OmniVocoderStep> }
+priv struct OmniVocoderStage {
+    up: OmniVocoderLayer, down: OmniVocoderLayer, factor: u32, stride: u32
+    source: OmniVocoderBlock, branches: Vec<OmniVocoderBlock>
+}
+priv struct OmniVocoderLayout {
+    alpha: f32, sigma: f32, threshold: f32, slope: f32, limit: f32
+    cond: Vec<OmniVocoderLayer>, classifier: OmniVocoderLayer, mix: OmniVocoderLayer
+    pre: OmniVocoderLayer, stages: Vec<OmniVocoderStage>, post: OmniVocoderLayer
+}
+
+priv fn omni_vocoder_block(file: fall.core.GgufFile, name: str, kernel: u64, width: u64) -> OmniVocoderBlock fails { MetalError } {
+    let steps: Vec<OmniVocoderStep> = []
+    for i in 0u64..3 {
+        steps.push(OmniVocoderStep {
+            first: omni_vocoder_layer(file, "$name.convs1.$i", [kernel, width, width])?,
+            second: omni_vocoder_layer(file, "$name.convs2.$i", [kernel, width, width])?,
+            alpha1: omni_vocoder_tensor(file, "$name.activations1.$i.alpha", [width])?,
+            alpha2: omni_vocoder_tensor(file, "$name.activations2.$i.alpha", [width])?,
+            dilation: 1 + 2 * i.to_u32(),
+        })
+    }
+    OmniVocoderBlock { steps: move steps }
+}
+
+priv fn omni_vocoder_param(file: fall.core.GgufFile, key: str, high: f32, allow_zero: bool) -> f32 fails { MetalError } {
+    let value = file.kv_f32("causal_hift.$key") ?? fail MetalError { message: "Missing HiFT float: $key" }
+    if !value.is_finite() || value < 0.0f32 || value > high || (!allow_zero && value == 0.0f32) {
+        fail MetalError { message: "Invalid HiFT float: $key" }
+    }
+    value
+}
+
+priv fn omni_vocoder_layout(file: fall.core.GgufFile, base: u64) -> OmniVocoderLayout fails { MetalError } {
+    omni_vocoder_inventory(file, "causal_hift", 246)?
+    let cond: Vec<OmniVocoderLayer> = []
+    cond.push(omni_vocoder_layer(file, "f0_predictor.condnet.0", [4, 80, base])?)
+    for i in [2u64, 4, 6, 8] { cond.push(omni_vocoder_layer(file, "f0_predictor.condnet.$i", [3, base, base])?) }
+    let stages: Vec<OmniVocoderStage> = []
+    let up_k = [16u64, 11, 7]
+    let up_factor = [8u32, 5, 3]
+    let down_k = [30u64, 6, 1]
+    let down_stride = [15u32, 3, 1]
+    let source_k = [7u64, 7, 11]
+    let branch_k = [3u64, 7, 11]
+    let width = base
+    for i in 0u64..3 {
+        width /= 2
+        let branches: Vec<OmniVocoderBlock> = []
+        for j in 0u64..3 {
+            branches.push(omni_vocoder_block(file, "resblocks.${3 * i + j}", branch_k[j], width)?)
+        }
+        stages.push(OmniVocoderStage {
+            up: omni_vocoder_layer(file, "ups.$i", [up_k[i], width * 2, width])?,
+            down: omni_vocoder_layer(file, "source_downs.$i", [down_k[i], 18, width])?,
+            factor: up_factor[i], stride: down_stride[i],
+            source: omni_vocoder_block(file, "source_resblocks.$i", source_k[i], width)?, branches: move branches,
+        })
+    }
+    OmniVocoderLayout {
+        alpha: omni_vocoder_param(file, "nsf_alpha", 1.0f32, false)?,
+        sigma: omni_vocoder_param(file, "nsf_sigma", 1.0f32, true)?,
+        threshold: omni_vocoder_param(file, "nsf_voiced_threshold", 12000.0f32, true)?,
+        slope: omni_vocoder_param(file, "lrelu_slope", 1.0f32, true)?,
+        limit: omni_vocoder_param(file, "audio_limit", 1.0f32, false)?,
+        cond: move cond, classifier: omni_vocoder_layer(file, "f0_predictor.classifier", [base, 1])?,
+        mix: omni_vocoder_layer(file, "m_source.l_linear", [9, 1])?,
+        pre: omni_vocoder_layer(file, "conv_pre", [5, 80, base])?, stages: move stages,
+        post: omni_vocoder_layer(file, "conv_post", [7, width, 18])?,
+    }
+}
+
+priv struct OmniVocoderBuffers {
+    mel: MetalBuf, stream: MetalBuf, fused: MetalBuf, branch: MetalBuf, a: MetalBuf, b: MetalBuf, spectrum: MetalBuf, pcm: MetalBuf
+}
+@derive(Copy)
+priv struct OmniVocoderKernels { conv: MetalPipe, point: MetalPipe, phase: MetalPipe, nsf: MetalPipe, stft: MetalPipe, istft: MetalPipe }
+
+/// Synchronous offline decoder. The caller owns the returned samples and must
+/// close the decoder once. The mapped GGUF remains read-only for its lifetime.
+pub struct OmniVocoderHift {
+    priv gpu: MetalGpu, priv weights: MetalBuf, priv max_frames: u64, priv layout: OmniVocoderLayout
+    priv buffers: OmniVocoderBuffers, priv kernels: OmniVocoderKernels
+    priv scratch: Vec<MetalBuf>, priv pipes: Vec<MetalPipe>
+    priv mel_bytes: Vec<u8>, priv readback: Vec<f32>, priv purge_pending: bool
+}
+
+priv fn omni_vocoder_pipe(gpu: MetalGpu, mut pipes: Vec<MetalPipe>, name: str) -> MetalPipe needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let pipe = gpu.pipeline(name, [])?
+    pipes.push(pipe)
+    if pipe.info(1) != 32 || pipe.info(0) < 128 { fail MetalError { message: "Incompatible HiFT SIMD geometry" } }
+    pipe
+}
+
+priv fn omni_vocoder_buffer(gpu: MetalGpu, mut scratch: Vec<MetalBuf>, count: u64) -> MetalBuf needs { MetalSystem } fails { MetalError } {
+    let b = gpu.buffer(count * 4)?
+    scratch.push(b)
+    b
+}
+
+priv fn omni_vocoder_release_pipes(pipes: [MetalPipe]) needs { MetalSystem } { for p in pipes { p.release() } }
+priv fn omni_vocoder_release_buffers(scratch: [MetalBuf]) needs { MetalSystem } { for b in scratch { b.release() } }
+
+/// Reserve workspace for up to max_frames rows at 50 Hz, without trusting a
+/// model-supplied size. Only the private test fixture uses a reduced width.
+pub fn OmniVocoderHift.open(path: str, max_frames: u64) -> OmniVocoderHift needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    omni_vocoder_open(path, 512, max_frames)?
+}
+
+priv fn omni_vocoder_open(path: str, base: u64, max_frames: u64) -> OmniVocoderHift needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    if max_frames == 0 || max_frames > 3000 { fail MetalError { message: "Invalid HiFT frame capacity" } }
+    let gpu = MetalGpu.open_safe_math(omni_vocoder_msl())?
+    errdefer gpu.close()
+    let (weights, _) = gpu.map_file(path)?
+    errdefer weights.release()
+    let layout = omni_vocoder_layout(omni_vocoder_header(weights)?, base)?
+    let pipes: Vec<MetalPipe> = []
+    errdefer omni_vocoder_release_pipes(pipes)
+    let kernels = OmniVocoderKernels {
+        conv: omni_vocoder_pipe(gpu, mut pipes, "omni_vocoder_conv")?,
+        point: omni_vocoder_pipe(gpu, mut pipes, "omni_vocoder_point")?,
+        phase: omni_vocoder_pipe(gpu, mut pipes, "omni_vocoder_phase")?,
+        nsf: omni_vocoder_pipe(gpu, mut pipes, "omni_vocoder_nsf")?,
+        stft: omni_vocoder_pipe(gpu, mut pipes, "omni_vocoder_stft")?,
+        istft: omni_vocoder_pipe(gpu, mut pipes, "omni_vocoder_istft")?,
+    }
+    let scratch: Vec<MetalBuf> = []
+    errdefer omni_vocoder_release_buffers(scratch)
+    let bins = max_frames * 120 + 1
+    let peak = bins * (base / 8)
+    let buffers = OmniVocoderBuffers {
+        mel: omni_vocoder_buffer(gpu, mut scratch, max_frames * 80)?,
+        stream: omni_vocoder_buffer(gpu, mut scratch, peak)?, fused: omni_vocoder_buffer(gpu, mut scratch, peak)?,
+        branch: omni_vocoder_buffer(gpu, mut scratch, peak)?, a: omni_vocoder_buffer(gpu, mut scratch, peak)?,
+        b: omni_vocoder_buffer(gpu, mut scratch, peak)?, spectrum: omni_vocoder_buffer(gpu, mut scratch, bins * 18)?,
+        pcm: omni_vocoder_buffer(gpu, mut scratch, max_frames * 480)?,
+    }
+    OmniVocoderHift { gpu, weights, max_frames, layout: move layout, buffers: move buffers, kernels,
+        scratch: move scratch, pipes: move pipes, mel_bytes: Vec.with_capacity<u8>(max_frames * 320), readback: [], purge_pending: false }
+}
+
+// The patch gather handles ordinary, dilated, downsampled and nearest-repeat
+// convolutions without materializing im2col or an expanded copy of the stream.
+priv fn OmniVocoderHift.omni_vocoder_conv(s: OmniVocoderHift, e: MetalEnc, layer: OmniVocoderLayer, x: MetalBuf, y: MetalBuf,
+        rows: u32, outputs: u32, dilation: u32, stride: u32, factor: u32, activation: u32) needs { MetalSystem } fails { MetalError } {
+    let pad = if stride > 1 { stride - 1 } else { (layer.kernel - 1) * dilation }
+    e.pipeline(s.kernels.conv)
+    e.buffer(0, x, 0)?
+    e.buffer(1, s.weights, layer.weight)?
+    e.buffer(2, s.weights, layer.bias)?
+    e.buffer(3, y, 0)?
+    e.u32s(4, [rows, outputs, layer.input, layer.output, layer.kernel, dilation, stride, factor, pad, activation])?
+    e.dispatch(((outputs + 31) / 32) * ((layer.output + 31) / 32), 1, 1, 128, 1, 1)?
+}
+
+// Point modes: leaky, Snake, accumulate, initialize mean, add to mean, copy,
+// reflect one row at the left boundary. Only Snake reads the alpha binding.
+priv fn OmniVocoderHift.omni_vocoder_point(s: OmniVocoderHift, e: MetalEnc, x: MetalBuf, y: MetalBuf,
+        rows: u32, width: u32, mode: u32, alpha: u64) needs { MetalSystem } fails { MetalError } {
+    let count = rows * width
+    // The post-net uses the default LeakyReLU slope, independent of the
+    // configurable slope applied before each upsampling stage.
+    let slope = if mode == 7 { 0.01f32 } else { s.layout.slope }
+    e.pipeline(s.kernels.point)
+    e.buffer(0, x, 0)?
+    e.buffer(1, y, 0)?
+    e.buffer(2, s.weights, alpha)?
+    e.u32s(3, [count, width, mode, slope.to_bits()])?
+    e.dispatch((count + 127) / 128, 1, 1, 128, 1, 1)?
+}
+
+priv fn OmniVocoderHift.omni_vocoder_residual(s: OmniVocoderHift, e: MetalEnc, block: OmniVocoderBlock, rows: u32) needs { MetalSystem } fails { MetalError } {
+    let b = s.buffers
+    for step in block.steps {
+        let width = step.first.input
+        s.omni_vocoder_point(e, b.branch, b.a, rows, width, 1, step.alpha1)?
+        s.omni_vocoder_conv(e, step.first, b.a, b.b, rows, rows, step.dilation, 1, 1, 0)?
+        s.omni_vocoder_point(e, b.b, b.a, rows, width, 1, step.alpha2)?
+        s.omni_vocoder_conv(e, step.second, b.a, b.b, rows, rows, 1, 1, 1, 0)?
+        s.omni_vocoder_point(e, b.b, b.branch, rows, width, 2, 0)?
+    }
+}
+
+priv fn OmniVocoderHift.omni_vocoder_source(s: OmniVocoderHift, e: MetalEnc, frames: u32, seed: u32) needs { MetalSystem } fails { MetalError } {
+    let b = s.buffers
+    let x = b.mel
+    let y = b.stream
+    for layer in s.layout.cond {
+        s.omni_vocoder_conv(e, layer, x, y, frames, frames, 1, 1, 1, 1)?
+        x = y
+        y = if y.raw == b.stream.raw { b.branch } else { b.stream }
+    }
+    s.omni_vocoder_conv(e, s.layout.classifier, x, b.a, frames, frames, 1, 1, 1, 2)?
+    let samples = frames * 480
+    e.pipeline(s.kernels.phase)
+    e.buffer(0, b.a, 0)?
+    e.buffer(1, b.b, 0)?
+    e.u32s(2, [frames])?
+    e.dispatch(1, 1, 1, 1, 1, 1)?
+    e.pipeline(s.kernels.nsf)
+    e.buffer(5, b.b, 0)?
+    e.buffer(0, b.a, 0)?
+    e.buffer(1, s.weights, s.layout.mix.weight)?
+    e.buffer(2, s.weights, s.layout.mix.bias)?
+    e.buffer(3, b.pcm, 0)?
+    e.u32s(4, [frames, seed, s.layout.alpha.to_bits(), s.layout.sigma.to_bits(), s.layout.threshold.to_bits()])?
+    e.dispatch((samples + 127) / 128, 1, 1, 128, 1, 1)?
+    e.pipeline(s.kernels.stft)
+    e.buffer(0, b.pcm, 0)?
+    e.buffer(1, b.spectrum, 0)?
+    e.u32s(2, [samples])?
+    e.dispatch((samples / 4 + 128) / 128, 1, 1, 128, 1, 1)?
+}
+
+priv fn OmniVocoderHift.omni_vocoder_forward(s: OmniVocoderHift, frames: u32, seed: u32) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let e = s.gpu.begin_serial()?
+    let b = s.buffers
+    s.omni_vocoder_source(e, frames, seed)?
+    s.omni_vocoder_conv(e, s.layout.pre, b.mel, b.stream, frames, frames, 1, 1, 1, 0)?
+    let rows = frames
+    let bins = frames * 120 + 1
+    for stage in s.layout.stages {
+        let width = stage.up.output
+        s.omni_vocoder_point(e, b.stream, b.a, rows, stage.up.input, 0, 0)?
+        // GGUF [kernel, input, output] is Conv1d, not ConvTranspose1d.
+        let last = stage.stride == 1
+        let dst = if last { b.b } else { b.fused }
+        s.omni_vocoder_conv(e, stage.up, b.a, dst, rows, rows * stage.factor, 1, 1, stage.factor, 0)?
+        rows *= stage.factor
+        if last {
+            // Match the extra centered STFT frame before fusing the source.
+            rows += 1
+            s.omni_vocoder_point(e, b.b, b.fused, rows, width, 6, 0)?
+        }
+        s.omni_vocoder_conv(e, stage.down, b.spectrum, b.branch, bins, rows, 1, stage.stride, 1, 0)?
+        s.omni_vocoder_residual(e, stage.source, rows)?
+        s.omni_vocoder_point(e, b.branch, b.fused, rows, width, 2, 0)?
+        let mode = 3u32
+        for branch in stage.branches {
+            s.omni_vocoder_point(e, b.fused, b.branch, rows, width, 5, 0)?
+            s.omni_vocoder_residual(e, branch, rows)?
+            s.omni_vocoder_point(e, b.branch, b.stream, rows, width, mode, 0)?
+            mode = 4
+        }
+    }
+    s.omni_vocoder_point(e, b.stream, b.a, rows, s.layout.post.input, 7, 0)?
+    s.omni_vocoder_conv(e, s.layout.post, b.a, b.spectrum, rows, rows, 1, 1, 1, 0)?
+    let samples = frames * 480
+    e.pipeline(s.kernels.istft)
+    e.buffer(0, b.spectrum, 0)?
+    e.buffer(1, b.pcm, 0)?
+    e.u32s(2, [samples, s.layout.limit.to_bits()])?
+    e.dispatch((samples + 127) / 128, 1, 1, 128, 1, 1)?
+    e.commit()
+    let _ = e.wait()?
+}
+
+/// Frame-major [frames, 80] mel at 50 Hz -> mono 24 kHz. The seed selects
+/// harmonic start phases and Gaussian excitation independently of call order.
+pub fn OmniVocoderHift.synthesize(mut s: OmniVocoderHift, mel: [f32], frames: u64, seed: u32) -> Vec<f32> needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    if s.purge_pending { fail MetalError { message: "HiFT privacy purge incomplete" } }
+    if frames == 0 || frames > s.max_frames || mel.len() != frames * 80 { fail MetalError { message: "Invalid HiFT mel shape" } }
+    for x in mel { if !x.is_finite() { fail MetalError { message: "Nonfinite HiFT mel" } } }
+    // Preserve the inference error. A failed cleanup keeps the decoder blocked.
+    errdefer { s.purge_privacy() catch { MetalError { .. } => { s.purge_pending = true } } }
+    std.mem.volatile_zero_slice(mut s.mel_bytes)
+    s.mel_bytes.clear()
+    for x in mel { s.mel_bytes.push_u32_le(x.to_bits()) }
+    s.buffers.mel.write(0, s.mel_bytes)?
+    s.omni_vocoder_forward(frames.to_u32(), seed)?
+    std.mem.volatile_zero_slice(mut s.readback)
+    s.readback = Vec.filled(frames * 480, 0.0f32)
+    s.buffers.pcm.read_f32(0, mut s.readback)?
+    for x in s.readback { if !x.is_finite() { fail MetalError { message: "Nonfinite HiFT PCM" } } }
+    s.readback.clone()
+}
+
+/// Fence the queue and sweep all allocations even after the first failure.
+/// Do not accept another utterance until a complete sweep has succeeded.
+pub fn OmniVocoderHift.purge_privacy(mut s: OmniVocoderHift) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    s.purge_pending = true
+    let first_error: Option<str> = try {
+        let fence = s.gpu.begin_serial()?
+        fence.commit()
+        let _ = fence.wait()?
+        .None
+    } catch { MetalError { message } => .Some(move message) }
+    std.mem.volatile_zero_slice(mut s.mel_bytes)
+    std.mem.volatile_zero_slice(mut s.readback)
+    for b in s.scratch { b.zero_best_effort(mut first_error) }
+    if first_error is .Some(message) { fail MetalError { message } }
+    s.purge_pending = false
+}
+
+pub fn OmniVocoderHift.close(mut s: OmniVocoderHift) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    defer s.gpu.close()
+    defer s.weights.release()
+    defer omni_vocoder_release_pipes(s.pipes)
+    defer omni_vocoder_release_buffers(s.scratch)
+    s.purge_privacy()?
+}

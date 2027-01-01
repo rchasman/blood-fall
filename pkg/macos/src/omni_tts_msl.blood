@@ -1,0 +1,126 @@
+namespace fall.macos
+
+// One decoder position per dispatch. Linear and SwiGLU use 128 threads per
+// group; embedding, RMS and each 64-channel attention head use one SIMD group.
+pub fn omni_tts_msl() -> str {
+    r#"
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void omni_tts_linear(device const float *x [[buffer(0)]], device const half *w [[buffer(1)]],
+                            device const float *bias [[buffer(2)]], device float *out [[buffer(3)]],
+                            constant uint *p [[buffer(4)]], uint group [[threadgroup_position_in_grid]],
+                            uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    uint width = p[0], row = group * 4 + sg, mode = p[2];
+    if (row >= p[1]) return;
+    device const half *weights = w + row * width;
+    float sum = 0.0f;
+    for (uint i = lane * 4; i < width; i += 128) {
+        if (i + 4 <= width) {
+            float4 a = *(device const packed_float4 *)(x + i);
+            half4 b = *(device const packed_half4 *)(weights + i);
+            sum += dot(a, float4(b));
+        } else {
+            for (uint j = i; j < width; ++j) sum += x[j] * float(weights[j]);
+        }
+    }
+    float value = simd_sum(sum);
+    if (lane == 0) {
+        if (mode == 1) value += out[row];
+        if (mode == 2 || mode == 3) value += bias[row];
+        out[row] = mode == 2 ? max(value, 0.0f) : value;
+    }
+}
+
+kernel void omni_tts_embed(device const half *row [[buffer(0)]], device const float *projected [[buffer(1)]],
+                           device const float *normWeight [[buffer(2)]], device const float *normBias [[buffer(3)]],
+                           device float *hidden [[buffer(4)]], constant uint *p [[buffer(5)]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+    uint width = p[0], mode = p[1];
+    if (mode == 0) {
+        for (uint i = lane; i < width; i += 32) hidden[i] = float(row[i]);
+        return;
+    }
+    float mean = 0.0f;
+    if (mode == 2) {
+        float sum = 0.0f;
+        for (uint i = lane; i < width; i += 32) sum += projected[i];
+        mean = simd_sum(sum) / float(width);
+    }
+    float ss = 0.0f;
+    for (uint i = lane; i < width; i += 32) {
+        float x = projected[i] - mean;
+        ss += x * x;
+    }
+    ss = simd_sum(ss);
+    float scale = mode == 2 ? rsqrt(ss / float(width) + 1e-4f) : rsqrt(max(ss, 1e-24f));
+    for (uint i = lane; i < width; i += 32) {
+        float value = (projected[i] - mean) * scale;
+        if (mode == 2) value = value * normWeight[i] + normBias[i];
+        hidden[i] = float(row[i]) + value;
+    }
+}
+
+kernel void omni_tts_rms(device const float *x [[buffer(0)]], device const float *weight [[buffer(1)]],
+                         device float *out [[buffer(2)]], constant uint *p [[buffer(3)]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    uint width = p[0];
+    float ss = 0.0f;
+    for (uint i = lane; i < width; i += 32) ss += x[i] * x[i];
+    float scale = rsqrt(simd_sum(ss) / float(width) + 1e-6f);
+    for (uint i = lane; i < width; i += 32) out[i] = x[i] * scale * weight[i];
+}
+
+// Each lane owns a disjoint pair, either adjacent or split across head halves.
+// Cache layout is [layer][position][head][channel] for both K and V.
+kernel void omni_tts_rope(device float *q [[buffer(0)]], device const float *k [[buffer(1)]],
+                          device const float *v [[buffer(2)]], device half *kcache [[buffer(3)]],
+                          device half *vcache [[buffer(4)]], constant uint *p [[buffer(5)]],
+                          uint head [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    uint base = (p[1] + p[2]) * p[0];
+    uint a = head * 64 + (p[3] ? 2 * lane : lane), b = a + (p[3] ? 1 : 32);
+    float angle = float(p[2]) * pow(10000.0f, -float(lane) / 32.0f);
+    float c = cos(angle), s = sin(angle);
+    float2 query(q[a], q[b]), key(k[a], k[b]);
+    q[a] = c * query.x - s * query.y;
+    q[b] = s * query.x + c * query.y;
+    kcache[base+a] = half(c * key.x - s * key.y);
+    kcache[base+b] = half(s * key.x + c * key.y);
+    vcache[base+a] = half(v[a]);
+    vcache[base+b] = half(v[b]);
+}
+
+kernel void omni_tts_attention(device const float *q [[buffer(0)]], device const half *kcache [[buffer(1)]],
+                               device const half *vcache [[buffer(2)]], device float *out [[buffer(3)]],
+                               constant uint *p [[buffer(4)]], uint head [[threadgroup_position_in_grid]],
+                               uint lane [[thread_index_in_simdgroup]]) {
+    uint channel = head * 64 + lane;
+    float2 query(q[channel], q[channel+32]);
+    // Online softmax starts at the first causal key, with no score scratch buffer.
+    uint idx = p[1] * p[0] + channel;
+    float2 key(kcache[idx], kcache[idx+32]);
+    float peak = simd_sum(dot(query, key)) * 0.125f;
+    float denom = 1.0f;
+    float2 acc(vcache[idx], vcache[idx+32]);
+    for (uint pos = 1; pos <= p[2]; ++pos) {
+        idx += p[0];
+        key = float2(kcache[idx], kcache[idx+32]);
+        float score = simd_sum(dot(query, key)) * 0.125f;
+        float next = max(peak, score);
+        float correction = exp(peak - next), weight = exp(score - next);
+        acc = acc * correction + weight * float2(vcache[idx], vcache[idx+32]);
+        denom = denom * correction + weight;
+        peak = next;
+    }
+    out[channel] = acc.x / denom;
+    out[channel+32] = acc.y / denom;
+}
+
+kernel void omni_tts_swiglu(device float *gate [[buffer(0)]], device const float *up [[buffer(1)]],
+                            constant uint *p [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i >= p[0]) return;
+    float g = gate[i];
+    gate[i] = (g / (1.0f + exp(-g))) * up[i];
+}
+"#
+}

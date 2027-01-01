@@ -1,0 +1,496 @@
+namespace fall.macos
+
+// Reproducible 200 ms harmonic sweep. Compute actual 24 kHz log-mel frames
+// with the vocoder frontend geometry, not a mean-centered speaker filterbank.
+priv fn omni_vocoder_live_mel() -> Vec<f32> {
+    let tau = 6.283185307179586f64
+    let pcm: Vec<f64> = []
+    for i in 0u64..4800 {
+        let t = i.to_f64() / 24000.0
+        let phase = tau * (150.0 * t + 120.0 * t * t)
+        // A 20 ms raised-cosine attack and release avoid edge transients.
+        let edge = std.num.min(480u64, std.num.min(i, 4799 - i)).to_f64()
+        let envelope = 0.5 - 0.5 * (tau * edge / 960.0).cos()
+        pcm.push(envelope * (0.08 * phase.sin() + 0.032 * (2.0 * phase).sin() + 0.016 * (5.0 * phase).sin()))
+    }
+    // Slaney spacing below and above 1 kHz, with unit-area triangular filters.
+    let edges: Vec<f64> = []
+    let log_step = 6.4f64.ln() / 27.0
+    for i in 0u64..82 {
+        let m = (15.0 + 12.0f64.ln() / log_step) * i.to_f64() / 81.0
+        edges.push(if m < 15.0 { m * 200.0 / 3.0 } else { 1000.0 * ((m - 15.0) * log_step).exp() })
+    }
+    let cosine = [(tau * n.to_f64() / 1920.0).cos() for n in 0u64..1920]
+    let sine = [(tau * n.to_f64() / 1920.0).sin() for n in 0u64..1920]
+    let mel: Vec<f32> = []
+    for frame in 0u64..10 {
+        let window: Vec<f64> = []
+        for n in 0u64..1920 {
+            let p = frame * 480 + n
+            let i = if p < 720 { 720 - p } else { p - 720 }
+            window.push(pcm[std.num.min(i, 9598 - i)] * (0.5 - 0.5 * cosine[n]))
+        }
+        let magnitude: Vec<f64> = []
+        for k in 0u64..961 {
+            let re = 0.0f64
+            let im = 0.0f64
+            for n in 0u64..1920 {
+                let phase = k * n % 1920
+                re += window[n] * cosine[phase]
+                im -= window[n] * sine[phase]
+            }
+            magnitude.push((re * re + im * im + 1e-9).sqrt())
+        }
+        for i in 0u64..80 {
+            let left = edges[i]
+            let mid = edges[i + 1]
+            let right = edges[i + 2]
+            let sum = 0.0f64
+            for k in 0u64..961 {
+                let hz = 12.5 * k.to_f64()
+                let weight = ((hz - left) / (mid - left)).min((right - hz) / (right - mid)).max(0.0)
+                sum += weight * magnitude[k]
+            }
+            mel.push((2.0 * sum / (right - left)).max(1e-5).ln().to_f32())
+        }
+    }
+    mel
+}
+
+test "omni_vocoder real Token2Wav inventory and offline 24 kHz synthesis" {
+    provide { std.Unsafe, std.sys.Host } { provide { MetalSystem } {
+        let dir = std.sys.Env.var("BLOODFALL_MINICPM_TOKEN2WAV_DIR") ?? ""
+        if dir.is_empty() {
+            std.sys.Stdio.eprintln("SKIPPED omni_vocoder real GGUF: BLOODFALL_MINICPM_TOKEN2WAV_DIR is unset")
+            return
+        }
+        omni_vocoder_validate_bundle(dir)?
+        let state = OmniVocoderHift.open("$dir/causal_hift.gguf", 10)?
+        defer state.close()?
+        let mel = omni_vocoder_live_mel()
+        let pcm = state.synthesize(mel, 10, 0)?
+        assert pcm.len() == 4800
+        let peak = 0.0f32
+        let energy = 0.0f64
+        let clipped = 0u64
+        for sample in pcm {
+            assert sample.is_finite() && sample != 0.0f32
+            peak = peak.max(sample.abs())
+            energy += sample.to_f64() * sample.to_f64()
+            if sample.abs() >= state.layout.limit { clipped += 1 }
+        }
+        std.sys.Stdio.eprintln("omni_vocoder 5 GGUFs validated; 10x80 mel -> ${pcm.len()} samples at 24000 Hz, peak=$peak energy=$energy clipped=$clipped")
+        assert energy > 0.0 && clipped == 0
+    } }
+}
+
+// Keep unencoded coefficients separate from the GGUF consumed by Metal.
+priv struct OmniVocoderFixture {
+    bytes: Vec<u8>, payload: Vec<u8>, values: Map<str, Vec<f32>>, seed: u64
+}
+
+priv fn omni_vocoder_text(mut bytes: Vec<u8>, text: str) {
+    bytes.push_u64_le(text.len())
+    for i in 0..text.len() { bytes.push(text.byte(i)) }
+}
+
+priv fn omni_vocoder_fixture_tensor(mut f: OmniVocoderFixture, name: str, shape: [u64], center: f32, spread: f32) {
+    omni_vocoder_text(mut f.bytes, name)
+    f.bytes.push_u32_le(shape.len().to_u32())
+    let size = 1u64
+    for d in shape { f.bytes.push_u64_le(d); size *= d }
+    f.bytes.push_u32_le(fall.core.GGUF_TYPE_F32)
+    f.bytes.push_u64_le(f.payload.len())
+    let values = Vec.with_capacity<f32>(size)
+    for _i in 0..size {
+        f.seed = (f.seed * 48271) % 2147483647
+        let x = center + ((f.seed % 255).to_f32() - 127.0f32) * (spread / 127.0f32)
+        values.push(x)
+        f.payload.push_u32_le(x.to_bits())
+    }
+    f.values.insert(name.clone(), move values)
+    while f.payload.len() % 32 != 0 { f.payload.push(0) }
+}
+
+priv fn omni_vocoder_fixture_conv(mut f: OmniVocoderFixture, name: str, taps: u64, input: u64, output: u64, gain: f32) {
+    let spread = gain / (taps * input).to_f32().sqrt()
+    omni_vocoder_fixture_tensor(mut f, "$name.weight", [taps, input, output], 0.0f32, spread)
+    omni_vocoder_fixture_tensor(mut f, "$name.bias", [output], 0.0f32, 0.04f32)
+}
+
+priv fn omni_vocoder_fixture_block(mut f: OmniVocoderFixture, name: str, taps: u64, width: u64) {
+    for j in 0u64..3 {
+        for side in [1u64, 2] {
+            omni_vocoder_fixture_tensor(mut f, "$name.activations$side.$j.alpha", [width], 1.0f32, 0.4f32)
+            omni_vocoder_fixture_conv(mut f, "$name.convs$side.$j", taps, width, width, 0.85f32)
+        }
+    }
+}
+
+priv fn omni_vocoder_fixture() -> OmniVocoderFixture {
+    let f = OmniVocoderFixture { bytes: [], payload: [], values: Map.new(), seed: 12345 }
+    f.bytes.push_u32_le(0x46554747)
+    f.bytes.push_u32_le(3)
+    f.bytes.push_u64_le(246)
+    f.bytes.push_u64_le(6)
+    omni_vocoder_text(mut f.bytes, "general.architecture")
+    f.bytes.push_u32_le(8)
+    omni_vocoder_text(mut f.bytes, "causal_hift")
+    let keys = ["nsf_alpha", "nsf_sigma", "nsf_voiced_threshold", "lrelu_slope", "audio_limit"]
+    let values = [0.1f32, 0.003f32, 10.0f32, 0.1f32, 0.99f32]
+    for i in 0..keys.len() {
+        omni_vocoder_text(mut f.bytes, "causal_hift.${keys[i]}")
+        f.bytes.push_u32_le(6)
+        f.bytes.push_u32_le(values[i].to_bits())
+    }
+    omni_vocoder_fixture_conv(mut f, "f0_predictor.condnet.0", 4, 80, 16, 1.8f32)
+    for i in [2u64, 4, 6, 8] {
+        omni_vocoder_fixture_conv(mut f, "f0_predictor.condnet.$i", 3, 16, 16, 1.8f32)
+    }
+    omni_vocoder_fixture_tensor(mut f, "f0_predictor.classifier.weight", [16, 1], 0.0f32, 24.0f32)
+    omni_vocoder_fixture_tensor(mut f, "f0_predictor.classifier.bias", [1], -175.0f32, 0.0f32)
+    omni_vocoder_fixture_tensor(mut f, "m_source.l_linear.weight", [9, 1], 0.0f32, 0.75f32)
+    omni_vocoder_fixture_tensor(mut f, "m_source.l_linear.bias", [1], 0.0f32, 0.02f32)
+    omni_vocoder_fixture_conv(mut f, "conv_pre", 5, 80, 16, 1.8f32)
+    let up = [16u64, 11, 7]
+    let down = [30u64, 6, 1]
+    let sources = [7u64, 7, 11]
+    let kernels = [3u64, 7, 11]
+    let widths = [8u64, 4, 2]
+    for i in 0u64..3 {
+        let width = widths[i]
+        omni_vocoder_fixture_conv(mut f, "ups.$i", up[i], 2 * width, width, 1.8f32)
+        omni_vocoder_fixture_conv(mut f, "source_downs.$i", down[i], 18, width, 1.1f32)
+        omni_vocoder_fixture_block(mut f, "source_resblocks.$i", sources[i], width)
+        for j in 0u64..3 {
+            omni_vocoder_fixture_block(mut f, "resblocks.${3 * i + j}", kernels[j], width)
+        }
+    }
+    omni_vocoder_fixture_conv(mut f, "conv_post", 7, 2, 18, 1.3f32)
+    while f.bytes.len() % 32 != 0 { f.bytes.push(0) }
+    for byte in f.payload { f.bytes.push(byte) }
+    f
+}
+
+priv fn omni_vocoder_test_mel(frames: u64) -> Vec<f32> {
+    [((i * 73 + i / 7 * 37) % 521).to_f32() / 260.0f32 - 1.0f32 for i in 0u64..(frames * 80)]
+}
+
+priv fn omni_vocoder_after_name(bytes: [u8], name: str) -> u64 {
+    for i in 0..(bytes.len() - name.len()) {
+        let j = 0u64
+        while j < name.len() && bytes[i + j] == name.byte(j) { j += 1 }
+        if j == name.len() { return i + j }
+    }
+    0
+}
+
+test "omni_vocoder rejects malformed HiFT metadata before dispatch" {
+    let f = omni_vocoder_fixture()
+    let arch = omni_vocoder_after_name(f.bytes, "causal_hift")
+    let limit = omni_vocoder_after_name(f.bytes, "causal_hift.audio_limit")
+    let up = omni_vocoder_after_name(f.bytes, "ups.1.weight")
+    assert arch > 0 && limit > 0 && up > 0
+    // Keep each mutation parseable: incorrect architecture, tensor count,
+    // non-float KV, negative limit, shorter kernel, F16, and aliased payload.
+    let positions = [arch - 1, 8, limit, limit + 7, up + 4, up + 28, up + 32]
+    let replacements = [120u8, 245, 4, 191, 10, 1, 0]
+    for i in 0..positions.len() {
+        let bytes = f.bytes.clone()
+        let at = positions[i]
+        bytes[at] = replacements[i]
+        if i == 6 { for j in 0u64..8 { bytes[at + j] = 0 } }
+        let .Ok(file) = fall.core.gguf_parse_prefix(bytes, bytes.len()) else { assert false; return }
+        let rejected = try {
+            let _ = omni_vocoder_layout(file, 16)?
+            false
+        } catch { MetalError { .. } => true }
+        assert rejected
+    }
+}
+
+test "omni_vocoder synthetic HiFT PCM agrees with independent scalar synthesis" {
+    provide { std.Unsafe, std.sys.Host } { provide { MetalSystem } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("synthetic.gguf")?
+        let f = omni_vocoder_fixture()
+        assert f.values.len() == 246
+        std.sys.Fs.write(path, f.bytes)?
+        let frames = 3u64
+        let seed = 0xfffffffdu32
+        let state = omni_vocoder_open(path, 16, frames)?
+        defer state.close()?
+        let mel = omni_vocoder_test_mel(frames)
+        let actual = state.synthesize(mel, frames, seed)?
+        let expected = omni_vocoder_scalar_pcm(f, mel, seed)
+        assert actual.len() == frames * 480 && expected.len() == actual.len()
+        let changed = [-v for v in mel]
+        let other_input = state.synthesize(changed, frames, seed)?
+        let other_seed = state.synthesize(mel, frames, 17)?
+        assert actual.len() == other_input.len() && actual.len() == other_seed.len()
+        let dot = 0.0f64
+        let aa = 0.0f64
+        let bb = 0.0f64
+        let worst = 0.0f64
+        let mel_delta = 0.0f32
+        let seed_delta = 0.0f32
+        for i in 0..actual.len() {
+            let a = actual[i].to_f64()
+            let b = expected[i].to_f64()
+            assert a.is_finite() && b.is_finite() && actual[i].abs() <= 0.99f32 && expected[i].abs() <= 0.99f32
+            dot += a * b
+            aa += a * a
+            bb += b * b
+            worst = worst.max((a - b).abs())
+            mel_delta = mel_delta.max((actual[i] - other_input[i]).abs())
+            seed_delta = seed_delta.max((actual[i] - other_seed[i]).abs())
+        }
+        assert aa > 1e-4 && bb > 1e-4
+        let cosine = dot / (aa * bb).sqrt()
+        std.sys.Stdio.eprintln("omni_vocoder synthetic T=$frames cosine=$cosine max_abs=$worst input_delta=$mel_delta seed_delta=$seed_delta")
+        assert cosine > 0.9999 && worst < 1e-3
+        assert mel_delta > 1e-4f32 && seed_delta > 1e-4f32
+    } }
+}
+
+test "omni_vocoder privacy purge sweeps all buffers after failure and blocks synthesis until retry" {
+    provide { std.Unsafe, std.sys.Host } { provide { MetalSystem } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("privacy.gguf")?
+        let f = omni_vocoder_fixture()
+        std.sys.Fs.write(path, f.bytes)?
+        let state = omni_vocoder_open(path, 16, 3)?
+        defer state.close()?
+        let mel = omni_vocoder_test_mel(2)
+        let before = state.synthesize(mel, 2, 33)?
+        assert state.scratch.len() >= 3 && before.len() == 960
+        for inject in [false, true] {
+            let input_size = state.mel_bytes.len()
+            let output_size = state.readback.len()
+            assert input_size >= mel.len() * 4 && output_size >= before.len()
+            for i in 0..input_size { state.mel_bytes[i] = 165 }
+            for i in 0..output_size { state.readback[i] = -3.0f32 }
+            for buffer in state.scratch { buffer.write(0, Vec.filled(buffer.length, 165u8))? }
+            if inject {
+                // Keep all writable allocations in the sweep and restore ownership
+                // before any assertion can trigger deferred teardown.
+                let middle = state.scratch.len() / 2
+                let saved = state.scratch[middle]
+                state.scratch.push(saved)
+                state.scratch[middle] = state.weights
+                let failed = try {
+                    state.purge_privacy()?
+                    false
+                } catch { MetalError { message } => message.contains("read-only") }
+                state.scratch[middle] = saved
+                let _ = state.scratch.pop()?
+                assert failed
+            } else { state.purge_privacy()? }
+            assert state.mel_bytes == Vec.filled(input_size, 0u8)
+            assert state.readback.len() == output_size
+            for x in state.readback { assert x.to_bits() == 0 }
+            for buffer in state.scratch {
+                let bytes = Vec.filled(buffer.length, 255u8)
+                buffer.read(0, mut bytes)?
+                assert bytes == Vec.filled(buffer.length, 0u8)
+            }
+            let mapped = Vec.filled(f.bytes.len(), 0u8)
+            state.weights.read(0, mut mapped)?
+            assert mapped == f.bytes
+            if inject {
+                let blocked = try {
+                    let _ = state.synthesize(mel, 2, 33)?
+                    false
+                } catch { MetalError { .. } => true }
+                assert blocked
+                state.purge_privacy()?
+            }
+            let after = state.synthesize(mel, 2, 33)?
+            assert before == after
+        }
+    } }
+}
+
+// Scalar cross-correlation over time-major rows. Derive the receptive field
+// from the fixture, not from the GPU's dispatch or scratch descriptors.
+priv fn omni_vocoder_scalar_conv(f: OmniVocoderFixture, name: str, x: [f32], width: u64, dilation: u64, stride: u64) -> Vec<f32> {
+    let w = f.values.lookup("$name.weight") ?? return []
+    let b = f.values.lookup("$name.bias") ?? return []
+    let taps = w.len() / (width * b.len())
+    let pad = if stride == 1 { dilation * (taps - 1) } else { stride - 1 }
+    let rows = (x.len() / width + pad - dilation * (taps - 1) - 1) / stride + 1
+    let y = Vec.with_capacity<f32>(rows * b.len())
+    for t in 0..rows {
+        for o in 0..b.len() {
+            let sum = b[o].to_f64()
+            for k in 0..taps {
+                let index = t * stride + k * dilation
+                if index < pad { continue }
+                for c in 0..width {
+                    sum += x[(index - pad) * width + c].to_f64() * w[(o * width + c) * taps + k].to_f64()
+                }
+            }
+            y.push(sum.to_f32())
+        }
+    }
+    y
+}
+
+priv fn omni_vocoder_scalar_snake(f: OmniVocoderFixture, name: str, x: [f32]) -> Vec<f32> {
+    let alpha = f.values.lookup("$name.alpha") ?? return []
+    let y = Vec.with_capacity<f32>(x.len())
+    for i in 0..x.len() {
+        let a = alpha[i % alpha.len()].to_f64()
+        let s = (a * x[i].to_f64()).sin()
+        y.push(x[i] + (s * s / (a + 1e-9)).to_f32())
+    }
+    y
+}
+
+priv fn omni_vocoder_scalar_block(f: OmniVocoderFixture, name: str, x: [f32], width: u64) -> Vec<f32> {
+    let y = [v for v in x]
+    for j in 0u64..3 {
+        let first = omni_vocoder_scalar_snake(f, "$name.activations1.$j", y)
+        let hidden = omni_vocoder_scalar_conv(f, "$name.convs1.$j", first, width, 2 * j + 1, 1)
+        let second = omni_vocoder_scalar_snake(f, "$name.activations2.$j", hidden)
+        let residual = omni_vocoder_scalar_conv(f, "$name.convs2.$j", second, width, 1, 1)
+        for i in 0..y.len() { y[i] += residual[i] }
+    }
+    y
+}
+
+// Use wide arithmetic and explicit reduction for the counter's wrapping u32 products.
+priv fn omni_vocoder_scalar_uniform(seed: u32, counter: u64) -> f64 {
+    let x = (seed.to_u64() + counter) % 4294967296
+    x = ((x ^ (x >> 16)) * 0x7feb352d) % 4294967296
+    x = ((x ^ (x >> 15)) * 0x846ca68b) % 4294967296
+    x = x ^ (x >> 16)
+    ((x >> 9).to_f64() + 0.5) / 8388608.0
+}
+
+priv fn omni_vocoder_scalar_source(f: OmniVocoderFixture, mel: [f32], seed: u32) -> Vec<f64> {
+    let x = [v for v in mel]
+    let width = 80u64
+    for layer in [0u64, 2, 4, 6, 8] {
+        x = omni_vocoder_scalar_conv(f, "f0_predictor.condnet.$layer", x, width, 1, 1)
+        for i in 0..x.len() { if x[i] < 0.0f32 { x[i] = x[i].exp() - 1.0f32 } }
+        width = 16
+    }
+    let pitch = omni_vocoder_scalar_conv(f, "f0_predictor.classifier", x, 16, 1, 1)
+    let w = f.values.lookup("m_source.l_linear.weight") ?? return []
+    let b = f.values.lookup("m_source.l_linear.bias") ?? return []
+    let tau = 6.283185307179586f64
+    let cycles = 0.0f64
+    let source: Vec<f64> = []
+    for t in 0..(pitch.len() * 480) {
+        // Interpolate at sample centers, clamping the two neighbors independently.
+        let left = (t + 240) / 480
+        let a = pitch[if left == 0 { 0u64 } else { left - 1 }].abs().to_f64()
+        let b_hz = pitch[std.num.min(left, pitch.len() - 1)].abs().to_f64()
+        let hz = a + (b_hz - a) * (((t + 240) % 480).to_f64() + 0.5) / 480.0
+        cycles += hz / 24000.0
+        let sum = b[0].to_f64()
+        for h in 0u64..9 {
+            let index = 9 + 2 * (t * 9 + h)
+            let radius = (-2.0 * omni_vocoder_scalar_uniform(seed, index).ln()).sqrt()
+            let noise = radius * (tau * omni_vocoder_scalar_uniform(seed, index + 1)).cos()
+            let phase = if h == 0 { 0.0 } else { omni_vocoder_scalar_uniform(seed, h) }
+            let wave = (tau * (cycles * (h + 1).to_f64() + phase)).sin()
+            let excitation = if hz > 10.0 { 0.1 * wave + 0.003 * noise } else { 0.1 / 3.0 * noise }
+            sum += w[h].to_f64() * excitation
+        }
+        source.push(2.0 / (1.0 + (-2.0 * sum).exp()) - 1.0)
+    }
+    source
+}
+
+priv fn omni_vocoder_scalar_hann(n: u64) -> f64 {
+    let s = (3.141592653589793 * n.to_f64() / 16.0).sin()
+    s * s
+}
+
+priv fn omni_vocoder_scalar_stft(source: [f64]) -> Vec<f32> {
+    let rows = source.len() / 4 + 1
+    let spectrum = Vec.filled(rows * 18, 0.0f32)
+    for t in 0..rows {
+        for k in 0u64..9 {
+            let re = 0.0f64
+            let im = 0.0f64
+            for n in 0u64..16 {
+                let p = t * 4 + n
+                let distance = if p < 8 { 8 - p } else { p - 8 }
+                let i = if distance < source.len() { distance } else { 2 * (source.len() - 1) - distance }
+                let v = source[i] * omni_vocoder_scalar_hann(n)
+                let angle = 6.283185307179586 * (k * n).to_f64() / 16.0
+                re += v * angle.cos()
+                im -= v * angle.sin()
+            }
+            spectrum[t * 18 + k] = re.to_f32()
+            spectrum[t * 18 + 9 + k] = im.to_f32()
+        }
+    }
+    spectrum
+}
+
+priv fn omni_vocoder_scalar_pcm(f: OmniVocoderFixture, mel: [f32], seed: u32) -> Vec<f32> {
+    let source = omni_vocoder_scalar_source(f, mel, seed)
+    let spectrum = omni_vocoder_scalar_stft(source)
+    let x = omni_vocoder_scalar_conv(f, "conv_pre", mel, 80, 1, 1)
+    let factors = [8u64, 5, 3]
+    let strides = [15u64, 3, 1]
+    let width = 16u64
+    for stage in 0u64..3 {
+        let repeated = Vec.with_capacity<f32>(x.len() * factors[stage])
+        for t in 0..(x.len() / width) {
+            for _i in 0..factors[stage] {
+                for c in 0..width {
+                    let v = x[t * width + c]
+                    repeated.push(if v < 0.0f32 { v * 0.1f32 } else { v })
+                }
+            }
+        }
+        let up = omni_vocoder_scalar_conv(f, "ups.$stage", repeated, width, 1, 1)
+        width /= 2
+        let down = omni_vocoder_scalar_conv(f, "source_downs.$stage", spectrum, 18, 1, strides[stage])
+        let fused = omni_vocoder_scalar_block(f, "source_resblocks.$stage", down, width)
+        for i in 0..fused.len() {
+            // The last stage reflects row one into a new row before row zero.
+            let j = if stage != 2 { i } else if i < width { width + i } else { i - width }
+            fused[i] += up[j]
+        }
+        x = Vec.filled(fused.len(), 0.0f32)
+        for branch in 0u64..3 {
+            let y = omni_vocoder_scalar_block(f, "resblocks.${stage * 3 + branch}", fused, width)
+            for i in 0..y.len() { x[i] += y[i] / 3.0f32 }
+        }
+    }
+    for i in 0..x.len() { if x[i] < 0.0f32 { x[i] *= 0.01f32 } }
+    let post = omni_vocoder_scalar_conv(f, "conv_post", x, width, 1, 1)
+    omni_vocoder_scalar_istft(post)
+}
+
+// Expand Hermitian bins and overlap-add complete frames, then trim the center padding.
+priv fn omni_vocoder_scalar_istft(x: [f32]) -> Vec<f32> {
+    let rows = x.len() / 18
+    let samples = (rows - 1) * 4
+    let signal = Vec.filled(samples + 16, 0.0f64)
+    let norm = Vec.filled(samples + 16, 0.0f64)
+    for t in 0..rows {
+        for n in 0u64..16 {
+            let sum = 0.0f64
+            for k in 0u64..16 {
+                let bin = t * 18 + std.num.min(k, 16 - k)
+                let magnitude = x[bin].to_f64().exp().min(100.0)
+                let phase = x[bin + 9].to_f64().sin()
+                let angle = 6.283185307179586 * (k * n).to_f64() / 16.0
+                sum += magnitude * (angle + if k > 8 { -phase } else { phase }).cos()
+            }
+            let window = omni_vocoder_scalar_hann(n)
+            signal[t * 4 + n] += sum * window / 16.0
+            norm[t * 4 + n] += window * window
+        }
+    }
+    [(signal[i + 8] / norm[i + 8]).max(-0.99).min(0.99).to_f32() for i in 0..samples]
+}

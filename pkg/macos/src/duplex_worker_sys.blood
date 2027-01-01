@@ -73,7 +73,7 @@ priv fn duplex_worker_pair() -> Option<(i32, i32)> needs { DuplexWorkerSystem } 
 
 priv const DUPLEX_WORKER_IPC_FD: i32 = 3
 
-priv fn duplex_worker_launch(args: [str], socket: i32) -> i32 needs { DuplexWorkerSystem } {
+priv fn duplex_worker_launch(args: [str], socket: i32, audio_model_path: str, vision_model_path: str) -> i32 needs { DuplexWorkerSystem } {
     let attr = 0u64
     if ScriptApi.setup(sys_sym("posix_spawnattr_init"), mut attr) != 0 { return -1 }
     defer { let _ = ScriptApi.setup(sys_sym("posix_spawnattr_destroy"), mut attr) }
@@ -99,13 +99,19 @@ priv fn duplex_worker_launch(args: [str], socket: i32) -> i32 needs { DuplexWork
     let command = [nul_bytes(s) for s in args]
     defer script_keep_strings(command)
     let argv = script_vector(command)
-    let envp: Vec<u64> = [c"BLOODFALL_DUPLEX_CHILD=1".as_ptr(), 0]
+    // Keep the seven-argument CLI and the clean environment. Only the parent
+    // can select file grants, never a later LoadModel frame.
+    let env: Vec<std.bytes.Bytes> = [nul_bytes("BLOODFALL_DUPLEX_CHILD=1")]
+    if !audio_model_path.is_empty() { env.push(nul_bytes("BLOODFALL_DUPLEX_CHILD_AUDIO=$audio_model_path")) }
+    if !vision_model_path.is_empty() { env.push(nul_bytes("BLOODFALL_DUPLEX_CHILD_VISION=$vision_model_path")) }
+    defer script_keep_strings(env)
+    let envp = script_vector(env)
     let pid = 0i32
     if ScriptApi.spawn(sys_sym("posix_spawn"), mut pid, argv[0], mut actions, mut attr, argv, envp) != 0 { return -1 }
     pid
 }
 
-priv fn duplex_worker_spawn_args(mut worker: DuplexWorker, args: [str]) -> bool needs { DuplexWorkerSystem } {
+priv fn duplex_worker_spawn_args(mut worker: DuplexWorker, args: [str], audio_model_path: str, vision_model_path: str) -> bool needs { DuplexWorkerSystem } {
     if !worker.confirmed || args.is_empty() || worker.generation == 0xffff_ffff_ffff_ffff { return false }
     let (parent, child) = duplex_worker_pair() ?? return false
     defer script_close(child)
@@ -113,7 +119,7 @@ priv fn duplex_worker_spawn_args(mut worker: DuplexWorker, args: [str]) -> bool 
         script_close(parent)
         return false
     }
-    let pid = duplex_worker_launch(args, child)
+    let pid = duplex_worker_launch(args, child, audio_model_path, vision_model_path)
     if pid <= 0 { script_close(parent); return false }
     worker.pid = pid
     worker.fd = parent
@@ -165,6 +171,7 @@ priv fn duplex_worker_write(fd: i32, bytes: [u8], deadline: u64) -> bool needs {
 priv fn duplex_worker_fill(fd: i32, mut buffer: std.bytes.Bytes, end: u64, deadline: u64) -> bool needs { DuplexWorkerSystem } {
     let at = buffer.len()
     buffer.resize(end, 0)
+    defer { if at < end { duplex_worker_model_zero(mut buffer.slice_mut(0, end)) } }
     while at < end {
         if !duplex_worker_ready(fd, std.os.POLLIN, deadline) { return false }
         let n = std.os.Libc.read(fd, mut buffer.slice_mut(at, end)) catch {
@@ -179,14 +186,21 @@ priv fn duplex_worker_fill(fd: i32, mut buffer: std.bytes.Bytes, end: u64, deadl
 priv fn duplex_worker_read(fd: i32, deadline: u64) -> Option<std.bytes.Bytes> needs { DuplexWorkerSystem } {
     let frame = std.bytes.Bytes.new()
     if !duplex_worker_fill(fd, mut frame, 4, deadline) { return .None }
-    let size = fall.core.duplex_ipc_payload_length(frame.view_of()) ?? return .None
+    let .Some(size) = fall.core.duplex_ipc_payload_length(frame.view_of()) else {
+        duplex_worker_model_zero(mut frame.slice_mut(0, 4))
+        return .None
+    }
     if !duplex_worker_fill(fd, mut frame, 4 + size, deadline) { return .None }
     .Some(move frame)
 }
 
 priv fn duplex_worker_seq(request: fall.core.DuplexIpcRequest) -> u64 {
     match request {
+        .Handshake { .. } => 0,
+        .Shutdown => 0,
         .LoadModel { seq, .. } => seq,
+        .IngestAudioMel { seq, .. } => seq,
+        .IngestVisionFrame { seq, .. } => seq,
         .StepSlot { seq, .. } => seq,
         .CreateCheckpoint { seq, .. } => seq,
         .DropCheckpoint { seq, .. } => seq,
@@ -194,7 +208,6 @@ priv fn duplex_worker_seq(request: fall.core.DuplexIpcRequest) -> u64 {
         .ResetSession { seq, .. } => seq,
         .ReplaySuffix { seq, .. } => seq,
         .PurgePrivacy { seq, .. } => seq,
-        _ => 0,
     }
 }
 
@@ -224,6 +237,14 @@ priv fn duplex_worker_model_matches(request: fall.core.DuplexIpcRequest, reply: 
     let active = duplex_worker_seq(request)
     match reply {
         .Base(base) => duplex_worker_matches(request, base),
+        .MediaIngested { slot_generation, privacy_epoch, seq, .. } => {
+            if seq != active || seq == 0 { return false }
+            match request {
+                .IngestAudioMel { slot_generation: generation, privacy_epoch: epoch, .. } => generation == slot_generation && epoch == privacy_epoch,
+                .IngestVisionFrame { slot_generation: generation, privacy_epoch: epoch, .. } => generation == slot_generation && epoch == privacy_epoch,
+                _ => false,
+            }
+        },
         .CheckpointCreated { checkpoint_id, seq } => {
             if request is .CreateCheckpoint { checkpoint_id: expected, .. } { return seq == active && checkpoint_id == expected }
             false
@@ -274,9 +295,16 @@ priv fn duplex_worker_argv(binary: str, build_id: str, model_dir: str) -> Option
 
 // Restart explicitly, never replay an old request into a fresh generation.
 pub fn duplex_worker_spawn(mut worker: DuplexWorker, build_id: str, model_dir: str) -> bool needs { DuplexWorkerSystem } {
+    duplex_worker_spawn_model(mut worker, build_id, DuplexWorkerPaths { backbone: model_dir.clone() })
+}
+
+// Optional encoder paths may be absolute or sibling file names. Use the
+// same names on LoadModel; it cannot add a grant to an existing child.
+pub fn duplex_worker_spawn_model(mut worker: DuplexWorker, build_id: str, paths: DuplexWorkerPaths) -> bool needs { DuplexWorkerSystem } {
+    if paths.audio.contains("\0") || paths.vision.contains("\0") { return false }
     let binary = duplex_worker_executable() ?? return false
-    let args = duplex_worker_argv(binary, build_id, model_dir) ?? return false
-    if !duplex_worker_spawn_args(mut worker, args) { return false }
+    let args = duplex_worker_argv(binary, build_id, paths.backbone) ?? return false
+    if !duplex_worker_spawn_args(mut worker, args, paths.audio, paths.vision) { return false }
     duplex_worker_handshake(mut worker, build_id)
 }
 
@@ -292,22 +320,28 @@ priv fn duplex_worker_model_exchange(mut worker: DuplexWorker, request: fall.cor
     result
 }
 
+// Own the payload until matching completes, including stale and failed requests.
+pub fn duplex_worker_exchange_full(mut worker: DuplexWorker, move request: fall.core.DuplexIpcRequest) -> Option<fall.core.DuplexIpcResponseV2> needs { DuplexWorkerSystem } {
+    defer duplex_worker_model_clear_request(move request)
+    duplex_worker_model_exchange(mut worker, request)
+}
+
 pub fn duplex_worker_exchange(mut worker: DuplexWorker, request: fall.core.DuplexIpcRequest) -> Option<fall.core.DuplexIpcResponse> needs { DuplexWorkerSystem } {
     // Never mutate state through an API that cannot represent the acknowledgement.
     if request is .CreateCheckpoint { .. } || request is .DropCheckpoint { .. } ||
-        request is .ResetSession { .. } || request is .ReplaySuffix { .. } { return .None }
+        request is .ResetSession { .. } || request is .ReplaySuffix { .. } ||
+        request is .IngestAudioMel { .. } || request is .IngestVisionFrame { .. } { return .None }
     let reply = duplex_worker_model_exchange(mut worker, request) ?? return .None
     match move reply { .Base(base) => .Some(move base), _ => .None }
 }
 
-// Keep the wire version in the package. The public methods only accept a
-// production backend and return success for a completed load or proposal.
-priv fn DuplexWorker.load_model_v2(mut w: DuplexWorker, model_path: str, seq: u64, privacy_epoch: u64, kv_capacity: u32, seed: u64) -> Option<fall.core.DuplexIpcResponse> needs { DuplexWorkerSystem } {
-    duplex_worker_exchange(mut w, .LoadModel { model_path: model_path.clone(), seq, privacy_epoch, kv_capacity, seed })
+pub fn DuplexWorker.load_model(mut w: DuplexWorker, model_path: str, seq: u64, privacy_epoch: u64, kv_capacity: u32, seed: u64) -> Option<str> needs { DuplexWorkerSystem } {
+    w.load_model_media(DuplexWorkerPaths { backbone: model_path.clone() }, seq, privacy_epoch, kv_capacity, seed)
 }
 
-pub fn DuplexWorker.load_model(mut w: DuplexWorker, model_path: str, seq: u64, privacy_epoch: u64, kv_capacity: u32, seed: u64) -> Option<str> needs { DuplexWorkerSystem } {
-    let reply = w.load_model_v2(model_path, seq, privacy_epoch, kv_capacity, seed) ?? return .None
+pub fn DuplexWorker.load_model_media(mut w: DuplexWorker, paths: DuplexWorkerPaths, seq: u64, privacy_epoch: u64, kv_capacity: u32, seed: u64) -> Option<str> needs { DuplexWorkerSystem } {
+    let reply = duplex_worker_exchange(mut w, .LoadModel { model_path: paths.backbone.clone(), audio_model_path: paths.audio.clone(),
+        vision_model_path: paths.vision.clone(), seq, privacy_epoch, kv_capacity, seed }) ?? return .None
     match move reply {
         .ModelLoaded { backend: .MetalBackbone, model_fingerprint, .. } => .Some(move model_fingerprint),
         _ => .None,
@@ -315,7 +349,9 @@ pub fn DuplexWorker.load_model(mut w: DuplexWorker, model_path: str, seq: u64, p
 }
 
 priv fn DuplexWorker.step_slot_v2(mut w: DuplexWorker, slot_generation: u64, seq: u64, privacy_epoch: u64, phase: u8, max_new_tokens: u32, move prompt_tokens: Vec<u32>) -> Option<fall.core.DuplexIpcResponse> needs { DuplexWorkerSystem } {
-    duplex_worker_exchange(mut w, .StepSlot { slot_generation, seq, privacy_epoch, phase, max_new_tokens, prompt_tokens: move prompt_tokens })
+    let request: fall.core.DuplexIpcRequest = .StepSlot { slot_generation, seq, privacy_epoch, phase, max_new_tokens, prompt_tokens: move prompt_tokens }
+    defer duplex_worker_model_clear_request(move request)
+    duplex_worker_exchange(mut w, request)
 }
 
 pub fn DuplexWorker.step_slot(mut w: DuplexWorker, slot_generation: u64, seq: u64, privacy_epoch: u64, phase: u8, max_new_tokens: u32, move prompt_tokens: Vec<u32>) -> Option<fall.core.DuplexIpcResponse> needs { DuplexWorkerSystem } {
@@ -342,7 +378,7 @@ pub fn DuplexWorker.reset_session(mut w: DuplexWorker, slot_generation: u64, pri
 
 pub fn DuplexWorker.replay_suffix(mut w: DuplexWorker, slot_generation: u64, privacy_epoch: u64, move suffix_tokens: Vec<u32>, seq: u64) -> Option<u64> needs { DuplexWorkerSystem } {
     let request: fall.core.DuplexIpcRequest = .ReplaySuffix { slot_generation, privacy_epoch, suffix_tokens: move suffix_tokens, seq }
-    if duplex_worker_model_exchange(mut w, request) is .Some(.SuffixReplayed { context_tokens, .. }) { return .Some(context_tokens) }
+    if duplex_worker_exchange_full(mut w, move request) is .Some(.SuffixReplayed { context_tokens, .. }) { return .Some(context_tokens) }
     .None
 }
 
@@ -363,13 +399,41 @@ pub fn duplex_worker_purge(mut worker: DuplexWorker, privacy_epoch: u64, seq: u6
     worker.purge(privacy_epoch, seq)
 }
 
-// The only application data grant is a literal, even for a directory argument.
-// No network, filesystem write, display, TCC, AX or general Mach lookup grant.
-priv fn duplex_worker_profile(path: str) -> Option<str> {
-    if !path.starts_with("/") || path == "/" || path.contains("\"") || path.contains("\\") { return .None }
-    for b in std.bytes.of_str(path) { if b < 32 || b == 127 { return .None } }
-    let profile = "(version 1)(deny default)(deny network-inbound network-outbound)"
-    profile.push("(allow file-read* (literal \"$path\") (subpath \"/System/Library\") (subpath \"/usr/lib\")")
+pub struct DuplexWorkerPaths {
+    pub backbone: str
+    pub audio: str = ""
+    pub vision: str = ""
+}
+
+priv fn duplex_worker_requested_paths(model_path: str) -> DuplexWorkerPaths needs { std.sys.Env } {
+    DuplexWorkerPaths { backbone: model_path.clone(), audio: std.sys.Env.var("BLOODFALL_DUPLEX_CHILD_AUDIO") ?? "",
+        vision: std.sys.Env.var("BLOODFALL_DUPLEX_CHILD_VISION") ?? "" }
+}
+
+priv fn duplex_worker_sibling(model: str, path: str) -> Option<str> {
+    if path.is_empty() || path.starts_with("/") { return .Some(path.clone()) }
+    if path.contains("/") || path == "." || path == ".." { return .None }
+    .Some(std.path.join(std.path.parent(model) ?? return .None, path))
+}
+
+priv fn duplex_worker_file(path: str) -> Option<str> needs { DuplexWorkerSystem } {
+    if path.is_empty() { return .Some("") }
+    let canonical = agent_realpath(path) ?? return .None
+    if std.sys.stat_meta(std.os.lstat(canonical) ?? return .None).kind != .File { return .None }
+    .Some(move canonical)
+}
+
+// Only regular files receive literal grants. Never grant their parent directory.
+priv fn duplex_worker_profile(paths: DuplexWorkerPaths) -> Option<str> {
+    if paths.backbone.is_empty() { return .None }
+    let profile = "(version 1)(deny default)(deny network-inbound network-outbound)(allow file-read*"
+    for path in [paths.backbone.clone(), paths.audio.clone(), paths.vision.clone()] {
+        if path.is_empty() { continue }
+        if !path.starts_with("/") || path == "/" || path.contains("\"") || path.contains("\\") { return .None }
+        for b in std.bytes.of_str(path) { if b < 32 || b == 127 { return .None } }
+        profile.push(" (literal \"$path\")")
+    }
+    profile.push(" (subpath \"/System/Library\") (subpath \"/usr/lib\")")
     profile.push(" (subpath \"/System/Cryptexes/OS\") (subpath \"/System/Volumes/Preboot/Cryptexes/OS\"))")
     profile.push("(allow sysctl-read iokit-get-properties)")
     profile.push("(allow mach-lookup (global-name \"com.apple.MTLCompilerService\") (xpc-service-name \"com.apple.MTLCompilerService\"))")
@@ -377,8 +441,8 @@ priv fn duplex_worker_profile(path: str) -> Option<str> {
     .Some(move profile)
 }
 
-priv fn duplex_worker_sandbox(path: str) -> bool needs { DuplexWorkerSystem } {
-    let profile = duplex_worker_profile(path) ?? return false
+priv fn duplex_worker_sandbox(paths: DuplexWorkerPaths) -> bool needs { DuplexWorkerSystem } {
+    let profile = duplex_worker_profile(paths) ?? return false
     let lib = dl_open("/usr/lib/libsandbox.1.dylib", false)
     if lib == 0 { return false }
     defer { let _ = LibDl.call_ptr_i32(sys_sym("dlclose"), lib) }
@@ -412,8 +476,12 @@ priv fn duplex_worker_watch(queue: i32) needs { std.os.KqueueSys, LibDl, DuplexW
 
 // Register synchronously and re-check getppid to close the startup race. The
 // thread remains independent of model inference and any blocking IPC reads.
-priv fn duplex_worker_harden_child(model_path: str) -> Option<(std.sys.Thread<()>, str)> needs { DuplexWorkerSystem, std.os.KqueueSys, std.sys.Threads } {
-    let path = agent_realpath(model_path) ?? return .None
+priv fn duplex_worker_harden_child(requested: DuplexWorkerPaths) -> Option<(std.sys.Thread<()>, DuplexWorkerPaths)> needs { DuplexWorkerSystem, std.os.KqueueSys, std.sys.Threads } {
+    // Resolve siblings beside the requested name, not a symlink's target.
+    let audio = duplex_worker_sibling(requested.backbone, requested.audio) ?? return .None
+    let vision = duplex_worker_sibling(requested.backbone, requested.vision) ?? return .None
+    let paths = DuplexWorkerPaths { backbone: duplex_worker_file(requested.backbone) ?? return .None,
+        audio: duplex_worker_file(audio) ?? return .None, vision: duplex_worker_file(vision) ?? return .None }
     let limits: Vec<u64> = [0, 0]
     if DuplexWorkerApi.limit(sys_sym("setrlimit"), 4, mut limits.slice_mut(0, 2)) != 0 { return .None }
     let parent = DuplexWorkerApi.parent(sys_sym("getppid"))
@@ -430,23 +498,26 @@ priv fn duplex_worker_harden_child(model_path: str) -> Option<(std.sys.Thread<()
         script_close(queue)
         return .None
     }
-    if !duplex_worker_sandbox(path) {
+    if !duplex_worker_sandbox(paths) {
         DuplexWorkerApi.exit_now(sys_sym("_exit"), 1)
         std.sys.Thread.join(move thread)
         return .None
     }
-    .Some((move thread, move path))
+    .Some((move thread, move paths))
 }
 
 priv fn duplex_worker_model_zero(mut bytes: [u8]) {
-    for i in 0..bytes.len() { bytes[i] = 0 }
+    std.mem.volatile_zero_slice(mut bytes)
 }
 
 priv fn duplex_worker_model_clear_request(move request: fall.core.DuplexIpcRequest) {
     match move request {
-        .StepSlot { prompt_tokens, .. } => { for i in 0..prompt_tokens.len() { prompt_tokens[i] = 0 } },
-        .ReplaySuffix { suffix_tokens, .. } => { for i in 0..suffix_tokens.len() { suffix_tokens[i] = 0 } },
-        _ => {},
+        .IngestAudioMel { mel_le_bytes, .. } => std.mem.volatile_zero_slice(mut mel_le_bytes),
+        .IngestVisionFrame { rgb_bytes, .. } => std.mem.volatile_zero_slice(mut rgb_bytes),
+        .StepSlot { prompt_tokens, .. } => std.mem.volatile_zero_slice(mut prompt_tokens),
+        .ReplaySuffix { suffix_tokens, .. } => std.mem.volatile_zero_slice(mut suffix_tokens),
+        .Handshake { .. } | .LoadModel { .. } | .RestoreCheckpoint { .. } | .PurgePrivacy { .. } |
+        .Shutdown | .CreateCheckpoint { .. } | .DropCheckpoint { .. } | .ResetSession { .. } => {},
     }
 }
 
@@ -471,7 +542,7 @@ priv fn duplex_worker_model_send(fd: i32, reply: fall.core.DuplexIpcResponseV2) 
 
 // There is one lifetime for the mapping and one sequence clock per child.
 // A new model requires a fresh sandbox, never a broader grant in this process.
-priv fn duplex_worker_model_run(fd: i32, requested: str, path: str) -> i32 needs { DuplexWorkerSystem, MetalSystem, std.Unsafe } {
+priv fn duplex_worker_model_run(fd: i32, requested: DuplexWorkerPaths, paths: DuplexWorkerPaths) -> i32 needs { DuplexWorkerSystem, MetalSystem, std.Unsafe } {
     let last_seq = 0u64
     let epoch_floor = 0u64
     loop {
@@ -483,52 +554,66 @@ priv fn duplex_worker_model_run(fd: i32, requested: str, path: str) -> i32 needs
             if !duplex_worker_model_send(fd, .Base(.PurgeAck { privacy_epoch, seq })) { return 1 }
             continue
         }
-        let .LoadModel { model_path, seq, privacy_epoch, kv_capacity, seed } = request else {
+        let .LoadModel { model_path, seq, privacy_epoch, kv_capacity, seed, audio_model_path, vision_model_path } = request else {
             duplex_worker_model_clear_request(move request)
             if !duplex_worker_model_send(fd, .Base(.Error { seq: last_seq, message: "No model loaded" })) { return 1 }
             continue
         }
-        if (model_path != requested && model_path != path) || privacy_epoch < epoch_floor {
+        if (model_path != requested.backbone && model_path != paths.backbone) || privacy_epoch < epoch_floor ||
+            (audio_model_path != requested.audio && audio_model_path != paths.audio) ||
+            (vision_model_path != requested.vision && vision_model_path != paths.vision) {
             if !duplex_worker_model_send(fd, .Base(.Error { seq, message: "Invalid model path or epoch" })) { return 1 }
             continue
         }
-        let session = DuplexWorkerModelSession.open(path, privacy_epoch, kv_capacity, seed) catch {
+        let session = DuplexWorkerModelSession.open_media(paths.backbone, privacy_epoch, kv_capacity, seed, paths.audio, paths.vision) catch {
             MetalError { message } => {
                 if !duplex_worker_model_send(fd, .Base(.Error { seq, message: move message })) { return 1 }
                 continue
             },
         }
-        defer {
-            session.release() catch { MetalError { .. } => DuplexWorkerApi.exit_now(sys_sym("_exit"), 1) }
-        }
-        if !duplex_worker_model_send(fd, .Base(.ModelLoaded { seq, backend: .MetalBackbone, model_fingerprint: session.model_fingerprint.clone() })) { return 1 }
-        loop {
-            let next = duplex_worker_model_receive(fd, mut last_seq) ?? return 1
-            if next is .Shutdown { return 0 }
-            let reply = session.handle(next) catch {
-                MetalError { message } => .Base(.Error { seq: last_seq, message: move message }),
-            }
-            duplex_worker_model_clear_request(move next)
-            if !duplex_worker_model_send(fd, reply) || session.backbone.state.purge_pending { return 1 }
-        }
+        return duplex_worker_model_loaded(fd, seq, move session)
     }
 }
 
-priv fn duplex_worker_serve(fd: i32, build_id: str, requested: str, path: str) -> i32 needs { DuplexWorkerSystem, std.Unsafe } {
-    let hello = duplex_worker_read(fd, 0) ?? return 1
-    let .Some(.Handshake { build_id: expected }) = fall.core.duplex_ipc_decode_request(hello.view_of()) else { return 1 }
-    if expected != build_id || expected.is_empty() { return 1 }
-    if !duplex_worker_model_send(fd, .Base(.HandshakeOk { build_id: build_id.clone() })) { return 1 }
-    provide { MetalSystem } { duplex_worker_model_run(fd, requested, path) }
+priv fn duplex_worker_model_loaded(fd: i32, seq: u64, move session: DuplexWorkerModelSession) -> i32 needs { DuplexWorkerSystem, MetalSystem, std.Unsafe } {
+    defer {
+        session.release() catch { MetalError { .. } => DuplexWorkerApi.exit_now(sys_sym("_exit"), 1) }
+    }
+    let last_seq = seq
+    if !duplex_worker_model_send(fd, .Base(.ModelLoaded { seq, backend: .MetalBackbone, model_fingerprint: session.model_fingerprint.clone() })) { return 1 }
+    loop {
+        let next = duplex_worker_model_receive(fd, mut last_seq) ?? return 1
+        if next is .Shutdown { return 0 }
+        let reply = session.handle(move next) catch {
+            MetalError { message } => .Base(.Error { seq: last_seq, message: move message }),
+        }
+        if !duplex_worker_model_send(fd, reply) || session.backbone.state.purge_pending { return 1 }
+    }
 }
 
-// The legacy --model-dir argument must name the single GGUF. Open only its
-// canonical path after Seatbelt, even if the original symlink changes.
-pub fn duplex_worker_child_main(ipc_fd: i32, build_id: str, model_dir: str) needs { DuplexWorkerSystem, std.os.KqueueSys, std.sys.Threads, std.Unsafe } {
+priv fn duplex_worker_accept(fd: i32, build_id: str) -> bool needs { DuplexWorkerSystem } {
+    let hello = duplex_worker_read(fd, 0) ?? return false
+    let n = hello.len()
+    defer duplex_worker_model_zero(mut hello.slice_mut(0, n))
+    let request = fall.core.duplex_ipc_decode_request(hello.view_of()) ?? return false
+    defer duplex_worker_model_clear_request(move request)
+    let .Handshake { build_id: expected } = request else { return false }
+    if expected != build_id || expected.is_empty() { return false }
+    duplex_worker_model_send(fd, .Base(.HandshakeOk { build_id: build_id.clone() }))
+}
+
+priv fn duplex_worker_serve(fd: i32, build_id: str, requested: DuplexWorkerPaths, paths: DuplexWorkerPaths) -> i32 needs { DuplexWorkerSystem, std.Unsafe } {
+    if !duplex_worker_accept(fd, build_id) { return 1 }
+    provide { MetalSystem } { duplex_worker_model_run(fd, requested, paths) }
+}
+
+// Open only canonical paths after Seatbelt, even if an original symlink changes.
+pub fn duplex_worker_child_main(ipc_fd: i32, build_id: str, model_dir: str) needs { DuplexWorkerSystem, std.os.KqueueSys, std.sys.Threads, std.sys.Env, std.Unsafe } {
     let exit = sys_sym("_exit")
     if ipc_fd < 3 { DuplexWorkerApi.exit_now(exit, 1); return }
-    let .Some((thread, path)) = duplex_worker_harden_child(model_dir) else { DuplexWorkerApi.exit_now(exit, 1); return }
-    let code = duplex_worker_serve(ipc_fd, build_id, model_dir, path)
+    let requested = duplex_worker_requested_paths(model_dir)
+    let .Some((thread, paths)) = duplex_worker_harden_child(requested) else { DuplexWorkerApi.exit_now(exit, 1); return }
+    let code = duplex_worker_serve(ipc_fd, build_id, requested, paths)
     DuplexWorkerApi.exit_now(exit, code)
     std.sys.Thread.join(move thread)
 }
