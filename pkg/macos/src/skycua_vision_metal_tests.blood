@@ -184,7 +184,7 @@ priv fn skycua_fixture_pair(gpu: MetalGpu, mut buffers: Vec<MetalBuf>, rows: u64
     SkyCuaPair { weight, bias }
 }
 
-priv fn skycua_fixture() -> SkyCuaVisionMetal needs { MetalSystem, std.Unsafe } fails { MetalError } {
+priv fn skycua_fixture(out_dim: u64) -> SkyCuaVisionMetal needs { MetalSystem, std.Unsafe } fails { MetalError } {
     let gpu = MetalGpu.open_safe_math(omni_vision_msl())?
     errdefer gpu.close()
     let buffers: Vec<MetalBuf> = []
@@ -217,11 +217,11 @@ priv fn skycua_fixture() -> SkyCuaVisionMetal needs { MetalSystem, std.Unsafe } 
             position, blocks: move blocks,
             norm: skycua_fixture_pair(gpu, mut buffers, 1152, 0, 0)?,
             up: skycua_fixture_pair(gpu, mut buffers, 4608, 4608, 0)?,
-            down: skycua_fixture_pair(gpu, mut buffers, 5120, 4608, 0)?,
+            down: skycua_fixture_pair(gpu, mut buffers, out_dim, 4608, 0)?,
         }
     } catch { MetalError { message } => { for b in buffers { b.release() }; fail MetalError { message } } }
     let pool = SkyCuaPool { gpu, buffers, pipes: [], lib4: .None }
-    skycua_build(gpu, move pool, move params, 64)?
+    skycua_build(gpu, move pool, move params, 64, out_dim)?
 }
 
 // Independent, untiled scalar softmax over all 64 positions. At frequency
@@ -245,7 +245,7 @@ priv fn skycua_scalar_attention(t: u64) -> f32 {
 
 test "skycua_vision synthetic scalar tower and privacy purge" {
     provide { std.sys.Host, std.Unsafe, MetalSystem, SkyCuaFileApi } {
-        let m = skycua_fixture()?
+        let m = skycua_fixture(5120)?
         defer skycua_test_close(mut m)
         let pixels: Vec<f32> = []
         let pre: Vec<f32> = []
@@ -276,13 +276,145 @@ test "skycua_vision synthetic scalar tower and privacy purge" {
         assert cosine >= 0.99999 && err < 1e-5
         assert pool_cosine >= 0.99999 && pool_err < 1e-5
         for buf in m.pool.buffers { buf.write(buf.length-1, [255])? }
-        m.purge_privacy()?
-        for buf in m.pool.buffers {
-            let bytes = Vec.filled(buf.length, 1u8)
-            buf.read(0, mut bytes)?
-            for byte in bytes { assert byte == 0 }
-        }
+        skycua_assert_purge(mut m)?
         m.close()?
         assert m.state == .Closed
+    }
+}
+
+test "skycua_vision Venus 2048 merger and temporal patch interleave" {
+    provide { std.sys.Host, std.Unsafe, MetalSystem, SkyCuaFileApi } {
+        let m = skycua_fixture(2048)?
+        defer skycua_test_close(mut m)
+        assert m.output.length == 64 * 2048
+        let pixels = Vec.filled(64 * 1536, -1.0f32)
+        for i in 0u64..(pixels.len()/2) { pixels[i*2] = 1.0f32 }
+        let result = m.encode(pixels, 8, 8)?
+        assert result.merged.len() == 16 * 2048
+        assert result.merged[16*2048-1] < -0.15f32
+
+        // Compare every FP16 word with an independent scalar [O,C,T,Y,X] traversal.
+        let src = m.gpu.buffer(1152*1536*2)?
+        defer src.release()
+        let words = Vec.with_capacity<u8>(1152*1536*2)
+        for t in 0u64..2 {
+            for i in 0u64..(1152*768) { words.push_u16_le((t*16384 + i%16381).to_u16()) }
+        }
+        src.write(0, words)?
+        skycua_interleave_patch(src, 0, 1152*768*2, m.params.patch.weight)?
+        let actual = Vec.filled(words.len(), 0u8)
+        m.params.patch.weight.read(0, mut actual)?
+        let j = 0u64
+        for o in 0u64..1152 {
+            for c in 0u64..3 {
+                for t in 0u64..2 {
+                    for y in 0u64..16 {
+                        for x in 0u64..16 {
+                            let i = (((t*1152 + o)*3 + c)*16 + y)*16 + x
+                            assert actual[j] == words[2*i] && actual[j+1] == words[2*i+1]
+                            j += 2
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Use a public repository image, never a live desktop capture.
+priv fn skycua_venus_frame(png: [u8], w: u64, h: u64) -> SkyCuaPixels needs { CaptureSystem, std.Unsafe } fails { MetalError } {
+    let rt = ObjcRt.open()
+    let data = CaptureApi.image_data(sys_sym("CFDataCreate"), 0, png, png.len().to_i64())
+    if data == 0 { fail MetalError { message: "Cannot load Venus fixture" } }
+    defer rt.cf_release_safe(data)
+    let src = CaptureApi.image_source(sys_sym("CGImageSourceCreateWithData"), data, 0)
+    if src == 0 { fail MetalError { message: "Cannot decode Venus fixture" } }
+    defer rt.cf_release_safe(src)
+    let image = CaptureApi.image_at(sys_sym("CGImageSourceCreateImageAtIndex"), src, 0, 0)
+    if image == 0 { fail MetalError { message: "Cannot read Venus fixture" } }
+    defer capture_release_image(image)
+    let rgba = Vec.filled(w*h*4, 0u8)
+    let ctx = capture_bitmap(rt, w, h, false, bytes_addr(rgba))
+    if ctx == 0 { fail MetalError { message: "Cannot resize Venus fixture" } }
+    defer rt.cf_release_safe(ctx)
+    capture_draw(ctx, image, w, h)
+    let rgb = Vec.with_capacity<u8>(w*h*3)
+    for i in 0u64..(w*h) { rgb.push(rgba[i*4]); rgb.push(rgba[i*4+1]); rgb.push(rgba[i*4+2]) }
+    let .Ok(frame) = skycua_preprocess(rgb, w.to_u32(), h.to_u32()) else { fail MetalError { message: "Invalid Venus frame" } }
+    move frame
+}
+
+// Transformers 5.27.1 Qwen3_5VisionModel FP32, out_hidden_size=2048, same
+// GGUF weights and CoreGraphics resize. Sample every 1/16 of pooler_output
+// and check the full L2 norm, including all channels between samples.
+priv fn skycua_venus_reference(values: [f32], compact: bool) -> (f64, f64) {
+    let samples: Vec<f64> = if compact {
+        [-0.10410084,0.05786220,0.02280692,-0.00984224,-0.03136832,0.00050396,0.06340355,-0.03962170,
+          0.01146712,0.12113048,0.04115928,0.00557357,0.05007767,0.03595329,-0.01073646,-0.03870925]
+    } else {
+        [-0.11158198,-0.03248204,0.00168055,0.01873177,-0.03957583,-0.03711061,-0.00759989,0.00513920,
+         -0.00206915,0.00275995,-0.00918970,-0.00010740,0.02134815,0.03985876,0.00294533,0.02315851]
+    }
+    let error = 0.0
+    let total = 0.0
+    for j in 0u64..samples.len() {
+        let diff = values[j*(values.len()/samples.len())].to_f64() - samples[j]
+        error += diff*diff
+        total += samples[j]*samples[j]
+    }
+    let norm = 0.0
+    for value in values { norm += value.to_f64()*value.to_f64() }
+    ((error/total).sqrt(), norm.sqrt())
+}
+
+test "skycua_vision Venus real GGUF 27-block projector parity and purge" {
+    provide { std.sys.Host, std.Unsafe, CaptureSystem, MetalPosix, MetalObjcApi, SkyCuaFileApi } {
+        let path = std.sys.Env.var("BLOODFALL_VENUS_MMPROJ") ?? ""
+        if path.is_empty() { std.r#test.skip("Set BLOODFALL_VENUS_MMPROJ"); return }
+        let gold = std.sys.Env.var("BLOODFALL_VENUS_GOLDENS") ?? ""
+        let png = std.sys.Fs.read("site/img/architecture.png")?
+        let m = match skycua_vision_open_gguf(path) {
+            .Ok(model) => move model,
+            .Err(reason) => { std.sys.Stdio.eprintln(reason); assert false; return },
+        }
+        defer skycua_test_close(mut m)
+        assert m.out_dim == 2048
+        for (w,h) in [(1280u64,832u64),(640u64,416u64)] {
+            let frame = skycua_venus_frame(png, w, h)?
+            defer std.mem.volatile_zero_slice(mut frame.pixels)
+            let n = w*h/256
+            let times: Vec<u64> = []
+            for run in 0u64..6 {
+                let start = std.perf.now_ns()
+                let assert .Ok(values) = m.encode_merged_only(frame.pixels, frame.grid_h, frame.grid_w)
+                let elapsed = std.perf.now_ns() - start
+                defer std.mem.volatile_zero_slice(mut values)
+                assert values.len() == n/4*2048
+                if run > 0 { times.push(elapsed); continue }
+                let (err, norm) = skycua_venus_reference(values, w == 640)
+                std.sys.Stdio.eprintln("Venus $n patches Qwen3_5 sampled rel_l2=$err full norm=$norm")
+                let expected = if w == 640 { 42.0859 } else { 49.4132 }
+                assert err < 0.01 && norm.is_finite() && (norm/expected - 1.0).abs() < 0.005
+                if !gold.is_empty() {
+                    let reference = skycua_golden("$gold/venus_$n.bin")?
+                    let (l2, cosine, _) = skycua_metrics(values, reference, 2048)
+                    std.sys.Stdio.eprintln("Venus $n patches full rel_l2=$l2 min_row_cosine=$cosine")
+                    assert l2 <= 0.005 && cosine >= 0.9995
+                }
+            }
+            times.sort_by(|a,b| a.cmp(b))
+            let ms = times[2].to_f64()/1000000.0
+            std.sys.Stdio.eprintln("Venus $n patches warm median ViT ms=$ms")
+            skycua_assert_purge(mut m)?
+        }
+    }
+}
+
+priv fn skycua_assert_purge(mut m: SkyCuaVisionMetal) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    m.purge_privacy()?
+    for buf in m.pool.buffers {
+        let bytes = Vec.filled(buf.length, 1u8)
+        buf.read(0, mut bytes)?
+        for byte in bytes { assert byte == 0 }
     }
 }

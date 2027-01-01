@@ -1,0 +1,549 @@
+namespace fall.macos
+
+test "qwen4_backbone quant GEMV and batched GEMM match independent exact dyadic sums" {
+    provide { std.sys.Host, std.Unsafe, MetalSystem, SkyCuaFileApi } {
+        let g = MetalGpu.open("kernel void noop() {}")?
+        defer g.close()
+        let a = venus_new(g)
+        defer venus_release(mut a)
+        venus_compile(mut a)?
+        let scratch = venus_scratch(mut a, 8)?
+        let x = Vec.filled(256 * 11, 0.0f32)
+        for j in 0u64..x.len() { x[j] = ((j % 13).to_i32() - 6).to_f32() }
+        venus_upload(scratch.x, 0, x)?
+        for ty in [8u32, 12, 13] {
+            let bytes: Vec<u8> = []
+            for row in 0u64..3 {
+                if ty == 8 {
+                    for b in 0u64..8 {
+                        bytes.push(0); bytes.push(56)
+                        for i in 0u64..32 { bytes.push(((i * 11 + b + row) % 256).to_u8()) }
+                    }
+                } else {
+                    bytes.push(0); bytes.push(56); bytes.push(0); bytes.push(52)
+                    for j in 0u64..12 { bytes.push(((j * 29 + row + 67) % 256).to_u8()) }
+                    if ty == 13 { for j in 0u64..32 { bytes.push(((j * 49 + 7) % 256).to_u8()) } }
+                    for j in 0u64..128 { bytes.push(((j * 79 + row) % 256).to_u8()) }
+                }
+            }
+            let b = venus_alloc(mut a, bytes.len())?
+            b.write(0, bytes)?
+            if ty == 8 { venus_align_q8(a, [b])? }
+            let w = VenusWeight { buf: b, rows: 3, cols: 256, ty: ty }
+            let values: Vec<f32> = []
+            if ty == 13 {
+                let .Ok(decoded) = fall.core.gguf_dequant_q5_k_row(bytes, 768) else { assert false; return }
+                values = move decoded
+            } else {
+                for i in 0u64..768 {
+                    let .Ok(v) = hybrid_moe_scalar_weight(bytes, ty, i) else { assert false; return }
+                    values.push(v.to_f32())
+                }
+            }
+            for n in [1u32, 11] {
+                let e = g.begin_serial()?
+                venus_mat(a, e, scratch, w, scratch.x, scratch.y, n, 0)?
+                e.commit(); let _ = e.wait()?
+                let y = Vec.filled(n.to_u64() * 3, 0.0f32)
+                scratch.y.read_f32(0, mut y)?
+                for j in 0u64..y.len() {
+                    let sum = 0.0f32
+                    for i in 0u64..256 { sum += values[(j % 3) * 256 + i] * x[(j / 3) * 256 + i] }
+                    assert y[j].to_bits() == sum.to_bits()
+                }
+            }
+        }
+    }
+}
+
+test "qwen4_backbone real Venus GGUF greedy llama.cpp golden" {
+    provide { std.sys.Host, std.Unsafe, MetalSystem, SkyCuaFileApi } {
+        let path = std.sys.Env.var("BLOODFALL_VENUS_GGUF") ?? ""
+        if path.is_empty() { std.r#test.skip("Set BLOODFALL_VENUS_GGUF to run the Venus parity gate"); return }
+        let g = MetalGpu.open("kernel void noop() {}")?
+        defer g.close()
+        let base = g.info(2)
+        let s = Qwen4Backbone.open(g, path)?
+        defer s.release()
+        let bytes = g.info(2)-base
+        std.sys.Stdio.eprintln("Venus GPU bytes: $bytes")
+        // /tmp/venus-gguf/llama_golden.json: count from 1 to 10 separated by commas.
+        let prompt: Vec<u32> = [248045, 8678, 198, 2523, 513, 264, 10631, 17313, 13, 248046, 198, 248045, 846, 198, 2427, 494, 220, 16, 310, 220, 16, 15, 18101, 539, 73982, 13, 248046, 198, 248045, 74455, 198, 248068, 271, 248069, 198]
+        let expected: Vec<u32> = [16, 11, 220, 17, 11, 220, 18, 11, 220, 19, 11, 220, 20, 11, 220, 21, 11, 220, 22, 11, 220, 23, 11, 220, 24, 11, 220, 16, 15, 248046]
+        s.require_room(prompt.len()+expected.len())?
+        let start = std.sys.Clock.now()
+        let first = s.prefill_tokens(prompt)?
+        let ms = (std.sys.Clock.now()-start).to_f64()/1000000.0
+        std.sys.Stdio.eprintln("Venus prefill 35 tokens: $ms ms, first $first")
+        assert qwen4_backbone_argmax(s.logits()?) == .Some(first)
+        s.checkpoint()?
+        let generated: Vec<u32> = [first]
+        let begin = std.sys.Clock.now()
+        let gpu_ns = 0u64
+        for i in 1u64..expected.len() {
+            let .Ok(id) = s.step_token_greedy(generated[i-1]) else { assert false; return }
+            generated.push(id)
+            gpu_ns += s.last_gpu_ns
+        }
+        let rate = 29000000000.0/(std.sys.Clock.now()-begin).to_f64()
+        std.sys.Stdio.eprintln("Venus GPU ms/token: ${gpu_ns.to_f64()/29000000.0}")
+        std.sys.Stdio.eprintln("Venus decode: $rate tok/s (29 steps, first sampled from prefill)")
+        for i in 0u64..expected.len() {
+            if generated[i] != expected[i] { std.sys.Stdio.eprintln("Mismatch $i: got ${generated[i]}, expected ${expected[i]}") }
+        }
+        assert generated == expected
+        let last = s.logits()?
+        s.restore()?
+        assert qwen4_backbone_argmax(s.logits()?) == .Some(first)
+        let replay_start = std.sys.Clock.now()
+        for i in 1u64..expected.len() { assert s.step_token(expected[i-1])? == generated[i] }
+        let replay_rate = 29000000000.0/(std.sys.Clock.now()-replay_start).to_f64()
+        let replay = s.logits()?
+        for i in 0u64..last.len() { assert last[i].to_bits() == replay[i].to_bits() }
+        s.purge_privacy()?
+        std.sys.Stdio.eprintln("Venus 30/30 + bit-exact final logits, replay $replay_rate tok/s")
+        let warm = std.sys.Clock.now()
+        assert s.prefill_tokens(prompt)? == first
+        std.sys.Stdio.eprintln("Venus warm prefill 35: ${(std.sys.Clock.now()-warm).to_f64()/1000000.0} ms")
+        s.purge_privacy()?
+        let vision = Vec.filled(260*2048, 0.03125f32)
+        let start300 = std.sys.Clock.now()
+        let _ = s.prefill_tokens(prompt)?
+        let .Ok(_) = s.prefill_visual_embeddings(vision, 13, 20) else { assert false; return }
+        let _ = s.prefill_tokens(prompt[30..35])?
+        assert s.committed_len() == 300 && s.next_pos() == 60
+        std.sys.Stdio.eprintln("Venus warm prefill 300 (35 text + 260 synthetic visual + 5 text): ${(std.sys.Clock.now()-start300).to_f64()/1000000.0} ms")
+    }
+}
+
+// Four-periodic channels let a separate scalar model represent the full
+// 2048/8192-wide network with just four features per stream. Every projection
+// reads feature (row mod 4) at gain 1/2. Routes tie and all eight experts
+// contribute, so their normalized sum equals one expert, plus half the shared.
+priv fn venus_test_matrix(mut a: VenusArena, cols: u32, rows: u32, ty: u32) -> VenusWeight needs { MetalSystem } fails { MetalError } {
+    let stride = if ty == 8 { cols.to_u64()/32*34 } else if ty == 12 { cols.to_u64()/256*144 } else { cols.to_u64()*4 }
+    let size = stride * rows.to_u64() * (if ty == 12 { 8u64 } else { 1u64 })
+    let b = venus_alloc(mut a, size)?
+    let data = Vec.filled(stride * 4, 0u8)
+    for i in 0u64..4 {
+        let off = i*stride
+        if ty == 8 { data[off+1] = 56; data[off+2+i] = 1 }
+        else if ty == 12 { data[off+1] = 56; data[off+4] = 1; data[off+16+i] = 1 }
+        else { data[off+i*4+3] = 63 }
+    }
+    b.write(0, data)?
+    let used = data.len()
+    while used < size {
+        let n = std.num.min(used, size-used)
+        b.copy_to(0, b, used, n)?
+        used += n
+    }
+    VenusWeight { buf: b, ty: ty, rows: rows, cols: cols }
+}
+
+priv fn venus_test_vector(mut a: VenusArena, n: u64, value: f32) -> VenusWeight needs { MetalSystem, SkyCuaFileApi } fails { MetalError } {
+    let b = venus_alloc(mut a, n*4)?
+    let values = Vec.filled(n, value)
+    venus_upload(b, 0, values)?
+    VenusWeight { buf: b, ty: 0, rows: 1, cols: n.to_u32() }
+}
+
+priv fn venus_test_config() -> fall.core.Qwen4Config {
+    fall.core.Qwen4Config {
+        active_layers: 4, block_count: 4, nextn_predict_layers: 0, context_length: 1048576,
+        embedding_length: 2048, head_count: 16, head_count_kv: 2, key_length: 256, value_length: 256,
+        rope_freq_base: 10000000.0f32, rms_eps: 0.000001f32, expert_count: 256, expert_used_count: 8,
+        expert_ffn: 512, shared_ffn: 512, ssm_conv_kernel: 4, ssm_state_size: 128, ssm_group_count: 16,
+        ssm_time_step_rank: 32, ssm_inner_size: 4096, full_attention_interval: 4, rope_dim: 64,
+        hc_count: 4, hc_low_rank: 256, indexer_head_count: 4, indexer_key_length: 128, indexer_top_k: 2048,
+        ple_ngram_size: 3, ple_heads_per_ngram: 8, ple_conv_kernel: 4, ple_eos_token_id: 248044,
+        ple_image_token_id: 248056, ple_embed_dim_per_head: 128, rope_sections: [11,11,10], ple_layers: [1],
+        ple_layer_multipliers: [23703573157769,20109073645365,8052911324071],
+        ple_head_offsets: [0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30], ple_head_vocab_sizes: Vec.filled(16,2u64),
+    }
+}
+
+priv fn venus_test_model(g: MetalGpu, path: str) -> Qwen4Backbone needs { SkyCuaFiles, std.Unsafe } fails { MetalError } {
+    let (fd, length) = metal_open_file(path)?
+    errdefer { let _ = MetalPosix.close(sys_sym("close"), fd) }
+    let a = venus_new(g)
+    let weights = Map.new<str, VenusWeight>()
+    {
+        errdefer venus_release(mut a)
+        venus_compile(mut a)?
+        let norm = venus_test_vector(mut a, 8192, 1.0f32)?
+        let taps = venus_test_vector(mut a, 8192*4, 0.0f32)?
+        let values: Vec<f32> = []
+        for _i in 0u64..8192 { for v in [0.0625f32,0.125f32,0.25f32,0.5f32] { values.push(v) } }
+        venus_upload(taps.buf, 0, values)?
+        let down = venus_test_matrix(mut a, 8192, 260, 8)?
+        let up = venus_test_matrix(mut a, 256, 8192, 8)?
+        let gate_exp = venus_test_matrix(mut a, 2048, 512, 12)?
+        let down_exp = venus_test_matrix(mut a, 512, 2048, 12)?
+        let qkv = venus_test_matrix(mut a, 2048, 12288, 8)?
+        let router = venus_test_vector(mut a, 256*2048, 0.0f32)?
+        router.rows = 256; router.cols = 2048
+        let ba = venus_test_vector(mut a, 64*2048, 0.0f32)?
+        ba.rows = 64; ba.cols = 2048
+        for i in 0u64..4 {
+            let p = "blk.${i}."
+            for k in ["hc_attn", "hc_ffn"] {
+                weights.insert("${p}${k}_norm.weight", norm.clone())
+                weights.insert("${p}${k}_down_inject.weight", down.clone())
+                weights.insert("${p}${k}_up.weight", up.clone())
+            }
+            weights.insert("${p}ffn_gate_inp.weight", router.clone())
+            weights.insert("${p}ffn_gate_inp_shexp.weight", venus_test_vector(mut a, 2048, 0.0f32)?)
+            for k in ["gate", "up"] {
+                weights.insert("${p}ffn_${k}_exps.weight", gate_exp.clone())
+                weights.insert("${p}ffn_${k}_shexp.weight", venus_test_matrix(mut a, 2048, 512, 8)?)
+            }
+            weights.insert("${p}ffn_down_exps.weight", down_exp.clone())
+            weights.insert("${p}ffn_down_shexp.weight", venus_test_matrix(mut a, 512, 2048, 8)?)
+            if i < 3 {
+                weights.insert("${p}attn_qkv_gate.weight", qkv.clone())
+                weights.insert("${p}ssm_conv1d.weight", taps.clone())
+                weights.insert("${p}ssm_beta_alpha.weight", ba.clone())
+                weights.insert("${p}ssm_dt.bias", venus_test_vector(mut a, 32, 0.0f32)?)
+                weights.insert("${p}ssm_a", venus_test_vector(mut a, 32, -1.0f32)?)
+                weights.insert("${p}ssm_norm.weight", norm.clone())
+                weights.insert("${p}ssm_out.weight", venus_test_matrix(mut a, 4096, 2048, 8)?)
+            } else {
+                weights.insert("${p}attn_q.weight", venus_test_matrix(mut a, 2048, 8192, 8)?)
+                weights.insert("${p}attn_k.weight", venus_test_matrix(mut a, 2048, 512, 8)?)
+                weights.insert("${p}attn_v.weight", venus_test_matrix(mut a, 2048, 512, 8)?)
+                weights.insert("${p}attn_q_norm.weight", norm.clone())
+                weights.insert("${p}attn_k_norm.weight", norm.clone())
+                weights.insert("${p}attn_output.weight", venus_test_matrix(mut a, 4096, 2048, 8)?)
+            }
+        }
+        for kind in ["key", "query", "conv"] { weights.insert("blk.1.ple_norm_${kind}.weight", norm.clone()) }
+        weights.insert("blk.1.ple_key.weight", venus_test_matrix(mut a, 2048, 8192, 8)?)
+        weights.insert("blk.1.ple_value.weight", venus_test_matrix(mut a, 2048, 2048, 8)?)
+        weights.insert("blk.1.ple_conv1d.weight", move taps)
+        weights.insert("output_hc_norm.weight", move norm)
+        weights.insert("output_hc_down.weight", venus_test_matrix(mut a, 8192, 256, 0)?)
+        weights.insert("output_hc_up.weight", venus_test_matrix(mut a, 256, 8192, 0)?)
+        weights.insert("output.weight", venus_test_matrix(mut a, 2048, 8, 8)?)
+        weights.insert("token_embd.weight", venus_test_matrix(mut a, 2048, 8, 8)?)
+    }
+    venus_session(move a, move weights, fd, length, 0, venus_test_config(), .Sigmoid)?
+}
+
+priv fn venus_sigmoid(x: f32) -> f32 { (1.0/(1.0+(-x.to_f64()).exp())).to_f32() }
+priv fn venus_silu(x: f32) -> f32 { x * venus_sigmoid(x) }
+priv fn venus_root(x: f32) -> f32 { x.to_f64().sqrt().to_f32() }
+
+priv fn venus_unit(x: [f32]) -> Vec<f32> {
+    let sum = 0.0f32
+    for v in x { sum += v*v }
+    let rms = venus_root(sum/4.0f32 + 0.000001f32)
+    [v/rms for v in x]
+}
+
+priv fn venus_reference_mix(res: [f32]) -> (Vec<f32>, Vec<f32>) {
+    let sum = Vec.filled(4, 0.0f32)
+    let first = venus_unit(res[0..4])
+    let inject = [2.0f32*venus_sigmoid(v/8.0f32) for v in first]
+    for c in 0u64..4 {
+        let xn = venus_unit(res[c*4..(c+1)*4])
+        for i in 0u64..4 { sum[i] += xn[i]*venus_sigmoid(venus_silu(first[i]/8.0f32)*0.5f32)*0.25f32 }
+    }
+    (move sum, move inject)
+}
+
+priv fn venus_reference_conv(mut past: Vec<f32>, x: [f32], dil: u64) -> Vec<f32> {
+    for v in x { past.push(v) }
+    let out = Vec.filled(4, 0.0f32)
+    let taps = [0.0625f32,0.125f32,0.25f32,0.5f32]
+    for i in 0u64..4 {
+        for k in 0u64..4 {
+            let lag = (3-k)*dil*4
+            if lag < past.len() { out[i] += taps[k]*past[past.len()-4-lag+i] }
+        }
+        out[i] = venus_silu(out[i])
+    }
+    out
+}
+
+priv fn venus_reference_ple(mut res: Vec<f32>, mut past: Vec<Vec<f32>>) {
+    // The Q5_0 fixture stores 1,2,3,4 in the first four features.
+    let v = [0.5f32,1.0f32,1.5f32,2.0f32]
+    let key = venus_unit(v)
+    for c in 0u64..4 {
+        let query = venus_unit(res[c*4..(c+1)*4])
+        let dot = 0.0f32
+        for i in 0u64..4 { dot += key[i]*query[i]*512.0f32 }
+        let magnitude = venus_root(std.num.max((dot/venus_root(2048.0f32)).abs(), 0.000001f32))
+        let gate = venus_sigmoid(if dot < 0.0f32 { -magnitude } else if dot == 0.0f32 { 0.0f32 } else { magnitude })
+        let gated = [z*gate for z in v]
+        let conv = venus_reference_conv(mut past[c], venus_unit(gated), 3)
+        for i in 0u64..4 { res[c*4+i] += gated[i]+conv[i] }
+    }
+}
+
+priv fn venus_reference_gdn(mut past: Vec<f32>, mut state: Vec<f32>, x: [f32], silu: bool) -> Vec<f32> {
+    let z = [v*0.5f32 for v in x]
+    let conv = venus_reference_conv(mut past, z, 1)
+    let sum = 0.0f32
+    for v in conv { sum += v*v*32.0f32 }
+    let key = [v/venus_root(sum+0.000001f32) for v in conv]
+    let core = Vec.filled(4, 0.0f32)
+    for i in 0u64..4 {
+        let pred = 0.0f32
+        for j in 0u64..4 { pred += state[i*4+j]*key[j]*32.0f32 }
+        let err = 0.5f32*(conv[i]-0.5f32*pred)
+        for j in 0u64..4 {
+            state[i*4+j] = 0.5f32*state[i*4+j]+key[j]*err
+            core[i] += state[i*4+j]*key[j]*32.0f32/venus_root(128.0f32)
+        }
+    }
+    let unit = venus_unit(core)
+    for i in 0u64..4 { unit[i] *= 0.5f32*(if silu { venus_silu(z[i]) } else { venus_sigmoid(z[i]) }) }
+    unit
+}
+
+priv fn venus_reference_attention(mut keys: Vec<Vec<f32>>, mut values: Vec<Vec<f32>>, x: [f32], pos: [u32]) -> Vec<f32> {
+    let v = [z*0.5f32 for z in x]
+    let unit = venus_unit(v)
+    let q = [unit[i%4] for i in 0u64..256]
+    for i in 0u64..32 {
+        let theta = pos[i%3].to_f64()/std.f64.pow(10000000.0, i.to_f64()/32.0)
+        let c = theta.cos().to_f32()
+        let sn = theta.sin().to_f32()
+        q[i] = unit[i%4]*(c-sn)
+        q[i+32] = unit[i%4]*(sn+c)
+    }
+    keys.push(q.clone()); values.push(v.clone())
+    let out = Vec.filled(4, 0.0f32)
+    let denom = 0.0f32
+    for j in 0u64..keys.len() {
+        let score = 0.0f32
+        for i in 0u64..256 { score += q[i]*keys[j][i]/16.0f32 }
+        let a = score.to_f64().exp().to_f32()
+        denom += a
+        for i in 0u64..4 { out[i] += a*values[j][i] }
+    }
+    for i in 0u64..4 { out[i] *= 0.5f32*venus_sigmoid(v[i])/denom }
+    out
+}
+
+priv fn venus_reference(vision: [f32], positions: [u32], silu: bool) -> Vec<f32> {
+    let hist: Vec<Vec<f32>> = [[],[],[]]
+    let states: Vec<Vec<f32>> = [Vec.filled(16,0.0f32),Vec.filled(16,0.0f32),Vec.filled(16,0.0f32)]
+    let ple: Vec<Vec<f32>> = [[],[],[],[]]
+    let keys: Vec<Vec<f32>> = []
+    let values: Vec<Vec<f32>> = []
+    let result: Vec<f32> = []
+    for t in 0u64..(vision.len()/2048) {
+        let res = [vision[t*2048+i%4] for i in 0u64..16]
+        for l in 0u64..4 {
+            if l == 1 { venus_reference_ple(mut res, mut ple) }
+            let (x, inject) = venus_reference_mix(res)
+            let y = if l == 3 { venus_reference_attention(mut keys, mut values, x, positions[3*t..3*t+3]) }
+                else { venus_reference_gdn(mut hist[l], mut states[l], x, silu) }
+            for i in 0u64..16 { res[i] += inject[i/4]*y[i%4] }
+            let (ffn, scale) = venus_reference_mix(res)
+            for i in 0u64..16 {
+                let u = ffn[i%4]*0.5f32
+                res[i] += scale[i/4]*0.75f32*venus_silu(u)*u
+            }
+        }
+        let (out, _inject) = venus_reference_mix(res)
+        for v in out { result.push(v*0.5f32) }
+    }
+    result
+}
+
+priv fn venus_test_inputs() -> (Vec<f32>, Vec<u32>) {
+    let vision: Vec<f32> = []
+    let positions: Vec<u32> = []
+    for t in 0u64..11 {
+        for i in 0u64..2048 {
+            vision.push((((t*7+(i%4)*13)%23).to_i32()-11).to_f32()/8.0f32)
+        }
+        positions.push(2); positions.push((2+t/4).to_u32()); positions.push((2+t%4).to_u32())
+    }
+    (move vision, move positions)
+}
+
+priv fn venus_test_rows(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw: Vec<u8> = []
+    for _i in 0u64..128 {
+        raw.push(0); raw.push(60); raw.push_u32_le(0xffffffff)
+        for i in 0u64..16 { raw.push((17*(1+i%4)).to_u8()) }
+    }
+    std.sys.Fs.write(path, raw)?
+}
+
+priv fn venus_test_parity(y: [f32], ref: [f32]) {
+    let xy = 0.0; let xx = 0.0; let yy = 0.0
+    for i in 0u64..8 {
+        let a = y[i].to_f64()
+        let b = ref[i%4].to_f64()
+        xy += a*b; xx += a*a; yy += b*b
+        assert (a-b).abs() < 0.0001
+    }
+    assert xy/(xx*yy).sqrt() >= 0.99999
+}
+
+test "qwen4_backbone four layer GDN PLE GQA axial RoPE scalar, batched, split, serial and replay" {
+    provide { std.sys.Host, std.Unsafe, MetalSystem, SkyCuaFileApi } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("ple.gguf")?
+        venus_test_rows(path)?
+        let g = MetalGpu.open("kernel void noop() {}")?
+        defer g.close()
+        let s = venus_test_model(g, path)?
+        defer s.release()
+        let (vision, pos) = venus_test_inputs()
+        let scalar = venus_reference(vision, pos, false)
+        let choice = s.prefill_vision(vision, pos)?
+        let full = s.logits()?
+        assert qwen4_backbone_argmax(full) == .Some(choice)
+        venus_test_parity(full, scalar[40..44])
+        // Final logits can hide a wrong axis when attention is concentrated
+        // on the current token. Inspect the cache before it is consumed again.
+        // In this periodic fixture, dimensions i+64 and i+96 are unrotated
+        // copies of the two inputs to pair i.
+        let keys = Vec.filled(11*512, 0.0f32)
+        s.layers[3].first.read_f32(0, mut keys)?
+        for t in 0u64..11 {
+            for j in 0u64..32 {
+                let theta = pos[3*t+j%3].to_f64()/std.f64.pow(10000000.0, j.to_f64()/32.0)
+                let i = t*512+j
+                let a = keys[i+64].to_f64(); let b = keys[i+96].to_f64()
+                assert (keys[i].to_f64() - (a*theta.cos()-b*theta.sin())).abs() < 0.00001
+                assert (keys[i+32].to_f64() - (b*theta.cos()+a*theta.sin())).abs() < 0.00001
+            }
+        }
+        assert s.committed_len() == 11 && s.next_pos() == 6 && s.ple_reads() == 16
+        s.purge_privacy()?
+        let _ = s.prefill_vision(vision[0..8192], pos[0..12])?
+        let checkpoint_logits = s.logits()?
+        s.checkpoint()?
+        let _ = s.prefill_vision(vision[8192..22528], pos[12..33])?
+        let split = s.logits()?
+        assert split == full
+        s.restore()?
+        assert s.logits()? == checkpoint_logits
+        assert s.committed_len() == 4 && s.next_pos() == 6
+        let _ = s.prefill_vision(vision[8192..22528], pos[12..33])?
+        assert s.logits()? == split
+        s.purge_privacy()?
+        for i in 0u64..11 {
+            let _ = s.prefill_vision(vision[i*2048..(i+1)*2048], pos[3*i..3*i+3])?
+            venus_test_parity(s.logits()?, scalar[4*i..4*i+4])
+        }
+        assert s.logits()? == full
+        s.purge_privacy()?
+        s.gdn_gate = .Silu
+        let alt = venus_reference(vision, pos, true)
+        let _ = s.prefill_vision(vision, pos)?
+        venus_test_parity(s.logits()?, alt[40..44])
+        assert s.logits()? != full
+    }
+}
+
+test "qwen4_backbone physical context cap rejects QSA overflow and privacy purge clears all writable storage" {
+    provide { std.sys.Host, std.Unsafe, MetalSystem, SkyCuaFileApi } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("ple.gguf")?
+        venus_test_rows(path)?
+        let g = MetalGpu.open("kernel void noop() {}")?
+        defer g.close()
+        let s = venus_test_model(g, path)?
+        defer s.release()
+        let _ = s.prefill_tokens([1,2,3])?
+        s.checkpoint()?
+        s.require_room(2045)?
+        let blocked = false
+        s.require_room(2046) catch { MetalError { message } => { blocked = message.contains("QSA") } }
+        assert blocked && s.committed_len() == 3 && s.next_pos() == 3
+        for i in s.arena.writable_start..s.arena.bufs.len() {
+            let b = s.arena.bufs[i]
+            b.write(b.length-1, [123])?
+        }
+        s.purge_privacy()?
+        assert s.committed_len() == 0 && s.next_pos() == 0 && s.mark is .None
+        assert s.history.checkpoint() == [0u32,0u32] && s.ple_reads() == 0
+        for i in s.arena.writable_start..s.arena.bufs.len() {
+            let b = s.arena.bufs[i]
+            let data = Vec.filled(b.length, 0u8)
+            b.read(0, mut data)?
+            for v in data { assert v == 0 }
+        }
+    }
+}
+
+test "qwen4_backbone greedy result and visual grid wrapper preserve logical positions and reject invalid batches" {
+    provide { std.sys.Host, std.Unsafe, MetalSystem, SkyCuaFileApi } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("ple.gguf")?
+        venus_test_rows(path)?
+        let g = MetalGpu.open("kernel void noop() {}")?
+        defer g.close()
+        let s = venus_test_model(g, path)?
+        defer s.release()
+        let (vision, pos) = venus_test_inputs()
+        assert s.step_token_greedy(8) is .Err(_)
+        let _ = s.prefill_tokens([1, 2])?
+        s.checkpoint()?
+        assert s.prefill_visual_embeddings(vision, 0xffffffffffffffff, 2) is .Err(_)
+        assert s.prefill_visual_embeddings(vision, 2, 4) is .Err(_)
+        assert s.committed_len() == 2
+        let .Ok(id) = s.prefill_visual_embeddings(vision[0..16384], 2, 4) else { assert false; return }
+        let visual = s.logits()?
+        assert s.next_pos() == 6 && s.committed_len() == 10
+        let .Ok(next) = s.step_token_greedy(id) else { assert false; return }
+        let decoded = s.logits()?
+        assert qwen4_backbone_argmax(decoded) == .Some(next)
+        s.restore()?
+        assert s.prefill_vision(vision[0..16384], pos[0..24])? == id
+        assert s.logits()? == visual
+        assert s.step_token(id)? == next && s.logits()? == decoded
+    }
+}
+
+test "qwen4_backbone review 63 64 65 chunk invariance and abort between batches" {
+    provide { std.sys.Host, std.Unsafe, MetalSystem, SkyCuaFileApi } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("ple.gguf")?
+        venus_test_rows(path)?
+        let gpu = MetalGpu.open("kernel void noop() {}")?
+        defer gpu.close()
+        let s = venus_test_model(gpu,path)?
+        defer s.release()
+        let (sample,_) = venus_test_inputs()
+        let vision = Vec.with_capacity<f32>(65*2048)
+        let pos = Vec.with_capacity<u32>(65*3)
+        for i in 0u64..65 {
+            for j in 0u64..2048 { vision.push(sample[(i%11)*2048+j]) }
+            pos.append_move([0u32,(i/13).to_u32(),(i%13).to_u32()])
+        }
+        for n in [63u64,64,65] {
+            s.purge_privacy()?
+            let winner = s.prefill_vision(vision[0..n*2048],pos[0..n*3])?
+            let full = s.logits()?
+            assert s.committed_len() == n && s.next_pos() == 13
+            s.purge_privacy()?
+            let _ = s.prefill_vision(vision[0..32*2048],pos[0..96])?
+            assert s.prefill_vision(vision[32*2048..n*2048],pos[96..n*3])? == winner
+            assert s.logits()? == full && s.committed_len() == n && s.next_pos() == 13
+        }
+        s.purge_privacy()?
+        let ids = Vec.filled(65,248056u32)
+        let checks = 0u64
+        let result = try {
+            let _ = venus_forward(mut s,ids,vision,pos,{ => checks += 1; checks == 2 })?
+            "not cancelled"
+        } catch { MetalError { message } => move message }
+        assert result == "cancelled" && s.committed_len() == 64 && s.poisoned
+        s.purge_privacy()?
+        assert s.committed_len() == 0 && !s.poisoned
+    }
+}
