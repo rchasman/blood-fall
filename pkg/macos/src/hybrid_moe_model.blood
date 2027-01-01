@@ -136,7 +136,11 @@ pub struct HybridMoeScalarState {
     priv layers: Vec<HybridMoeScalarLayer>
 }
 
-pub struct HybridMoeScalarRunner { pub state: HybridMoeScalarState }
+pub struct HybridMoeScalarRunner {
+    pub state: HybridMoeScalarState
+    // Layer-major expert IDs from the last successful step, not recurrent state.
+    priv last_routes: Vec<u64>
+}
 
 pub fn HybridMoeScalarRunner.new(m: HybridMoeModel, seed: u64) -> HybridMoeScalarRunner {
     let c = m.plan.config
@@ -147,7 +151,7 @@ pub fn HybridMoeScalarRunner.new(m: HybridMoeModel, seed: u64) -> HybridMoeScala
         layers.push(HybridMoeScalarLayer { delta: Vec.filled(cells, 0.0f64), conv: Vec.filled(history, 0.0f64), keys: [], values: [] })
     }
     HybridMoeScalarRunner { state: HybridMoeScalarState { pos: 0, rng: if seed == 0 { 1u64 } else { seed },
-        mapping: m.mapped.buffers()[0].raw, layers: move layers } }
+        mapping: m.mapped.buffers()[0].raw, layers: move layers }, last_routes: [] }
 }
 
 priv fn hybrid_moe_scalar_snapshot(s: HybridMoeScalarState, with_kv: bool) -> HybridMoeScalarState {
@@ -181,7 +185,10 @@ pub fn HybridMoeScalarState.restore(mut s: HybridMoeScalarState, snapshot: Hybri
 }
 
 pub fn HybridMoeScalarRunner.checkpoint(r: HybridMoeScalarRunner) -> HybridMoeScalarState { r.state.checkpoint() }
-pub fn HybridMoeScalarRunner.restore(mut r: HybridMoeScalarRunner, snapshot: HybridMoeScalarState) { r.state.restore(snapshot) }
+pub fn HybridMoeScalarRunner.restore(mut r: HybridMoeScalarRunner, snapshot: HybridMoeScalarState) {
+    r.state.restore(snapshot)
+    r.last_routes.clear()
+}
 
 // Each channel keeps k-1 inputs, oldest first. The current projection is the
 // last tap. Normalize Q and K independently before broadcasting to value heads.
@@ -196,17 +203,23 @@ priv fn hybrid_moe_scalar_convolve(mut history: Vec<f64>, mut qkv: Vec<f64>, ker
         }
         qkv[i] = hybrid_moe_scalar_silu(sum)
     }
+    // DeltaNet uses a fixed L2 epsilon, independent of the model's RMSNorm.
+    // The packed query heads precede the keys; only queries get 1/sqrt(d).
     let d = c.ssm_state_size
+    let query_scale = 1.0f64 / d.to_f64().sqrt()
     for head in 0u64..(2 * c.ssm_group_count) {
+        let base = head * d
         let sum = 0.0f64
-        for i in 0..d { sum += qkv[head * d + i] * qkv[head * d + i] }
-        let norm = sum.sqrt().max(c.layer_norm_rms_epsilon.to_f64())
-        for i in 0..d { qkv[head * d + i] /= norm }
+        for i in 0..d { sum += qkv[base + i] * qkv[base + i] }
+        let scale = if head < c.ssm_group_count { query_scale } else { 1.0f64 }
+        let factor = scale / (sum + 1e-6f64).sqrt()
+        for i in 0..d { qkv[base + i] *= factor }
     }
 }
 
-/// One row-major [value, key] state matrix. Inputs are unit Q/K vectors,
-/// log-rate ssm_a, biased alpha (alpha + dt), and the unactivated beta logit.
+/// One row-major [value, key] state matrix. The caller supplies L2-normalized
+/// Q/K with the query scale already applied, log-rate ssm_a, biased alpha
+/// (alpha + dt), and the unactivated beta logit.
 pub fn hybrid_moe_scalar_delta_head(mut state: [f64], q: [f64], k: [f64], v: [f64], a: f64, bias: f64, beta: f64) -> Vec<f64> needs {} {
     let softplus = bias.max(0.0) + (1.0 + (-bias.abs()).exp()).ln()
     let decay = (-a.exp() * softplus).exp()
@@ -360,7 +373,7 @@ priv fn hybrid_moe_scalar_expert(m: HybridMoeModel, x: [f64], id: u64, gate: fal
     hybrid_moe_scalar_mv(m, down, u, id)?
 }
 
-priv fn hybrid_moe_scalar_ffn(m: HybridMoeModel, layer: fall.core.HybridMoeLayerPlan, x: [f64], forced: [u32], index: u64) -> Vec<f64> needs { MetalSystem } fails { MetalError } {
+priv fn hybrid_moe_scalar_ffn(m: HybridMoeModel, layer: fall.core.HybridMoeLayerPlan, x: [f64], forced: [u32], index: u64) -> (Vec<f64>, Vec<u64>) needs { MetalSystem } fails { MetalError } {
     let scores = hybrid_moe_scalar_mv(m, layer.ffn_gate_inp, x, 0)?
     let count = m.plan.config.expert_used_count
     // Top-k is invariant under softmax. Normalizing the selected logits gives
@@ -379,7 +392,7 @@ priv fn hybrid_moe_scalar_ffn(m: HybridMoeModel, layer: fall.core.HybridMoeLayer
     let gate = hybrid_moe_scalar_mv(m, layer.ffn_gate_inp_shexp, x, 0)?
     let scale = hybrid_moe_scalar_sigmoid(gate[0])
     for i in 0..y.len() { y[i] += scale * shared[i] }
-    y
+    (move y, move ids)
 }
 
 /// Supply either no overrides or exactly expert_used_count distinct IDs per
@@ -403,6 +416,7 @@ pub fn HybridMoeScalarRunner.step_forced(mut r: HybridMoeScalarRunner, m: Hybrid
     }
     let hidden = hybrid_moe_scalar_vector(m, m.plan.token_embd, token.to_u64(), vocab)?
     let pos = r.state.pos
+    let routes = Vec.with_capacity<u64>(c.block_count * c.expert_used_count)
     let before = hybrid_moe_scalar_snapshot(r.state, false)
     errdefer hybrid_moe_scalar_rollback(mut r.state, before, c.head_count_kv * c.key_length)
     for i in 0..c.block_count {
@@ -415,7 +429,8 @@ pub fn HybridMoeScalarRunner.step_forced(mut r: HybridMoeScalarRunner, m: Hybrid
         }
         for j in 0..hidden.len() { hidden[j] += projected[j] }
         let normalized = hybrid_moe_scalar_norm(m, layer.post_attention_norm, hidden)?
-        let ff = hybrid_moe_scalar_ffn(m, layer, normalized, forced, i)?
+        let (ff, ids) = hybrid_moe_scalar_ffn(m, layer, normalized, forced, i)?
+        routes.append_move(move ids)
         for j in 0..hidden.len() { hidden[j] += ff[j] }
     }
     let final_input = hybrid_moe_scalar_norm(m, m.plan.output_norm, hidden)?
@@ -425,6 +440,7 @@ pub fn HybridMoeScalarRunner.step_forced(mut r: HybridMoeScalarRunner, m: Hybrid
         if !value.to_f32().is_finite() { fail MetalError { message: "Non-finite qwen35moe output" } }
         result.push(value.to_f32())
     }
+    r.last_routes = move routes
     r.state.pos += 1
     result
 }
