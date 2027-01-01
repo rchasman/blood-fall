@@ -12,6 +12,305 @@ test "test_metal_sys_compile_error_reports_nserror" {
     } }
 }
 
+test "test_metal_sys_metal4_compile_error_preserves_metal3" {
+    provide { std.Unsafe } { provide { MetalSystem } {
+        assert std.mem.size_of<MetalGpu>() == 64
+        let gpu = MetalGpu.open("kernel void mark(device uint *out [[buffer(0)]]) { *out = 42u; }")?
+        defer gpu.close()
+        let rt = ObjcRt.open()
+        assert gpu.info(4) == rt.msg1_u8(gpu.dev, rt.sel("supportsFamily:"), 1010).to_u64()
+        assert gpu.supports_apple10() == (gpu.info(4) != 0)
+        let pipe = gpu.pipeline("mark", [])?
+        defer pipe.release()
+        let out = gpu.buffer(4)?
+        defer out.release()
+        for pass in 0..2 {
+            if pass == 1 {
+                let diagnostic = try {
+                    let lib = gpu.compile_metal4("#if __METAL_VERSION__ == 400\n#error forced_metal4_failure\n#endif\nkernel void noop() {}", false)?
+                    lib.release()
+                    ""
+                } catch { MetalError { message } => message }
+                assert !diagnostic.is_empty()
+                if gpu.supports_apple10() { assert diagnostic.contains("error:") && diagnostic.contains("forced_metal4_failure") }
+            }
+            out.zero()?
+            let enc = gpu.begin()?
+            enc.pipeline(pipe)
+            enc.buffer(0, out, 0)?
+            enc.dispatch(1, 1, 1, 1, 1, 1)?
+            enc.commit()
+            let _ = enc.wait()?
+            let raw: [u8; 4] = [0; 4]
+            out.read(0, mut raw)?
+            assert std.bytes.load_u32_le(raw, 0) == 42
+        }
+    } }
+}
+
+// One SIMD group per 32x32 output tile. Tensor dimensions are fastest-axis first.
+// Use the same kernels for ragged correctness, sandbox dispatch and aligned timings.
+priv fn metal4_test_msl() -> str {
+    r#"
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp;
+using namespace mpp::tensor_ops;
+constant uint M [[function_constant(1)]];
+constant uint N [[function_constant(3)]];
+constant uint K [[function_constant(5)]];
+
+kernel void device_mm(device half *a [[buffer(0)]], device half *b [[buffer(1)]],
+                      device float *c [[buffer(2)]], uint2 g [[threadgroup_position_in_grid]]) {
+    int x = g.x * 32, y = g.y * 32;
+    auto A = tensor(a, dextents<int,2>(K,M), array<int,2>{1,int(K)});
+    auto B = tensor(b, dextents<int,2>(N,K), array<int,2>{1,int(N)});
+    auto C = tensor(c, dextents<int,2>(N,M), array<int,2>{1,int(N)});
+    constexpr auto desc = matmul2d_descriptor(32,32);
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroup> op;
+    if (x+32 <= int(N) && y+32 <= int(M)) {
+        auto left = A.slice<dynamic_extent,32>(0,y);
+        auto right = B.slice<32,dynamic_extent>(x,0);
+        auto dst = C.slice<32,32>(x,y);
+        op.run(left,right,dst);
+    } else {
+        auto left = A.slice(0,y);
+        auto right = B.slice(x,0);
+        auto dst = C.slice(x,y);
+        op.run(left,right,dst);
+    }
+}
+
+kernel void staged_mm(device half *a [[buffer(0)]], device half *b [[buffer(1)]],
+                      device float *c [[buffer(2)]], uint2 g [[threadgroup_position_in_grid]],
+                      uint lane [[thread_index_in_threadgroup]]) {
+    threadgroup half ta[1024], tb[1024];
+    auto A = tensor(ta, extents<int,32,32>(), array<int,2>{1,32});
+    auto B = tensor(tb, extents<int,32,32>(), array<int,2>{1,32});
+    auto C = tensor(c, dextents<int,2>(N,M), array<int,2>{1,int(N)});
+    constexpr auto desc = matmul2d_descriptor(32,32,32,false,false,false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroup> op;
+    auto acc = op.get_destination_cooperative_tensor<decltype(A),decltype(B),float>();
+    for (int i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+    uint x = g.x * 32, y = g.y * 32;
+    for (uint k = 0; k < K; k += 32) {
+        if (y+32 <= M && x+32 <= N && k+32 <= K) {
+            // Four adjacent halves per load. A ragged leading dimension
+            // (e.g. N=65) need not give each row half4 alignment.
+            for (uint i = lane*4; i < 1024; i += 128) {
+                uint r = i / 32, col = i % 32;
+                *(threadgroup packed_half4 *)(ta+i) = *(device packed_half4 *)(a+(y+r)*K+k+col);
+                *(threadgroup packed_half4 *)(tb+i) = *(device packed_half4 *)(b+(k+r)*N+x+col);
+            }
+        } else {
+            for (uint i = lane; i < 1024; i += 32) {
+                uint r = i / 32;
+                ta[i] = y+r < M && k+lane < K ? a[(y+r)*K+k+lane] : 0.0h;
+                tb[i] = k+r < K && x+lane < N ? b[(k+r)*N+x+lane] : 0.0h;
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        op.run(A,B,acc);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (x+32 <= N && y+32 <= M) {
+        auto dst = C.slice<32,32>(x,y);
+        acc.store(dst);
+    } else {
+        auto dst = C.slice(x,y);
+        acc.store(dst);
+    }
+}
+"#
+}
+
+priv fn metal4_test_dispatch(gpu: MetalGpu, pipe: MetalPipe, a: MetalBuf, b: MetalBuf, c: MetalBuf,
+                            m: u32, n: u32, repeats: u32) -> u64 needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let enc = if repeats == 1 { gpu.begin()? } else { gpu.begin_serial()? }
+    enc.pipeline(pipe)
+    enc.buffer(0, a, 0)?
+    enc.buffer(1, b, 0)?
+    enc.buffer(2, c, 0)?
+    for _ in 0u32..repeats { enc.dispatch((n + 31) / 32, (m + 31) / 32, 1, 32, 1, 1)? }
+    enc.commit()
+    let span = enc.wait()?
+    span.end_ns - span.start_ns
+}
+
+// Dyadic inputs and their 48-term dot products are exactly representable.
+priv fn metal4_test_input(i: u64, salt: u64) -> f32 {
+    (((i * salt + i / 7) % 31).to_f32() - 15.0f32) / 8.0f32
+}
+
+priv fn metal4_test_parity(gpu: MetalGpu) -> f32 needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let lib = gpu.compile_metal4(metal4_test_msl(), false)?
+    defer lib.release()
+    let (m, n, k) = (37u64, 65u64, 48u64)
+    let a = gpu.buffer(m * k * 2)?
+    defer a.release()
+    let b = gpu.buffer(k * n * 2)?
+    defer b.release()
+    let c = gpu.buffer((m * n + 64) * 4)?
+    defer c.release()
+    let left = std.bytes.Bytes.new()
+    let right = std.bytes.Bytes.new()
+    for i in 0u64..m * k { left.push_u16_le(metal4_test_input(i, 11).to_f16().to_bits()) }
+    for i in 0u64..k * n { right.push_u16_le(metal4_test_input(i, 17).to_f16().to_bits()) }
+    a.write(0, left)?
+    b.write(0, right)?
+    let sentinel = std.bytes.Bytes.new()
+    for _ in 0u64..(m * n + 64) { sentinel.push_u32_le(12345.0f32.to_bits()) }
+    let actual = Vec.filled(m * n + 64, 0.0f32)
+    let worst = 0.0f32
+    for name in ["device_mm", "staged_mm"] {
+        let pipe = gpu.pipeline_from(lib, name, [(5u32, k.to_u32()), (1u32, m.to_u32()), (3u32, n.to_u32())])?
+        defer pipe.release()
+        c.write(0, sentinel)?
+        let _ = metal4_test_dispatch(gpu, pipe, a, b, c, m.to_u32(), n.to_u32(), 1)?
+        c.read_f32(0, mut actual)?
+        for i in 0u64..m * n {
+            let sum = 0.0f32
+            for j in 0u64..k {
+                sum += metal4_test_input(i / n * k + j, 11) * metal4_test_input(j * n + i % n, 17)
+            }
+            let diff = (actual[i] - sum).abs()
+            if !(diff < 1e-3f32) { fail MetalError { message: "$name output $i: ${actual[i]} expected $sum" } }
+            worst = worst.max(diff)
+        }
+        for i in m * n..actual.len() {
+            if actual[i] != 12345.0f32 { fail MetalError { message: "$name overwrote canary $i" } }
+        }
+    }
+    worst
+}
+
+test "test_metal_sys_metal4_non_square_device_and_threadgroup" {
+    provide { std.Unsafe } { provide { std.sys.Host, MetalSystem } {
+        let gpu = MetalGpu.open("kernel void noop() {}")?
+        defer gpu.close()
+        if !gpu.supports_apple10() { std.r#test.skip("Requires Apple10"); return }
+        let worst = metal4_test_parity(gpu)?
+        assert worst < 1e-3f32
+        std.sys.Stdio.eprintln("Metal4 M=37 N=65 K=48 device + staged max_abs=$worst, 64 canaries intact per kernel")
+    } }
+}
+
+// M must be a multiple of 32, K and N multiples of 8. N=4304 has a final
+// 16-column half tile. Match Metal 4's row-major layout and SIMD group size.
+priv fn metal4_baseline_msl() -> str {
+    r#"
+#include <metal_stdlib>
+using namespace metal;
+constant uint N [[function_constant(0)]];
+constant uint K [[function_constant(1)]];
+// A varies by row and B by column. Every product and partial sum fits in
+// float's 24-bit significand, so the entire warmup has an exact cheap oracle.
+kernel void fill_inputs(device half *a [[buffer(0)]], device half *b [[buffer(1)]],
+                        constant uint &rows [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i < rows*K) a[i] = half(1 + (i/K) % 61);
+    b[i] = half(1 + (i%N) % 127);
+}
+kernel void simd_mm(device const half *a [[buffer(0)]], device const half *b [[buffer(1)]],
+                    device float *c [[buffer(2)]], uint2 g [[threadgroup_position_in_grid]]) {
+    uint x = g.x * 32, y = g.y * 32;
+    simdgroup_float8x8 acc[4][4];
+    for (uint i = 0; i < 4; ++i)
+        for (uint j = 0; j < 4; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float,8,8>(0.0f);
+    for (uint k = 0; k < K; k += 8) {
+        simdgroup_half8x8 left[4], right[4];
+        for (uint i = 0; i < 4; ++i) {
+            simdgroup_load(left[i], a + (y+i*8)*K + k, K);
+            if (x+i*8 < N) simdgroup_load(right[i], b + k*N + x+i*8, N);
+        }
+        for (uint i = 0; i < 4; ++i)
+            for (uint j = 0; j < 4; ++j)
+                if (x+j*8 < N) simdgroup_multiply_accumulate(acc[i][j], left[i], right[j], acc[i][j]);
+    }
+    for (uint i = 0; i < 4; ++i)
+        for (uint j = 0; j < 4; ++j)
+            if (x+j*8 < N) simdgroup_store(acc[i][j], c + (y+i*8)*N + x+j*8, N);
+}
+"#
+}
+
+priv fn metal4_bench_shape(gpu: MetalGpu, lib: MetalLib, m: u32, k: u32, n: u32) needs { MetalSystem, std.Unsafe, std.sys.Stdio } fails { MetalError } {
+    let a = gpu.buffer((m * k).to_u64() * 2)?
+    defer a.release()
+    let b = gpu.buffer((k * n).to_u64() * 2)?
+    defer b.release()
+    let c = gpu.buffer((m * n).to_u64() * 4)?
+    defer c.release()
+    let fill = gpu.pipeline("fill_inputs", [n, k])?
+    defer fill.release()
+    let init = gpu.begin()?
+    init.pipeline(fill)
+    init.buffer(0, a, 0)?
+    init.buffer(1, b, 0)?
+    init.u32s(2, [m])?
+    init.dispatch(k * n / 256, 1, 1, 256, 1, 1)?
+    init.commit()
+    let _ = init.wait()?
+
+    let baseline = gpu.pipeline("simd_mm", [n, k])?
+    defer baseline.release()
+    let constants = [(1u32, m), (3u32, n), (5u32, k)]
+    let device = gpu.pipeline_from(lib, "device_mm", constants)?
+    defer device.release()
+    let staged = gpu.pipeline_from(lib, "staged_mm", constants)?
+    defer staged.release()
+    let pipes = [baseline, device, staged]
+    let labels = ["simdgroup_float8x8", "matmul2d_device", "matmul2d_threadgroup"]
+    let repeats = 8u32
+    let samples: Vec<Vec<u64>> = [[], [], []]
+    // Interleave equal-sized serial batches, discard the first round and report
+    // median command-buffer time. No compilation, uploads or reads in GPU spans.
+    for round in 0..8 {
+        for i in 0u64..3 {
+            if round == 0 { c.zero()? }
+            let ns = metal4_test_dispatch(gpu, pipes[i], a, b, c, m, n, repeats)?
+            if ns == 0 { fail MetalError { message: "Missing GPU timestamps" } }
+            if round == 0 {
+                let result = Vec.filled((m * n).to_u64(), 0.0f32)
+                c.read_f32(0, mut result)?
+                for row in 0u32..m {
+                    let scale = k * (1 + row % 61)
+                    for col in 0u32..n {
+                        let actual = result[(row * n + col).to_u64()]
+                        let expected = (scale * (1 + col % 127)).to_f32()
+                        if actual != expected { fail MetalError { message: "${labels[i]} [$row,$col]: $actual expected $expected" } }
+                    }
+                }
+            } else { samples[i].push(ns) }
+        }
+    }
+    let flops = 2 * m.to_u64() * k.to_u64() * n.to_u64() * repeats.to_u64()
+    for i in 0u64..3 {
+        samples[i].sort()
+        let ns = samples[i][3]
+        let tflops = flops.to_f64() / (ns.to_f64() * 1000.0)
+        std.sys.Stdio.eprintln("M=$m K=$k N=$n ${labels[i]}: $tflops TFLOPS ($repeats dispatches, median $ns ns)")
+    }
+}
+
+test "test_metal_sys_metal4_matmul_tflops" {
+    provide { std.Unsafe } { provide { std.sys.Host, MetalSystem } {
+        let gpu = MetalGpu.open(metal4_baseline_msl())?
+        defer gpu.close()
+        if !gpu.supports_apple10() { std.r#test.skip("Requires Apple10"); return }
+        let rt = ObjcRt.open()
+        let model = rt.with_pool() { rt.from_ns_string(rt.msg0(gpu.dev, rt.sel("name"))) }
+        std.sys.Stdio.eprintln("$model: half x half -> float, median of 7 GPU spans after warmup")
+        let lib = gpu.compile_metal4(metal4_test_msl(), true)?
+        defer lib.release()
+        metal4_bench_shape(gpu, lib, 1024, 1152, 4304)?
+        metal4_bench_shape(gpu, lib, 64, 2048, 2048)?
+    } }
+}
+
 test "test_metal_sys_vector_add_and_params" {
     provide { std.Unsafe } { provide { MetalSystem } {
         let gpu = MetalGpu.open(r#"

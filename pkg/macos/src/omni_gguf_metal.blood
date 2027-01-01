@@ -1,0 +1,102 @@
+namespace fall.macos
+
+pub fn omni_gguf_next_prefix(size: u64, next: u64) -> Option<u64> needs {} {
+    if next <= size { return .None }
+    .Some(next)
+}
+
+/// Read only the GGUF table. Payload offsets refer to the entire mapping.
+pub fn omni_gguf_read_header(weights: MetalBuf, max_bytes: u64) -> fall.core.GgufFile needs { MetalSystem } fails { MetalError } {
+    let limit = std.num.min(weights.length, max_bytes)
+    let size = std.num.min(limit, 65536u64)
+    while size > 0 && size <= limit {
+        let bytes = Vec.filled(size, 0u8)
+        defer std.mem.volatile_zero_slice(mut bytes)
+        weights.read(0, mut bytes)?
+        match fall.core.gguf_parse_prefix(bytes, weights.length) {
+            .Ok(file) => return move file,
+            .Err(message) => fail MetalError { message: move message },
+            .NeedMore(next) => {
+                size = omni_gguf_next_prefix(size, next) ?? fail MetalError { message: "GGUF prefix did not advance" }
+            },
+        }
+    }
+    fail MetalError { message: "GGUF header outside read limit" }
+}
+
+priv fn omni_gguf_descriptor(file: fall.core.GgufFile, file_len: u64, name: str) -> fall.core.GgufTensor needs {} fails { MetalError } {
+    let t = file.find_tensor(name) ?? fail MetalError { message: "Missing GGUF tensor: $name" }
+    if t.offset % 4 != 0 || t.offset > file_len || t.byte_len > file_len - t.offset {
+        fail MetalError { message: "Invalid GGUF tensor alignment or range: $name" }
+    }
+    t
+}
+
+pub fn omni_gguf_validate_layout(file: fall.core.GgufFile, file_len: u64, expected_arch: str, expected_tensors: u64) needs {} fails { MetalError } {
+    if file.kv_str("general.architecture") != .Some(expected_arch.clone()) {
+        fail MetalError { message: "Expected GGUF architecture $expected_arch" }
+    }
+    omni_gguf_validate_spans(file, file_len, expected_tensors)?
+}
+
+priv fn omni_gguf_validate_spans(file: fall.core.GgufFile, file_len: u64, expected_tensors: u64) needs {} fails { MetalError } {
+    if file.tensor_count() != expected_tensors { fail MetalError { message: "Expected $expected_tensors GGUF tensors" } }
+    // Table order need not match payload order. Compare adjacent spans in offset order.
+    let spans: Vec<(u64, u64)> = []
+    for name in file.tensor_names_in_order() {
+        let t = omni_gguf_descriptor(file, file_len, name)?
+        spans.push((t.offset, t.offset + t.byte_len))
+    }
+    spans.sort_by(|a, b| if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal })
+    for i in 1u64..spans.len() {
+        if spans[i].0 < spans[i - 1].1 { fail MetalError { message: "Overlapping GGUF tensors" } }
+    }
+}
+
+pub fn omni_gguf_tensor_offset(file: fall.core.GgufFile, file_len: u64, name: str, expected_dtype: u32, expected_dims: [u64]) -> u64 needs {} fails { MetalError } {
+    let t = omni_gguf_descriptor(file, file_len, name)?
+    if t.dtype != expected_dtype { fail MetalError { message: "Wrong tensor type: $name" } }
+    if t.n_dims.to_u64() != expected_dims.len() { fail MetalError { message: "Wrong rank: $name" } }
+    let dims = [t.d0, t.d1, t.d2, t.d3]
+    for i in 0..expected_dims.len() {
+        if dims[i] != expected_dims[i] { fail MetalError { message: "Wrong shape: $name dimensions" } }
+    }
+    t.offset
+}
+
+/// Callers supply only owned scratch allocations, never the mapped weights.
+pub fn omni_gguf_purge_buffers(gpu: MetalGpu, writable: [MetalBuf]) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let first_error: Option<str> = try {
+        let fence = gpu.begin_serial()?
+        fence.commit()
+        let _ = fence.wait()?
+        .None
+    } catch { MetalError { message } => .Some(move message) }
+    for buffer in writable { buffer.zero_best_effort(mut first_error) }
+    if first_error is .Some(message) { fail MetalError { message } }
+}
+
+/// Both hosts resolve the configured path before this final no-follow open.
+pub fn omni_gguf_load_backbone_tok(path: str, max_cap: u64, min_cap: u64) -> Option<(fall.core.HybridMoeConfig, fall.core.HybridMoeTok, u64)> needs { std.sys.Fs, std.Unsafe } {
+    if max_cap == 0 || max_cap < min_cap { return .None }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return .None
+    defer std.sys.Fs.close(move fd) ?? ()
+    let info = std.sys.Fs.stat_fd(fd) ?? return .None
+    if info.kind != .File || info.len == 0 { return .None }
+    let size = std.num.min(info.len, 65536u64)
+    while size <= 128 * 1024 * 1024 && size <= info.len {
+        let prefix = std.sys.Fs.read_exact_at(fd, 0, size) ?? return .None
+        match fall.core.gguf_parse_prefix_kquant_stream(prefix.view_of(), info.len) {
+            .Ok(header) => {
+                let config = fall.core.HybridMoeConfig.parse(header).ok() ?? return .None
+                let capacity = std.num.min(config.context_length, max_cap)
+                if capacity < min_cap { return .None }
+                let tok = fall.core.HybridMoeTok.from_gguf(header).ok() ?? return .None
+                return .Some((move config, move tok, capacity))
+            },
+            .Err(_) => return .None,
+            .NeedMore(next) => { size = omni_gguf_next_prefix(size, next) ?? return .None },
+        }
+    }
+    .None
+}
