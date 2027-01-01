@@ -347,10 +347,8 @@ priv fn agent_rebind_action(old_snap: Snapshot, fresh_snap: Snapshot, action: Ac
             to: agent_rebind_target(old_snap, fresh_snap, to, exact) ?? return .None,
         },
         .Move(t) => .Move(agent_rebind_target(old_snap, fresh_snap, t, exact) ?? return .None),
-        .AwaitNews { .. } | .RequireText { .. } => action.clone(),
-        .RequireValue { id, op, target } => .RequireValue {
-            id: agent_rebind_element(old_snap, fresh_snap, id, exact) ?? return .None, op, target,
-        },
+        // Guards retain the IDs from the observation that armed the wait.
+        .ClickLabel(_) | .AwaitNews { .. } | .RequireText { .. } | .RequireValue { .. } => action.clone(),
         .AwaitValue { element_id, op, value, ms } => .AwaitValue {
             element_id: agent_rebind_element(old_snap, fresh_snap, element_id) ?? return .None, op, value, ms,
         },
@@ -683,11 +681,21 @@ priv fn agent_await_screen(mut run: RunState, mut step: Step) -> StepOutcome nee
     }
 }
 
-priv fn agent_arm_trigger(mut run: RunState, action: Action, agent_armed: bool) -> bool needs { Ui, Clock } {
+priv fn when_self_label(spec: TriggerSpec) -> Option<str> {
+    if !spec.agent_armed { return .None }
+    let label = dsl_exact_click_label(spec.then_action)?
+    let needle = normalize_policy_label(label)
+    if needle.is_empty() || needle != normalize_policy_label(spec.condition) { return .None }
+    .Some(label)
+}
+
+priv fn agent_arm_trigger(mut run: RunState, action: Action, agent_armed: bool, prior_label: str = "") -> bool needs { Ui, Clock } {
     let .When { condition, repeat, then_action } = action else { return false }
     run.auth.grants.revoke_all()
     run.transcript.events.push(.Acted { label: action_log_label(action), outcome: "armed", at_ms: Clock.now_ms() })
-    run.trigger = .Some(TriggerMachine.new(TriggerSpec { condition: condition.clone(), repeat, then_action: then_action.clone(), mode: run.mode, agent_armed }))
+    let trigger = TriggerMachine.new(TriggerSpec { condition: condition.clone(), repeat, then_action: then_action.clone(), mode: run.mode, agent_armed })
+    if when_self_label(trigger.spec) is .Some(label) && normalize_policy_label(label) == prior_label { trigger.phase = .NeedFalse }
+    run.trigger = .Some(move trigger)
     Ui.status("Watching: $condition")
     true
 }
@@ -767,7 +775,10 @@ priv fn agent_visual_verdict(mut trigger: TriggerMachine, probability: f64, now:
 priv fn agent_trigger_wait(mut run: RunState, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Model, Ui, Clock, Trace } {
     Ui.signal(.Floor { human: false })
     let .Some(trigger) = std.mem.replace(mut run.trigger, .None) else { return .Failed("Missing trigger") }
-    if resolve_decider_route(config, "", config.jev_base_url) == .Off {
+    let self_label = when_self_label(trigger.spec)
+    let rich_label = self_label.is_some() && !run.scene.motion.active && !run.trigger_canvas
+    let off = resolve_decider_route(config, "", config.jev_base_url) == .Off
+    if off && !rich_label {
         if trigger.spec.agent_armed { run.transcript.receipt = "Visual checks are unavailable"; return .Look }
         return .Failed("Visual checks are unavailable")
     }
@@ -776,7 +787,7 @@ priv fn agent_trigger_wait(mut run: RunState, config: AgentConfig) -> StepOutcom
     let focus = Desktop.focused_context()
     let valid_checks = 0u64
     let decider_errors = 0u64
-    let limit: u64 = if watch.trigger.spec.agent_armed { 30_000 } else { WATCH_IDLE_MS }
+    let limit: u64 = if rich_label && !watch.trigger.spec.repeat { 10_000 } else if watch.trigger.spec.agent_armed { 30_000 } else { WATCH_IDLE_MS }
     loop {
         let probe = WaitProbe.Watch(move watch)
         let wake = poll_until(wait_scope(run), mut probe, start, limit)
@@ -786,7 +797,37 @@ priv fn agent_trigger_wait(mut run: RunState, config: AgentConfig) -> StepOutcom
             .Check(jpeg) => {
                 let elapsed = Clock.now_ms() - start
                 if elapsed >= limit { break }
-                let prob = agent_trigger_check(move jpeg, watch.trigger.spec.condition, config, run.auth.epochs, agent_remaining(run, limit - elapsed))
+                let verdict: Option<f64> = .None
+                if self_label is .Some(label) {
+                    let .Some(initial) = focus else { return agent_look_receipt(mut run, "No initial focus while watching") }
+                    let budget = agent_remaining(run, std.num.min(60u64, limit - elapsed))
+                    // Pointer motion delays firing but does not disarm a watch.
+                    let epochs = run.auth.epochs
+                    epochs.input_epoch = AgentExecutor.epoch()
+                    match wait_peek(initial, epochs, config.ax_max_elements, budget) {
+                        .Err(.Fatal(.Stopped)) => {
+                            if agent_stopped(run.auth.epochs) { return turn_fatal(mut run, .Stopped) }
+                            verdict = .Some(-1.0)
+                        },
+                        .Ok(.None) if rich_label => verdict = .Some(-1.0),
+                        .Err(.Fatal(fault)) => return turn_fatal(mut run, fault),
+                        .Err(_) => return agent_look_receipt(mut run, "Focus changed while watching"),
+                        .Ok(.Some(live)) if !live.truncated && snapshot_has_useful_ax(live) => {
+                            match lookup_click_label(live, label) {
+                                .Unique(_) => verdict = .Some(1.0),
+                                .Missing => { if rich_label { verdict = .Some(0.0) } },
+                                .Ambiguous(count) => return agent_look_receipt(mut run, "Ambiguous label '$label': $count matches"),
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                let prob = if verdict is .Some(score) { score } else {
+                    if off { return agent_look_receipt(mut run, "Visual checks are unavailable") }
+                    let spent = Clock.now_ms() - start
+                    if spent >= limit { break }
+                    agent_trigger_check(move jpeg, watch.trigger.spec.condition, config, run.auth.epochs, agent_remaining(run, limit - spent))
+                }
                 if prob < 0.0 { decider_errors += 1 } else { valid_checks += 1 }
                 agent_visual_verdict(mut watch.trigger, prob, Clock.now_ms())
             },
@@ -834,6 +875,7 @@ priv fn agent_trigger_wait(mut run: RunState, config: AgentConfig) -> StepOutcom
     if watch.trigger.spec.agent_armed {
         if watch.trigger.fires > 0 { return .Continue }
         run.turn.acted_or_waited = true
+        if rich_label && self_label is .Some(label) { return agent_look_receipt(mut run, "Label '$label' did not appear or reappear in $limit ms") }
         run.transcript.receipt = "No confirmed match in 30 seconds (valid checks: $valid_checks, privacy skips: ${watch.privacy_skips}, decider errors: $decider_errors)"
         return .Look
     }
@@ -904,7 +946,7 @@ priv fn agent_wait_for_text(mut run: RunState, mut step: Step, text: str, ms: u6
 }
 
 priv fn wait_matching_value(el: Element, op: ValueOp, value: f64) -> Wake {
-    let raw = if el.value.is_empty() && el.short_role() != "input" { el.title } else { el.value }
+    let raw = element_numeric_text(el)
     match check_numeric_value(raw, op, value) {
         .Ambiguous => .Ambiguous,
         .NotYet => .Pending,
