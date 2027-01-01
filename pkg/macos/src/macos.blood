@@ -1044,11 +1044,14 @@ priv struct Streams {
     priv active: Map<u64, StreamState>
 }
 
-priv fn release_streams(move state: std.sync.Shared<std.sync.Mutex<Streams>>) {
+priv fn release_streams(move state: std.sync.Shared<std.sync.Mutex<Streams>>) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
     let active = std.sync.Shared.with_mutex(state) { mut streams =>
         std.mem.replace(mut streams.active, Map.new<u64, StreamState>())
     }
-    for id in active.keys_view() { net_stream_cancel(id) }
+    for id in active.keys_view() {
+        if active.get_view(id) is .Some(s) && fall.core.cli_binary(s.protocol).is_some() { cancel_cli(id) }
+        else { net_stream_cancel(id) }
+    }
     std.sync.Shared.release_mutex(move state)
 }
 
@@ -1106,9 +1109,29 @@ priv fn process_chunk(mut streams: Streams, id: u64, read: NetReadResult, now: u
     .Some(.Delta(move text))
 }
 
-priv fn begin_live_poll(state: std.sync.Shared<std.sync.Mutex<Streams>>, id: u64, now: u64) -> Option<fall.core.StreamPoll> needs { std.sys.Stdio } {
+priv fn begin_live_poll(state: std.sync.Shared<std.sync.Mutex<Streams>>, id: u64, now: u64, wait_ns: u64) -> Option<fall.core.StreamPoll> needs { std.sys.Stdio, std.sys.Process, std.sys.Fs } {
     let pending = provide { Trace.Stream } {
-        std.sync.Shared.with_mutex(state) { mut streams => begin_poll(mut streams, id, now) }
+        std.sync.Shared.with_mutex<Streams, Option<fall.core.StreamPoll>>(state) { mut streams =>
+            if begin_poll(mut streams, id, now) is .Some(result) { return .Some(move result) }
+            if streams.active.get_view(id) is .Some(s) && fall.core.cli_binary(s.protocol).is_some() {
+                let current = streams.active.remove(id) ?? return .Some(.Failed("Inactive CLI stream"))
+                current.polling = false
+                match poll_cli(id, wait_ns) {
+                    .Err(reason) => return .Some(.Failed(reason)),
+                    .Ok(.None) => {},
+                    .Ok(.Some(text)) => {
+                        current.full_text = move text
+                        current.first_token_ms = (now - current.started_ms).to_f64()
+                        current.finished = true
+                        current.finished_normal = true
+                    },
+                }
+                let delta = current.full_text.clone()
+                streams.active.insert(id, move current)
+                return .Some(.Delta(move delta))
+            }
+            .None
+        }
     }
     if pending is .Some(.Done(_)) { net_stream_cancel(id) }
     pending
@@ -1131,7 +1154,7 @@ priv fn new_streams() -> Streams {
     }
 }
 
-pub layer Model.Live: fall.core.Model needs { UiSystem, fall.core.Clock, std.sys.Fs, std.sys.Env, std.Unsafe, std.sys.Clock, std.sys.Stdio, NetWorker, DeciderNet } {
+pub layer Model.Live: fall.core.Model needs { std.sys.Process, UiSystem, fall.core.Clock, std.sys.Fs, std.sys.Env, std.Unsafe, std.sys.Clock, std.sys.Stdio, NetWorker, DeciderNet } {
     let state: std.sync.Shared<std.sync.Mutex<Streams>> = std.sync.Shared.new_mutex(new_streams())
     defer release_streams(move state)
     fn start_decide(req: fall.core.DecideRequest) -> u64 {
@@ -1165,6 +1188,18 @@ pub layer Model.Live: fall.core.Model needs { UiSystem, fall.core.Clock, std.sys
         DeciderNet.cancel(id)
     }
     fn start_stream(config: fall.core.AgentConfig, messages: Vec<fall.core.ModelMessage>, use_planner: bool) -> u64 fails { fall.core.ModelError } {
+        if fall.core.cli_binary(config.protocol).is_some() {
+            let model = if use_planner { config.planner_model } else { config.fast_model }
+            let started = fall.core.Clock.now_ms()
+            let id = match start_cli(config.protocol, model, messages) {
+                .Ok(handle) => handle,
+                .Err(message) => fail fall.core.ModelError { code: -1, message },
+            }
+            std.sync.Shared.with_mutex(state) { mut streams =>
+                streams.active.insert(id, new_stream(config.protocol, model, started, use_planner))
+            }
+            return id
+        }
         let request = build_request(config, messages, use_planner)?
         let started = fall.core.Clock.now_ms()
         let id = NetWorker.start(request.url, request.headers, request.body)
@@ -1176,7 +1211,7 @@ pub layer Model.Live: fall.core.Model needs { UiSystem, fall.core.Clock, std.sys
     }
     fn poll_stream(stream_id: u64) -> fall.core.StreamPoll {
         let now = fall.core.Clock.now_ms()
-        if begin_live_poll(state, stream_id, now) is .Some(result) { return result }
+        if begin_live_poll(state, stream_id, now, 2_000_000) is .Some(result) { return result }
         let deciding = std.sync.Shared.with_mutex(state) { mut streams => has_pending_decision(streams) }
         loop {
             ui_pump()
@@ -1187,15 +1222,18 @@ pub layer Model.Live: fall.core.Model needs { UiSystem, fall.core.Clock, std.sys
         }
     }
     fn try_poll_stream(stream_id: u64) -> fall.core.StreamPoll {
-        if begin_live_poll(state, stream_id, fall.core.Clock.now_ms()) is .Some(result) { return result }
+        if begin_live_poll(state, stream_id, fall.core.Clock.now_ms(), 1) is .Some(result) { return result }
         let read = net_stream_read(stream_id, 0)
         // Yield even on keepalives so the next turn can claim the stream.
         process_live_chunk(state, stream_id, read, fall.core.Clock.now_ms(), true) ?? .Delta("")
     }
     fn cancel_stream(stream_id: u64) {
-        let retire = std.sync.Shared.with_mutex(state) { mut streams => streams.active.remove(stream_id).is_some() }
-        if retire { net_stream_cancel(stream_id) }
+        let retired = std.sync.Shared.with_mutex(state) { mut streams => streams.active.remove(stream_id) }
+        if retired is .Some(s) {
+            if fall.core.cli_binary(s.protocol).is_some() { cancel_cli(stream_id) }
+            else { net_stream_cancel(stream_id) }
+        }
     }
 }
 
-pub bundle Live = { PrefsIdentity, ScriptApi, std.os.Libc, LibDl, CoreSysApi, ObjcApi, InputCgApi, InputHooks, AxApi, AxCallbacks, FocusRangeApi, CaptureApi, CaptureHooks, StreamApi, StreamHooks, UiApi, http.DnsLookup, NetWorker.Live, DeciderNet.Live, InputFeedback.Live, Clock.Live, WindowAccess.Live, Desktop.Live, Input.Live, Model.Live, Confirm.Live, Ui.Live, HostBridge.Live }
+pub bundle Live = { BrainKeys.Live, PrefsIdentity, ScriptApi, std.os.Libc, LibDl, CoreSysApi, ObjcApi, InputCgApi, InputHooks, AxApi, AxCallbacks, FocusRangeApi, CaptureApi, CaptureHooks, StreamApi, StreamHooks, UiApi, http.DnsLookup, NetWorker.Live, DeciderNet.Live, InputFeedback.Live, Clock.Live, WindowAccess.Live, Desktop.Live, Input.Live, Model.Live, Confirm.Live, Ui.Live, HostBridge.Live }
