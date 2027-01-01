@@ -239,11 +239,38 @@ priv fn LocalVenusEngine.prefill(mut e: LocalVenusEngine, p: fall.core.Qwen4Prom
     next
 }
 
-priv fn local_venus_turn(mut e: LocalVenusEngine, messages: [fall.core.ModelMessage], max_tokens: u64, thinking: bool, cap: u64, abort: () -> bool) -> Result<LocalVenusReply,str> needs { SkyCuaFiles, CaptureSystem, std.Unsafe } {
+priv fn local_venus_finish(mut filter: fall.core.Qwen4ThinkFilter, mut text: str, motion: bool, capped: bool) -> Result<(),str> {
+    let .Ok(tail) = filter.finish() else { return .Err(if capped || motion { "truncated" } else { "bad_output" }) }
+    text.push(tail)
+    if motion && text.trim().is_empty() { return .Err("truncated") }
+    if !capped { return .Ok(()) }
+    if !motion { return .Err("truncated") }
+    // Only commit through a newline that actually emitted a command. In
+    // particular, never run the body of an unterminated do/policy block.
+    let parser = fall.core.DslStreamParser.new()
+    let start = 0u64
+    let end = 0u64
+    while start < text.len() {
+        let at = text.find_from("\n",start) ?? break
+        let actions = parser.feed(text[start..at+1])
+        if parser.runaway().is_some() || (!actions.is_empty() && actions[0] is .Rejected(_)) { break }
+        if !actions.is_empty() { end = at+1 }
+        start = at+1
+    }
+    if end == 0 { return .Err("truncated") }
+    let complete = text[0..end].clone()
+    local_venus_wipe_text(std.mem.replace(mut text,move complete))
+    .Ok(())
+}
+
+priv fn local_venus_turn(mut e: LocalVenusEngine, messages: [fall.core.ModelMessage], max_tokens: u64, thinking: bool, cap: u64, motion: bool, abort: () -> bool) -> Result<LocalVenusReply,str> needs { SkyCuaFiles, CaptureSystem, std.Unsafe } {
     if cap < 1024 || cap > SKYCUA_PIXELS || max_tokens == 0 { return .Err("invalid_request") }
     if abort() { return .Err("cancelled") }
     let start = std.perf.now_ns()
-    let (skip,pixels) = local_venus_layout(e.tok,messages,max_tokens,thinking,cap)?
+    // Keep the image grid stable across changes to the dynamic text suffix.
+    // 192 image tokens plus the compact motion text normally fit in 450.
+    let limit = if motion { std.num.min(cap,196608u64) } else { cap }
+    let (skip,pixels) = local_venus_layout(e.tok,messages,max_tokens,thinking,limit)?
     let dropped = 0u64
     let frames = LocalVenusFrames {}
     defer { for i in 0u64..frames.pixels.len() { std.mem.volatile_zero_slice(mut frames.pixels[i].pixels) } }
@@ -303,10 +330,9 @@ priv fn local_venus_turn(mut e: LocalVenusEngine, messages: [fall.core.ModelMess
         if count == max_tokens { break }
         token = venus_forward(mut e.backbone,[token],[],[],abort) catch { MetalError { message } => return .Err(move message) }
     }
-    if token != e.tok.eos_id && token != 248044 { return .Err("truncated") }
-    if stream.finish().is_err() { return .Err("bad_output") }
-    let .Ok(tail) = filter.finish() else { return .Err("bad_output") }
-    text.push(tail)
+    let capped = token != e.tok.eos_id && token != 248044
+    if stream.finish().is_err() && !capped { return .Err("bad_output") }
+    local_venus_finish(mut filter,mut text,motion,capped)?
     let end = std.perf.now_ns()
     let setup = prefill-start-frames.jpeg_ns-frames.preprocess_ns-frames.vision_ns
     let host = (decode-prefill).to_f64()-(ple+upload+gpu+e.restore_ns).to_f64()
@@ -317,15 +343,20 @@ priv fn local_venus_turn(mut e: LocalVenusEngine, messages: [fall.core.ModelMess
 
 pub fn LocalVenusEngine.generate_turn(mut e: LocalVenusEngine, messages: [fall.core.ModelMessage], max_tokens: u64, enable_thinking: bool,
         max_pixels: u64 = LOCAL_VENUS_PIXELS) -> Result<LocalVenusReply,str> needs { SkyCuaFiles, CaptureSystem, std.Unsafe, std.sys.Stdio } {
-    let result = e.generate_checked(messages,max_tokens,enable_thinking,max_pixels,{ => false })
+    let motion = !enable_thinking && local_venus_stable(messages)
+    let result = if motion {
+        let single = local_venus_single_frame(messages)
+        defer local_venus_wipe(mut single)
+        e.generate_checked(single,max_tokens,false,max_pixels,true,{ => false })
+    } else { e.generate_checked(messages,max_tokens,enable_thinking,max_pixels,false,{ => false }) }
     if result.is_ok() { std.sys.Stdio.eprintln(e.timing) }
     move result
 }
 
 priv fn LocalVenusEngine.generate_checked(mut e: LocalVenusEngine, messages: [fall.core.ModelMessage], max_tokens: u64, enable_thinking: bool,
-        max_pixels: u64, abort: () -> bool) -> Result<LocalVenusReply,str> needs { SkyCuaFiles, CaptureSystem, std.Unsafe } {
+        max_pixels: u64, motion: bool, abort: () -> bool) -> Result<LocalVenusReply,str> needs { SkyCuaFiles, CaptureSystem, std.Unsafe } {
     if e.closed || e.poisoned { return .Err("closed") }
-    let reply = local_venus_turn(mut e,messages,max_tokens,enable_thinking,max_pixels,abort)
+    let reply = local_venus_turn(mut e,messages,max_tokens,enable_thinking,max_pixels,motion,abort)
     if reply is .Err("privacy_purge") { e.poisoned = true }
     if reply.is_err() { e.purge_privacy()? }
     move reply
@@ -335,6 +366,9 @@ priv fn LocalVenusEngine.generate_checked(mut e: LocalVenusEngine, messages: [fa
 // (bit 31 selects planning) and pixel cap. Empty frames are purge or shutdown.
 priv const LOCAL_VENUS_MAX_BODY: u64 = 32*1024*1024
 priv const LOCAL_VENUS_PLAN: u64 = 2147483648
+// The worker receives the same budget word as the mailbox. Only motion
+// uses this short range; ordinary turns reserve 700 and plans set bit 31.
+priv const LOCAL_VENUS_MOTION_MAX: u64 = 256
 
 priv fn local_venus_wipe_text(move text: str) {
     let bytes = std.bytes.Bytes.into_vec(std.text.into_bytes(move text))
@@ -474,7 +508,7 @@ priv fn local_venus_child_loop(fd: i32, mut engine: LocalVenusEngine) -> bool ne
         if !skycua_ipc_transfer(fd,mut data,false,std.sys.Clock.now()+30000000000) { return false }
         let messages = local_venus_unpack(data) ?? return false
         defer local_venus_wipe(mut messages)
-        let result = engine.generate_checked(messages,budget,flags >= LOCAL_VENUS_PLAN,cap,{ => local_venus_abort(fd) })
+        let result = engine.generate_checked(messages,budget,flags >= LOCAL_VENUS_PLAN,cap,flags <= LOCAL_VENUS_MOTION_MAX,{ => local_venus_abort(fd) })
         defer { if move result is .Ok(done) { local_venus_wipe_text(move done.text) } }
         let reply = Vec.with_capacity<u8>(16 + 65536)
         defer std.mem.volatile_zero_slice(mut reply)
@@ -532,6 +566,21 @@ priv fn local_venus_observe(mut state: LocalOmniMailbox, vision: u64, stop: u64)
     state.stop_epoch = stop
 }
 
+priv fn local_venus_stable(messages: [fall.core.ModelMessage]) -> bool {
+    !messages.is_empty() && messages[messages.len()-1].stable_len > 0
+}
+
+// Do not clone prior or crop bytes into the mailbox or transfer them over IPC.
+priv fn local_venus_single_frame(messages: [fall.core.ModelMessage]) -> Vec<fall.core.ModelMessage> {
+    let result: Vec<fall.core.ModelMessage> = []
+    for i in 0u64..messages.len() {
+        let m = messages[i]
+        result.push(fall.core.ModelMessage { role: m.role.clone(), text: m.text.clone(), stable_len: m.stable_len,
+            jpeg: if i+1 == messages.len() { m.jpeg.clone() } else { [] }, crop_jpeg: [], crop_label: "" })
+    }
+    move result
+}
+
 priv fn local_venus_submit(h: LocalOmniHandle, messages: Vec<fall.core.ModelMessage>, budget: u64, vision: u64, stop: u64) -> u64 fails { fall.core.ModelError } {
     std.sync.Shared.with_mutex(h.box) { mut state =>
         local_venus_observe(mut state,vision,stop)
@@ -540,7 +589,8 @@ priv fn local_venus_submit(h: LocalOmniHandle, messages: Vec<fall.core.ModelMess
         if state.pending.is_some() { fail fall.core.ModelError { code: -1, message: "local-venus:busy" } }
         state.counter += 1
         let id = LOCAL_OMNI_BIT | state.counter
-        state.pending = .Some(LocalOmniJob { id, messages: messages.clone(), budget })
+        let input = if budget <= LOCAL_VENUS_MOTION_MAX { local_venus_single_frame(messages) } else { messages.clone() }
+        state.pending = .Some(LocalOmniJob { id, messages: move input, budget })
         state.streams.insert(id,[])
         let _ = state.wake.try_send(true)
         id
@@ -569,9 +619,9 @@ pub layer Model.LocalVenus(handle: view LocalOmniHandle, strict_local: bool): fa
         }
         // The generic motion budget (up to 2000) leaves no input room in a
         // dense session. Reserve the actual short DSL/policy response budget.
-        let budget = if use_planner { LOCAL_VENUS_PLAN+1024 } else if config.motion_max_tokens > 0 {
-            let limit = if !messages.is_empty() && messages[0].text.contains("policy TTL_MS") { 256u64 } else { 96u64 }
-            std.num.min(limit,config.motion_max_tokens)
+        let budget = if use_planner { LOCAL_VENUS_PLAN+1024 } else if config.motion_max_tokens > 0 || local_venus_stable(messages) {
+            let limit = if !messages.is_empty() && messages[0].text.contains("policy TTL_MS") { LOCAL_VENUS_MOTION_MAX } else { 96u64 }
+            if config.motion_max_tokens == 0 { limit } else { std.num.min(limit,config.motion_max_tokens) }
         } else { 700u64 }
         local_venus_submit(handle,messages,budget,fall.core.Desktop.vision_epoch(),fall.core.Input.stop_epoch())?
     }
