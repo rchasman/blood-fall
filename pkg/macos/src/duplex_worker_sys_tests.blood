@@ -1,0 +1,202 @@
+namespace fall.macos
+
+// Blood's native harness selects one compiled test by its numeric argument.
+// Re-enter that same case only, with the spawn helper's clean child environment.
+priv fn duplex_worker_test_spawn(mut worker: DuplexWorker) -> bool needs { DuplexWorkerSystem, std.sys.Env } {
+    let args = std.os.args()
+    if args.len() != 1 || args[0].is_empty() { return false }
+    for b in std.bytes.of_str(args[0]) { if b < '0' || b > '9' { return false } }
+    let binary = duplex_worker_executable() ?? return false
+    duplex_worker_spawn_args(mut worker, [binary, args[0].clone()])
+}
+
+priv fn duplex_worker_test_denied(fd: i32) -> bool needs { std.os.Libc } {
+    // Loopback port 1: a refused or unreachable peer does not count as denial.
+    let addr = std.os.SockAddrIn { len: 16, family: 2, port: 256, addr: 0x0100007f, zero: [0; 120] }
+    let _ = std.os.Libc.connect(fd, addr, 16) catch {
+        std.os.Errno { code } => return code == std.os.EPERM || code == std.os.EACCES,
+    }
+    false
+}
+
+priv fn duplex_worker_test_file_denied() -> bool needs { std.os.Libc } {
+    let fd = std.os.Libc.open("/private/etc/passwd", 0, 0) catch {
+        std.os.Errno { code } => return code == std.os.EPERM || code == std.os.EACCES,
+    }
+    script_close(fd)
+    false
+}
+
+test "duplex_worker argv matches the child parser contract" {
+    let args = duplex_worker_argv("/bin/blood-fall", "build-42", "/Models/Voice One") ?? fail NotFound {}
+    assert args == ["/bin/blood-fall", "--duplex-worker", "--ipc-fd", "3", "--build-id", "build-42", "--model-dir", "/Models/Voice One"]
+    assert duplex_worker_argv("/bin/blood-fall", "", "/Models") is .None
+    assert duplex_worker_argv("/bin/blood-fall", "build-42", "Models") is .None
+    assert duplex_worker_argv("/bin/blood-fall", "build-42", "/") is .None
+    assert duplex_worker_argv("/bin/blood-fall", "build\0id", "/Models") is .None
+    assert duplex_worker_argv("/bin/blood-fall", "build-42", "/Models\0/Voice") is .None
+}
+
+test "duplex_worker isolated child core limit and Seatbelt denials" {
+    provide { std.Unsafe, std.sys.Host, std.sys.Threads.Live } { provide { DuplexWorkerSystem, std.os.KqueueSys } {
+        if std.sys.Env.var("BLOODFALL_DUPLEX_CHILD") == .Some("1") {
+            let network = std.os.Libc.socket(2, 1, 0)?
+            let .Some(watch) = duplex_worker_harden_child("/private/etc/hosts") else { fail NotFound {} }
+            let limits: Vec<u64> = [1, 1]
+            let core = DuplexWorkerApi.limit(sys_sym("getrlimit"), 4, mut limits.slice_mut(0, 2)) == 0 && limits[0] == 0 && limits[1] == 0
+            let allowed = std.os.Libc.open("/private/etc/hosts", 0, 0) ?? -1
+            let result: Vec<u8> = [if core { 1 } else { 0 }, if allowed >= 0 { 1 } else { 0 },
+                if duplex_worker_test_file_denied() { 1 } else { 0 }, if duplex_worker_test_denied(network) { 1 } else { 0 }]
+            let _ = duplex_worker_write(3, result, 0)
+            DuplexWorkerApi.exit_now(sys_sym("_exit"), 0)
+            std.sys.Thread.join(move watch)
+        } else {
+            let worker = duplex_worker_new(3000, 300)
+            assert duplex_worker_test_spawn(mut worker)
+            let data = std.bytes.Bytes.new()
+            let received = duplex_worker_fill(worker.fd, mut data, 4, sys_now_ms() + 3000)
+            assert duplex_worker_close(move worker)
+            assert received
+            assert data.byte(0) == 1
+            assert data.byte(1) == 1
+            assert data.byte(2) == 1
+            assert data.byte(3) == 1
+        }
+    } }
+}
+
+priv fn duplex_worker_test_reaped(pid: i32) -> bool needs { ScriptApi, LibDl } {
+    let status = 0i32
+    let _ = ScriptApi.wait(sys_sym("waitpid"), pid, mut status, 1) catch {
+        std.os.Errno { code } => return code == std.os.ECHILD,
+    }
+    false
+}
+
+test "duplex_worker watchdog kills a hung sequence and restarts on a fresh generation" {
+    provide { std.Unsafe, std.sys.Host, std.sys.Threads.Live } { provide { DuplexWorkerSystem, std.os.KqueueSys } {
+        if std.sys.Env.var("BLOODFALL_DUPLEX_CHILD") == .Some("1") {
+            duplex_worker_child_main(3, "build", "/private/etc/hosts")
+            fail NotFound {}
+        } else {
+            let worker = duplex_worker_new(3000, 100)
+            assert !duplex_worker_purge(mut worker, 1, 1)
+            for generation in 1u64..5 {
+                assert duplex_worker_test_spawn(mut worker)
+                assert duplex_worker_handshake(mut worker, "build")
+                assert duplex_worker_generation(worker) == generation
+                if generation == 4 {
+                    let hung = worker.pid
+                    assert DuplexWorkerApi.signal(sys_sym("kill"), hung, 17) == 0
+                    let start = sys_now_ms()
+                    assert duplex_worker_exchange(mut worker, .LoadModel { model_path: "/private/etc/hosts", seq: 1 }) is .None
+                    assert sys_now_ms() - start >= 2900
+                    assert duplex_worker_reaped(worker) && duplex_worker_test_reaped(hung)
+                    continue
+                }
+                let loaded = duplex_worker_exchange(mut worker, .LoadModel { model_path: "/private/etc/hosts", seq: 1 })
+                assert loaded == .Some(.ModelLoaded { seq: 1 })
+                let step: fall.core.DuplexIpcRequest = .StepSlot { slot_generation: generation, seq: 2, privacy_epoch: 2, prompt_tokens: [10, 11] }
+                let pid = worker.pid
+                if generation < 3 {
+                    // SIGSTOP: a live child, with the stream still open, cannot complete seq 2.
+                    assert DuplexWorkerApi.signal(sys_sym("kill"), pid, 17) == 0
+                    let start = sys_now_ms()
+                    assert duplex_worker_exchange(mut worker, step) is .None
+                    let elapsed = sys_now_ms() - start
+                    assert elapsed >= 90 && elapsed < 2000
+                    assert duplex_worker_reaped(worker) && duplex_worker_test_reaped(pid)
+                } else {
+                    let reply = duplex_worker_exchange(mut worker, step)
+                    assert reply == .Some(.SlotProposal { slot_generation: 3, seq: 2, text: "", tool_name: .None, tool_args_json: "{}", tainted: true })
+                    assert duplex_worker_exchange(mut worker, step) is .None
+                    assert duplex_worker_purge(mut worker, 3, 3)
+                    assert !duplex_worker_reaped(worker)
+                    assert DuplexWorkerApi.signal(sys_sym("kill"), pid, 17) == 0
+                    assert duplex_worker_purge(mut worker, 4, 4)
+                    assert duplex_worker_reaped(worker) && duplex_worker_test_reaped(pid)
+                }
+            }
+            assert duplex_worker_close(move worker)
+        }
+    } }
+}
+
+test "duplex_worker parent death closes the watched child even while IPC stays open" {
+    provide { std.Unsafe, std.sys.Host, std.sys.Threads.Live } { provide { DuplexWorkerSystem, std.os.KqueueSys } {
+        if std.sys.Env.var("BLOODFALL_DUPLEX_CHILD") == .Some("1") {
+            let role = std.bytes.Bytes.new()
+            assert duplex_worker_fill(3, mut role, 1, 0)
+            if role.byte(0) == 1 {
+                // The intermediate parent hands the very same socket to its child.
+                let binary = duplex_worker_executable() ?? fail NotFound {}
+                let args = std.os.args()
+                let pid = duplex_worker_launch([binary, args[0].clone()], 3)
+                assert pid > 0
+                let status = 0i32
+                let _ = script_wait(pid, mut status, 0)
+            } else {
+                duplex_worker_child_main(3, "watch", "/private/etc/hosts")
+            }
+        } else {
+            let worker = duplex_worker_new(3000, 300)
+            assert duplex_worker_test_spawn(mut worker)
+            assert duplex_worker_write(worker.fd, [1u8, 2], sys_now_ms() + 3000)
+            assert duplex_worker_handshake(mut worker, "watch")
+            // Keep a duplicate peer open. EOF must come from NOTE_EXIT, not
+            // from the child observing closure of its own IPC input.
+            let peer = std.os.Libc.fcntl(worker.fd, 0, 4) ?? -1
+            assert duplex_worker_close(move worker)
+            assert peer >= 4
+            defer script_close(peer)
+            assert duplex_worker_ready(peer, std.os.POLLIN, sys_now_ms() + 3000)
+            let one: Vec<u8> = [0]
+            assert (std.os.Libc.read(peer, mut one.slice_mut(0, 1)) ?? -1) == 0
+        }
+    } }
+}
+
+test "duplex_worker build mismatch kills and reaps before any model request" {
+    provide { std.Unsafe, std.sys.Host } { provide { DuplexWorkerSystem } {
+        if std.sys.Env.var("BLOODFALL_DUPLEX_CHILD") == .Some("1") {
+            let _ = duplex_worker_read(3, 0)
+            let reply = fall.core.duplex_ipc_encode_response(.HandshakeOk { build_id: "other" }) ?? fail NotFound {}
+            assert duplex_worker_write(3, reply.view_of(), 0)
+            let _ = duplex_worker_read(3, 0)
+        } else {
+            let worker = duplex_worker_new(3000, 100)
+            assert duplex_worker_test_spawn(mut worker)
+            let pid = worker.pid
+            assert !duplex_worker_handshake(mut worker, "build")
+            assert duplex_worker_reaped(worker) && duplex_worker_test_reaped(pid)
+            assert duplex_worker_close(move worker)
+        }
+    } }
+}
+
+test "duplex_worker stream rejects an oversized prefix and a truncated body" {
+    provide { std.Unsafe } { provide { DuplexWorkerSystem } {
+        let (reader, writer) = duplex_worker_pair() ?? fail NotFound {}
+        defer script_close(reader)
+        assert duplex_worker_write(writer, [1u8, 0, 64, 0], 0)
+        assert duplex_worker_write(writer, [1u8, 0, 0, 0, 6], 0)
+        assert duplex_worker_write(writer, [9u8, 0, 0, 0, 130, 1], 0)
+        script_close(writer)
+        assert duplex_worker_read(reader, 0) is .None
+        // A rejected length must not read any bytes past the prefix.
+        let valid = duplex_worker_read(reader, 0) ?? fail NotFound {}
+        assert fall.core.duplex_ipc_decode_request(valid.view_of()) == .Some(.Shutdown)
+        assert duplex_worker_read(reader, 0) is .None
+    } }
+}
+
+test "duplex_worker wrong epoch, seq or generation cannot complete a request" {
+    let purge: fall.core.DuplexIpcRequest = .PurgePrivacy { privacy_epoch: 12, seq: 5 }
+    assert !duplex_worker_matches(purge, .PurgeAck { privacy_epoch: 11, seq: 5 })
+    assert !duplex_worker_matches(purge, .PurgeAck { privacy_epoch: 12, seq: 4 })
+    assert !duplex_worker_matches(purge, .ModelLoaded { seq: 5 })
+    let step: fall.core.DuplexIpcRequest = .StepSlot { slot_generation: 7, seq: 9, privacy_epoch: 12, prompt_tokens: [] }
+    assert !duplex_worker_matches(step, .SlotProposal { slot_generation: 6, seq: 9, text: "", tool_name: .None, tool_args_json: "{}", tainted: false })
+    assert !duplex_worker_matches(step, .SlotProposal { slot_generation: 7, seq: 8, text: "", tool_name: .None, tool_args_json: "{}", tainted: false })
+}
+

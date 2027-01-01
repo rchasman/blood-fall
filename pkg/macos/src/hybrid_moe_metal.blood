@@ -7,6 +7,7 @@ pub struct HybridMoeMetal {
     priv q4_v1: MetalPipe
     priv q4_v2: MetalPipe
     priv q6: MetalPipe
+    priv dense: MetalPipe
     priv q8: MetalPipe
     priv router: MetalPipe
     priv expert: MetalPipe
@@ -31,18 +32,21 @@ pub fn HybridMoeMetal.open() -> HybridMoeMetal needs { MetalSystem, std.Unsafe }
     errdefer q6.release()
     let q8 = hybrid_moe_pipe(gpu, "hybrid_moe_q8_0_gemv_cmp")?
     errdefer q8.release()
+    let dense = hybrid_moe_pipe(gpu, "hybrid_moe_f32_gemv")?
+    errdefer dense.release()
     let router = hybrid_moe_pipe(gpu, "hybrid_moe_topk_router")?
     errdefer router.release()
     let expert = hybrid_moe_pipe(gpu, "hybrid_moe_q4_k_expert_gemv")?
     errdefer expert.release()
     let delta = hybrid_moe_pipe(gpu, "hybrid_moe_deltanet_recurrent_step")?
-    HybridMoeMetal { gpu, q4_v1, q4_v2, q6, q8, router, expert, delta }
+    HybridMoeMetal { gpu, q4_v1, q4_v2, q6, dense, q8, router, expert, delta }
 }
 
 pub fn HybridMoeMetal.close(m: HybridMoeMetal) needs { MetalSystem } {
     m.delta.release()
     m.expert.release()
     m.router.release()
+    m.dense.release()
     m.q8.release()
     m.q6.release()
     m.q4_v2.release()
@@ -51,7 +55,9 @@ pub fn HybridMoeMetal.close(m: HybridMoeMetal) needs { MetalSystem } {
 }
 
 priv fn hybrid_moe_matrix_bytes(dtype: u32, rows: u32, cols: u32) -> u64 fails { MetalError } {
-    let stride = fall.core.gguf_tensor_bytes_kquant(dtype, cols.to_u64()) ?? fail MetalError { message: "Incomplete quantized row" }
+    // F32 advances a uint column index by one SIMD width per iteration.
+    if dtype == fall.core.GGUF_TYPE_F32 && cols > 0xffffffe0 { fail MetalError { message: "Invalid F32 GEMV width" } }
+    let stride = fall.core.gguf_tensor_bytes_kquant(dtype, cols.to_u64()) ?? fail MetalError { message: "Incomplete hybrid GEMV row" }
     // The shader maps a 32-bit global thread index to a row.
     if rows == 0 || rows > 0x08000000 { fail MetalError { message: "Invalid hybrid GEMV row count" } }
     stride * rows.to_u64()
@@ -66,45 +72,36 @@ priv fn hybrid_moe_output(b: MetalBuf, count: u64, inputs: [MetalBuf]) needs { M
     b.write(0, [])?
 }
 
-priv fn hybrid_moe_bind(e: MetalEnc, p: MetalPipe, w: MetalBuf, x: MetalBuf, y: MetalBuf, rows: u32, cols: u32, y_offset: u64) needs { MetalSystem } fails { MetalError } {
+priv fn hybrid_moe_bind(e: MetalEnc, p: MetalPipe, w: MetalBuf, x: MetalBuf, y: MetalBuf, rows: u32, cols: u32,
+    w_offset: u64, x_offset: u64, y_offset: u64) needs { MetalSystem } fails { MetalError } {
     e.pipeline(p)
-    e.buffer(0, w, 0)?
-    e.buffer(1, x, 0)?
+    e.buffer(0, w, w_offset)?
+    e.buffer(1, x, x_offset)?
     e.buffer(2, y, y_offset)?
     e.u32s(3, [rows, cols])?
 }
 
-// MetalEnc.finish is private. Mirror its discard path only for preflight
-// failures. Binding and dispatch errors already dispose of both handles.
-priv fn hybrid_moe_discard(e: MetalEnc) needs { MetalSystem } {
-    let rt = ObjcRt.open()
-    rt.with_pool() {
-        rt.msg0_void(e.enc, rt.sel("endEncoding"))
-        LibDl.call_ptr_void(rt.release, e.enc)
-        LibDl.call_ptr_void(rt.release, e.cb)
-    }
-}
-
 priv fn hybrid_moe_validate_gemv(e: MetalEnc, dtype: u32, vectorized: bool, w: MetalBuf, x: MetalBuf, y: MetalBuf,
-    rows: u32, cols: u32, y_offset: u64) needs { MetalSystem } fails { MetalError } {
-    errdefer hybrid_moe_discard(e)
+    rows: u32, cols: u32, w_offset: u64, x_offset: u64, y_offset: u64) needs { MetalSystem } fails { MetalError } {
+    errdefer e.discard()
     let size = hybrid_moe_matrix_bytes(dtype, rows, cols)?
-    if w.length < size || x.length / 4 < cols.to_u64() { fail MetalError { message: "Short hybrid GEMV input" } }
-    if y_offset % 4 != 0 { fail MetalError { message: "Misaligned hybrid GEMV output" } }
-    if vectorized {
-        let rt = ObjcRt.open()
-        let addr = rt.sel("gpuAddress")
-        if rt.msg0(w.raw, addr) % 16 != 0 || rt.msg0(x.raw, addr) % 16 != 0 {
-            fail MetalError { message: "Misaligned vectorized Q4_K input" }
-        }
+    if w_offset > w.length || size > w.length - w_offset || x_offset > x.length || cols.to_u64() > (x.length - x_offset) / 4 {
+        fail MetalError { message: "Short hybrid GEMV input" }
+    }
+    let w_align = if vectorized { 16u64 } else if dtype == fall.core.GGUF_TYPE_Q6_K { 2u64 } else { 4u64 }
+    let x_align = if dtype == fall.core.GGUF_TYPE_F32 { 4u64 } else { 16u64 }
+    let rt = ObjcRt.open()
+    let addr = rt.sel("gpuAddress")
+    if (rt.msg0(w.raw, addr) + w_offset) % w_align != 0 || (rt.msg0(x.raw, addr) + x_offset) % x_align != 0 || y_offset % 4 != 0 {
+        fail MetalError { message: "Misaligned hybrid GEMV buffer" }
     }
     hybrid_moe_output(y, y_offset / 4 + rows.to_u64(), [w, x])?
 }
 
 priv fn hybrid_moe_encode_gemv(e: MetalEnc, p: MetalPipe, dtype: u32, vectorized: bool, w: MetalBuf, x: MetalBuf, y: MetalBuf,
-    rows: u32, cols: u32, y_offset: u64) needs { MetalSystem } fails { MetalError } {
-    hybrid_moe_validate_gemv(e, dtype, vectorized, w, x, y, rows, cols, y_offset)?
-    hybrid_moe_bind(e, p, w, x, y, rows, cols, y_offset)?
+    rows: u32, cols: u32, w_offset: u64, x_offset: u64, y_offset: u64) needs { MetalSystem } fails { MetalError } {
+    hybrid_moe_validate_gemv(e, dtype, vectorized, w, x, y, rows, cols, w_offset, x_offset, y_offset)?
+    hybrid_moe_bind(e, p, w, x, y, rows, cols, w_offset, x_offset, y_offset)?
     let per_group = if vectorized { 8u32 } else { 2u32 }
     e.dispatch((rows + per_group - 1) / per_group, 1, 1, 64, 1, 1)?
 }
@@ -113,7 +110,7 @@ priv fn hybrid_moe_encode_gemv(e: MetalEnc, p: MetalPipe, dtype: u32, vectorized
 /// begin_serial() for dependent dispatches. Any encode error discards the batch.
 pub fn HybridMoeMetal.encode_q4_k_gemv_v1(m: HybridMoeMetal, e: MetalEnc, w: MetalBuf, x: MetalBuf, y: MetalBuf,
     rows: u32, cols: u32, y_offset: u64) needs { MetalSystem } fails { MetalError } {
-    hybrid_moe_encode_gemv(e, m.q4_v1, fall.core.GGUF_TYPE_Q4_K, false, w, x, y, rows, cols, y_offset)?
+    hybrid_moe_encode_gemv(e, m.q4_v1, fall.core.GGUF_TYPE_Q4_K, false, w, x, y, rows, cols, 0, 0, y_offset)?
 }
 
 /// The unversioned public entry point selects the four-row kernel.
@@ -124,12 +121,28 @@ pub fn HybridMoeMetal.encode_q4_k_gemv(m: HybridMoeMetal, e: MetalEnc, w: MetalB
 
 priv fn HybridMoeMetal.encode_q4_k_gemv_v2(m: HybridMoeMetal, e: MetalEnc, w: MetalBuf, x: MetalBuf, y: MetalBuf,
     rows: u32, cols: u32, y_offset: u64) needs { MetalSystem } fails { MetalError } {
-    hybrid_moe_encode_gemv(e, m.q4_v2, fall.core.GGUF_TYPE_Q4_K, true, w, x, y, rows, cols, y_offset)?
+    m.encode_q4_k_gemv_at(e, w, x, y, rows, cols, 0, 0, y_offset)?
+}
+
+/// All GEMV offsets are byte offsets into the bound buffers.
+pub fn HybridMoeMetal.encode_q4_k_gemv_at(m: HybridMoeMetal, e: MetalEnc, w: MetalBuf, x: MetalBuf, y: MetalBuf,
+    rows: u32, cols: u32, w_offset: u64, x_offset: u64, y_offset: u64) needs { MetalSystem } fails { MetalError } {
+    hybrid_moe_encode_gemv(e, m.q4_v2, fall.core.GGUF_TYPE_Q4_K, true, w, x, y, rows, cols, w_offset, x_offset, y_offset)?
+}
+
+pub fn HybridMoeMetal.encode_q6_k_gemv_at(m: HybridMoeMetal, e: MetalEnc, w: MetalBuf, x: MetalBuf, y: MetalBuf,
+    rows: u32, cols: u32, w_offset: u64, x_offset: u64, y_offset: u64) needs { MetalSystem } fails { MetalError } {
+    hybrid_moe_encode_gemv(e, m.q6, fall.core.GGUF_TYPE_Q6_K, false, w, x, y, rows, cols, w_offset, x_offset, y_offset)?
+}
+
+pub fn HybridMoeMetal.encode_f32_gemv_at(m: HybridMoeMetal, e: MetalEnc, w: MetalBuf, x: MetalBuf, y: MetalBuf,
+    rows: u32, cols: u32, w_offset: u64, x_offset: u64, y_offset: u64) needs { MetalSystem } fails { MetalError } {
+    hybrid_moe_encode_gemv(e, m.dense, fall.core.GGUF_TYPE_F32, false, w, x, y, rows, cols, w_offset, x_offset, y_offset)?
 }
 
 pub fn HybridMoeMetal.encode_q8_0_gemv_cmp(m: HybridMoeMetal, e: MetalEnc, w: MetalBuf, x: MetalBuf, y: MetalBuf,
     rows: u32, cols: u32, y_offset: u64) needs { MetalSystem } fails { MetalError } {
-    hybrid_moe_encode_gemv(e, m.q8, fall.core.GGUF_TYPE_Q8_0, false, w, x, y, rows, cols, y_offset)?
+    hybrid_moe_encode_gemv(e, m.q8, fall.core.GGUF_TYPE_Q8_0, false, w, x, y, rows, cols, 0, 0, y_offset)?
 }
 
 pub fn HybridMoeMetal.q4_k_gemv_v1(m: HybridMoeMetal, w: MetalBuf, x: MetalBuf, y: MetalBuf, rows: u32, cols: u32) needs { MetalSystem, std.Unsafe } fails { MetalError } {
@@ -152,7 +165,7 @@ pub fn HybridMoeMetal.q4_k_gemv(m: HybridMoeMetal, w: MetalBuf, x: MetalBuf, y: 
 
 pub fn HybridMoeMetal.q6_k_gemv(m: HybridMoeMetal, w: MetalBuf, x: MetalBuf, y: MetalBuf, rows: u32, cols: u32) needs { MetalSystem, std.Unsafe } fails { MetalError } {
     let e = m.gpu.begin()?
-    hybrid_moe_encode_gemv(e, m.q6, fall.core.GGUF_TYPE_Q6_K, false, w, x, y, rows, cols, 0)?
+    m.encode_q6_k_gemv_at(e, w, x, y, rows, cols, 0, 0, 0)?
     e.commit()
     let _ = e.wait()?
 }
@@ -164,27 +177,42 @@ pub fn HybridMoeMetal.q8_0_gemv_cmp(m: HybridMoeMetal, w: MetalBuf, x: MetalBuf,
     let _ = e.wait()?
 }
 
-/// Weights [expert, row, col], logits [expert]. Return k ordered u32 IDs,
-/// their renormalized f32 probabilities, and the weighted sum of expert rows.
-pub fn HybridMoeMetal.moe_topk_q4_k(m: HybridMoeMetal, w: MetalBuf, x: MetalBuf, logits: MetalBuf, ids: MetalBuf, probs: MetalBuf, y: MetalBuf,
-    rows: u32, cols: u32, experts: u32, k: u32) needs { MetalSystem, std.Unsafe } fails { MetalError } {
-    let size = hybrid_moe_matrix_bytes(fall.core.GGUF_TYPE_Q4_K, rows, cols)?
-    if k == 0 || k > experts || experts > 0xffffffe0 || logits.length / 4 < experts.to_u64() ||
-        w.length / size < experts.to_u64() || x.length / 4 < cols.to_u64() {
-        fail MetalError { message: "Invalid hybrid expert dimensions" }
+priv fn hybrid_moe_bb_validate_router(e: MetalEnc, logits: MetalBuf, ids: MetalBuf, probs: MetalBuf, experts: u32, k: u32) needs { MetalSystem } fails { MetalError } {
+    errdefer e.discard()
+    if k == 0 || k > experts || experts > 0xffffffe0 || logits.length / 4 < experts.to_u64() {
+        fail MetalError { message: "Invalid hybrid router dimensions" }
     }
-    hybrid_moe_output(ids, k.to_u64(), [w, x, logits])?
-    hybrid_moe_output(probs, k.to_u64(), [w, x, logits, ids])?
-    hybrid_moe_output(y, rows.to_u64(), [w, x, logits, ids, probs])?
-    let e = m.gpu.begin()?
+    hybrid_moe_output(ids, k.to_u64(), [logits])?
+    hybrid_moe_output(probs, k.to_u64(), [logits, ids])?
+}
+
+pub fn HybridMoeMetal.encode_router(m: HybridMoeMetal, e: MetalEnc, logits: MetalBuf, ids: MetalBuf, probs: MetalBuf,
+    experts: u32, k: u32) needs { MetalSystem } fails { MetalError } {
+    hybrid_moe_bb_validate_router(e, logits, ids, probs, experts, k)?
     e.pipeline(m.router)
     e.buffer(0, logits, 0)?
     e.buffer(1, ids, 0)?
     e.buffer(2, probs, 0)?
     e.u32s(3, [experts, k])?
     e.dispatch(1, 1, 1, 32, 1, 1)?
+}
+
+/// Weights [expert, row, col], logits [expert]. Return k ordered u32 IDs,
+/// their renormalized f32 probabilities, and the weighted sum of expert rows.
+pub fn HybridMoeMetal.moe_topk_q4_k(m: HybridMoeMetal, w: MetalBuf, x: MetalBuf, logits: MetalBuf, ids: MetalBuf, probs: MetalBuf, y: MetalBuf,
+    rows: u32, cols: u32, experts: u32, k: u32) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let size = hybrid_moe_matrix_bytes(fall.core.GGUF_TYPE_Q4_K, rows, cols)?
+    if w.length / size < experts.to_u64() || x.length / 4 < cols.to_u64() {
+        fail MetalError { message: "Invalid hybrid expert dimensions" }
+    }
+    if ids.raw == w.raw || ids.raw == x.raw || probs.raw == w.raw || probs.raw == x.raw {
+        fail MetalError { message: "Aliased hybrid expert input" }
+    }
+    hybrid_moe_output(y, rows.to_u64(), [w, x, logits, ids, probs])?
+    let e = m.gpu.begin()?
+    m.encode_router(e, logits, ids, probs, experts, k)?
     e.barrier()
-    hybrid_moe_bind(e, m.expert, w, x, y, rows, cols, 0)?
+    hybrid_moe_bind(e, m.expert, w, x, y, rows, cols, 0, 0, 0)?
     e.buffer(4, ids, 0)?
     e.buffer(5, probs, 0)?
     e.u32s(6, [k])?
@@ -231,7 +259,7 @@ pub fn HybridMoeDeltaNetState.committed(s: HybridMoeDeltaNetState) -> MetalBuf {
 
 priv fn hybrid_moe_validate_delta(e: MetalEnc, src: MetalBuf, dst: MetalBuf, q: MetalBuf, k: MetalBuf, v: MetalBuf,
     decay: MetalBuf, beta: MetalBuf, y: MetalBuf, heads: u32, v_dim: u32, k_dim: u32) needs { MetalSystem } fails { MetalError } {
-    errdefer hybrid_moe_discard(e)
+    errdefer e.discard()
     let h = heads.to_u64()
     let nk = h * k_dim.to_u64()
     let nv = h * v_dim.to_u64()
@@ -300,9 +328,11 @@ pub fn HybridMoeDeltaNetState.purge_privacy(mut s: HybridMoeDeltaNetState) needs
     s.pending = false
     s.saved = false
     s.active_b = false
-    s.state_a.zero()?
-    s.state_b.zero()?
-    s.snapshot.zero()?
+    let first_error: Option<str> = .None
+    s.state_a.zero_best_effort(mut first_error)
+    s.state_b.zero_best_effort(mut first_error)
+    s.snapshot.zero_best_effort(mut first_error)
+    if first_error is .Some(message) { fail MetalError { message } }
 }
 
 pub fn HybridMoeDeltaNetState.release(mut s: HybridMoeDeltaNetState) needs { MetalSystem } {
@@ -312,6 +342,89 @@ pub fn HybridMoeDeltaNetState.release(mut s: HybridMoeDeltaNetState) needs { Met
     s.snapshot.release()
     s.state_b.release()
     s.state_a.release()
+}
+
+priv fn hybrid_moe_bb_worse(logits: [f32], a: u64, b: u64) -> bool {
+    logits[a] < logits[b] || (logits[a] == logits[b] && a > b)
+}
+
+// The least desirable retained token is the root, so most logits need only
+// one comparison. Sifting also sorts the retained set for nucleus sampling.
+priv fn hybrid_moe_bb_sift(logits: [f32], mut ids: Vec<u64>, start: u64, n: u64) {
+    let pos = start
+    let id = ids[pos]
+    while pos * 2 + 1 < n {
+        let child = pos * 2 + 1
+        if child + 1 < n && hybrid_moe_bb_worse(logits, ids[child + 1], ids[child]) { child += 1 }
+        if !hybrid_moe_bb_worse(logits, ids[child], id) { break }
+        ids[pos] = ids[child]
+        pos = child
+    }
+    ids[pos] = id
+}
+
+// SplitMix64: advance once per stochastic draw, including seed zero.
+@overflow(wrap)
+priv fn hybrid_moe_bb_uniform(seed: u64) -> (f64, u64) {
+    let next = seed + 0x9e3779b97f4a7c15u64
+    let z = (next ^ (next >> 30)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebu64
+    z = z ^ (z >> 31)
+    ((z >> 11).to_f64() / 9007199254740992.0, next)
+}
+
+/// Ignore nonfinite logits. Zero k means no cap. Greedy selection and an
+/// empty finite set do not consume random state. Ties prefer lower IDs.
+pub fn hybrid_moe_bb_sample(logits: [f32], top_k: u32, top_p: f32, temp: f32, seed: u64) -> (u32, u64) {
+    if top_k == 1 || !temp.is_finite() || temp <= 0.0f32 || !top_p.is_finite() || top_p <= 0.0f32 {
+        let best = 0u64
+        for i in 0..logits.len() {
+            if logits[i].is_finite() && (!logits[best].is_finite() || logits[i] > logits[best]) { best = i }
+        }
+        return (best.to_u32(), seed)
+    }
+    let limit = if top_k == 0 { logits.len() } else { std.num.min(logits.len(), top_k.to_u64()) }
+    let ids: Vec<u64> = []
+    let cursor = 0u64
+    while cursor < logits.len() && ids.len() < limit {
+        if logits[cursor].is_finite() { ids.push(cursor) }
+        cursor += 1
+    }
+    if ids.len() == 0 { return (0, seed) }
+    let n = ids.len()
+    let j = n / 2
+    while j > 0 {
+        j -= 1
+        hybrid_moe_bb_sift(logits, mut ids, j, n)
+    }
+    for i in cursor..logits.len() {
+        if logits[i].is_finite() && hybrid_moe_bb_worse(logits, ids[0], i) {
+            ids[0] = i
+            hybrid_moe_bb_sift(logits, mut ids, 0, n)
+        }
+    }
+    while n > 1 {
+        n -= 1
+        let last = ids[n]
+        ids[n] = ids[0]
+        ids[0] = last
+        hybrid_moe_bb_sift(logits, mut ids, 0, n)
+    }
+    let peak = logits[ids[0]].to_f64()
+    let cdf: Vec<f64> = []
+    let total = 0.0
+    for id in ids {
+        total += ((logits[id].to_f64() - peak) / temp.to_f64()).exp()
+        cdf.push(total)
+    }
+    let cutoff = total * top_p.to_f64().min(1.0)
+    let end = 0u64
+    while end + 1 < cdf.len() && cdf[end] < cutoff { end += 1 }
+    let (unit, next) = hybrid_moe_bb_uniform(seed)
+    let draw = unit * cdf[end]
+    let rank = 0u64
+    while rank < end && draw >= cdf[rank] { rank += 1 }
+    (ids[rank].to_u32(), next)
 }
 
 pub struct HybridMoeBenchStats {

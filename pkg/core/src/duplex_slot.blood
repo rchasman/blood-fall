@@ -1,0 +1,288 @@
+namespace fall.core
+
+@derive(Copy, Eq)
+pub enum DuplexSlotPhase { Idle, Ingest, Decide, Speak, Commit, Rollback, Rollover, Purging, Dead }
+
+@derive(Copy, Eq)
+pub enum DuplexTaint { Clean, UntrustedScreen, UntrustedAudio, PrivateBlocked }
+
+@derive(Copy, Eq)
+pub struct DuplexSlotCheckpoint {
+    pub checkpoint_id: u64
+    pub slot_generation: u64
+    pub token_pos: u64
+    pub heard_ms_mark: u64
+    pub taint: DuplexTaint
+    pub revision: u64
+    pub privacy_epoch: u64
+    pub retained_suffix_start: u64
+}
+
+pub struct DuplexSlot {
+    pub phase: DuplexSlotPhase = .Idle
+    pub slot_generation: u64 = 1
+    pub seq: u64 = 0
+    pub privacy_epoch: u64 = 1
+    pub taint: DuplexTaint = .Clean
+    pub context_tokens: u64 = 0
+    pub rollover_threshold: u64 = 12288
+    pub revision: u64 = 0
+    // Identifies the last operation even at an idle boundary (seq == 0).
+    pub last_seq: u64 = 0
+    priv checkpoints: Vec<DuplexSlotCheckpoint> = []
+    priv last_checkpoint_id: u64 = 0
+    priv resume_phase: DuplexSlotPhase = .Idle
+    priv purge_deadline_ms: u64 = 0
+    priv restart_required: bool = false
+}
+
+@derive(Copy)
+pub enum DuplexSlotEvent {
+    Submit { revision: u64, taint: DuplexTaint }
+    Completed { slot_generation: u64, seq: u64, context_tokens: u64, taint: DuplexTaint }
+    WorkerFailed { slot_generation: u64, seq: u64 }
+    ToolProposal { slot_generation: u64, seq: u64, call_id: u64 }
+    Checkpoint { slot_generation: u64, after_seq: u64, privacy_epoch: u64, checkpoint_id: u64, heard_ms_mark: u64, retained_suffix_start: u64 }
+    BargeIn { heard_ms: u64 }
+    PrivacyAdvanced { privacy_epoch: u64, deadline_ms: u64 }
+    PurgeAcked { privacy_epoch: u64 }
+    Tick { now_ms: u64 }
+    Restarted { slot_generation: u64 }
+}
+
+@derive(Copy, Eq)
+pub enum DuplexSlotEffect {
+    Accepted
+    Ignored
+    Rejected
+    Run { phase: DuplexSlotPhase, slot_generation: u64, seq: u64 }
+    // Synchronous replacement: release this handle when admitting the new snapshot.
+    EvictCheckpoint { checkpoint_id: u64 }
+    // Restore also retires every newer handle. Reset abandons the turn and all handles.
+    RestoreCheckpoint { slot_generation: u64, seq: u64, checkpoint_id: u64 }
+    ResetSession { slot_generation: u64, seq: u64 }
+    // Successful replay retires all handles except the prefix.
+    ReplayRetainedSuffix { slot_generation: u64, seq: u64, checkpoint_id: u64, retained_suffix_start: u64 }
+    ProposeTool { call_id: u64, tainted: bool }
+    PurgeWorker { privacy_epoch: u64 }
+    KillAndRestartWorker { slot_generation: u64 }
+}
+
+priv fn duplex_slot_join(a: DuplexTaint, b: DuplexTaint) -> DuplexTaint needs {} {
+    if a == .PrivateBlocked || b == .PrivateBlocked { return .PrivateBlocked }
+    if a == .UntrustedAudio || b == .UntrustedAudio { return .UntrustedAudio }
+    if a == .UntrustedScreen || b == .UntrustedScreen { return .UntrustedScreen }
+    .Clean
+}
+
+priv fn duplex_slot_matches(s: DuplexSlot, generation: u64, seq: u64) -> bool needs {} {
+    seq != 0 && s.seq == seq && s.slot_generation == generation
+}
+
+// A zero seq is a closed fence. The worker must serialize effects: restore,
+// reset and purge supersede the prior key rather than running beside it.
+// Late callbacks cannot advance the replacement operation.
+priv fn duplex_slot_begin(mut s: DuplexSlot, phase: DuplexSlotPhase) needs {} {
+    s.last_seq += 1
+    s.seq = s.last_seq
+    s.phase = phase
+}
+
+priv fn duplex_slot_run(mut s: DuplexSlot, phase: DuplexSlotPhase) -> DuplexSlotEffect needs {} {
+    if phase == .Idle {
+        s.phase = .Idle
+        s.seq = 0
+        return .Accepted
+    }
+    duplex_slot_begin(mut s, phase)
+    .Run { phase, slot_generation: s.slot_generation, seq: s.seq }
+}
+
+pub fn duplex_slot_count(s: DuplexSlot) -> u64 needs {} { s.checkpoints.len() }
+
+priv fn duplex_slot_same_context(s: DuplexSlot, generation: u64, epoch: u64) -> bool needs {} {
+    epoch == s.privacy_epoch && generation == s.slot_generation
+}
+
+priv fn duplex_slot_live(s: DuplexSlot, cp: DuplexSlotCheckpoint) -> bool needs {} {
+    duplex_slot_same_context(s, cp.slot_generation, cp.privacy_epoch)
+}
+
+pub fn duplex_slot_checkpoint(s: DuplexSlot, id: u64) -> Option<DuplexSlotCheckpoint> needs {} {
+    for cp in s.checkpoints {
+        if cp.checkpoint_id == id && duplex_slot_live(s, cp) { return .Some(cp) }
+    }
+    .None
+}
+
+// Capture only at a quiescent chunk boundary. The caller supplies the worker
+// handle, not the trust label or token position. Marks are session-relative.
+priv fn duplex_slot_capture(mut s: DuplexSlot, id: u64, mark: u64, suffix: u64) -> DuplexSlotEffect needs {} {
+    let n = s.checkpoints.len()
+    if s.phase != .Idle || id <= s.last_checkpoint_id || suffix > s.context_tokens { return .Rejected }
+    if n > 0 && mark < s.checkpoints[n - 1].heard_ms_mark { return .Rejected }
+    let result: DuplexSlotEffect = .Accepted
+    if n == 4 {
+        // Clean snapshots precede tainted ones. Pin only the clean prefix.
+        let oldest: u64 = if s.checkpoints[0].taint == .Clean { 1 } else { 0 }
+        let dropped = s.checkpoints.remove(oldest) catch { NotFound { .. } => return .Rejected }
+        result = .EvictCheckpoint { checkpoint_id: dropped.checkpoint_id }
+    }
+    s.last_checkpoint_id = id
+    s.checkpoints.push(DuplexSlotCheckpoint { checkpoint_id: id, slot_generation: s.slot_generation,
+        token_pos: s.context_tokens, heard_ms_mark: mark, taint: s.taint, revision: s.revision,
+        privacy_epoch: s.privacy_epoch, retained_suffix_start: suffix })
+    result
+}
+
+priv fn duplex_slot_reset(mut s: DuplexSlot) -> DuplexSlotEffect needs {} {
+    s.checkpoints = []
+    duplex_slot_begin(mut s, .Rollback)
+    .ResetSession { slot_generation: s.slot_generation, seq: s.seq }
+}
+
+priv fn duplex_slot_barge(mut s: DuplexSlot, heard_ms: u64) -> DuplexSlotEffect needs {} {
+    if s.phase == .Purging || s.phase == .Dead || s.phase == .Rollback { return .Rejected }
+    let n = s.checkpoints.len()
+    while n > 0 {
+        let cp = s.checkpoints[n - 1]
+        if duplex_slot_live(s, cp) && cp.heard_ms_mark <= heard_ms {
+            // Truncate now so no subsequent interruption can resurrect unheard speech.
+            s.checkpoints.truncate(n)
+            duplex_slot_begin(mut s, .Rollback)
+            return .RestoreCheckpoint { slot_generation: s.slot_generation, seq: s.seq, checkpoint_id: cp.checkpoint_id }
+        }
+        n -= 1
+    }
+    duplex_slot_reset(mut s)
+}
+
+priv fn duplex_slot_invalidate(mut s: DuplexSlot, phase: DuplexSlotPhase) needs {} {
+    s.slot_generation += 1
+    s.seq = 0
+    s.last_seq = 0
+    // Trust belongs to the conversation, not the worker. Neither a restart
+    // nor a privacy purge proves restoration of a pre-taint checkpoint.
+    s.phase = phase
+    s.context_tokens = 0
+    s.revision = 0
+    s.checkpoints = []
+    s.last_checkpoint_id = 0
+    s.resume_phase = .Idle
+}
+
+priv fn duplex_slot_kill(mut s: DuplexSlot) -> DuplexSlotEffect needs {} {
+    duplex_slot_invalidate(mut s, .Dead)
+    s.restart_required = true
+    .KillAndRestartWorker { slot_generation: s.slot_generation }
+}
+
+priv fn duplex_slot_restored(mut s: DuplexSlot, tokens: u64, taint: DuplexTaint) -> DuplexSlotEffect needs {} {
+    let n = s.checkpoints.len()
+    if n == 0 {
+        if tokens != 0 { return duplex_slot_kill(mut s) }
+        s.revision = 0
+    } else {
+        let cp = s.checkpoints[n - 1]
+        if !duplex_slot_live(s, cp) || tokens != cp.token_pos { return duplex_slot_kill(mut s) }
+        // This acknowledgement is the sole point where a prior, lower label
+        // can replace the current one. A reset alone is not proof of provenance.
+        s.taint = cp.taint
+        s.revision = cp.revision
+    }
+    s.taint = duplex_slot_join(s.taint, taint)
+    s.context_tokens = tokens
+    duplex_slot_run(mut s, .Idle)
+}
+
+// Replay is one fenced worker operation: restore the clean prefix, then
+// replay the retained input range into recurrent state. Never trim KV alone
+// or import the prefix's trust label into the still-live conversation.
+priv fn duplex_slot_rollover(mut s: DuplexSlot, next: DuplexSlotPhase) -> DuplexSlotEffect needs {} {
+    let n = s.checkpoints.len()
+    if n == 0 { return duplex_slot_reset(mut s) }
+    let prefix = s.checkpoints[0]
+    let latest = s.checkpoints[n - 1]
+    if prefix.taint != .Clean || !duplex_slot_live(s, prefix) || !duplex_slot_live(s, latest) {
+        return duplex_slot_reset(mut s)
+    }
+    let suffix = std.num.max(prefix.token_pos, latest.retained_suffix_start)
+    s.resume_phase = next
+    duplex_slot_begin(mut s, .Rollover)
+    .ReplayRetainedSuffix { slot_generation: s.slot_generation, seq: s.seq,
+        checkpoint_id: prefix.checkpoint_id, retained_suffix_start: suffix }
+}
+
+priv fn duplex_slot_advance(mut s: DuplexSlot, tokens: u64, taint: DuplexTaint) -> DuplexSlotEffect needs {} {
+    if s.phase == .Rollback { return duplex_slot_restored(mut s, tokens, taint) }
+    let next: DuplexSlotPhase = match s.phase {
+        .Ingest => .Decide,
+        .Decide => .Speak,
+        .Speak => .Commit,
+        .Commit => .Idle,
+        .Rollover => s.resume_phase,
+        _ => return .Ignored,
+    }
+    s.taint = duplex_slot_join(s.taint, taint)
+    s.context_tokens = tokens
+    if s.phase == .Rollover {
+        // Old token offsets no longer address this context. A replay that
+        // cannot free space must not trigger an unbounded replay loop.
+        if tokens >= s.rollover_threshold || tokens < s.checkpoints[0].token_pos { return duplex_slot_reset(mut s) }
+        s.checkpoints.truncate(1)
+    } else if tokens >= s.rollover_threshold {
+        return duplex_slot_rollover(mut s, next)
+    }
+    duplex_slot_run(mut s, next)
+}
+
+pub fn duplex_slot_step(mut s: DuplexSlot, event: DuplexSlotEvent) -> DuplexSlotEffect needs {} {
+    match event {
+        .Submit { revision, taint } => {
+            if s.phase != .Idle || revision == 0 { return .Rejected }
+            s.revision = revision
+            s.taint = duplex_slot_join(s.taint, taint)
+            duplex_slot_run(mut s, .Ingest)
+        },
+        .Completed { slot_generation, seq, context_tokens, taint } => {
+            if !duplex_slot_matches(s, slot_generation, seq) { return .Ignored }
+            duplex_slot_advance(mut s, context_tokens, taint)
+        },
+        .WorkerFailed { slot_generation, seq } => {
+            if !duplex_slot_matches(s, slot_generation, seq) { return .Ignored }
+            duplex_slot_kill(mut s)
+        },
+        .ToolProposal { slot_generation, seq, call_id } => {
+            if !duplex_slot_matches(s, slot_generation, seq) { return .Ignored }
+            if s.phase != .Decide || s.taint == .PrivateBlocked { return .Rejected }
+            .ProposeTool { call_id, tainted: s.taint != .Clean }
+        },
+        .Checkpoint { slot_generation, after_seq, privacy_epoch, checkpoint_id, heard_ms_mark, retained_suffix_start } => {
+            if !duplex_slot_same_context(s, slot_generation, privacy_epoch) { return .Rejected }
+            if after_seq != s.last_seq { return .Ignored }
+            duplex_slot_capture(mut s, checkpoint_id, heard_ms_mark, retained_suffix_start)
+        },
+        .BargeIn { heard_ms } => duplex_slot_barge(mut s, heard_ms),
+        .PrivacyAdvanced { privacy_epoch, deadline_ms } => {
+            if privacy_epoch <= s.privacy_epoch { return .Ignored }
+            duplex_slot_invalidate(mut s, .Purging)
+            s.privacy_epoch = privacy_epoch
+            s.purge_deadline_ms = deadline_ms
+            .PurgeWorker { privacy_epoch }
+        },
+        .PurgeAcked { privacy_epoch } => {
+            if s.phase != .Purging || s.privacy_epoch != privacy_epoch { return .Ignored }
+            if s.restart_required { return duplex_slot_kill(mut s) }
+            duplex_slot_run(mut s, .Idle)
+        },
+        .Tick { now_ms } => {
+            if s.phase != .Purging || now_ms < s.purge_deadline_ms { return .Ignored }
+            duplex_slot_kill(mut s)
+        },
+        .Restarted { slot_generation } => {
+            if s.phase != .Dead || s.slot_generation != slot_generation { return .Ignored }
+            s.restart_required = false
+            duplex_slot_run(mut s, .Idle)
+        },
+    }
+}

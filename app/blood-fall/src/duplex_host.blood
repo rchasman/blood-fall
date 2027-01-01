@@ -6,25 +6,62 @@ pub struct DuplexPendingLaunch {
     pub goal: str
 }
 
+pub struct DuplexBusSnapshot {
+    pub active_task_id: u64
+    pub active_goal: str
+    pub paused: bool
+    pub revision: u64
+}
+
 pub struct DuplexHost {
-    pub session: fall.core.DuplexSessionState = .{}
+    pub director: std.sync.Shared<std.sync.Mutex<fall.core.DuplexDirector>>
+    pub meta: fall.core.DuplexSessionMeta = .{}
+    pub outbox: std.sync.Shared<std.sync.Mutex<Vec<fall.core.VoiceTurnEffect>>>
     pub pending_launches: Vec<DuplexPendingLaunch> = []
     pub spoken_replies: Vec<str> = []
     pub purged_epochs: Vec<u64> = []
     pub ended_tasks: Vec<(u64, fall.core.DuplexVerdict, str)> = []
 }
 
-pub fn DuplexHost.new() -> DuplexHost needs {} { DuplexHost {} }
+pub fn DuplexHost.new() -> DuplexHost needs {} {
+    // Native staged replies and confirmation prompts allocate IDs from 1. Keep
+    // the duplex namespace disjoint so their receipts never credit our ledger.
+    let fall.core.DuplexSessionState { director, .. } = fall.core.DuplexSessionState {}
+    director.voice.next_utterance_id = 0x8000_0000_0000_0000
+    DuplexHost { director: std.sync.Shared.new_mutex(move director),
+        outbox: std.sync.Shared.new_mutex<Vec<fall.core.VoiceTurnEffect>>([]) }
+}
+
+pub fn DuplexHost.release(move host: DuplexHost) needs {} {
+    let DuplexHost { director, outbox, .. } = host
+    std.sync.Shared.release_mutex(move director)
+    std.sync.Shared.release_mutex(move outbox)
+}
+
+pub fn DuplexHost.bus_snapshot(h: DuplexHost) -> DuplexBusSnapshot needs {} {
+    std.sync.Shared.with_mutex(h.director) { d =>
+        DuplexBusSnapshot { active_task_id: d.bus.active_task_id, active_goal: d.bus.active_goal.clone(),
+            paused: d.bus.paused, revision: d.bus.revision }
+    }
+}
+
+pub fn DuplexHost.probable_echo(h: DuplexHost, onset_ms: u64, native_echo: bool) -> bool needs {} {
+    std.sync.Shared.with_mutex(h.director) { d => fall.core.voice_is_probable_echo(d.voice, onset_ms, native_echo) }
+}
+
+pub fn DuplexHost.drain_outbox(h: DuplexHost) -> Vec<fall.core.VoiceTurnEffect> needs {} {
+    let drained = fall.core.DuplexEffectOutbox.drain(h.outbox)
+    move drained.effects
+}
 
 priv const DUPLEX_HOST_HISTORY_LIMIT: u64 = 64
 
 // The running launch has already been consumed. Restore only the current bus
 // authority, without promoting any of the director's waiting missions.
-priv fn DuplexHost.restore_launch(mut h: DuplexHost) needs {} {
-    let task_id = h.session.director.bus.active_task_id
+priv fn DuplexHost.restore_launch(mut h: DuplexHost, bus: DuplexBusSnapshot) needs {} {
+    let task_id = bus.active_task_id
     if task_id == 0 { return }
-    let pending: Vec<DuplexPendingLaunch> = [.{ task_id, revision: h.session.director.bus.revision,
-        goal: h.session.director.bus.active_goal.clone() }]
+    let pending: Vec<DuplexPendingLaunch> = [.{ task_id, revision: bus.revision, goal: bus.active_goal.clone() }]
     for launch in h.pending_launches {
         if launch.task_id != task_id { pending.push(launch.clone()) }
     }
@@ -32,13 +69,16 @@ priv fn DuplexHost.restore_launch(mut h: DuplexHost) needs {} {
 }
 
 pub fn DuplexHost.hold_paused_launch(mut h: DuplexHost) needs {} {
-    if h.session.director.bus.paused { h.restore_launch() }
+    let bus = h.bus_snapshot()
+    if bus.paused { h.restore_launch(bus) }
 }
 
 // The reducer owns admission, promotion and terminal deduplication. Materialize
 // only runnable work here, never the director's waiting queue.
 fn DuplexHost.step(mut h: DuplexHost, event: fall.core.DuplexSessionEvent) -> Vec<fall.core.DuplexSessionEffect> needs {} {
-    let effects = fall.core.duplex_session_step(mut h.session, event)
+    let effects = std.sync.Shared.with_mutex(h.director) { mut d =>
+        fall.core.duplex_session_step_with(mut h.meta, mut d, event)
+    }
     for effect in effects {
         match effect {
             .LaunchMission { task_id, revision, goal } => h.pending_launches.push(.{ task_id, revision, goal: goal.clone() }),
@@ -46,11 +86,14 @@ fn DuplexHost.step(mut h: DuplexHost, event: fall.core.DuplexSessionEvent) -> Ve
                 for i in 0..h.pending_launches.len() {
                     if h.pending_launches[i].task_id == task_id {
                         h.pending_launches[i].revision = revision
-                        h.pending_launches[i].goal = h.session.director.bus.active_goal.clone()
+                        h.pending_launches[i].goal = h.bus_snapshot().active_goal
                     }
                 }
             },
-            .ResumeMission { .. } => h.restore_launch(),
+            .ResumeMission { .. } => {
+                let bus = h.bus_snapshot()
+                h.restore_launch(bus)
+            },
             .SpeakImmediate { text, .. } => {
                 if h.spoken_replies.len() == DUPLEX_HOST_HISTORY_LIMIT {
                     h.spoken_replies = [entry.clone() for entry in h.spoken_replies[1..DUPLEX_HOST_HISTORY_LIMIT]]
@@ -58,6 +101,7 @@ fn DuplexHost.step(mut h: DuplexHost, event: fall.core.DuplexSessionEvent) -> Ve
                 h.spoken_replies.push(text.clone())
             },
             .PurgePrivacy { privacy_epoch } => {
+                let _ = h.drain_outbox()
                 h.spoken_replies = []
                 h.pending_launches = []
                 if h.purged_epochs.len() == DUPLEX_HOST_HISTORY_LIMIT {
@@ -76,6 +120,23 @@ fn DuplexHost.step(mut h: DuplexHost, event: fall.core.DuplexSessionEvent) -> Ve
         }
     }
     effects
+}
+
+// Only safety controls may cross a mode boundary. The director gives resume
+// precedence over cancellation for "never mind" during clarification.
+fn DuplexHost.cross_mode_control(h: DuplexHost, text: str) -> bool needs {} {
+    let words = fall.core.normalize_voice_words(text)
+    match words {
+        "never mind" | "nevermind" => !h.bus_snapshot().paused,
+        "emergency stop" | "stop everything" | "cancel everything" | "stop all" | "cancel all"
+        | "stop speaking" | "stop talking" | "be quiet" | "quiet" | "mute"
+        | "stop working" | "cancel task" | "cancel the task" | "stop the task"
+        | "pause" | "pause task" | "pause the task" | "wait" | "hold on" => true,
+        _ => match fall.core.voice_classify_revision(words) {
+            .Cancel | .Ambiguous => true,
+            _ => false,
+        },
+    }
 }
 
 pub fn DuplexHost.submit_prompt(mut h: DuplexHost, text: str, at_ms: u64, physical_input: bool) -> Vec<fall.core.DuplexSessionEffect> needs {} {
@@ -104,12 +165,15 @@ impl DuplexCompletion for DuplexHost {
     fn finish_active(mut h: Self, task_id: u64, revision: u64, ok: bool, observation: Option<fall.core.DuplexObservation>,
         summary: str, at_ms: u64) -> Vec<fall.core.DuplexSessionEffect> {
         // Completion is not evidence. Preserve the observation's own clock and attribution.
-        if ok && observation is .Some(obs) && !h.session.director.bus.receipts.is_empty() {
-            let last = h.session.director.bus.receipts.len() - 1
-            let binding = h.session.director.bus.receipts[last].binding
-            if binding.task_id == task_id && binding.revision == revision &&
-                fall.core.duplex_ledger_honest_status(h.session.director.ledger, task_id).verdict == .Unknown {
-                let _ = h.step(.ExecutorObservation { binding, obs })
+        if ok && observation is .Some(obs) {
+            std.sync.Shared.with_mutex(h.director) { mut d =>
+                if !d.bus.receipts.is_empty() {
+                    let binding = d.bus.receipts[d.bus.receipts.len() - 1].binding
+                    if binding.task_id == task_id && binding.revision == revision &&
+                        fall.core.duplex_ledger_honest_status(d.ledger, task_id).verdict == .Unknown {
+                        let _ = fall.core.duplex_session_step_with(mut h.meta, mut d, .ExecutorObservation { binding, obs })
+                    }
+                }
             }
         }
         h.step(.ExecutorFinished { task_id, revision, ok, summary: summary.clone(), at_ms })
@@ -122,6 +186,6 @@ pub fn DuplexHost.on_emergency_stop(mut h: DuplexHost, at_ms: u64) -> Vec<fall.c
 }
 
 pub fn DuplexHost.take_next_launch(mut h: DuplexHost) -> Option<DuplexPendingLaunch> needs {} {
-    if h.session.director.bus.paused { return .None }
+    if h.bus_snapshot().paused { return .None }
     (try h.pending_launches.remove(0)).ok()
 }

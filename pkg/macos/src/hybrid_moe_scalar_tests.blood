@@ -1,0 +1,322 @@
+namespace fall.macos
+
+// Locate a field by name so changes to descriptor order do not move the corruption.
+priv fn hybrid_moe_scalar_after(bytes: [u8], name: str) -> u64 {
+    for i in 0u64..(bytes.len() - name.len()) {
+        if bytes[i] != name.byte(0) { continue }
+        let n = 1u64
+        while n < name.len() && bytes[i + n] == name.byte(n) { n += 1 }
+        if n == name.len() { return i + n }
+    }
+    assert false
+    0
+}
+
+test "hybrid_moe_config_rejects_invalid_architecture_and_dimensions" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("config.gguf")?
+        hybrid_moe_write_synthetic_gguf(path)?
+        let bytes = std.sys.Fs.read(path)?
+        let .Some(file) = fall.core.gguf_parse_prefix_kquant(bytes) else { assert false; return }
+        let .Ok(config) = fall.core.HybridMoeConfig.parse(file) else { assert false; return }
+        assert config.block_count == 4 && config.full_attention_interval == 4
+        assert config.embedding_length == 256 && config.context_length == 128
+        assert config.expert_count == 4 && config.expert_used_count == 2
+        assert config.head_count == 4 && config.head_count_kv == 2 && config.key_length == 64
+        assert config.rope_dimension_count == 32 && config.rope_dimension_sections == (6, 5, 5)
+        assert config.ssm_conv_kernel == 4 && config.ssm_state_size == 64
+        assert config.ssm_group_count == 2 && config.ssm_time_step_rank == 4 && config.ssm_inner_size == 256
+        // Keep the GGUF structurally valid and change only one value at a time.
+        let arch = hybrid_moe_scalar_after(bytes, "general.architecture") + 12
+        let interval = hybrid_moe_scalar_after(bytes, "qwen35moe.full_attention_interval") + 4
+        let used = hybrid_moe_scalar_after(bytes, "qwen35moe.expert_used_count") + 4
+        let rotary = hybrid_moe_scalar_after(bytes, "qwen35moe.rope.dimension_count") + 4
+        let sections = hybrid_moe_scalar_after(bytes, "qwen35moe.rope.dimension_sections") + 16
+        let group = hybrid_moe_scalar_after(bytes, "qwen35moe.ssm.group_count") + 4
+        let kv = hybrid_moe_scalar_after(bytes, "qwen35moe.attention.head_count_kv") + 4
+        let missing = hybrid_moe_scalar_after(bytes, "qwen35moe.embedding_length") - 1
+        let cases = [(arch, 88u8), (missing, 88u8), (interval, 0u8), (used, 5u8), (rotary, 31u8), (sections, 7u8), (group, 3u8), (kv, 3u8)]
+        for (offset, invalid) in cases {
+            let saved = bytes[offset]
+            bytes[offset] = invalid
+            let .Some(broken) = fall.core.gguf_parse_prefix_kquant(bytes) else { assert false; return }
+            assert fall.core.HybridMoeConfig.parse(broken) is .Err(_)
+            bytes[offset] = saved
+        }
+    }
+}
+
+test "hybrid_moe_model_rejects_tensors_crossing_mapped_segments" {
+    provide { std.Unsafe } { provide { std.sys.Host, MetalSystem } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("hybrid.gguf")?
+        hybrid_moe_write_synthetic_gguf(path)?
+        let gpu = MetalGpu.open("kernel void noop() {}")?
+        defer gpu.close()
+        let model = HybridMoeModel.open(gpu, path, 1048576)?
+        defer model.release()
+        assert model.plan.layers.len() == 4
+        for i in 0u64..4 { assert model.plan.layers[i].full == (i == 3) }
+        assert model.plan.refs.len() == 76 && model.mapped.buffers().len() > 1
+        let bytes = std.sys.Fs.read(path)?
+        assert model.mapped.len() == bytes.len()
+        assert std.bytes.load_u64_le(bytes, 8) == 76
+        let .Some(file) = fall.core.gguf_parse_prefix_kquant(bytes) else { assert false; return }
+        // A flat plan gives file-relative offsets independent of the segment limit.
+        let .Ok(flat) = fall.core.HybridMoeModelPlan.build(file, bytes.len(), bytes.len()) else { assert false; return }
+        let later = false
+        for i in 0u64..76 {
+            let t = model.plan.refs[i]
+            let span = flat.refs[i]
+            assert t.byte_len == span.byte_len && t.byte_len > 0
+            assert model.mapped.resolve_range(span.offset, span.byte_len) == .Some((t.segment, t.offset))
+            if t.segment > 0 { later = true }
+        }
+        assert later
+        let .Some(embedding) = file.find_tensor("token_embd.weight") else { assert false; return }
+        assert embedding.dtype == fall.core.GGUF_TYPE_Q4_K
+        assert embedding.d0 == 256 && embedding.d1 == 64 && embedding.byte_len == 9216
+        let .Some((seg, local)) = model.mapped.resolve_range(embedding.offset, embedding.byte_len) else { assert false; return }
+        let actual = Vec.filled(embedding.byte_len, 0u8)
+        model.mapped.buffers()[seg].read(local, mut actual)?
+        for i in 0u64..actual.len() { assert actual[i] == bytes[embedding.offset + i] }
+        let rejected = try {
+            let invalid = HybridMoeModel.open(gpu, path, 16384)?
+            invalid.release()
+            false
+        } catch { MetalError { .. } => true }
+        assert rejected
+    } }
+}
+
+priv fn hybrid_moe_scalar_rejected(gpu: MetalGpu, path: str) -> bool needs { MetalSystem } {
+    try {
+        let invalid = HybridMoeModel.open(gpu, path, 1048576)?
+        invalid.release()
+        false
+    } catch { MetalError { .. } => true }
+}
+
+test "hybrid_moe_model_rejects_missing_misshapen_unknown_and_truncated_tensors" {
+    provide { std.Unsafe } { provide { std.sys.Host, MetalSystem } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("invalid.gguf")?
+        hybrid_moe_write_synthetic_gguf(path)?
+        let bytes = std.sys.Fs.read(path)?
+        let end = hybrid_moe_scalar_after(bytes, "token_embd.weight")
+        assert std.bytes.load_u32_le(bytes, end) == 2
+        assert std.bytes.load_u64_le(bytes, end + 12) == 64
+        let gpu = MetalGpu.open("kernel void noop() {}")?
+        defer gpu.close()
+        // Both descriptors remain valid GGUF. Only the model contract rejects them.
+        for offset in [end - 1, end + 12] {
+            let saved = bytes[offset]
+            bytes[offset] = saved - 1
+            assert fall.core.gguf_parse_prefix_kquant(bytes) is .Some(_)
+            std.sys.Fs.write(path, bytes)?
+            assert hybrid_moe_scalar_rejected(gpu, path)
+            bytes[offset] = saved
+        }
+        // The first rank-two descriptor stores its dtype after both u64 dimensions.
+        let dtype = end + 20
+        assert std.bytes.load_u32_le(bytes, dtype) == fall.core.GGUF_TYPE_Q4_K
+        let saved = bytes[dtype]
+        bytes[dtype] = 255
+        std.sys.Fs.write(path, bytes)?
+        assert hybrid_moe_scalar_rejected(gpu, path)
+        bytes[dtype] = saved
+        bytes.truncate(bytes.len() - 16384)
+        std.sys.Fs.write(path, bytes)?
+        assert hybrid_moe_scalar_rejected(gpu, path)
+    } }
+}
+
+test "hybrid_moe_scalar_decodes_known_float_and_quantized_weights" {
+    let floats = [0u8, 0, 0, 0, 0, 0, 0x60, 0xc0]
+    let halves = [0u8, 0, 0, 0x3e]
+    assert hybrid_moe_scalar_weight(floats, fall.core.GGUF_TYPE_F32, 1) == -3.5
+    assert hybrid_moe_scalar_weight(halves, fall.core.GGUF_TYPE_F16, 1) == 1.5
+
+    let q8 = Vec.filled(68, 0u8)
+    q8[35] = 0x34 // second block, d = 1/4
+    q8[67] = 253
+    assert hybrid_moe_scalar_weight(q8, fall.core.GGUF_TYPE_Q8_0, 63) == -0.75
+
+    let q4 = Vec.filled(144, 0u8)
+    q4[1] = 0x38 // d = 1/2
+    q4[3] = 0x34 // dmin = 1/4
+    q4[4] = 0x81
+    q4[5] = 0x40
+    q4[8] = 0x42
+    q4[9] = 0xc0
+    q4[12] = 0xa3
+    q4[13] = 0x27
+    q4[96] = 0xb5
+    // Groups 4 and 5 share a byte but use different split six-bit scales/minima.
+    // 35 * 5 / 2 - 26 / 4 = 81; 23 * 11 / 2 - 50 / 4 = 114.
+    assert hybrid_moe_scalar_weight(q4, fall.core.GGUF_TYPE_Q4_K, 144) == 81.0
+    assert hybrid_moe_scalar_weight(q4, fall.core.GGUF_TYPE_Q4_K, 176) == 114.0
+
+    let q6 = Vec.filled(210, 0u8)
+    q6[127] = 0x90
+    q6[191] = 0xc0
+    q6[207] = 253
+    q6[209] = 0x30 // (57 - 32) * -3 / 8
+    assert hybrid_moe_scalar_weight(q6, fall.core.GGUF_TYPE_Q6_K, 255) == -9.375
+}
+
+test "hybrid_moe_scalar_delta_predicts_from_decayed_state_before_querying" {
+    // a = log(2), softplus(alpha + dt) = log(2): decay = 1/4, beta = 1/2.
+    // For k=[1,0] the decayed prediction is [1,2], not [4,8].
+    // Adding half the residual gives rows [3,3] and [4,-1].
+    let state = [4.0f64, 12.0, 8.0, -4.0]
+    let y = hybrid_moe_scalar_delta_head(mut state, [0.6, 0.8], [1.0, 0.0], [5.0, 6.0], 2.0f64.ln(), 0.0, 0.0)
+    assert (state[0] - 3.0).abs() < 1e-12 && (state[1] - 3.0).abs() < 1e-12
+    assert (state[2] - 4.0).abs() < 1e-12 && (state[3] + 1.0).abs() < 1e-12
+    assert (y[0] - 4.2).abs() < 1e-12 && (y[1] - 1.6).abs() < 1e-12
+}
+
+test "hybrid_moe_scalar_checkpoint_replays_logits_and_sampling_after_divergence" {
+    provide { std.Unsafe } { provide { std.sys.Host, MetalSystem } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("replay.gguf")?
+        hybrid_moe_write_synthetic_gguf(path)?
+        let gpu = MetalGpu.open("kernel void noop() {}")?
+        defer gpu.close()
+        let model = HybridMoeModel.open(gpu, path, 1048576)?
+        defer model.release()
+        let runner = HybridMoeScalarRunner.new(model, 73)
+        let first = runner.step(model, 3)?
+        assert first.len() == 64 && runner.state.pos == 1
+        for value in first { assert value.to_f64().is_finite() }
+        let saved = runner.checkpoint()
+        let rng = runner.state.rng
+        let logits = runner.step(model, 3)?
+        assert logits.len() == 64 && logits != first
+        for value in logits { assert value.to_f64().is_finite() }
+        let token = runner.sample(logits, 8, 0.9)?
+        assert token < 64 && runner.state.rng != rng
+        let sampled_rng = runner.state.rng
+        let next = runner.step(model, token)?
+        let _ = runner.step(model, 17)?
+        assert runner.state.pos == 4
+        runner.restore(saved)
+        assert runner.state.pos == 1 && runner.state.rng == rng
+        let replay = runner.step(model, 3)?
+        assert replay.len() == logits.len()
+        for i in 0u64..logits.len() { assert replay[i].to_bits() == logits[i].to_bits() }
+        assert runner.sample(replay, 8, 0.9)? == token
+        assert runner.state.rng == sampled_rng
+        assert runner.step(model, token)? == next
+        assert runner.state.pos == 3
+    } }
+}
+
+test "hybrid_moe_scalar_rejects_another_mapping_and_rolls_back_late_failure" {
+    provide { std.Unsafe } { provide { std.sys.Host, MetalSystem } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("rollback.gguf")?
+        hybrid_moe_write_synthetic_gguf(path)?
+        let gpu = MetalGpu.open("kernel void noop() {}")?
+        defer gpu.close()
+        let model = HybridMoeModel.open(gpu, path, 1048576)?
+        defer model.release()
+        let other = HybridMoeModel.open(gpu, path, 1048576)?
+        defer other.release()
+        let runner = HybridMoeScalarRunner.new(model, 113)
+        let clean = HybridMoeScalarRunner.new(model, 113)
+        let prefix = clean.step(model, 7)?
+        assert runner.step(model, 7)? == prefix
+        let rng = runner.state.rng
+        let wrong_model = try {
+            let _ = runner.step(other, 13)?
+            false
+        } catch { MetalError { .. } => true }
+        assert wrong_model && runner.state.pos == 1 && runner.state.rng == rng
+
+        // Fault only the last projection, after recurrent history and KV writes.
+        let offset = model.plan.output.offset
+        model.plan.output.offset = model.mapped.len()
+        let failed = try {
+            let _ = runner.step(model, 13)?
+            false
+        } catch { MetalError { .. } => true }
+        model.plan.output.offset = offset
+        assert failed && runner.state.pos == 1 && runner.state.rng == rng
+        // Retry a different token so a stale KV append cannot match by accident.
+        let expected = clean.step(model, 19)?
+        assert runner.step(model, 19)? == expected
+        assert runner.state.pos == 2
+    } }
+}
+
+test "hybrid_moe_scalar_sampling_obeys_top_k_and_nucleus_cutoffs" {
+    provide { std.Unsafe } { provide { std.sys.Host, MetalSystem } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("sampling.gguf")?
+        hybrid_moe_write_synthetic_gguf(path)?
+        let gpu = MetalGpu.open("kernel void noop() {}")?
+        defer gpu.close()
+        let model = HybridMoeModel.open(gpu, path, 1048576)?
+        defer model.release()
+        let a = HybridMoeScalarRunner.new(model, 901)
+        let b = HybridMoeScalarRunner.new(model, 901)
+        let logits = [0.0f32, 0.5f32, 0.25f32, 0.75f32]
+        let saw_first = false
+        let saw_second = false
+        for _ in 0u64..64 {
+            let token = a.sample(logits, 2, 1.0)?
+            assert b.sample(logits, 2, 1.0)? == token
+            assert token == 3 || token == 1
+            if token == 3 { saw_first = true } else { saw_second = true }
+            // The largest probability alone exceeds 0.2, even before truncation.
+            assert a.sample(logits, 4, 0.2)? == 3
+            assert b.sample(logits, 4, 0.2)? == 3
+        }
+        assert saw_first && saw_second
+    } }
+}
+
+test "hybrid_moe_scalar_forcing_different_experts_changes_logits" {
+    provide { std.Unsafe } { provide { std.sys.Host, MetalSystem } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("experts.gguf")?
+        hybrid_moe_write_synthetic_gguf(path)?
+        let gpu = MetalGpu.open("kernel void noop() {}")?
+        defer gpu.close()
+        let model = HybridMoeModel.open(gpu, path, 1048576)?
+        defer model.release()
+        let a = HybridMoeScalarRunner.new(model, 17)
+        let b = HybridMoeScalarRunner.new(model, 17)
+        let ids = [0u32, 1, 0, 1, 0, 1, 0, 1]
+        // Reject a short route, a duplicate, and an out-of-range final expert
+        // before committing any recurrent or KV state from the earlier layers.
+        for (length, last) in [(7u64, 1u32), (8u64, 0u32), (8u64, 4u32)] {
+            ids[7] = last
+            let rejected = try {
+                let _ = a.step_forced(model, 9, ids[0..length])?
+                false
+            } catch { MetalError { .. } => true }
+            assert rejected && a.state.pos == 0
+        }
+        ids[7] = 1
+        let first = a.step_forced(model, 9, ids)?
+        assert b.step_forced(model, 9, ids)? == first
+        let clean = HybridMoeScalarRunner.new(model, 17)
+        ids[7] = 2
+        let second = clean.step_forced(model, 9, ids)?
+        assert first.len() == 64 && second.len() == 64
+        for i in 0u64..64 {
+            assert first[i].to_f64().is_finite() && second[i].to_f64().is_finite()
+        }
+        assert first != second
+    } }
+}

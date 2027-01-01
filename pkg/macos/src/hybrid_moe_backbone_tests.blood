@@ -1,0 +1,668 @@
+namespace fall.macos
+
+// Exercise the public shader ABI directly, without the backbone's binding code.
+priv fn hybrid_moe_bb_run(m: HybridMoeMetal, name: str, buffers: [MetalBuf], params: [u32], gx: u32, gy: u32)
+    needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let p = m.gpu.pipeline(name, [])?
+    defer p.release()
+    let e = m.gpu.begin()?
+    e.pipeline(p)
+    for i in 0..buffers.len() { e.buffer(i.to_u32(), buffers[i], 0)? }
+    e.u32s(buffers.len().to_u32(), params)?
+    e.dispatch(gx, gy, 1, 32, 1, 1)?
+    e.commit()
+    let _ = e.wait()?
+}
+
+priv fn hybrid_moe_bb_close(actual: f64, expected: f64) -> bool {
+    (actual - expected).abs() < 1e-5 + 1e-4 * expected.abs()
+}
+
+priv fn hybrid_moe_bb_sigmoid(x: f64) -> f64 { 1.0 / (1.0 + (-x).exp()) }
+
+priv fn hybrid_moe_bb_matrix(bits: u64, rows: u64) -> Vec<u8> {
+    if bits != 32 { return hybrid_moe_blocks(bits, rows) }
+    let bytes: Vec<u8> = []
+    for x in hybrid_moe_values(rows * 256, 17) { bytes.push_u32_le(x.to_bits()) }
+    bytes
+}
+
+priv fn hybrid_moe_bb_dot(raw: [u8], bits: u64, row: u64, x: [f32]) -> f64 {
+    if bits != 32 { return hybrid_moe_dot(raw, bits, row, x) }
+    let sum = 0.0f64
+    for i in 0..x.len() { sum += hybrid_moe_at(raw, row * x.len() + i) * x[i].to_f64() }
+    sum
+}
+
+test "hybrid_moe_backbone_q4_embedding_reads_arbitrary_row_and_all_scale_groups" {
+    provide { std.Unsafe } { provide { MetalSystem } {
+        let m = HybridMoeMetal.open()?
+        defer m.close()
+        let raw = hybrid_moe_blocks(4, 6)
+        let table = hybrid_moe_upload(m.gpu, raw)?
+        defer table.release()
+        let row = m.gpu.buffer(512 * 4)?
+        defer row.release()
+        hybrid_moe_bb_run(m, "hybrid_moe_embed_q4_k", [table, row], [2, 512], 16, 1)?
+        let bytes = hybrid_moe_read(row)?
+        for i in 0u64..512u64 { assert hybrid_moe_at(bytes, i) == hybrid_moe_weight(raw, 4, 1024 + i) }
+    } }
+}
+
+test "hybrid_moe_backbone_offset_gemv_reads_both_slices_and_preserves_guards" {
+    provide { std.Unsafe } { provide { MetalSystem } {
+        let m = HybridMoeMetal.open()?
+        defer m.close()
+        let input = hybrid_moe_values(264, 18)
+        let x = hybrid_moe_floats(m.gpu, input)?
+        defer x.release()
+        for bits in [4u64, 6u64, 32u64] {
+            let raw = hybrid_moe_bb_matrix(bits, 7)
+            let w = m.gpu.buffer(16 + raw.len())?
+            defer w.release()
+            w.zero()?
+            w.write(16, raw)?
+            let y = hybrid_moe_floats(m.gpu, Vec.filled(11, -999.0f32))?
+            defer y.release()
+            let e = m.gpu.begin()?
+            if bits == 4 { m.encode_q4_k_gemv_at(e, w, x, y, 7, 256, 16, 32, 12)? }
+            if bits == 6 { m.encode_q6_k_gemv_at(e, w, x, y, 7, 256, 16, 32, 12)? }
+            if bits == 32 { m.encode_f32_gemv_at(e, w, x, y, 7, 256, 16, 32, 12)? }
+            e.commit()
+            let _ = e.wait()?
+            let actual = hybrid_moe_read(y)?
+            for row in 0u64..7u64 {
+                assert hybrid_moe_bb_close(hybrid_moe_at(actual, row + 3), hybrid_moe_bb_dot(raw, bits, row, input[8..264]))
+            }
+            for i in [0u64, 1u64, 2u64, 10u64] { assert hybrid_moe_at(actual, i) == -999.0 }
+        }
+    } }
+}
+
+test "hybrid_moe_backbone_moe_ffn_gated_all_formats_and_modes" {
+    provide { std.Unsafe } { provide { MetalSystem } {
+        let m = HybridMoeMetal.open()?
+        defer m.close()
+        let chosen = [2u64, 0u64]
+        let weights = [0.75f32, 0.25f32]
+        let ids = hybrid_moe_upload(m.gpu, [2, 0, 0, 0, 0, 0, 0, 0])?
+        defer ids.release()
+        let probs = hybrid_moe_floats(m.gpu, weights)?
+        defer probs.release()
+        let input = hybrid_moe_values(512, 23)
+        let x = hybrid_moe_floats(m.gpu, input)?
+        defer x.release()
+        let up_input = hybrid_moe_values(256, 24)
+        let up = hybrid_moe_floats(m.gpu, up_input)?
+        defer up.release()
+        let residual = hybrid_moe_values(7, 25)
+        for bits in [4u64, 6u64, 32u64] {
+            let name = if bits == 4 { "hybrid_moe_moe_ffn_gated_q4_k" } else if bits == 6 { "hybrid_moe_moe_ffn_gated_q6_k" } else { "hybrid_moe_moe_ffn_gated_f32" }
+            let raw = hybrid_moe_bb_matrix(bits, 21)
+            let w = hybrid_moe_upload(m.gpu, raw)?
+            defer w.release()
+            let y = m.gpu.buffer(14 * 4)?
+            defer y.release()
+            let dst = hybrid_moe_floats(m.gpu, residual)?
+            defer dst.release()
+            hybrid_moe_bb_run(m, name, [w, x, ids, probs, y], [7, 256, 2, 0], 7, 2)?
+            let gates = hybrid_moe_read(y)?
+            hybrid_moe_bb_run(m, name, [w, up, ids, probs, y], [7, 256, 2, 1], 7, 2)?
+            let hidden = hybrid_moe_read(y)?
+            hybrid_moe_bb_run(m, name, [w, x, ids, probs, dst], [7, 256, 2, 2], 7, 1)?
+            let output = hybrid_moe_read(dst)?
+            for row in 0u64..7u64 {
+                let sum = residual[row].to_f64()
+                for rank in 0..chosen.len() {
+                    let index = chosen[rank] * 7 + row
+                    let gate = hybrid_moe_bb_dot(raw, bits, index, input[0..256])
+                    let product = gate * hybrid_moe_bb_sigmoid(gate) * hybrid_moe_bb_dot(raw, bits, index, up_input)
+                    assert hybrid_moe_bb_close(hybrid_moe_at(gates, rank * 7 + row), gate)
+                    assert hybrid_moe_bb_close(hybrid_moe_at(hidden, rank * 7 + row), product)
+                    sum += weights[rank].to_f64() * hybrid_moe_bb_dot(raw, bits, index, input[rank * 256..rank * 256 + 256])
+                }
+                assert hybrid_moe_bb_close(hybrid_moe_at(output, row), sum)
+            }
+        }
+    } }
+}
+
+test "hybrid_moe_backbone_shared_expert_swiglu_and_sigmoid_residual" {
+    provide { std.Unsafe } { provide { MetalSystem } {
+        let m = HybridMoeMetal.open()?
+        defer m.close()
+        let gates = hybrid_moe_values(39, 30)
+        let ups = hybrid_moe_values(39, 31)
+        let residual = hybrid_moe_values(39, 32)
+        let gate = hybrid_moe_floats(m.gpu, gates)?
+        defer gate.release()
+        let up = hybrid_moe_floats(m.gpu, ups)?
+        defer up.release()
+        let dst = hybrid_moe_floats(m.gpu, residual)?
+        defer dst.release()
+        let scalar = hybrid_moe_floats(m.gpu, [-1.5f32])?
+        defer scalar.release()
+        let hidden = m.gpu.buffer(39 * 4)?
+        defer hidden.release()
+        hybrid_moe_bb_run(m, "hybrid_moe_bb_swiglu", [gate, up, hidden], [39], 2, 1)?
+        hybrid_moe_bb_run(m, "hybrid_moe_bb_shared_add", [dst, hidden, scalar], [39], 2, 1)?
+        let result = hybrid_moe_read(dst)?
+        let intermediate = hybrid_moe_read(hidden)?
+        for i in 0..gates.len() {
+            let g = gates[i].to_f64()
+            let product = g * hybrid_moe_bb_sigmoid(g) * ups[i].to_f64()
+            assert hybrid_moe_bb_close(hybrid_moe_at(intermediate, i), product)
+            assert hybrid_moe_bb_close(hybrid_moe_at(result, i), residual[i].to_f64() + product * hybrid_moe_bb_sigmoid(-1.5))
+        }
+    } }
+}
+
+test "hybrid_moe_backbone_causal_conv1d_silu_keeps_committed_window" {
+    provide { std.Unsafe } { provide { MetalSystem } {
+        let m = HybridMoeMetal.open()?
+        defer m.close()
+        let input = hybrid_moe_values(37, 3)
+        let weights = hybrid_moe_values(37 * 4, 4)
+        let history = hybrid_moe_values(37 * 3, 5)
+        let x = hybrid_moe_floats(m.gpu, input)?
+        defer x.release()
+        let w = hybrid_moe_floats(m.gpu, weights)?
+        defer w.release()
+        let src = hybrid_moe_floats(m.gpu, history)?
+        defer src.release()
+        let dst = m.gpu.buffer(src.length)?
+        defer dst.release()
+        let y = m.gpu.buffer(x.length)?
+        defer y.release()
+        let before = hybrid_moe_read(src)?
+        hybrid_moe_bb_run(m, "hybrid_moe_causal_conv1d_silu", [x, w, src, dst, y], [37], 2, 1)?
+        assert hybrid_moe_read(src)? == before
+        let next = hybrid_moe_read(dst)?
+        let result = hybrid_moe_read(y)?
+        for i in 0..input.len() {
+            let sum = input[i].to_f64() * weights[4 * i + 3].to_f64()
+            for j in 0u64..3u64 { sum += history[3 * i + j].to_f64() * weights[4 * i + j].to_f64() }
+            assert hybrid_moe_bb_close(hybrid_moe_at(result, i), sum * hybrid_moe_bb_sigmoid(sum))
+            assert hybrid_moe_at(next, 3 * i) == history[3 * i + 1].to_f64()
+            assert hybrid_moe_at(next, 3 * i + 1) == history[3 * i + 2].to_f64()
+            assert hybrid_moe_at(next, 3 * i + 2) == input[i].to_f64()
+        }
+    } }
+}
+
+test "hybrid_moe_backbone_deltanet_prep_gates_and_gated_silu_mul" {
+    provide { std.Unsafe } { provide { MetalSystem } {
+        let m = HybridMoeMetal.open()?
+        defer m.close()
+        // Two 37-wide Q/K heads repeat across four independent 5-wide value heads.
+        let input = hybrid_moe_values(168, 34)
+        let alphas = [-2.0f32, 0.25f32, 2.0f32, 100.0f32]
+        let logits = [-1.0f32, 0.5f32, 1.75f32, -3.0f32]
+        let logs = [0.0f32, 0.75f32, -1.0f32, -5.0f32]
+        let biases = [0.25f32, -0.5f32, 0.125f32, -1.0f32]
+        let conv = hybrid_moe_floats(m.gpu, input)?
+        defer conv.release()
+        let alpha = hybrid_moe_floats(m.gpu, alphas)?
+        defer alpha.release()
+        let beta_raw = hybrid_moe_floats(m.gpu, logits)?
+        defer beta_raw.release()
+        let a = hybrid_moe_floats(m.gpu, logs)?
+        defer a.release()
+        let dt = hybrid_moe_floats(m.gpu, biases)?
+        defer dt.release()
+        let q = m.gpu.buffer(148 * 4)?
+        defer q.release()
+        let k = m.gpu.buffer(148 * 4)?
+        defer k.release()
+        let v = m.gpu.buffer(20 * 4)?
+        defer v.release()
+        let decay = m.gpu.buffer(16)?
+        defer decay.release()
+        let beta = m.gpu.buffer(16)?
+        defer beta.release()
+        hybrid_moe_bb_run(m, "hybrid_moe_deltanet_prep_gates", [conv, alpha, beta_raw, a, dt, q, k, v, decay, beta], [2, 4, 37, 5], 4, 1)?
+        let qs = hybrid_moe_read(q)?
+        let ks = hybrid_moe_read(k)?
+        let vs = hybrid_moe_read(v)?
+        let fades = hybrid_moe_read(decay)?
+        let rates = hybrid_moe_read(beta)?
+        let scales = hybrid_moe_values(5, 35)
+        let gates = hybrid_moe_values(20, 36)
+        let norm = hybrid_moe_floats(m.gpu, scales)?
+        defer norm.release()
+        let gate = hybrid_moe_floats(m.gpu, gates)?
+        defer gate.release()
+        let out = m.gpu.buffer(20 * 4)?
+        defer out.release()
+        hybrid_moe_bb_run(m, "hybrid_moe_gated_silu_mul", [v, norm, gate, out], [5, 0.001f32.to_bits()], 4, 1)?
+        let result = hybrid_moe_read(out)?
+        for h in 0u64..4u64 {
+            let sp = (1.0 + (alphas[h].to_f64() + biases[h].to_f64()).exp()).ln()
+            assert hybrid_moe_bb_close(hybrid_moe_at(fades, h), (-logs[h].to_f64().exp() * sp).exp())
+            assert hybrid_moe_bb_close(hybrid_moe_at(rates, h), hybrid_moe_bb_sigmoid(logits[h].to_f64()))
+            let base = h % 2 * 37
+            let qq = 1e-6f64
+            let kk = 1e-6f64
+            for j in 0u64..37u64 {
+                qq += input[base + j].to_f64() * input[base + j].to_f64()
+                kk += input[74 + base + j].to_f64() * input[74 + base + j].to_f64()
+            }
+            for j in 0u64..37u64 {
+                assert hybrid_moe_bb_close(hybrid_moe_at(qs, 37 * h + j), input[base + j].to_f64() / (37.0 * qq).sqrt())
+                assert hybrid_moe_bb_close(hybrid_moe_at(ks, 37 * h + j), input[74 + base + j].to_f64() / kk.sqrt())
+            }
+            let normalized = hybrid_moe_bb_rms(input[148 + 5 * h..153 + 5 * h], scales)
+            for j in 0u64..5u64 {
+                let i = 5 * h + j
+                let g = gates[i].to_f64()
+                assert hybrid_moe_at(vs, i) == input[148 + i].to_f64()
+                assert hybrid_moe_bb_close(hybrid_moe_at(result, i), normalized[j] * g * hybrid_moe_bb_sigmoid(g))
+            }
+        }
+    } }
+}
+
+priv fn hybrid_moe_bb_rms(x: [f32], weights: [f32]) -> Vec<f64> {
+    let total = 0.0f64
+    for a in x { total += a.to_f64() * a.to_f64() }
+    let denom = (total / x.len().to_f64() + 0.001).sqrt()
+    let result: Vec<f64> = []
+    for i in 0..x.len() { result.push(x[i].to_f64() * weights[i].to_f64() / denom) }
+    result
+}
+
+// Rotate only the first 16 dimensions of a 64-wide normalized head.
+priv fn hybrid_moe_bb_rotate(head: [f32], norm: [f32], pos: u64) -> Vec<f64> {
+    let out = hybrid_moe_bb_rms(head, norm)
+    for i in 0u64..8u64 {
+        let angle = pos.to_f64() / std.f64.pow(10000.0, i.to_f64() / 8.0)
+        let a = out[i]
+        let b = out[i + 8]
+        out[i] = a * angle.cos() - b * angle.sin()
+        out[i + 8] = b * angle.cos() + a * angle.sin()
+    }
+    out
+}
+
+test "hybrid_moe_backbone_partial_rope_kv_write_and_gqa_attn_gated_match_scalar" {
+    provide { std.Unsafe } { provide { MetalSystem } {
+        let m = HybridMoeMetal.open()?
+        defer m.close()
+        let q_scale = hybrid_moe_values(64, 9)
+        let k_scale = hybrid_moe_values(64, 10)
+        let q_norm = hybrid_moe_floats(m.gpu, q_scale)?
+        defer q_norm.release()
+        let k_norm = hybrid_moe_floats(m.gpu, k_scale)?
+        defer k_norm.release()
+        let q = m.gpu.buffer(256 * 4)?
+        defer q.release()
+        let gate = m.gpu.buffer(256 * 4)?
+        defer gate.release()
+        let y = m.gpu.buffer(256 * 4)?
+        defer y.release()
+        let keys = Vec.filled(4 * 128, 17.0f64)
+        let values = Vec.filled(4 * 128, -19.0f64)
+        let poison_k: Vec<u8> = []
+        let poison_v: Vec<u8> = []
+        for _i in 0..keys.len() {
+            poison_k.push_u16_le(17.0f32.to_f16().to_bits())
+            poison_v.push_u16_le((-19.0f32).to_f16().to_bits())
+        }
+        let cache_k = hybrid_moe_upload(m.gpu, poison_k)?
+        defer cache_k.release()
+        let cache_v = hybrid_moe_upload(m.gpu, poison_v)?
+        defer cache_v.release()
+        for pos in 0u64..3u64 {
+            let packed = hybrid_moe_values(512, 11 + pos * 3)
+            let key = hybrid_moe_values(128, 12 + pos * 3)
+            let value = hybrid_moe_values(128, 13 + pos * 3)
+            let qg = hybrid_moe_floats(m.gpu, packed)?
+            defer qg.release()
+            let k = hybrid_moe_floats(m.gpu, key)?
+            defer k.release()
+            let v = hybrid_moe_floats(m.gpu, value)?
+            defer v.release()
+            hybrid_moe_bb_run(m, "hybrid_moe_partial_rope_kv_write", [qg, k, v, q_norm, k_norm, q, gate, cache_k, cache_v],
+                [4, 2, 64, 16, pos.to_u32(), 10000.0f32.to_bits(), 0.001f32.to_bits()], 6, 1)?
+            for h in 0u64..2u64 {
+                let base = h * 64
+                let rotated = hybrid_moe_bb_rotate(key[base..base + 64], k_scale, pos)
+                for j in 0u64..64u64 {
+                    keys[pos * 128 + base + j] = rotated[j]
+                    values[pos * 128 + base + j] = value[base + j].to_f64()
+                }
+            }
+            // Previous slots must survive each append, and future slots must not be read or written.
+            let ks = hybrid_moe_read(cache_k)?
+            let vs = hybrid_moe_read(cache_v)?
+            for i in 0..keys.len() {
+                assert (hybrid_moe_half(ks, 2 * i) - keys[i]).abs() < 1e-6 + 0.0005 * keys[i].abs()
+                assert hybrid_moe_half(vs, 2 * i) == values[i]
+            }
+            hybrid_moe_bb_run(m, "hybrid_moe_gqa_attn_gated", [q, gate, cache_k, cache_v, y], [4, 2, 64, pos.to_u32()], 4, 1)?
+            let queries = hybrid_moe_read(q)?
+            let gates = hybrid_moe_read(gate)?
+            let result = hybrid_moe_read(y)?
+            for h in 0u64..4u64 {
+                let base = h * 128
+                let query = hybrid_moe_bb_rotate(packed[base..base + 64], q_scale, pos)
+                let scores: Vec<f64> = []
+                let denom = 0.0f64
+                for t in 0u64..=pos {
+                    let dot = 0.0f64
+                    for j in 0u64..64u64 { dot += query[j] * keys[t * 128 + h / 2 * 64 + j].to_f32().to_f16().to_f64() }
+                    let score = (dot / 8.0).exp()
+                    scores.push(score)
+                    denom += score
+                }
+                for j in 0u64..64u64 {
+                    let index = h * 64 + j
+                    let g = packed[base + 64 + j].to_f64()
+                    assert hybrid_moe_bb_close(hybrid_moe_at(queries, index), query[j])
+                    assert hybrid_moe_at(gates, index) == g
+                    let mixed = 0.0f64
+                    for t in 0u64..=pos { mixed += scores[t] * values[t * 128 + h / 2 * 64 + j] }
+                    assert hybrid_moe_bb_close(hybrid_moe_at(result, index), mixed / denom * hybrid_moe_bb_sigmoid(g))
+                }
+            }
+        }
+    } }
+}
+
+test "hybrid_moe_backbone_rmsnorm_strided_lanes_and_tail" {
+    provide { std.Unsafe } { provide { MetalSystem } {
+        let m = HybridMoeMetal.open()?
+        defer m.close()
+        let input = hybrid_moe_values(67, 1)
+        let weights = hybrid_moe_values(67, 2)
+        let x = hybrid_moe_floats(m.gpu, input)?
+        defer x.release()
+        let w = hybrid_moe_floats(m.gpu, weights)?
+        defer w.release()
+        let y = m.gpu.buffer(67 * 4)?
+        defer y.release()
+        hybrid_moe_bb_run(m, "hybrid_moe_rmsnorm", [x, w, y], [67, 0.001f32.to_bits()], 1, 1)?
+        let actual = hybrid_moe_read(y)?
+        let expected = hybrid_moe_bb_rms(input, weights)
+        for i in 0..expected.len() { assert hybrid_moe_bb_close(hybrid_moe_at(actual, i), expected[i]) }
+    } }
+}
+
+// A single borrowed F32 allocation emulates a mapped weight segment. All
+// projections start at nonzero offsets. The zero router gives a known route:
+// a tie resolves to experts 0 and 1, each with probability 1/2.
+priv fn hybrid_moe_bb_fixture_weights(gpu: MetalGpu) -> MetalBuf needs { MetalSystem } fails { MetalError } {
+    let values = hybrid_moe_values(32768, 39)
+    for i in 0u64..64u64 { values[16 + i] = 1.0f32 }
+    for i in 0u64..128u64 { values[80 + i] = 0.0f32 }
+    hybrid_moe_floats(gpu, values)?
+}
+
+priv fn hybrid_moe_bb_weight(buf: MetalBuf, index: u64) -> HybridMoeBackboneWeight {
+    HybridMoeBackboneWeight { buf, offset: index * 4, dtype: fall.core.GGUF_TYPE_F32 }
+}
+
+priv fn hybrid_moe_bb_spec(b: MetalBuf) -> HybridMoeBackboneSpec {
+    let layers: Vec<HybridMoeLayerWeights> = []
+    for i in 0u64..4u64 {
+        let start = 1024 + i * 4096
+        let mixer = if i == 3 {
+            HybridMoeBackboneMixer.Attention(HybridMoeBackboneAttention {
+                q: hybrid_moe_bb_weight(b, start), k: hybrid_moe_bb_weight(b, start + 8192), v: hybrid_moe_bb_weight(b, start + 10240),
+                q_norm: hybrid_moe_bb_weight(b, 16), k_norm: hybrid_moe_bb_weight(b, 16)
+            })
+        } else {
+            HybridMoeBackboneMixer.Delta(HybridMoeBackboneDelta {
+                qkv: hybrid_moe_bb_weight(b, start), z: hybrid_moe_bb_weight(b, start + 1024),
+                alpha: hybrid_moe_bb_weight(b, start + 1536), beta: hybrid_moe_bb_weight(b, start + 1600),
+                conv: hybrid_moe_bb_weight(b, start + 1664), a: hybrid_moe_bb_weight(b, start + 1792),
+                dt_bias: hybrid_moe_bb_weight(b, start + 1800), norm: hybrid_moe_bb_weight(b, 16)
+            })
+        }
+        layers.push(HybridMoeLayerWeights {
+            attn_norm: hybrid_moe_bb_weight(b, 16), mixer: move mixer, attn_output: hybrid_moe_bb_weight(b, 25600),
+            ffn_norm: hybrid_moe_bb_weight(b, 16), router: hybrid_moe_bb_weight(b, 80), gate: hybrid_moe_bb_weight(b, 1024),
+            up: hybrid_moe_bb_weight(b, 3072), down: hybrid_moe_bb_weight(b, 5120), shared_router: hybrid_moe_bb_weight(b, 7168),
+            shared_gate: hybrid_moe_bb_weight(b, 7200), shared_up: hybrid_moe_bb_weight(b, 7712), shared_down: hybrid_moe_bb_weight(b, 8224)
+        })
+    }
+    HybridMoeBackboneSpec {
+        width: 32, vocab: 11, capacity: 8, q_heads: 2, kv_heads: 1, head_dim: 64, rope_dim: 16,
+        theta: 10000.0f32, eps: 0.00001f32, k_heads: 1, v_heads: 2, k_dim: 8, v_dim: 8,
+        experts: 4, top_k: 2, ffn_dim: 16, shared_dim: 16, embedding: hybrid_moe_bb_weight(b, 256),
+        output_norm: hybrid_moe_bb_weight(b, 16), output: hybrid_moe_bb_weight(b, 608), layers: move layers
+    }
+}
+
+// Hand-solvable two-coordinate layer. A zero mixer leaves [1,1] in the
+// residual; eps=3 and norm weights [2,2] give the FFN exactly [1,1].
+test "hybrid_moe_backbone_forced_swiglu_plus_sigmoid_shared_and_residual_match_closed_form" {
+    provide { std.Unsafe } { provide { MetalSystem } {
+        let m = HybridMoeMetal.open()?
+        let b = hybrid_moe_floats(m.gpu, [
+            0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            1.0, 1.0, 0.0, 0.0, 2.0, 2.0, 1.0, 0.0, 0.0, 1.0,
+            1.0, 0.0, -1.0, 0.0, 2.0, 0.0, 0.0, 3.0,
+            1.0, 0.0, 0.0, 2.0, -1.0, 1.0
+        ])?
+        defer b.release()
+        let layers: Vec<HybridMoeLayerWeights> = []
+        layers.push(HybridMoeLayerWeights {
+            attn_norm: hybrid_moe_bb_weight(b, 16), attn_output: hybrid_moe_bb_weight(b, 0),
+            mixer: .Delta(HybridMoeBackboneDelta {
+                qkv: hybrid_moe_bb_weight(b, 0), z: hybrid_moe_bb_weight(b, 0), alpha: hybrid_moe_bb_weight(b, 0),
+                beta: hybrid_moe_bb_weight(b, 0), conv: hybrid_moe_bb_weight(b, 0), a: hybrid_moe_bb_weight(b, 0),
+                dt_bias: hybrid_moe_bb_weight(b, 0), norm: hybrid_moe_bb_weight(b, 16)
+            }),
+            ffn_norm: hybrid_moe_bb_weight(b, 20), router: hybrid_moe_bb_weight(b, 0), gate: hybrid_moe_bb_weight(b, 26),
+            up: hybrid_moe_bb_weight(b, 30), down: hybrid_moe_bb_weight(b, 34), shared_router: hybrid_moe_bb_weight(b, 0),
+            shared_gate: hybrid_moe_bb_weight(b, 26), shared_up: hybrid_moe_bb_weight(b, 30), shared_down: hybrid_moe_bb_weight(b, 38)
+        })
+        let d = HybridMoeBackboneSpec {
+            width: 2, vocab: 2, capacity: 1, q_heads: 1, kv_heads: 1, head_dim: 64, rope_dim: 16,
+            theta: 10000.0f32, eps: 3.0f32, k_heads: 1, v_heads: 1, k_dim: 1, v_dim: 1,
+            experts: 2, top_k: 2, ffn_dim: 1, shared_dim: 1, embedding: hybrid_moe_bb_weight(b, 16),
+            output_norm: hybrid_moe_bb_weight(b, 16), output: hybrid_moe_bb_weight(b, 22), layers: move layers
+        }
+        let s = HybridMoeBackboneState.new(move m, move d, 3, 7)?
+        defer s.release()
+        let logits = s.step_token_forced(0, [1, 0], [0.25f32, 0.75f32])?
+        // Routed contributions [1.5*silu(1), 1.5*silu(-1)], shared
+        // contribution [-silu(1), silu(1)] after its sigmoid(0) gate.
+        let x = 1.0 + 0.5 * hybrid_moe_bb_sigmoid(1.0)
+        let y = 1.0 - 1.5 * hybrid_moe_bb_sigmoid(-1.0) + hybrid_moe_bb_sigmoid(1.0)
+        let rms = (3.0 + (x*x + y*y) / 2.0).sqrt()
+        assert hybrid_moe_bb_close(logits[0].to_f64(), x / rms)
+        assert hybrid_moe_bb_close(logits[1].to_f64(), y / rms)
+    } }
+}
+
+test "hybrid_moe_backbone_prefill_matches_incremental_and_forced_route_is_token_local" {
+    provide { std.Unsafe } { provide { MetalSystem } {
+        let m = HybridMoeMetal.open()?
+        let b = hybrid_moe_bb_fixture_weights(m.gpu)?
+        defer b.release()
+        let s = HybridMoeBackboneState.new(move m, hybrid_moe_bb_spec(b), 42, 7)?
+        defer s.release()
+        let clean = HybridMoeBackboneState.new(HybridMoeMetal.open()?, hybrid_moe_bb_spec(b), 42, 7)?
+        defer clean.release()
+        let invalid = try {
+            let _ = s.prefill_tokens([1, 11])?
+            false
+        } catch { MetalError { .. } => true }
+        assert invalid && s.pos == 0 && s.kv_len(3) == 0
+        let bad_route = try {
+            let _ = s.step_token_forced(1, [0, 4], [0.5f32, 0.5f32])?
+            false
+        } catch { MetalError { .. } => true }
+        assert bad_route && s.pos == 0 && s.kv_len(3) == 0
+        let prefix = s.prefill_tokens([1, 5, 8])?
+        let _ = clean.step_token(1)?
+        let _ = clean.step_token(5)?
+        let expected = clean.step_token(8)?
+        assert prefix == expected && prefix.len() == 11
+        for x in prefix { assert x.is_finite() }
+        assert s.pos == 3 && s.kv_len(3) == 3 && s.kv_len(0) == 0
+        let checkpoint = s.checkpoint(20, 7)?
+        let tied = s.step_token_forced(4, [0, 1], [0.5f32, 0.5f32])?
+        assert s.restore(checkpoint, 7)?
+        let forced = s.step_token_forced(4, [3, 2], [0.75f32, 0.25f32])?
+        let normal = clean.step_token(4)?
+        assert tied == normal && forced != normal && normal != prefix
+        assert s.restore(checkpoint, 7)?
+        assert s.step_token(4)? == normal
+        for x in forced { assert x.is_finite() }
+        let full = s.prefill_tokens([0, 1, 2, 3])?
+        assert full.len() == 11 && s.pos == 8 && s.kv_len(3) == 8
+        let overflow = try {
+            let _ = s.step_token(4)?
+            false
+        } catch { MetalError { .. } => true }
+        assert overflow && s.pos == 8 && s.kv_len(3) == 8
+    } }
+}
+
+test "hybrid_moe_backbone_sampling_truncates_sorted_ties_and_nucleus_before_drawing" {
+    let logits = [-10.0f32, 4.0f32, 4.0f32, 4.0f32]
+    // The first SplitMix64 uniform from seed 0 lies in (2/3, 1).
+    let (full, next) = hybrid_moe_bb_sample(logits, 0, 1.0f32, 1.0f32, 0)
+    let (two, _) = hybrid_moe_bb_sample(logits, 2, 1.0f32, 1.0f32, 0)
+    let (one, _) = hybrid_moe_bb_sample(logits, 2, 0.5f32, 1.0f32, 0)
+    assert full == 3 && two == 2 && one == 1 && next != 0
+    let (greedy, unchanged) = hybrid_moe_bb_sample(logits, 0, 1.0f32, 0.0f32, next)
+    assert greedy == 1 && unchanged == next
+}
+
+test "hybrid_moe_backbone_checkpoint_replays_clean_fork_rng_and_evicts_oldest" {
+    provide { std.Unsafe } { provide { MetalSystem } {
+        let m = HybridMoeMetal.open()?
+        let b = hybrid_moe_bb_fixture_weights(m.gpu)?
+        defer b.release()
+        let s = HybridMoeBackboneState.new(move m, hybrid_moe_bb_spec(b), 42, 7)?
+        defer s.release()
+        let clean = HybridMoeBackboneState.new(HybridMoeMetal.open()?, hybrid_moe_bb_spec(b), 42, 7)?
+        defer clean.release()
+        let prefix = s.prefill_tokens([1, 5, 8])?
+        assert prefix == clean.prefill_tokens([1, 5, 8])?
+        let root = s.checkpoint(101, 7)?
+        assert s.checkpoint_label(root) == .Some(101)
+        let abandoned = s.prefill_tokens([4, 9])?
+        let sampled = s.sample_top_k_top_p(abandoned, 5, 0.9f32, 0.75f32)
+        let advanced = s.rng_state
+        assert advanced != 42 && sampled < 11
+        let branch = s.checkpoint(102, 7)?
+        assert !s.restore(root, 8)?
+        assert s.pos == 5 && s.kv_len(3) == 5 && s.rng_state == advanced
+        assert s.restore(root, 7)?
+        assert s.pos == 3 && s.kv_len(3) == 3 && s.rng_state == 42
+        assert s.checkpoint_label(branch) == .None && !s.restore(branch, 7)?
+        let _ = s.step_token(4)?
+        let replay = s.step_token(9)?
+        assert replay == abandoned
+        assert s.sample_top_k_top_p(replay, 5, 0.9f32, 0.75f32) == sampled
+        assert s.rng_state == advanced
+        assert s.restore(root, 7)?
+        let fork = s.prefill_tokens([6, 9])?
+        assert fork != abandoned && fork == clean.prefill_tokens([6, 9])?
+        assert s.step_token(2)? == clean.step_token(2)?
+        let retained = s.checkpoint(103, 7)?
+        let _ = s.checkpoint(104, 7)?
+        assert s.checkpoint_label(root) == .Some(101)
+        let _ = s.checkpoint(105, 7)?
+        // The abandoned branch freed one slot. Four live prefixes fit.
+        assert s.checkpoint_label(root) == .Some(101)
+        let _ = s.checkpoint(106, 7)?
+        assert s.checkpoint_label(root) == .None && !s.restore(root, 7)?
+        assert s.checkpoint_label(retained) == .Some(103) && s.restore(retained, 7)?
+    } }
+}
+
+test "hybrid_moe_backbone_failed_purge_scrubs_other_buffers_and_blocks_steps_until_retry" {
+    provide { std.Unsafe } { provide { std.sys.Host, MetalSystem } {
+        let m = HybridMoeMetal.open()?
+        let gpu = m.gpu
+        let b = hybrid_moe_bb_fixture_weights(gpu)?
+        defer b.release()
+        let s = HybridMoeBackboneState.new(move m, hybrid_moe_bb_spec(b), 42, 7)?
+        defer s.release()
+        let expected = s.step_token(1)?
+        let first_a = s.arena.rec[0].state.state_a
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("state.bin")?
+        std.sys.Fs.write(path, Vec.filled(first_a.length, 0xa5u8))?
+        let (mapped, _) = gpu.map_file(path)?
+        defer mapped.release()
+
+        // Fail DeltaNet validation after advance has already encoded projections.
+        let first_b = s.arena.rec[0].state.state_b
+        s.arena.rec[0].state.state_b = mapped
+        let discarded = try {
+            let _ = s.step_token(1)?
+            false
+        } catch { MetalError { message } => message == "Mapped Metal buffer is read-only" }
+        s.arena.rec[0].state.state_b = first_b
+        assert discarded && s.pos == 1 && s.kv_len(3) == 1
+
+        for buf in s.writable_buffers() {
+            let poison = Vec.filled(buf.length, 0xa5u8)
+            buf.write(0, poison)?
+            assert hybrid_moe_read(buf)? == poison
+        }
+        s.arena.rec[0].state.state_a = mapped
+        let refused = try {
+            s.purge_privacy(8)?
+            false
+        } catch { MetalError { message } => message == "Mapped Metal buffer is read-only" }
+        s.arena.rec[0].state.state_a = first_a
+        assert refused && s.purge_pending
+        let blocked = try {
+            let _ = s.step_token(1)?
+            false
+        } catch { MetalError { message } => message == "Hybrid slot needs a successful privacy purge" }
+        let forced_blocked = try {
+            let _ = s.step_token_forced(1, [1, 0], [0.25f32, 0.75f32])?
+            false
+        } catch { MetalError { message } => message == "Hybrid slot needs a successful privacy purge" }
+        assert blocked && forced_blocked && s.pos == 0
+        for buf in s.writable_buffers() {
+            if buf.raw != first_a.raw { assert hybrid_moe_read(buf)? == Vec.filled(buf.length, 0u8) }
+        }
+        s.purge_privacy(8)?
+        assert !s.purge_pending
+        assert hybrid_moe_read(first_a)? == Vec.filled(first_a.length, 0u8)
+        assert s.step_token(1)? == expected
+    } }
+}
+
+test "hybrid_moe_backbone_purge_erases_every_writable_byte_and_revokes_checkpoints" {
+    provide { std.Unsafe } { provide { MetalSystem } {
+        let m = HybridMoeMetal.open()?
+        let b = hybrid_moe_bb_fixture_weights(m.gpu)?
+        defer b.release()
+        let weights = hybrid_moe_read(b)?
+        let s = HybridMoeBackboneState.new(move m, hybrid_moe_bb_spec(b), 42, 7)?
+        defer s.release()
+        let prefix = s.prefill_tokens([1, 5, 8])?
+        let saved = s.checkpoint(77, 7)?
+        let writable = s.writable_buffers()
+        // 24 scratch, two KV, and per recurrent layer: two duplex pairs
+        // plus four snapshots of each pair's committed side.
+        assert writable.len() == 24 + 2 + 3 * 12
+        for buf in writable {
+            assert buf.raw != b.raw && buf.length > 0
+            let poison = Vec.filled(buf.length, 0xa5u8)
+            buf.write(0, poison)?
+            assert hybrid_moe_read(buf)? == poison
+        }
+        s.purge_privacy(8)?
+        assert s.privacy_epoch == 8 && s.pos == 0 && s.kv_len(3) == 0 && s.rng_state == 0
+        assert s.checkpoint_label(saved) == .None && !s.restore(saved, 7)? && !s.restore(saved, 8)?
+        for buf in writable { assert hybrid_moe_read(buf)? == Vec.filled(buf.length, 0u8) }
+        assert hybrid_moe_read(b)? == weights
+        assert s.prefill_tokens([1, 5, 8])? == prefix
+        let fresh = s.checkpoint(78, 8)?
+        assert fresh != saved && s.checkpoint_label(fresh) == .Some(78)
+    } }
+}

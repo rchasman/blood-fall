@@ -1,0 +1,205 @@
+namespace fall.macos
+
+// One private monitor and shared box per live speech owner, not per utterance.
+// A late callback can still borrow Q, but cannot publish into a new generation.
+@repr(C) @derive(Copy)
+struct SpeechPcmQueue { id: u64 = 0, monitor: u64 = 0, descriptor: u64 = 0 }
+
+struct SpeechPcmChunk {
+    samples: Vec<f32> = [], terminal_received: bool = false, failed: bool = false, all_enqueued: bool = false
+}
+
+priv struct SpeechPcmSource {
+    generation: u64 = 0, rate: u32 = 0, samples: Vec<f32> = [], terminal: bool = false, failed: bool = false
+}
+
+// Bound retained source PCM independently of the much smaller ring lookahead.
+priv const SPEECH_PCM_MAX_FRAMES: u64 = 661500
+
+priv fn speech_pcm_capacity(rate: u32) -> u64 { std.num.min(SPEECH_PCM_MAX_FRAMES, rate.to_u64() * 30) }
+
+@inline
+priv fn SpeechPcmQueue.access(q: SpeechPcmQueue, work: (mut SpeechPcmSource) -> ()) needs { LibDl } {
+    if q.id == 0 || q.monitor == 0 || LibDl.lock_class(q.monitor) != 0 { return }
+    defer unlock_runtime(q.monitor)
+    let source = std.hot.try_box_take<SpeechPcmSource>(q.id) ?? return
+    defer std.hot.box_put(q.id, move source)
+    work(mut source)
+}
+
+fn SpeechPcmQueue.begin(q: SpeechPcmQueue) -> u64 needs { LibDl } {
+    let generation = 0u64
+    q.access() { mut source =>
+        generation = source.generation + 1
+        source = SpeechPcmSource { generation }
+    }
+    generation
+}
+
+fn SpeechPcmQueue.invalidate(q: SpeechPcmQueue, generation: u64) needs { LibDl } {
+    q.access() { mut source =>
+        if source.generation == generation { source = SpeechPcmSource { generation: generation + 1 } }
+    }
+}
+
+fn SpeechPcmQueue.feed(q: SpeechPcmQueue, generation: u64, sample_rate: u32, mono: [f32], terminal: bool) needs { LibDl } {
+    q.access() { mut source =>
+        if generation == 0 || source.generation != generation || source.failed || source.terminal { return }
+        source.terminal = terminal
+        if mono.len() == 0 {
+            source.failed = !terminal || source.samples.is_empty()
+            return
+        }
+        if sample_rate == 0 || (source.rate != 0 && source.rate != sample_rate) || mono.len() > speech_pcm_capacity(sample_rate) - source.samples.len() {
+            source.failed = true
+            return
+        }
+        source.rate = sample_rate
+        for sample in mono {
+            if !sample.is_finite() { source.failed = true; return }
+            source.samples.push(sample)
+        }
+    }
+}
+
+// Absolute rational phase makes retries identical. At a buffer boundary wait
+// for the right neighbour; only the terminal marker permits holding the tail.
+priv fn SpeechPcmSource.read(source: SpeechPcmSource, output_rate: u32, offset: u64, limit: u64) -> SpeechPcmChunk {
+    let chunk = SpeechPcmChunk { terminal_received: source.terminal, failed: source.failed || output_rate == 0 }
+    if chunk.failed || source.samples.is_empty() { return move chunk }
+    let input = source.rate.to_u64()
+    let output = output_rate.to_u64()
+    let count = source.samples.len()
+    let end = if source.terminal { (count * output + input - 1) / input } else { (count - 1) * output / input + 1 }
+    if offset > end { chunk.failed = true; return move chunk }
+    let take = std.num.min(limit, end - offset)
+    for i in offset..(offset + take) {
+        let phase = i * input
+        let left = phase / output
+        let right = std.num.min(left + 1, count - 1)
+        let weight = (phase % output).to_f32() / output.to_f32()
+        let a = source.samples[left]
+        chunk.samples.push(a + (source.samples[right] - a) * weight)
+    }
+    chunk.all_enqueued = source.terminal && offset + take == end
+    move chunk
+}
+
+fn SpeechPcmQueue.chunk(q: SpeechPcmQueue, generation: u64, output_rate: u32, offset: u64, limit: u64) -> SpeechPcmChunk needs { LibDl } {
+    let result = SpeechPcmChunk { failed: true }
+    q.access() { mut source =>
+        if generation != 0 && source.generation == generation { result = source.read(output_rate, offset, limit) }
+    }
+    move result
+}
+
+// The signed Darwin block descriptor precedes an immutable process-lifetime
+// context. No ObjcRt.open (NSValue monitor) or speech/audio borrow on AV's thread.
+@repr(C) @derive(Copy)
+priv struct SpeechPcmDescriptor {
+    reserved: u64 = 0, size: u64 = 40, signature: u64, layout: u64 = 0, queue: SpeechPcmQueue
+}
+
+@repr(C) @derive(Copy)
+priv struct SpeechPcmRuntime {
+    send: u64, pool_push: u64, pool_pop: u64, pcm_class: u64, is_kind: u64
+}
+
+@repr(C) @derive(Copy)
+priv struct SpeechPcmSelectors {
+    length: u64, format: u64, rate: u64, channels: u64, floats: u64, shorts: u64, stride: u64
+}
+
+fn speech_pcm_queue_new(rt: ObjcRt) -> SpeechPcmQueue needs { LibDl, ObjcApi, std.Unsafe } {
+    let monitor = rt.msg0(rt.cls("NSObject"), rt.sel("new"))
+    if monitor == 0 { return .{} }
+    let size = std.mem.size_of<SpeechPcmDescriptor>() + std.mem.size_of<SpeechPcmRuntime>() + std.mem.size_of<SpeechPcmSelectors>()
+    let descriptor = LibDl.call_ptr_ptr(rt.malloc_fn, size)
+    if descriptor == 0 { LibDl.call_ptr_void(rt.release, monitor); return .{} }
+    let queue = SpeechPcmQueue { id: std.hot.box_new_shared(SpeechPcmSource {}), monitor, descriptor }
+    let base = descriptor + std.mem.size_of<SpeechPcmDescriptor>()
+    let dst: std.ffi.MutPtr<SpeechPcmDescriptor> = std.ffi.MutPtr.from_raw(descriptor)
+    let runtime: std.ffi.MutPtr<SpeechPcmRuntime> = std.ffi.MutPtr.from_raw(base)
+    let selectors: std.ffi.MutPtr<SpeechPcmSelectors> = std.ffi.MutPtr.from_raw(base + std.mem.size_of<SpeechPcmRuntime>())
+    std.ffi.MutPtr.write(dst, SpeechPcmDescriptor { signature: c"v16@?0@8".as_ptr(), queue })
+    std.ffi.MutPtr.write(runtime, SpeechPcmRuntime { send: rt.msg_send, pool_push: rt.pool_push, pool_pop: rt.pool_pop,
+        pcm_class: rt.cls("AVAudioPCMBuffer"), is_kind: rt.sel("isKindOfClass:") })
+    std.ffi.MutPtr.write(selectors, SpeechPcmSelectors { length: rt.sel("frameLength"), format: rt.sel("format"),
+        rate: rt.sel("sampleRate"), channels: rt.sel("channelCount"), floats: rt.sel("floatChannelData"),
+        shorts: rt.sel("int16ChannelData"), stride: rt.sel("stride") })
+    queue
+}
+
+// Global copies alias these 40 bytes. Never free or recycle a generation's
+// literal: AV can invoke a retained copy even after cancellation and teardown.
+fn speech_pcm_block(rt: ObjcRt, q: SpeechPcmQueue, generation: u64) -> u64 needs { LibDl, ObjcApi, std.Unsafe } {
+    if generation == 0 || q.descriptor == 0 { return 0 }
+    let invoke = std.ffi.CFn.raw(ObjcApi.speech_pcm_callback())
+    let blk = LibDl.call_ptr_ptr(rt.malloc_fn, 40)
+    if blk == 0 { return 0 }
+    let words: std.ffi.MutPtr<u64> = std.ffi.MutPtr.from_raw(blk)
+    std.ffi.MutPtr.write_at(words, 0, rt.global_block_isa)
+    std.ffi.MutPtr.write_at(words, 1, (1u64 << 28) | (1u64 << 30))
+    std.ffi.MutPtr.write_at(words, 2, invoke)
+    std.ffi.MutPtr.write_at(words, 3, q.descriptor)
+    std.ffi.MutPtr.write_at(words, 4, generation)
+    blk
+}
+
+priv fn SpeechPcmRuntime.copy_buffer(ctx: SpeechPcmRuntime, sel: SpeechPcmSelectors, buffer: u64, mut mono: Vec<f32>) -> Option<u32> needs { ObjcApi, std.Unsafe } {
+    if buffer == 0 || ObjcApi.msg1_u8(ctx.send, buffer, ctx.is_kind, ctx.pcm_class) == 0 { return .None }
+    let frames = ObjcApi.msg0_u32(ctx.send, buffer, sel.length).to_u64()
+    if frames == 0 { return .Some(0) }
+    if frames > SPEECH_PCM_MAX_FRAMES { return .None }
+    let format = ObjcApi.msg0(ctx.send, buffer, sel.format)
+    let rate = ObjcApi.msg0_f64(ctx.send, format, sel.rate)
+    let channels = ObjcApi.msg0_u32(ctx.send, format, sel.channels).to_u64()
+    let stride = ObjcApi.msg0(ctx.send, buffer, sel.stride)
+    if !(rate >= 1.0 && rate <= 384000.0) || channels == 0 || channels > 8 || (stride != 1 && stride != channels) { return .None }
+    let data = ObjcApi.msg0(ctx.send, buffer, sel.floats)
+    let floating = data != 0
+    if !floating { data = ObjcApi.msg0(ctx.send, buffer, sel.shorts) }
+    if data == 0 { return .None }
+    let planes: std.ffi.Ptr<u64> = std.ffi.Ptr.from_raw(data)
+    mono = Vec.filled(frames, 0.0f32)
+    for c in 0..channels {
+        let addr = std.ffi.Ptr.read_at(planes, c)
+        if addr == 0 { return .None }
+        let floats: std.ffi.Ptr<f32> = std.ffi.Ptr.from_raw(addr)
+        let shorts: std.ffi.Ptr<i16> = std.ffi.Ptr.from_raw(addr)
+        for i in 0..frames {
+            let sample = if floating { std.ffi.Ptr.read_at(floats, i * stride) } else { std.ffi.Ptr.read_at(shorts, i * stride).to_f32() / 32768.0f32 }
+            mono[i] += sample / channels.to_f32()
+        }
+    }
+    .Some(rate.to_u32())
+}
+
+// A global literal's first word is exactly _NSConcreteGlobalBlock. A
+// BFBloodSpeechThread instance instead carries the NSThread subclass isa.
+// Route before borrowing anything: AV's path only ever enters Q.
+@c_fn("bf_speech_pcm_cb")
+pub fn bf_speech_pcm_buffer(blk: u64, buffer: u64) {
+    provide { std.Unsafe } { provide { LibDl, ObjcApi } {
+        let words: std.ffi.Ptr<u64> = std.ffi.Ptr.from_raw(blk)
+        if std.ffi.Ptr.read(words) != sys_sym("_NSConcreteGlobalBlock") {
+            provide { CoreSysApi, AudioApi } { speech_pcm_pump_loop(blk) }
+            return
+        }
+        let addr = std.ffi.Ptr.read_at(words, 3)
+        let base = addr + std.mem.size_of<SpeechPcmDescriptor>()
+        let descriptor: std.ffi.Ptr<SpeechPcmDescriptor> = std.ffi.Ptr.from_raw(addr)
+        let runtime: std.ffi.Ptr<SpeechPcmRuntime> = std.ffi.Ptr.from_raw(base)
+        let selectors: std.ffi.Ptr<SpeechPcmSelectors> = std.ffi.Ptr.from_raw(base + std.mem.size_of<SpeechPcmRuntime>())
+        let ctx = std.ffi.Ptr.read(runtime)
+        let pool = LibDl.call_void_ptr(ctx.pool_push)
+        defer LibDl.call_ptr_void(ctx.pool_pop, pool)
+        let generation = std.ffi.Ptr.read_at(words, 4)
+        let q = std.ffi.Ptr.read(descriptor).queue
+        let mono: Vec<f32> = []
+        match ctx.copy_buffer(std.ffi.Ptr.read(selectors), buffer, mut mono) {
+            .None => q.feed(generation, 0, [], false),
+            .Some(rate) => q.feed(generation, rate, mono, rate == 0),
+        }
+    } }
+}

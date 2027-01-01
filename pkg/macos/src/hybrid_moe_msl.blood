@@ -1,7 +1,7 @@
 namespace fall.macos
 
-// Two SIMD groups per threadgroup. Each lane consumes 16 weights per row
-// per tile. No threadgroup scratch or cross-SIMD reduction.
+// GEMV uses two SIMD groups per threadgroup. Backbone kernels use one.
+// No threadgroup scratch or cross-SIMD reduction.
 pub fn hybrid_moe_msl_source() -> str {
     r#"
 #include <metal_stdlib>
@@ -95,16 +95,11 @@ kernel void hybrid_moe_q4_k_gemv_v2(device const HybridMoeQ4Vec *w [[buffer(0)]]
     }
 }
 
-kernel void hybrid_moe_q6_k_gemv(device const HybridMoeQ6 *w [[buffer(0)]],
-    device const float4 *x [[buffer(1)]], device float *y [[buffer(2)]],
-    constant HybridMoeRows &p [[buffer(3)]], uint tid [[thread_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]) {
-    uint row = tid / 32;
-    if (row >= p.rows) return;
-    w += ulong(row)*(p.cols/256);
+static inline float hybrid_moe_bb_q6_dot(device const HybridMoeQ6 *w, device const float4 *x,
+                                      uint cols, uint lane) {
     uint h = (lane / 8) % 2, j = lane % 8;
     float acc = 0;
-    for (uint i = lane / 16; i < p.cols / 256; i += 2) {
+    for (uint i = lane / 16; i < cols / 256; i += 2) {
         device const HybridMoeQ6 &b = w[i];
         uchar4 high = uchar4(b.qh[h*8+j]);
         float part = 0;
@@ -117,7 +112,33 @@ kernel void hybrid_moe_q6_k_gemv(device const HybridMoeQ6 *w [[buffer(0)]],
         }
         acc += float(b.d) * part;
     }
-    float sum = simd_sum(acc);
+    return acc;
+}
+
+kernel void hybrid_moe_q6_k_gemv(device const HybridMoeQ6 *w [[buffer(0)]],
+    device const float4 *x [[buffer(1)]], device float *y [[buffer(2)]],
+    constant HybridMoeRows &p [[buffer(3)]], uint tid [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    uint row = tid / 32;
+    if (row >= p.rows) return;
+    float sum = simd_sum(hybrid_moe_bb_q6_dot(w + ulong(row)*(p.cols/256), x, p.cols, lane));
+    if (!lane) y[row] = sum;
+}
+
+static inline float hybrid_moe_bb_f32_dot(device const float *w, device const float *x,
+                                       uint cols, uint lane) {
+    float acc = 0;
+    for (uint j = lane; j < cols; j += 32) acc += w[j] * x[j];
+    return acc;
+}
+
+kernel void hybrid_moe_f32_gemv(device const float *w [[buffer(0)]],
+    device const float *x [[buffer(1)]], device float *y [[buffer(2)]],
+    constant HybridMoeRows &p [[buffer(3)]], uint tid [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    uint row = tid / 32;
+    if (row >= p.rows) return;
+    float sum = simd_sum(hybrid_moe_bb_f32_dot(w + ulong(row)*p.cols, x, p.cols, lane));
     if (!lane) y[row] = sum;
 }
 
@@ -206,6 +227,267 @@ kernel void hybrid_moe_deltanet_recurrent_step(device const float *src [[buffer(
     }
     float sum = simd_sum(out);
     if (!lane) y[row] = sum;
+}
+
+// Backbone parameter structs contain only scalar 32-bit words. The host
+// passes each float's bit pattern in the corresponding uint slot.
+kernel void hybrid_moe_embed_q4_k(device const HybridMoeQ4 *table [[buffer(0)]],
+    device float *y [[buffer(1)]], constant uint2 &p [[buffer(2)]],
+    uint j [[thread_position_in_grid]]) {
+    if (j >= p.y) return;
+    device const HybridMoeQ4 &b = table[ulong(p.x)*(p.y/256) + j/256];
+    uint g = (j/32)%8, s = g%4;
+    uint a = b.scales[s], m = b.scales[s+4], ext = b.scales[s+8];
+    uint scale = g < 4 ? a & 63u : (ext & 15u) | ((a >> 6) << 4);
+    uint mn = g < 4 ? m & 63u : (ext >> 4) | ((m >> 6) << 4);
+    uint pair = b.qs[(g/2)*8+(j%32)/4][j%4];
+    uint q = (pair >> (4*(g%2))) & 15u;
+    y[j] = float(b.d)*float(scale*q) - float(b.dmin)*float(mn);
+}
+
+kernel void hybrid_moe_embed_f32(device const float *table [[buffer(0)]],
+    device float *y [[buffer(1)]], constant uint2 &p [[buffer(2)]],
+    uint j [[thread_position_in_grid]]) {
+    if (j < p.y) y[j] = table[ulong(p.x)*p.y+j];
+}
+
+static inline float hybrid_moe_bb_sigmoid(float x) {
+    float z = precise::exp(-abs(x));
+    return (x >= 0 ? 1.0f : z) / (1.0f + z);
+}
+
+static inline float hybrid_moe_bb_silu(float x) { return x * hybrid_moe_bb_sigmoid(x); }
+
+static inline float hybrid_moe_bb_norm2(device const float *x, uint width, uint lane) {
+    float ss = 0;
+    for (uint i = lane; i < width; i += 32) ss += x[i]*x[i];
+    return simd_sum(ss);
+}
+
+struct HybridMoeBackboneNorm { uint width; float eps; };
+
+kernel void hybrid_moe_rmsnorm(device const float *x [[buffer(0)]],
+    device const float *w [[buffer(1)]], device float *y [[buffer(2)]],
+    constant HybridMoeBackboneNorm &p [[buffer(3)]], uint head [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    ulong base = ulong(head)*p.width;
+    float inv = rsqrt(hybrid_moe_bb_norm2(x+base, p.width, lane)/float(p.width) + p.eps);
+    for (uint i = lane; i < p.width; i += 32) y[base+i] = x[base+i]*inv*w[i];
+}
+
+// The oldest of the three cached samples multiplies tap zero.
+kernel void hybrid_moe_causal_conv1d_silu(device const float *x [[buffer(0)]],
+    device const float *w [[buffer(1)]], device const float *src [[buffer(2)]],
+    device float *dst [[buffer(3)]], device float *y [[buffer(4)]],
+    constant uint &channels [[buffer(5)]], uint c [[thread_position_in_grid]]) {
+    if (c >= channels) return;
+    float4 window = float4(src[3*c], src[3*c+1], src[3*c+2], x[c]);
+    float4 taps = float4(w[4*c], w[4*c+1], w[4*c+2], w[4*c+3]);
+    dst[3*c] = window.y;
+    dst[3*c+1] = window.z;
+    dst[3*c+2] = window.w;
+    y[c] = hybrid_moe_bb_silu(dot(window, taps));
+}
+
+struct HybridMoeBackboneDeltaDims { uint k_heads, v_heads, k_dim, v_dim; };
+
+kernel void hybrid_moe_deltanet_prep_gates(device const float *conv [[buffer(0)]],
+    device const float *alpha [[buffer(1)]], device const float *beta_raw [[buffer(2)]],
+    device const float *a [[buffer(3)]], device const float *dt_bias [[buffer(4)]],
+    device float *q [[buffer(5)]], device float *k [[buffer(6)]], device float *v [[buffer(7)]],
+    device float *decay [[buffer(8)]], device float *beta [[buffer(9)]],
+    constant HybridMoeBackboneDeltaDims &p [[buffer(10)]], uint h [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    if (h >= p.v_heads) return;
+    uint span = p.k_heads*p.k_dim;
+    device const float *qh = conv + (h%p.k_heads)*p.k_dim;
+    device const float *kh = qh + span;
+    float qi = rsqrt(hybrid_moe_bb_norm2(qh, p.k_dim, lane)+1e-6f)*rsqrt(float(p.k_dim));
+    float ki = rsqrt(hybrid_moe_bb_norm2(kh, p.k_dim, lane)+1e-6f);
+    for (uint i = lane; i < p.k_dim; i += 32) {
+        q[h*p.k_dim+i] = qh[i]*qi;
+        k[h*p.k_dim+i] = kh[i]*ki;
+    }
+    for (uint i = lane; i < p.v_dim; i += 32) v[h*p.v_dim+i] = conv[2*span+h*p.v_dim+i];
+    if (!lane) {
+        // A is stored in log space. Stable softplus avoids exp overflow.
+        float dt = alpha[h] + dt_bias[h];
+        float tail = precise::exp(-abs(dt));
+        float sp = max(dt, 0.0f) + (tail < 1e-4f ? tail : precise::log(1.0f + tail));
+        decay[h] = precise::exp(-precise::exp(a[h])*sp);
+        beta[h] = hybrid_moe_bb_sigmoid(beta_raw[h]);
+    }
+}
+
+kernel void hybrid_moe_gated_silu_mul(device const float *y [[buffer(0)]],
+    device const float *norm [[buffer(1)]], device const float *gate [[buffer(2)]],
+    device float *out [[buffer(3)]], constant HybridMoeBackboneNorm &p [[buffer(4)]],
+    uint h [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    uint base = h*p.width;
+    float inv = rsqrt(hybrid_moe_bb_norm2(y+base, p.width, lane)/float(p.width) + p.eps);
+    for (uint i = lane; i < p.width; i += 32)
+        out[base+i] = y[base+i]*inv*norm[i]*hybrid_moe_bb_silu(gate[base+i]);
+}
+
+struct HybridMoeBackboneRope {
+    uint q_heads, kv_heads, head_dim, rope_dim, pos;
+    float theta, eps;
+};
+
+// Q and its gate are adjacent within each head. Cache layout: [time, head, dim].
+kernel void hybrid_moe_partial_rope_kv_write(device const float *q_gate [[buffer(0)]],
+    device const float *k [[buffer(1)]], device const float *v [[buffer(2)]],
+    device const float *q_norm [[buffer(3)]], device const float *k_norm [[buffer(4)]],
+    device float *q [[buffer(5)]], device float *gate [[buffer(6)]],
+    device half *cache_k [[buffer(7)]], device half *cache_v [[buffer(8)]],
+    constant HybridMoeBackboneRope &p [[buffer(9)]], uint h [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    bool query = h < p.q_heads;
+    uint d = p.head_dim, base = (query ? h : h-p.q_heads)*d;
+    ulong slot = ulong(p.pos)*p.kv_heads*d + base;
+    device const float *src = query ? q_gate + 2*base : k + base;
+    device const float *weight = query ? q_norm : k_norm;
+    float inv = rsqrt(hybrid_moe_bb_norm2(src, d, lane)/float(d) + p.eps);
+    uint split = p.rope_dim/2;
+    for (uint i = lane; i < split; i += 32) {
+        float angle = float(p.pos)*pow(p.theta, -float(i)/float(split));
+        float c, s = precise::sincos(angle, c);
+        float a = src[i]*inv*weight[i], b = src[i+split]*inv*weight[i+split];
+        float lo = a*c - b*s, hi = a*s + b*c;
+        if (query) {
+            q[base+i] = lo;
+            q[base+i+split] = hi;
+        } else {
+            cache_k[slot+i] = half(lo);
+            cache_k[slot+i+split] = half(hi);
+        }
+    }
+    for (uint i = lane; i < d; i += 32) {
+        if (query) {
+            gate[base+i] = src[d+i];
+            if (i >= p.rope_dim) q[base+i] = src[i]*inv*weight[i];
+        } else {
+            cache_v[slot+i] = half(v[base+i]);
+            if (i >= p.rope_dim) cache_k[slot+i] = half(src[i]*inv*weight[i]);
+        }
+    }
+}
+
+struct HybridMoeBackboneAttn { uint q_heads, kv_heads, head_dim, pos; };
+
+kernel void hybrid_moe_gqa_attn_gated(device const float *q [[buffer(0)]],
+    device const float *gate [[buffer(1)]], device const half *cache_k [[buffer(2)]],
+    device const half *cache_v [[buffer(3)]], device float *y [[buffer(4)]],
+    constant HybridMoeBackboneAttn &p [[buffer(5)]], uint h [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    uint d = p.head_dim, base = h*d, kv = h/(p.q_heads/p.kv_heads);
+    float scale = rsqrt(float(d));
+    // Online softmax. Up to 256 dimensions fit in one pass without a score buffer.
+    for (uint tile = 0; tile < d; tile += 256) {
+        float acc[8] = {};
+        float peak = -FLT_MAX, total = 0;
+        for (uint t = 0; t <= p.pos; ++t) {
+            ulong slot = (ulong(t)*p.kv_heads + kv)*d;
+            float partial = 0;
+            for (uint i = lane; i < d; i += 32) partial += q[base+i]*float(cache_k[slot+i]);
+            float score = scale*simd_sum(partial);
+            float next = max(peak, score);
+            float old = precise::exp(peak-next), prob = precise::exp(score-next);
+            total = total*old + prob;
+            peak = next;
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 8; ++j) {
+                uint i = tile+lane+j*32;
+                if (i < d) acc[j] = acc[j]*old + prob*cache_v[slot+i];
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < 8; ++j) {
+            uint i = tile+lane+j*32;
+            if (i < d) y[base+i] = acc[j]/total*hybrid_moe_bb_sigmoid(gate[base+i]);
+        }
+    }
+}
+
+struct HybridMoeBackboneFfn { uint rows, cols, k, mode; };
+
+static inline float hybrid_moe_bb_row(device const HybridMoeQ4 *w, device const float *x,
+                                   ulong row, uint cols, uint lane) {
+    return hybrid_moe_q4_dot(w + row*(cols/256), (device const float4 *)x, cols, lane);
+}
+
+static inline float hybrid_moe_bb_row(device const HybridMoeQ6 *w, device const float *x,
+                                   ulong row, uint cols, uint lane) {
+    return hybrid_moe_bb_q6_dot(w + row*(cols/256), (device const float4 *)x, cols, lane);
+}
+
+static inline float hybrid_moe_bb_row(device const float *w, device const float *x,
+                                   ulong row, uint cols, uint lane) {
+    return hybrid_moe_bb_f32_dot(w + row*cols, x, cols, lane);
+}
+
+// Each dispatch selects its own weight type. The gate and up passes share
+// [rank, row] scratch; one group per output row owns the residual update.
+template<typename W>
+static inline void hybrid_moe_bb_ffn(device const W *w, device const float *x,
+    device const uint *ids, device const float *probs, device float *y,
+    constant HybridMoeBackboneFfn &p, uint2 tg, uint lane) {
+    if (p.mode == 2) {
+        float acc = 0;
+        for (uint r = 0; r < p.k; ++r) {
+            ulong row = ulong(ids[r])*p.rows + tg.x;
+            acc += probs[r]*hybrid_moe_bb_row(w, x + ulong(r)*p.cols, row, p.cols, lane);
+        }
+        float sum = simd_sum(acc);
+        if (!lane) y[tg.x] += sum;
+    } else {
+        ulong row = ulong(ids[tg.y])*p.rows + tg.x;
+        float sum = simd_sum(hybrid_moe_bb_row(w, x, row, p.cols, lane));
+        ulong idx = ulong(tg.y)*p.rows + tg.x;
+        if (!lane) y[idx] = p.mode == 0 ? sum : hybrid_moe_bb_silu(y[idx])*sum;
+    }
+}
+
+kernel void hybrid_moe_moe_ffn_gated_q4_k(device const HybridMoeQ4 *w [[buffer(0)]],
+    device const float *x [[buffer(1)]], device const uint *ids [[buffer(2)]],
+    device const float *probs [[buffer(3)]], device float *y [[buffer(4)]],
+    constant HybridMoeBackboneFfn &p [[buffer(5)]], uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    hybrid_moe_bb_ffn(w, x, ids, probs, y, p, tg, lane);
+}
+
+kernel void hybrid_moe_moe_ffn_gated_q6_k(device const HybridMoeQ6 *w [[buffer(0)]],
+    device const float *x [[buffer(1)]], device const uint *ids [[buffer(2)]],
+    device const float *probs [[buffer(3)]], device float *y [[buffer(4)]],
+    constant HybridMoeBackboneFfn &p [[buffer(5)]], uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    hybrid_moe_bb_ffn(w, x, ids, probs, y, p, tg, lane);
+}
+
+kernel void hybrid_moe_moe_ffn_gated_f32(device const float *w [[buffer(0)]],
+    device const float *x [[buffer(1)]], device const uint *ids [[buffer(2)]],
+    device const float *probs [[buffer(3)]], device float *y [[buffer(4)]],
+    constant HybridMoeBackboneFfn &p [[buffer(5)]], uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    hybrid_moe_bb_ffn(w, x, ids, probs, y, p, tg, lane);
+}
+
+kernel void hybrid_moe_bb_swiglu(device const float *gate [[buffer(0)]],
+    device const float *up [[buffer(1)]], device float *out [[buffer(2)]],
+    constant uint &n [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    if (i < n) out[i] = hybrid_moe_bb_silu(gate[i])*up[i];
+}
+
+kernel void hybrid_moe_bb_shared_add(device float *dst [[buffer(0)]],
+    device const float *src [[buffer(1)]], device const float *scalar_gate [[buffer(2)]],
+    constant uint &n [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    if (i < n) dst[i] += src[i]*hybrid_moe_bb_sigmoid(scalar_gate[0]);
+}
+
+kernel void hybrid_moe_residual_add(device float *dst [[buffer(0)]],
+    device const float *src [[buffer(1)]], constant uint &n [[buffer(2)]],
+    uint i [[thread_position_in_grid]]) {
+    if (i < n) dst[i] += src[i];
 }
 "#
 }
