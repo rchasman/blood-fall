@@ -938,7 +938,7 @@ function animate(now) {
 }
 function sync() {
   const enabled = Boolean(render) && !reduced.matches;
-  blood.style.background = enabled ? 'none' : 'center / 145% auto no-repeat url("./img/logo-mark.png")';
+  blood.style.background = enabled ? 'none' : 'center / 145% auto no-repeat url("/img/logo-mark.png")';
   blood.style.maskImage = enabled ? 'none' : 'radial-gradient(ellipse 36% 47%,black 89%,transparent)';
   splash.style.visibility = enabled ? 'visible' : 'hidden';
   poke.style.touchAction = enabled ? 'none' : 'auto';

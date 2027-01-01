@@ -1,17 +1,24 @@
 'use strict';
 
-function initPage() {
+const language = document.querySelector('.lang-switch');
+language.onchange = () => {
+  location.assign(language.value === 'en' ? '/' : `/${language.value}/`);
+};
+
+function initPage(messages = {}) {
+  const t = text => Object.hasOwn(messages, text) ? messages[text] : text;
   const get = selector => document.querySelector(selector);
   const byId = id => document.getElementById(id);
   const pressed = button => button.getAttribute('aria-pressed') === 'true';
   const press = (button, state) => button.setAttribute('aria-pressed', String(state));
 
   for (const copy of document.querySelectorAll('.copy')) {
+    const label = copy.textContent;
     let timer;
     const reset = () => {
       clearTimeout(timer);
       copy.classList.remove('stamp');
-      copy.textContent = 'copy';
+      copy.textContent = label;
     };
     copy.closest('.install')?.addEventListener('click', event => {
       if (event.target.matches('[role=tab]')) reset();
@@ -22,7 +29,7 @@ function initPage() {
       try {
         await navigator.clipboard.writeText(command.textContent);
         if (command.hidden) return;
-        copy.textContent = 'copied';
+        copy.textContent = t('copied');
         copy.classList.add('stamp');
         timer = setTimeout(reset, 1380);
       } catch {
@@ -34,13 +41,14 @@ function initPage() {
 
   const video = get('video');
   const play = byId('play-film');
+  const playLabel = play.textContent;
   play.onclick = async () => {
     video.muted = false;
     video.controls = true;
     try {
       await video.play();
     } catch {
-      play.textContent = 'retry film';
+      play.textContent = t('retry film');
       play.hidden = false;
       window.bloodfallFluid?.setVideoPlaying(false);
     }
@@ -53,7 +61,7 @@ function initPage() {
   video.onended = () => {
     window.bloodfallFluid?.setVideoPlaying(false);
     video.controls = false;
-    play.textContent = 'play film ▸';
+    play.textContent = playLabel;
     play.hidden = false;
     video.load();
   };
@@ -90,7 +98,8 @@ function initPage() {
   const clamp01 = n => Math.max(0, Math.min(1, n));
 
   function report(output, text, alarm = false) {
-    if (output.textContent !== text) output.textContent = text;
+    const label = t(text);
+    if (output.textContent !== label) output.textContent = label;
     output.classList.toggle('alarm', alarm);
   }
 
@@ -99,7 +108,7 @@ function initPage() {
     const card = byId('agent-status');
     if (task === 'walkthrough') {
       const recording = ms < 1800, compiling = ms < 3000, finished = ms >= 5000;
-      const status = finished ? `${agent} · Finished · Review changes` : `${agent} · Running · 0:42`;
+      const status = finished ? `${agent} · ${t('Finished · Review changes')}` : `${agent} · ${t('Running · 0:42')}`;
       report(card, compiling ? '' : status);
       report(byId('window-title'), compiling ? 'VISUAL BRIEF' : 'BACKGROUND AGENT');
       if (recording) {
@@ -120,7 +129,7 @@ function initPage() {
     report(byId('window-title'), 'PINNED · --window 123');
     if (task === 'pin') {
       const typed = 'gravity'.slice(0, Math.floor((ms - 1000) / 130));
-      const actions = ['AX · click', `type: ${typed}`, 'scroll', '✓ saved'];
+      const actions = ['AX · click', `${t('type:')} ${typed}`, 'scroll', '✓ saved'];
       report(byId('pin-action'), actions[Math.floor(ms / 1000)]);
       report(byId('drive'), 'AX · CGWindowID 123 · click, type, scroll');
     } else {
@@ -190,21 +199,21 @@ function initPage() {
     const passed = hit && admitted;
     if (!selected) return ['idle', pressed(media)];
     byId('destination').classList.toggle('active', passed);
-    const destination = passed ? 'SHARE PR #482' : 'PR #482';
+    const destination = passed ? t('SHARE PR #482') : 'PR #482';
     if (byId('destination').textContent !== destination) byId('destination').textContent = destination;
-    if (!hit) report(byId('admission'), `matching voiceprint · ${score}`);
-    else report(byId('admission'), admitted ? 'ADMITTED · SHARE PR #482' : `BLOCKED · ${score} < ${byId('floor').textContent}`, !admitted);
+    if (!hit) report(byId('admission'), `${t('matching voiceprint')} · ${score}`);
+    else report(byId('admission'), admitted ? 'ADMITTED · SHARE PR #482' : `${t('BLOCKED')} · ${score} < ${byId('floor').textContent}`, !admitted);
     return [admitted ? 'admit' : 'reject', pressed(media)];
   });
   for (const button of voices) button.onclick = () => {
     selected = button;
     for (const voice of voices) press(voice, voice === button);
-    byId('score').textContent = `${button.textContent.split(':')[0].toUpperCase()} · ${button.dataset.score}`;
+    byId('score').textContent = `${button.textContent.split(/[:：]/)[0].toUpperCase()} · ${button.dataset.score}`;
     pulse(1600);
   };
   media.onclick = () => {
     press(media, !pressed(media));
-    media.querySelector('b').textContent = pressed(media) ? 'on' : 'off';
+    media.querySelector('b').textContent = pressed(media) ? t('on') : t('off');
     byId('floor').textContent = pressed(media) ? '0.48' : '0.42';
     pulse(selected ? 1600 : 0);
   };
@@ -220,11 +229,11 @@ function initPage() {
     const locked = blocked && !hold.hidden;
     byId('target').hidden = racing || sandbox === 'idle';
     if (racing || sandbox === 'idle') {
-      const label = `${clicks} ${clicks === 1 ? 'click' : 'clicks'}`;
+      const label = `${clicks} ${t(clicks === 1 ? 'click' : 'clicks')}`;
       if (byId('clicks').textContent !== label) byId('clicks').textContent = label;
       const time = `${racing ? Math.min(Math.floor(ms), 142) : 142} ms`;
       if (byId('elapsed').textContent !== time) byId('elapsed').textContent = time;
-      report(byId('url'), racing ? `${done}/24 files · 142 ms · 0 clicks · 0 API keys` : '0 clicks · 0 API keys');
+      report(byId('url'), racing ? `${done}/24 ${t('files · 142 ms · 0 clicks · 0 API keys')}` : '0 clicks · 0 API keys');
       return [sandbox];
     }
     if (sandbox === 'approved') {
@@ -295,8 +304,8 @@ function initPage() {
   const idleHint = hint.textContent;
   function setDemoActive(active) {
     press(toggle, active);
-    toggle.textContent = active ? 'stop voice demo' : idleLabel;
-    hint.textContent = active ? 'say "play film", "run race", or point & ask "what is this?"' : idleHint;
+    toggle.textContent = active ? t('stop voice demo') : idleLabel;
+    hint.textContent = active ? t('say "play film", "run race", or point & ask "what is this?"') : idleHint;
   }
   const pill = byId('bf-hud-pill');
   const status = byId('bf-mission');
@@ -308,7 +317,7 @@ function initPage() {
 
   function showStatus(label) {
     clearTimeout(notice);
-    status.textContent = label;
+    status.textContent = t(label);
     pill.hidden = false;
   }
 
@@ -725,12 +734,12 @@ function initPage() {
         opt.step = idx;
         if (idx >= 5) {
           wfMode = 'done';
-          stepEl.textContent = 'KICKSTARTER · 54 STEPS DONE';
+          stepEl.textContent = t('KICKSTARTER · 54 STEPS DONE');
           report(outEl, notes[4]);
           wfSim(700);
           return;
         }
-        stepEl.textContent = `KICKSTARTER · STEP ${stepCounts[idx]} / 50+`;
+        stepEl.textContent = `${t('KICKSTARTER · STEP')} ${stepCounts[idx]} / 50+`;
         if (idx === 2) {
           paused = true;
           wfMode = 'wait2fa';
@@ -761,7 +770,7 @@ function initPage() {
           const idx = Number(btn.dataset.brain);
           opt.brainIdx = idx;
           opt.swapAt = performance.now();
-          brainEl.textContent = brains[idx].label;
+          brainEl.textContent = t(brains[idx].label);
           brainEl.classList.add('flash');
           memEl.classList.add('flash');
           setTimeout(() => { brainEl.classList.remove('flash'); memEl.classList.remove('flash'); }, 650);
@@ -891,10 +900,10 @@ function initPage() {
         const p = parts[idx] || parts[0];
         activeZone = p.zone;
         stageEl.dataset.zone = p.zone;
-        pEl.textContent = p.pillar;
-        sEl.textContent = p.stat;
-        tEl.textContent = p.title;
-        dEl.textContent = p.desc;
+        pEl.textContent = t(p.pillar);
+        sEl.textContent = t(p.stat);
+        tEl.textContent = t(p.title);
+        dEl.textContent = t(p.desc);
         lEl.innerHTML = '';
         for (const f of p.files) {
           const a = document.createElement('a');
@@ -964,4 +973,12 @@ function initPage() {
   if (new URLSearchParams(location.search).has('qa')) window.__bfVoiceQa = { run: runVoiceCommand };
 }
 
-initPage();
+const locale = document.documentElement.dataset.locale;
+if (locale === 'en') {
+  initPage();
+} else {
+  fetch('/i18n/' + locale + '.json')
+    .then(response => response.json())
+    .catch(() => ({}))
+    .then(initPage);
+}
