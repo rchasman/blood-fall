@@ -264,6 +264,13 @@ priv fn agent_tiles_moved_outside(before: [u8], after: [u8], mask: [bool], strid
     false
 }
 
+priv fn agent_scope_changed(mut run: RunState) needs { Clock } {
+    run.scene.clear_lease()
+    run.transcript.recent = []
+    run.transcript.priors_after_ms = Clock.now_ms()
+    run.transcript.live_plan = .None
+}
+
 priv fn Scene.clear_lease(mut scene: Scene) {
     scene.lease = .None
     scene.lease_left = 0
@@ -309,6 +316,16 @@ priv fn agent_snapshot(mut scene: Scene, config: AgentConfig) -> Result<(Snapsho
     }
 }
 
+priv fn turn_force_plan(run: RunState, snap: Snapshot) -> bool {
+    run.turn.force_explore_plan || (run.policy.unattended &&
+        run.turn.schedule == .Once(.Initial) && scene_is_live_canvas(run, snap))
+}
+
+priv fn motion_effort_allowed(run: RunState, snap: Snapshot, config: AgentConfig) -> bool {
+    config.motion_effort != "none" || recent_keyboard_only(run.turn) ||
+        (run.policy.unattended && scene_is_live_canvas(run, snap))
+}
+
 priv fn agent_observe(mut run: RunState, config: AgentConfig) -> Result<Step, Fault> needs { Desktop, Clock, Ui } {
     run.scene.shown_closeup = .None
     Ui.signal(.Look { closeup: false, x: 0.0, y: 0.0 })
@@ -316,7 +333,9 @@ priv fn agent_observe(mut run: RunState, config: AgentConfig) -> Result<Step, Fa
     // A potential veto needs full AX, but cannot commit until we validate the surface.
     if run.scene.regime.pending is .Some(v) && regime_is_veto(v) { run.scene.clear_lease() }
     if run.turn.force_explore_plan || turn_stall_review(run.turn) || run.scene.motion_cooldown > 0 { run.scene.clear_lease() }
-    if config.motion_effort == "none" && !recent_keyboard_only(run.turn) { run.scene.clear_lease() }
+    if run.scene.lease is .Some(leased) && (turn_force_plan(run, leased) || !motion_effort_allowed(run, leased, config)) {
+        run.scene.clear_lease()
+    }
     let (snap, lean) = agent_snapshot(mut run.scene, config)?
     if !run.scene.last_focus.is_empty() && run.scene.last_focus != prompt_focus_key(snap) { turn_clear_exploration(mut run.turn) }
     let planner = turn_is_planner(run.turn)
@@ -326,17 +345,22 @@ priv fn agent_observe(mut run: RunState, config: AgentConfig) -> Result<Step, Fa
     run.transcript.result.place = "${snap.app_name}: ${snap.window_title}"
     let wants = agent_wants_motion(run, lean, snap, config)
     let step = agent_step_new(move event, move snap)
-    step.route = turn_route(wants, lean, run.turn.schedule, run.turn.force_explore_plan)
+    step.route = turn_route(wants, lean, run.turn.schedule, turn_force_plan(run, step.snap))
     if !route_is_motion(step.route) { step.surface = Desktop.surface_key() }
     step.observation_start_ms = start
     .Ok(move step)
 }
 
-priv fn agent_capture(mut step: Step, config: AgentConfig) -> Option<Vec<u8>> needs { Desktop } {
+priv fn agent_capture(mut step: Step, config: AgentConfig, after_ms: u64) -> Option<Vec<u8>> needs { Desktop } {
     step.frame = .None
     let frame = Desktop.capture_frame(if route_is_motion(step.route) { std.num.max(config.capture_max_width, motion_capture_width()) } else { config.capture_max_width },
         if route_is_motion(step.route) { motion_capture_quality() } else { config.jpeg_quality }) catch {
         DesktopError { message, .. } => { step.capture_error = message.clone(); return .None },
+    }
+    // Both the initial capture and the full-width exit capture may hit a stale cache.
+    if after_ms != 0 && frame.captured_ms <= after_ms {
+        step.capture_error = "Frame predates scope change"
+        return .None
     }
     // Never retain probe pixels, even on a lean turn or a full-width recapture.
     let pixels = std.mem.replace(mut frame.motion_luma, .None)
@@ -376,14 +400,14 @@ priv fn agent_wants_motion(run: RunState, lean: bool, snap: Snapshot, config: Ag
     // A partial AX tree cannot go to the web model, even after demotion.
     if lean { return true }
     if run.scene.motion_cooldown > 0 || turn_stall_review(run.turn) || regime_vetoed(run.scene.regime) { return false }
-    if config.motion_effort == "none" && !recent_keyboard_only(run.turn) { return false }
+    if !motion_effort_allowed(run, snap, config) { return false }
     (regime_promoted(run.scene.regime) && motion_route_promoted(snap)) ||
         (run.scene.motion.active && motion_route_eligible(snap))
 }
 
 priv fn agent_prepare_model(mut run: RunState, mut step: Step, config: AgentConfig) needs { Desktop, Ui, Clock } {
     step.ui = step.snap.compact_prompt(config.ax_max_elements)
-    let inline_luma = agent_capture(mut step, config)
+    let inline_luma = agent_capture(mut step, config, run.transcript.priors_after_ms)
     if run.policy.unattended {
         let timers = timer_tokens(step.ui)
         step.countdown = timer_decrease(run.scene.last_timers, timers)
@@ -430,7 +454,7 @@ priv fn agent_prepare_model(mut run: RunState, mut step: Step, config: AgentConf
     let motion = agent_wants_motion(run, lean, step.snap, config)
     let recovered = !run.turn.force_explore_plan && run.turn.schedule is .Sustained(_) && run.turn.progress >= 2
     if recovered { agent_fast(mut run) }
-    step.route = turn_route(motion, lean, run.turn.schedule, run.turn.force_explore_plan)
+    step.route = turn_route(motion, lean, run.turn.schedule, turn_force_plan(run, step.snap))
     run.turn.last_route = step.route
     let route_ok = resolve_decider_route(config, "", config.jev_base_url) != .Off
     if route_ok && !regime_disabled(run.scene.regime) && run.scene.regime.in_flight_id == 0 {
@@ -456,7 +480,7 @@ priv fn agent_prepare_model(mut run: RunState, mut step: Step, config: AgentConf
     if was_motion && !motion {
         if step.surface.is_none() { step.surface = Desktop.surface_key() }
         step.capture_error = ""
-        let _ = agent_capture(mut step, config)
+        let _ = agent_capture(mut step, config, run.transcript.priors_after_ms)
     }
     if step.frame is .Some(f) {
         if !f.jpeg.is_empty() { step.event.source = "vision" }
@@ -472,7 +496,7 @@ priv fn agent_prepare_model(mut run: RunState, mut step: Step, config: AgentConf
     if recovered || route_is_motion(step.route) {
         step.event.escalated = false
         step.event.tier = .Tier2Fast
-        step.event.model = if route_is_motion(step.route) { config.motion_model.clone() } else { config.fast_model.clone() }
+        step.event.model = if route_is_motion(step.route) && !bypass_local_motion(run.turn, config) { config.motion_model.clone() } else { config.fast_model.clone() }
         step.event.escalation_reason = ""
     }
     let route = match step.route { .Motion { .. } => "motion", .Planner => "planner", .Fast => "fast" }

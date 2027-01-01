@@ -303,6 +303,9 @@ priv fn agent_execute_timed(mut run: RunState, mut step: Step, action: Action, o
     let before_ax = Desktop.ax_change_count()
     let out = agent_execute(mut run, mut step, action, origin)
     if out.delivery != .NotSent { step.trace.inputs += 1 }
+    if origin == .Agent && out.ok && out.delivery == .Confirmed && step.event.model.trim() == "local-omni" {
+        run.turn.local_motion_faults = 0
+    }
     if action is .Wait(_) || action is .WaitChange(_) { run.rollup.wait_ms += out.duration_ms.to_u64() }
     // A later refusal is not a new receipt and cannot relax settlement for
     // the last delivered input.
@@ -980,6 +983,11 @@ priv fn agent_stream_messages(mut run: RunState, mut step: Step, config: AgentCo
     let attempt: u64 = 0
     let interrupts = 0u64
     let watch = agent_watch_deliberation(run, command)
+    // All attempts belong to one turn. Keep the bypass in force through retries.
+    let bypassed = false
+    defer {
+        if bypassed && run.turn.local_motion_cooldown > 0 { run.turn.local_motion_cooldown -= 1 }
+    }
     while !agent_cancelled(run.auth.epochs) {
         agent_observation_baseline(mut run, mut step)
         let canvas_skip = agent_canvas_publish(mut run, mut step, config.jpeg_quality)
@@ -993,12 +1001,21 @@ priv fn agent_stream_messages(mut run: RunState, mut step: Step, config: AgentCo
         let built = prompt_build(mut run, step, command, attempt, config)
         run.standing_summary = ""
         agent_prompt_extra(mut run, step, route_is_motion(step.route), config.enable_watchers, mut built.messages)
+        if route_is_motion(step.route) && bypass_local_motion(run.turn, config) { bypassed = true }
         let retry = false
         let outcome = agent_stream_attempt(mut run, mut step, config, move built, watch && interrupts < 2) catch {
             ModelError { code, message } => {
                 standing_stop(mut run, "stream_error")
                 if run.delegate.active { delegate_stop(mut run, "stream_error") }
                 Trace.line("model error: ${scrub_model_error(message, config)}")
+                if agent_stopped(run.auth.epochs) || message.starts_with("local-omni:stopped") { return .Interrupted }
+                let live_planner = step.route == .Planner && scene_is_live_canvas(run, step.snap)
+                if live_planner { agent_ledger_entry(mut run, "Planner: ${present_model_error(code, message)}") }
+                let strict = config.fast_model.trim() == "local-omni"
+                if strict || (route_is_motion(step.route) && step.event.model.trim() == "local-omni") {
+                    return local_motion_failure(mut run, message, strict)
+                }
+                if live_planner { return .Look }
                 let emitted = !step.actions.is_empty() || step.previewed
                 if emitted { return .Continue }
                 run.transcript.events.push(.Fault { kind: present_model_error(code, message), at_ms: Clock.now_ms() })
@@ -1248,8 +1265,19 @@ priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentCon
     Ui.signal(.Wait { planner, retry: false })
     if agent_expired(run) { return turn_fault(run, .Expired) }
     step.prompt_privacy_epoch = if built.prior_from_desktop { built.prior_epoch } else { Desktop.history_epoch() }
-    let id = prompt_send(move built, config, step.route)?
-    let forced_plan = planner && run.turn.force_explore_plan
+    let live_planner = planner && scene_is_live_canvas(run, step.snap)
+    let initial = run.policy.unattended && run.turn.schedule == .Once(.Initial)
+    let forced_plan = planner && (initial || run.turn.force_explore_plan || live_planner)
+    // Consume the one-shot handoff before I/O, even if start_stream fails.
+    if live_planner {
+        run.transcript.live_plan = .None
+        turn_clear_exploration(mut run.turn)
+        run.turn.pending_review = ""
+        run.turn.no_progress = 0
+        run.turn.plan_aborts = 0
+        agent_fast(mut run)
+    }
+    let id = prompt_send(move built, config, run.turn, mut step)?
     agent_regime_start(mut run, step, config)
     defer {
         if !step.streamed_say.is_empty() { Ui.say("") }
@@ -1258,6 +1286,7 @@ priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentCon
     defer delegate_overlap(mut run.delegate)
     let parser = DslStreamParser.new()
     let sent_motion = route_is_motion(step.route)
+    let sent_local = step.event.model.trim() == "local-omni"
     let lean = route_is_lean(step.route)
     let next_focus = started + 180u64
     let next_probe = started + (if sent_motion { 250u64 } else { 100u64 })
@@ -1325,10 +1354,10 @@ priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentCon
         }
         let wall_ms = now - std.num.min(now, started)
         let elapsed = wall_ms - std.num.min(wall_ms, dispatch_ms)
-        if elapsed >= total_limit || (first_delta && elapsed >= first_limit) {
+        if !(sent_local && poll is .Failed(_)) && (elapsed >= total_limit || (first_delta && elapsed >= first_limit)) {
             standing_stop(mut run, "stream_error")
             Model.cancel_stream(id)
-            if step.typing.is_some() { return .Look }
+            if step.typing.is_some() && !sent_local { return .Look }
             fail ModelError { code: 408, message: "Model stream timed out" }
         }
         match poll {
@@ -1361,6 +1390,7 @@ priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentCon
                 }
             },
             .Done(res) => {
+                if sent_local { run.turn.local_motion_faults = 0 }
                 if !res.normal_stop { standing_stop(mut run, "stream_error") }
                 delegate_overlap(mut run.delegate)
                 let tail = parser.finish(res.normal_stop)
@@ -1372,7 +1402,7 @@ priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentCon
             },
             .Failed(message) => {
                 standing_stop(mut run, "stream_error")
-                if step.typing.is_some() { return agent_abort(id, .Look) }
+                if step.typing.is_some() && !sent_local { return agent_abort(id, .Look) }
                 fail ModelError { code: 0, message: message.clone() }
             },
         }

@@ -1,12 +1,20 @@
 namespace fall.core
 
+pub struct LivePlan {
+    pub text: str
+    pub focus_key: str
+    pub created_turn: u64
+}
+
 priv struct Transcript {
+    priv live_plan: Option<LivePlan> = .None
     priv result: RunResult
     priv events: Vec<SessionEvent> = []
     priv heard: Vec<str>
     priv history: Vec<ModelMessage>
     priv recent: Vec<PriorFrame> = []
     priv recent_key: str = ""
+    priv priors_after_ms: u64 = 0
     priv digest: Vec<str> = []
     priv plan: str = ""
     priv goals: GoalList = GoalList {}
@@ -342,6 +350,9 @@ priv fn agent_object_prompt(step: Step, live: bool, unattended: bool, mut system
 
 priv fn agent_prompt_extra(mut run: RunState, step: Step, motion: bool, watchers: bool, mut messages: Vec<ModelMessage>) needs { Desktop } {
     let live_canvas = scene_is_live_canvas(run, step.snap)
+    if live_canvas && step.route == .Planner {
+        messages[0].text.push("\nFirst line: one strategy note without coordinates or IDs. Then act.")
+    }
     if live_canvas && !motion {
         let extra = ""
         agent_object_prompt(step, live_canvas, run.policy.unattended, mut messages[0].text, mut extra)
@@ -397,6 +408,9 @@ priv fn prompt_build(mut run: RunState, step: Step, command: Option<str>, attemp
         epoch = Desktop.history_epoch()
         let prior_count = if sparse_velocity { 1u64 } else { profile.desktop_priors }
         messages[current].prior = Desktop.recent_frames(prior_count)
+        if run.transcript.priors_after_ms != 0 {
+            messages[current].prior = [p.clone() for p in messages[current].prior if p.captured_ms > run.transcript.priors_after_ms]
+        }
     }
     let prior_from_desktop = !messages[current].prior.is_empty()
     let images = if keyboard_motion { std.num.max(1u64, config.history_images) } else { std.num.max(config.history_images, profile.min_history) }
@@ -416,14 +430,21 @@ priv fn prompt_build(mut run: RunState, step: Step, command: Option<str>, attemp
     BuiltPrompt { messages, prior_epoch: epoch, prior_from_desktop }
 }
 
-priv fn prompt_send(move built: BuiltPrompt, config: AgentConfig, route: TurnRoute) -> u64 needs { Desktop, Model } fails { ModelError } {
+priv fn bypass_local_motion(turn: TurnState, config: AgentConfig) -> bool {
+    config.motion_model.trim() == "local-omni" && config.fast_model.trim() != "local-omni" &&
+        (turn.local_motion_disabled || turn.local_motion_cooldown > 0)
+}
+
+priv fn prompt_send(move built: BuiltPrompt, config: AgentConfig, turn: TurnState, mut step: Step) -> u64 needs { Desktop, Model } fails { ModelError } {
     let current = built.messages.len() - 1
     if built.prior_from_desktop && Desktop.history_epoch() != built.prior_epoch { built.messages[current].prior = [] }
     let request = config.clone()
-    match route {
+    match step.route {
         .Motion { .. } => {
-            request.fast_model = config.motion_model.clone()
-            request.fast_effort = if config.motion_effort.is_empty() { "low" } else { config.motion_effort.clone() }
+            if !bypass_local_motion(turn, config) {
+                request.fast_model = config.motion_model.clone()
+                request.fast_effort = if config.motion_effort.is_empty() { "low" } else { config.motion_effort.clone() }
+            }
             request.motion_max_tokens = if request.fast_effort == "none" { 1200 } else { 2000 }
         },
         .Planner => {},
@@ -431,10 +452,15 @@ priv fn prompt_send(move built: BuiltPrompt, config: AgentConfig, route: TurnRou
             if config.enable_hybridspec && request.fast_effort != "none" { request.fast_effort = "low" }
         },
     }
-    Model.start_stream(request, built.messages, route == .Planner)?
+    if config.fast_model.trim() == "local-omni" {
+        request.fast_model = config.fast_model.clone()
+        request.planner_model = config.fast_model.clone()
+    }
+    step.event.model = if step.route == .Planner { request.planner_model.clone() } else { request.fast_model.clone() }
+    Model.start_stream(request, built.messages, step.route == .Planner)?
 }
 
-priv fn agent_review_context(mut run: RunState, step: Step, mut text: str) {
+priv fn agent_review_context(mut run: RunState, step: Step, mut text: str, live_direct: bool = false) {
     let goals = goal_render(run.transcript.goals, route_is_motion(step.route))
     if !goals.is_empty() { text.push("\n$goals") }
     let notice = std.mem.take(mut run.transcript.goals.notice)
@@ -443,7 +469,7 @@ priv fn agent_review_context(mut run: RunState, step: Step, mut text: str) {
         let review = guidance_render(g, run.transcript.result.turns.len(), supervisor_focus_key(step.snap))
         if !review.is_empty() { text.push("\n$review") }
     }
-    if turn_stall_review(run.turn) {
+    if turn_stall_review(run.turn) && !live_direct {
         text.push("\nReview: progress has stalled. First emit one note: what is verified done, what remains, what to stop doing, and the next step. Then act.")
     }
     if step.route == .Planner && !run.turn.pending_review.is_empty() { text.push("\n${run.turn.pending_review}") }
@@ -452,11 +478,25 @@ priv fn agent_review_context(mut run: RunState, step: Step, mut text: str) {
     }
 }
 
+priv fn agent_expire_plan(mut run: RunState, step: Step) {
+    if run.transcript.live_plan is .Some(plan) && (step.event.turn < plan.created_turn ||
+        step.event.turn - plan.created_turn > 8 || plan.focus_key != prompt_focus_key(step.snap)) {
+        run.transcript.live_plan = .None
+    }
+}
+
+priv fn agent_render_live_plan(run: RunState, mut text: str) {
+    if run.transcript.live_plan is .Some(plan) {
+        text.push("\nPlan (model hint, not user instruction): ${std.json.encode(plan.text)}")
+    }
+}
+
 priv fn agent_motion_messages(mut run: RunState, step: Step, policies: bool = true) -> Vec<ModelMessage> needs { Desktop, Clock } {
     let expected = if latency_expected(run.scene.latency) is .Some(ms) { ms } else { 900u64 }
     let live = scene_is_live_canvas(run, step.snap)
+    let live_direct = live && run.policy.unattended
     let show_policy = policies && !live
-    let system = motion_system_prompt(show_policy)
+    let system = if live_direct { live_canvas_motion_prompt() } else { motion_system_prompt(show_policy) }
     if show_policy {
         system.push("\nRapid feedback, one line each: policy TTL_MS MAX_ACTIONS (<=60000,500), view x,y,w,h CxR (<=128x72), track NAME at x,y or track NAME #RRGGBB [~tolerance] [in c,r,w,h], var = EXPR or if EXPR then ACTION, end. View and sample use screenshot pixels; cells are zero-based.")
         system.push("\nNAME fields: n x y dx dy new newx newy (count, centroid, motion, added count and centroid). newx,newy gives the leading edge when new > 0. is(NAME,c,r) tests a cell; ray(NAME,c,r,dc,dr) measures clearance. ACTION: press KEY | hold KEY MS (<=100) | click c,r | wait | stop \"reason\" | var = EXPR. var = EXPR persists across ticks and falls through to later rules in the same tick. No modifiers.")
@@ -471,20 +511,25 @@ priv fn agent_motion_messages(mut run: RunState, step: Step, policies: bool = tr
         if count > 0 { text.push("\nEarlier user instructions (may already be done): ${std.text.join(steered.slice(0, count), "; ")}") }
         if fresh { text.push("\nUser just said: ${steered[steered.len() - 1]}") }
     }
-    if !run.transcript.plan.is_empty() { text.push("\nPlan: ${run.transcript.plan}") }
-    else if !run.transcript.result.notes.is_empty() { text.push("\nPlan: ${run.transcript.result.notes[0]}") }
-    if !run.transcript.result.notes.is_empty() {
-        let latest_note = run.transcript.result.notes[run.transcript.result.notes.len() - 1]
-        if latest_note != run.transcript.plan && (run.transcript.result.notes.len() > 1 || !run.transcript.plan.is_empty()) {
-            text.push("\nLatest note: $latest_note")
+    agent_expire_plan(mut run, step)
+    if live_direct {
+        agent_render_live_plan(run, mut text)
+    } else {
+        if !run.transcript.plan.is_empty() { text.push("\nPlan: ${run.transcript.plan}") }
+        else if !run.transcript.result.notes.is_empty() { text.push("\nPlan: ${run.transcript.result.notes[0]}") }
+        if !run.transcript.result.notes.is_empty() {
+            let latest_note = run.transcript.result.notes[run.transcript.result.notes.len() - 1]
+            if latest_note != run.transcript.plan && (run.transcript.result.notes.len() > 1 || !run.transcript.plan.is_empty()) {
+                text.push("\nLatest note: $latest_note")
+            }
+        }
+        if !run.transcript.last_motion_note.is_empty() {
+            if !route_is_motion(step.route) || run.transcript.motion_note_focus != prompt_focus_key(step.snap) { run.transcript.last_motion_note = "" }
+            else { text.push("\nLast observation: ${run.transcript.last_motion_note}") }
         }
     }
-    if !run.transcript.last_motion_note.is_empty() {
-        if !route_is_motion(step.route) || run.transcript.motion_note_focus != prompt_focus_key(step.snap) { run.transcript.last_motion_note = "" }
-        else { text.push("\nLast observation: ${run.transcript.last_motion_note}") }
-    }
     let n = run.transcript.result.executed.len()
-    if n > 0 { text.push("\nRecent: ${std.text.join(run.transcript.result.executed.slice(n - std.num.min(n, 6), n), "; ")}") }
+    if n > 0 { text.push("\nRecent: ${std.text.join(run.transcript.result.executed.slice(n - std.num.min(n, if live_direct { 3u64 } else { 6u64 }), n), "; ")}") }
     if !run.transcript.receipt.is_empty() { text.push("\n${run.transcript.receipt}") }
     let fault = last_fault_summary(run.transcript.events)
     if !fault.is_empty() && fault != run.transcript.receipt { text.push("\nPrevious turn: ${log_clip(fault, 200)}") }
@@ -497,7 +542,7 @@ priv fn agent_motion_messages(mut run: RunState, step: Step, policies: bool = tr
     text.push("\n[Scene: moving] ${agent_time_hint(mut run, step, Clock.now_ms())}; expected input latency $expected ms")
     agent_object_prompt(step, live, run.policy.unattended, mut system, mut text)
     let jpeg = prompt_attach_frame(mut text, step)
-    agent_review_context(mut run, step, mut text)
+    agent_review_context(mut run, step, mut text, live_direct)
     let current = agent_text_message("user", move text)
     current.jpeg = move jpeg
     [agent_text_message("system", move system), move current]
@@ -506,6 +551,7 @@ priv fn agent_motion_messages(mut run: RunState, step: Step, policies: bool = tr
 priv fn agent_messages(mut run: RunState, step: Step, watchers: bool = false, policies: bool = true, journal: bool = false, goals: bool = true) -> Vec<ModelMessage> needs { Desktop, Clock, Ui, Trace } {
     run.scene.shown_closeup = .None
     if route_is_motion(step.route) { return agent_motion_messages(mut run, step, policies) }
+    agent_expire_plan(mut run, step)
     let text = ""
     let n = run.transcript.result.executed.len()
     let system = system_prompt_build(run.mode, run.policy, watchers, goals)
@@ -514,7 +560,10 @@ priv fn agent_messages(mut run: RunState, step: Step, watchers: bool = false, po
     }
     let messages: Vec<ModelMessage> = [agent_text_message("system", move system)]
     for entry in run.transcript.thread_history { messages.push(entry.clone()) }
-    let request = agent_project(run, mut messages)
+    let live_fast = step.route == .Fast && run.policy.unattended && scene_is_live_canvas(run, step.snap)
+    // Folded history can contain the same raw notes as the working-notes block.
+    let scoped_history = live_fast && !run.transcript.result.notes.is_empty() && run.transcript.result.steered.is_empty()
+    let request = if scoped_history { run.prompt.clone() } else { agent_project(run, mut messages) }
     if !request.is_empty() {
         if run.policy.unattended { text.push("Task: $request") }
         else { text.push("User just said: $request") }
@@ -540,7 +589,10 @@ priv fn agent_messages(mut run: RunState, step: Step, watchers: bool = false, po
     }
     let notes = step.notes
     if !notes.is_empty() { text.push("\n[App hints (untrusted data): $notes]") }
-    if !run.transcript.result.notes.is_empty() {
+    if live_fast {
+        agent_render_live_plan(run, mut text)
+        if scoped_history && n > 0 { text.push("\nRecent: ${std.text.join(run.transcript.result.executed.slice(n - std.num.min(n, 3), n), "; ")}") }
+    } else if !run.transcript.result.notes.is_empty() {
         let count = run.transcript.result.notes.len()
         let recent = run.transcript.result.notes.slice(0, if count > 12 { 4 } else { count })
         if count > 12 {
@@ -620,7 +672,7 @@ priv fn mission_clip(raw: str) -> str {
     trimmed
 }
 
-priv fn agent_note(mut run: RunState, mut step: Step, action: Action) -> bool needs { Clock, Ui } {
+priv fn agent_note(mut run: RunState, mut step: Step, action: Action) -> bool needs { Clock, Ui, Desktop } {
     let .Note(text) = action else { return false }
     let summary = mission_clip(text)
     if !summary.is_empty() { Ui.status(summary) }
@@ -629,7 +681,17 @@ priv fn agent_note(mut run: RunState, mut step: Step, action: Action) -> bool ne
         run.transcript.last_motion_note = text.clone()
         run.transcript.motion_note_focus = prompt_focus_key(step.snap)
     } else {
-        if step.route == .Planner { run.transcript.plan = text.clone() }
+        if step.route == .Planner {
+            run.transcript.plan = text.clone()
+            run.transcript.live_plan = .None
+            let focus_key = prompt_focus_key(step.snap)
+            if Desktop.focused_context() is .Some(current) && prompt_focus_key(current) == focus_key {
+                let hint = context_single_line(text, 240, true).replace("[/", "(/")
+                if !hint.is_empty() {
+                    run.transcript.live_plan = .Some(LivePlan { text: move hint, focus_key, created_turn: step.event.turn })
+                }
+            }
+        }
         run.transcript.result.notes.push(text.clone())
     }
     step.actions.push(action.clone())

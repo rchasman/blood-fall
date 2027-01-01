@@ -65,6 +65,8 @@ priv struct LocalOmniMailbox {
     wake: std.sync.Sink<bool>
     stopped: bool = false
     dead: bool = false
+    last_invalid_reason: str = "local-omni:cancelled"
+    invalidated: Map<u64, str> = Map.new<u64, str>()
     vision_epoch: u64 = 0
     stop_epoch: u64 = 0
     caller_epoch: u64 = 0
@@ -94,7 +96,10 @@ priv fn local_omni_vision_epoch() -> u64 needs { InputSystem } {
     rt.with_pool() { stream_with(rt) { mut state => state.vision_epoch } }
 }
 
-priv fn local_omni_invalidate(mut state: LocalOmniMailbox) {
+priv fn local_omni_invalidate(mut state: LocalOmniMailbox, reason: str) {
+    state.last_invalid_reason = reason.clone()
+    // Preserve each outstanding stream's terminal reason across later purges.
+    for id in state.streams.keys_view() { state.invalidated.insert(id, state.last_invalid_reason.clone()) }
     state.pending = .None
     state.streams = Map.new<u64, Vec<fall.core.StreamPoll>>()
     state.purge_requested_epoch += 1
@@ -105,16 +110,17 @@ pub fn LocalOmniHandle.request_purge(h: LocalOmniHandle, epoch: u64) {
     std.sync.Shared.with_mutex(h.box) { mut state =>
         if epoch > state.caller_epoch {
             state.caller_epoch = epoch
-            local_omni_invalidate(mut state)
+            local_omni_invalidate(mut state, "local-omni:scope_changed")
         }
     }
 }
 
 priv fn local_omni_observe(mut state: LocalOmniMailbox, vision: u64, stop: u64) {
     if vision > state.vision_epoch || stop > state.stop_epoch {
+        let reason = if stop > state.stop_epoch { "local-omni:stopped" } else { "local-omni:scope_changed" }
         state.vision_epoch = std.num.max(state.vision_epoch, vision)
         state.stop_epoch = std.num.max(state.stop_epoch, stop)
-        local_omni_invalidate(mut state)
+        local_omni_invalidate(mut state, reason)
     }
 }
 
@@ -126,18 +132,22 @@ priv fn local_omni_check_privacy(h: LocalOmniHandle) needs { InputSystem, std.Un
 
 priv fn local_omni_submit(h: LocalOmniHandle, messages: Vec<fall.core.ModelMessage>, budget: u64, vision: u64, stop: u64) -> u64 fails { fall.core.ModelError } {
     let input = messages.clone()
-    let id = std.sync.Shared.with_mutex(h.box) { mut state =>
+    let (id, reason) = std.sync.Shared.with_mutex(h.box) { mut state =>
         local_omni_observe(mut state, vision, stop)
-        if state.stopped || state.dead || state.pending.is_some() || state.counter == LOCAL_OMNI_BIT - 1 { 0u64 } else {
+        if state.stopped || state.dead || state.counter == LOCAL_OMNI_BIT - 1 { (0u64, "local-omni:dead") }
+        else if stop < state.stop_epoch { (0u64, "local-omni:stopped") }
+        else if vision < state.vision_epoch { (0u64, "local-omni:scope_changed") }
+        else if state.pending.is_some() { (0u64, "local-omni:busy") }
+        else {
             state.counter += 1
             let key = LOCAL_OMNI_BIT | state.counter
             state.pending = .Some(LocalOmniJob { id: key, messages: move input, budget })
             state.streams.insert(key, [])
             let _ = state.wake.try_send(true)
-            key
+            (key, "")
         }
     }
-    if id == 0 { fail fall.core.ModelError { code: -1, message: "Local-omni worker busy, closed or unavailable" } }
+    if id == 0 { fail fall.core.ModelError { code: -1, message: move reason } }
     id
 }
 
@@ -162,7 +172,8 @@ priv fn local_omni_poll(h: LocalOmniHandle, id: u64) -> fall.core.StreamPoll nee
             let event: fall.core.StreamPoll = events.remove(0) ?? .Delta("")
             if event is .Delta(_) { state.streams.insert(id, move events) }
             move event
-        } else { fall.core.StreamPoll.Failed("Inactive local-omni stream") }
+        } else if state.invalidated.remove(id) is .Some(reason) { fall.core.StreamPoll.Failed(move reason) }
+        else { fall.core.StreamPoll.Failed("local-omni:cancelled") }
     } ?? .Delta("")
 }
 
@@ -199,6 +210,7 @@ pub layer Model.LocalOmni(handle: view LocalOmniHandle, strict_local: bool): fal
         if !strict_local && (stream_id & LOCAL_OMNI_BIT) == 0 { fall.core.Model.cancel_stream(stream_id); return }
         std.sync.Shared.with_mutex(handle.box) { mut state =>
             let _ = state.streams.remove(stream_id)
+            let _ = state.invalidated.remove(stream_id)
             if state.pending is .Some(job) && job.id == stream_id { state.pending = .None }
         }
     }
@@ -340,7 +352,7 @@ priv fn local_omni_purge(mut w: DuplexWorker, mut s: LocalOmniSession, h: LocalO
     } else {
         std.sync.Shared.with_mutex(h.box) { mut state =>
             state.dead = true
-            local_omni_invalidate(mut state)
+            local_omni_invalidate(mut state, "local-omni:dead")
         }
     }
 }
@@ -396,21 +408,21 @@ priv fn local_omni_prefix(mut w: DuplexWorker, mut s: LocalOmniSession, h: Local
 
 priv fn local_omni_turn(mut w: DuplexWorker, mut s: LocalOmniSession, h: LocalOmniHandle, job: LocalOmniJob) -> fall.core.StreamPoll needs { DuplexWorkerSystem, CaptureSystem, std.Unsafe } {
     let started = sys_now_ms()
-    let p = local_omni_prompt(s, job.messages) ?? return .Failed("Invalid local-omni chat messages")
+    let p = local_omni_prompt(s, job.messages) ?? return .Failed("local-omni:fault: Invalid chat messages")
     let timing = LocalOmniTiming { dynamic_tokens: p.tokens.len() + p.images.len() * 64, restored: p.system == s.prefix }
     let total = p.system.len() + timing.dynamic_tokens
-    if total >= s.capacity { return .Failed("Local-omni context capacity exceeded") }
+    if total >= s.capacity { return .Failed("local-omni:fault: context capacity exceeded") }
     let budget = std.num.min(job.budget, s.capacity - total)
-    if !local_omni_live(h, job.id) || !local_omni_prefix(mut w, mut s, h, job.id, p.system) { return .Failed("Local-omni system checkpoint failed") }
+    if !local_omni_live(h, job.id) || !local_omni_prefix(mut w, mut s, h, job.id, p.system) { return .Failed("local-omni:fault: system checkpoint failed") }
     let at = 0u64
     for (offset, jpeg) in p.images {
-        if !local_omni_replay(mut w, mut s, h, job.id, p.tokens[at..offset]) { return .Failed("Local-omni image prefix failed") }
-        if !local_omni_live(h, job.id) { return .Failed("Cancelled") }
+        if !local_omni_replay(mut w, mut s, h, job.id, p.tokens[at..offset]) { return .Failed("local-omni:fault: image prefix failed") }
+        if !local_omni_live(h, job.id) { return .Failed("local-omni:cancelled") }
         let before = sys_now_ms()
-        let pixels = capture_jpeg_to_rgb_448(jpeg) ?? return .Failed("Invalid local-omni JPEG")
+        let pixels = capture_jpeg_to_rgb_448(jpeg) ?? return .Failed("local-omni:fault: Invalid JPEG")
         if !local_omni_live(h, job.id) {
             std.mem.volatile_zero_slice(mut pixels)
-            return .Failed("Cancelled")
+            return .Failed("local-omni:cancelled")
         }
         s.seq += 1
         let request: fall.core.DuplexIpcRequest = .IngestVisionFrame { slot_generation: s.generation, privacy_epoch: s.epoch, seq: s.seq,
@@ -418,7 +430,7 @@ priv fn local_omni_turn(mut w: DuplexWorker, mut s: LocalOmniSession, h: LocalOm
         let .Some(.MediaIngested { injected_tokens: 64, skipped_unchanged: false, .. }) = duplex_worker_exchange_full(mut w, move request)
             else {
                 local_omni_purge(mut w, mut s, h)
-                return .Failed("Local-omni vision ingestion failed")
+                return .Failed("local-omni:fault: vision ingestion failed")
             }
         timing.vision_ms += sys_now_ms() - before
         at = offset
@@ -426,7 +438,7 @@ priv fn local_omni_turn(mut w: DuplexWorker, mut s: LocalOmniSession, h: LocalOm
     // Only continuation slices accept an empty prompt. Seed generation with
     // the last prefix token, without replaying it twice.
     let last = p.tokens.len() - 1
-    if !local_omni_replay(mut w, mut s, h, job.id, p.tokens[at..last]) { return .Failed("Local-omni prefill failed") }
+    if !local_omni_replay(mut w, mut s, h, job.id, p.tokens[at..last]) { return .Failed("local-omni:fault: prefill failed") }
     let decode = sys_now_ms()
     timing.prefill_ms = decode - started - timing.vision_ms
     let seed: Vec<u32> = [p.tokens[last]]
@@ -434,23 +446,23 @@ priv fn local_omni_turn(mut w: DuplexWorker, mut s: LocalOmniSession, h: LocalOm
     let output = LocalOmniOutput {}
     let normal = false
     while generated < budget {
-        if !local_omni_live(h, job.id) { return .Failed("Cancelled") }
+        if !local_omni_live(h, job.id) { return .Failed("local-omni:cancelled") }
         s.seq += 1
         let limit = std.num.min(32u64, budget - generated)
         let .Some(.SlotProposal { text, context_tokens, finish_reason, .. }) = w.step_slot(s.generation, s.seq, s.epoch, DUPLEX_PHASE_RAW_DSL, limit.to_u32(), std.mem.take(mut seed))
             else {
                 local_omni_purge(mut w, mut s, h)
-                return .Failed("Local-omni decode failed")
+                return .Failed("local-omni:fault: decode failed")
             }
         if context_tokens < total + generated || context_tokens > total + generated + limit {
             local_omni_purge(mut w, mut s, h)
-            return .Failed("Invalid local-omni token count")
+            return .Failed("local-omni:fault: Invalid token count")
         }
         if finish_reason == .MaxTokens && context_tokens == total + generated {
             local_omni_purge(mut w, mut s, h)
-            return .Failed("Local-omni decode stalled")
+            return .Failed("local-omni:fault: decode stalled")
         }
-        if !local_omni_live(h, job.id) { return .Failed("Cancelled") }
+        if !local_omni_live(h, job.id) { return .Failed("local-omni:cancelled") }
         generated = context_tokens - total
         normal = finish_reason == .Eos
         let delta = local_omni_lines(mut output, text, normal)
@@ -485,9 +497,7 @@ priv fn local_omni_finish(move result: (DuplexWorker, u64)) needs { DuplexWorker
 pub fn LocalOmniHost.close(move h: LocalOmniHost) needs { DuplexWorkerSystem } {
     std.sync.Shared.with_mutex(h.handle.box) { mut state =>
         state.stopped = true
-        state.pending = .None
-        state.streams = Map.new<u64, Vec<fall.core.StreamPoll>>()
-        let _ = state.wake.try_send(true)
+        local_omni_invalidate(mut state, "local-omni:dead")
     }
     let worker = std.sys.Thread.join(move h.thread)
     local_omni_release(move h.handle)
