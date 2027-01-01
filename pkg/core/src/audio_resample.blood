@@ -1,0 +1,159 @@
+namespace fall.core
+
+priv const RESAMPLE_RADIUS: u64 = 16
+priv const RESAMPLE_TAPS: u64 = 2 * RESAMPLE_RADIUS
+
+pub struct AudioResampler {
+    in_rate: u32
+    up: u64
+    down: u64
+    phase: u64 = 0
+    buffered: u64 = 0
+    cursor: u64 = 0
+    delay: Vec<f32>
+    weights: Vec<f64>
+}
+
+priv fn resample_gcd(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0 {
+        let remainder = x % y
+        x = y
+        y = remainder
+    }
+    x
+}
+
+// One Blackman-windowed sinc per fractional input position. The ring spans
+// offsets -15..16 from the integer center. Normalize each row for unity DC.
+priv fn resample_weights(up: u64, down: u64) -> Vec<f64> {
+    if up == down { return [] }
+    let pi = 3.141592653589793
+    // Leave a transition band below the output Nyquist when downsampling.
+    let cutoff = if up < down { 0.9 * up.to_f64() / down.to_f64() } else { 1.0 }
+    let weights = Vec.with_capacity<f64>(up * RESAMPLE_TAPS)
+    for phase in 0..up {
+        let center = (RESAMPLE_RADIUS - 1).to_f64() + phase.to_f64() / up.to_f64()
+        let start = weights.len()
+        let total = 0.0
+        for tap in 0..RESAMPLE_TAPS {
+            let x = pi * (tap.to_f64() - center)
+            let angle = x / RESAMPLE_RADIUS.to_f64()
+            let window = 0.42 + 0.5 * angle.cos() + 0.08 * (2.0 * angle).cos()
+            let sinc = if x == 0.0 { cutoff } else { (cutoff * x).sin() / x }
+            weights.push(window * sinc)
+            total += window * sinc
+        }
+        for i in start..weights.len() { weights.items.set(i, weights[i] / total) }
+    }
+    weights
+}
+
+pub fn AudioResampler.new(in_rate: u32, out_rate: u32) -> Option<AudioResampler> {
+    if in_rate < 8_000 || out_rate < 8_000 || in_rate > 192_000 || out_rate > 192_000 { return .None }
+    let divisor = resample_gcd(in_rate.to_u64(), out_rate.to_u64())
+    let up = out_rate.to_u64() / divisor
+    let down = in_rate.to_u64() / divisor
+    .Some(AudioResampler { in_rate, up, down, delay: Vec.filled(RESAMPLE_TAPS, 0.0f32), weights: resample_weights(up, down) })
+}
+
+// Only the output route can change mid-utterance. Phase is a distance in
+// source frames measured in 1/up ticks, not a fraction of the output period.
+pub fn AudioResampler.retarget(mut r: AudioResampler, in_rate: u32, out_rate: u32) -> bool {
+    if in_rate != r.in_rate { return false }
+    let .Some(next) = AudioResampler.new(in_rate, out_rate) else { return false }
+    next.phase = r.phase * next.up / r.up
+    next.buffered = r.buffered
+    next.cursor = r.cursor
+    for i in 0..RESAMPLE_TAPS { next.delay.items.set(i, r.delay[i]) }
+    r.purge()
+    r = move next
+    true
+}
+
+// Reserve a full lookahead in output frames, independent of the current phase.
+pub fn AudioResampler.tail_headroom(r: AudioResampler) -> u64 {
+    (RESAMPLE_RADIUS * r.up + r.down - 1) / r.down
+}
+
+// Each available input center supplies `up` ticks. The next output is `phase`
+// ticks from that center, then every `down` ticks. Divide before multiplying
+// so even a large reservation cannot wrap around to a small frame count.
+pub fn AudioResampler.output_frames(r: AudioResampler, input_frames: u64, finishing: bool) -> u64 {
+    if r.up == r.down && r.buffered == 0 { return input_frames }
+    let withheld = if finishing { 0u64 } else { std.num.min(input_frames, RESAMPLE_RADIUS - r.buffered) }
+    let ready = input_frames - withheld
+    let tail = if finishing { r.buffered } else { 0u64 }
+    // A faster route may inherit a wait longer than one new output period.
+    // Count the first output separately, then whole periods through the end.
+    let first = r.phase / r.up + 1
+    let used = std.num.min(ready, first)
+    let needed = first - used
+    if needed > tail { return 0 }
+    let cycles = (ready - used) / r.down
+    let centers = (ready - used) % r.down + (tail - needed) + 1
+    let ticks = centers * r.up - 1 - r.phase % r.up
+    let extra = 1 + ticks / r.down
+    if cycles > (std.u64.MAX - extra) / r.up { return std.u64.MAX }
+    cycles * r.up + extra
+}
+
+priv fn AudioResampler.store(mut r: AudioResampler, sample: f32) {
+    r.delay.items.set(r.cursor, sample)
+    r.cursor = (r.cursor + 1) % RESAMPLE_TAPS
+}
+
+priv fn AudioResampler.filtered(r: AudioResampler) -> f32 {
+    // An identity route with outstanding lookahead must still read the delay.
+    if r.up == r.down { return r.delay[(r.cursor + RESAMPLE_RADIUS - 1) % RESAMPLE_TAPS] }
+    let row = r.phase * RESAMPLE_TAPS
+    let sum = 0.0
+    for tap in 0..RESAMPLE_TAPS {
+        let index = (r.cursor + tap) % RESAMPLE_TAPS
+        sum += r.delay[index].to_f64() * r.weights[row + tap]
+    }
+    sum.to_f32()
+}
+
+priv fn AudioResampler.advance(mut r: AudioResampler, sample: f32, mut out: Vec<f32>) {
+    r.store(sample)
+    if r.buffered < RESAMPLE_RADIUS {
+        r.buffered += 1
+        return
+    }
+    while r.phase < r.up {
+        out.push(r.filtered())
+        r.phase += r.down
+    }
+    r.phase -= r.up
+}
+
+pub fn AudioResampler.push(mut r: AudioResampler, pcm: [f32]) -> Vec<f32> {
+    if r.up == r.down && r.buffered == 0 {
+        // Keep only the history a later filtered route will need.
+        let start = pcm.len() - std.num.min(pcm.len(), RESAMPLE_RADIUS)
+        for i in start..pcm.len() { r.store(pcm[i]) }
+        return [sample for sample in pcm]
+    }
+    let out = Vec.with_capacity<f32>(r.output_frames(pcm.len(), false))
+    for sample in pcm { r.advance(sample, mut out) }
+    out
+}
+
+pub fn AudioResampler.purge(mut r: AudioResampler) {
+    for i in 0..RESAMPLE_TAPS { r.delay.items.set(i, 0.0) }
+    r.cursor = 0
+    r.buffered = 0
+    r.phase = 0
+}
+
+// Zero-pad only the lookahead. At a fixed rate the complete utterance has
+// ceil(input_frames * up / down) samples, with no added filter latency.
+pub fn AudioResampler.finish(mut r: AudioResampler) -> Vec<f32> {
+    if r.buffered == 0 { r.purge(); return [] }
+    let out = Vec.with_capacity<f32>(r.output_frames(0, true))
+    for _ in 0..RESAMPLE_RADIUS { r.advance(0.0, mut out) }
+    r.purge()
+    out
+}

@@ -177,6 +177,367 @@ test "speech flush clears duplex playback and privacy invalidates speech even du
     } }
 }
 
+test "speech native rejects non-duplex capture without committing the utterance" {
+    provide { std.Unsafe } { provide { UiSystem } {
+        let ctx = audio_allocate(true)
+        assert ctx != 0
+        defer audio_free(ctx)
+        let id = audio_test_capture(ctx, false)
+        defer audio_test_retire(id)
+        let live = SpeechLive { stage: SpeechStage { enabled: true }, capture_id: id }
+        assert live.bind_native(1, "no speaker", 24000, 0, .{}, 1).is_none()
+        assert !live.stage.speaking() && live.stage.last_spoken_text.is_empty()
+    } }
+}
+
+test "speech native rejects a 241st scalar rather than dropping the echo suffix" {
+    provide { std.Unsafe } { provide { UiSystem } {
+        let ctx = audio_allocate(true)
+        assert ctx != 0
+        defer audio_free(ctx)
+        let id = audio_test_capture(ctx, true)
+        defer audio_test_retire(id)
+        let live = SpeechLive { stage: SpeechStage { enabled: true }, capture_id: id }
+        let text = ""
+        for _ in 0..240 { text.push("é") }
+        assert live.bind_native(1, "${text}x", 24000, 0, .{}, 1).is_none()
+        assert !live.stage.speaking() && live.stage.next_id == 1
+        assert live.bind_native(2, text, 24000, 0, .{}, 2).is_some()
+        assert live.stage.last_spoken_text == text
+    } }
+}
+
+test "speech native drain uses exact device frames, backpressures and waits for real render" {
+    provide { std.Unsafe } { provide { UiSystem } {
+        let ctx = audio_allocate(true)
+        assert ctx != 0
+        defer audio_free(ctx)
+        let id = audio_test_capture(ctx, true)
+        defer audio_test_retire(id)
+        let key = SpeechNativeBinding { utterance_id: 12, generation: 3, stop_epoch: input_stop_epoch(), privacy_epoch: 1 }
+        let b = SpeechNativeBridge { key, capture: id, input_rate: 24000 }
+        let prefix = Vec.filled(6399, 0.0f32)
+        assert audio_playback_enqueue(id, 11, prefix.view_of())
+        let pcm = Vec.filled(9600, 0.25f32)
+        assert b.step(key, std.hot.box_new_shared(key), pcm.view_of(), true, 1)
+        assert b.p.receipt.accepted_frames == 1 && b.count == 6399
+        assert !b.p.receipt.finished && b.p.receipt.rendered_frames == 0
+        assert audio_playback_queued_ms(id) == .Some(400)
+        assert !b.step(key, std.hot.box_new_shared(key), pcm.view_of(), false, 2)
+        audio_playback_render(ctx, audio_scratch(ctx), 6400)
+        assert b.step(key, std.hot.box_new_shared(key), [], false, 401)
+        assert b.p.receipt.accepted_frames == 6400 && b.p.receipt.rendered_frames == 1
+        assert b.count == 0 && !b.p.receipt.finished
+        audio_playback_render(ctx, audio_scratch(ctx), 6400)
+        assert b.step(key, std.hot.box_new_shared(key), [], false, 801)
+        assert b.p.receipt.rendered_frames == 6400 && b.p.receipt.finished && !b.p.receipt.failed
+        assert b.p.receipt.played_ms == 400 && b.p.receipt.heard_complete_at_ms == 809
+    } }
+}
+
+@inline
+priv fn speech_test_live(work: (u64, u64, u64) -> ()) needs { UiSystem, std.Unsafe } {
+    let rt = ObjcRt.open()
+    let pool = LibDl.call_void_ptr(rt.pool_push)
+    defer LibDl.call_ptr_void(rt.pool_pop, pool)
+    if rt.cls("BFBloodPanel") == 0 { ui_classes(rt) }
+    let owner = rt.cls("BFBloodPanel")
+    let slot = c"fall.macos.SpeechLive.v1".as_ptr()
+    assert runtime_slot(owner, slot) == 0
+    let ctx = audio_allocate(true)
+    assert ctx != 0
+    defer audio_free(ctx)
+    let id = audio_test_capture(ctx, true)
+    defer audio_test_retire(id)
+    // Simulate healthy input and output callbacks so AV writes to the
+    // test ring instead of selecting the system speaker on a cold capture.
+    let api = std.ffi.MutPtr.read(audio_header(ctx))
+    AudioApi.store(api.store, ctx + AUDIO_CALLBACKS, 1, AUDIO_RELEASE)
+    AudioApi.store_status(api.store_status, audio_playback_base(ctx) + PLAYBACK_STATUS, 0, AUDIO_RELEASE)
+    assert audio_capture_health(id).duplex_status == .FullDuplexVpio
+    let epoch = input_stop_epoch()
+    let live = SpeechLive { stage: SpeechStage { enabled: true, epoch }, capture_id: id }
+    let handle = std.hot.box_new_shared(move live)
+    publish_runtime_slot(owner, slot, handle, rt.cf_release)
+    defer {
+        LibDl.associate(sys_sym("objc_setAssociatedObject"), owner, slot, 0, 1)
+        let _ = std.hot.try_box_into_inner<SpeechLive>(handle)
+    }
+    defer speech_teardown_live(sys_now_ms())
+    work(ctx, id, epoch)
+}
+
+priv fn speech_test_writing(text: str) -> bool needs { UiSystem, std.Unsafe } {
+    let writing = false
+    let rt = ObjcRt.open()
+    let _ = speech_access() { mut live =>
+        if live.pcm.generation == 0 || live.pcm.utterance == 0 || !live.stage.speaking() { return }
+        let actual = rt.msg0(live.pcm.utterance, rt.sel("speechString"))
+        writing = rt.msg1_u8(actual, rt.sel("isEqualToString:"), rt.ns_string(text)) != 0
+    }
+    writing
+}
+
+test "speech native pre-audio route failure permits exactly one AV dispatch at the original epochs" {
+    provide { std.Unsafe } { provide { UiSystem } {
+        speech_test_live() { _, id, epoch =>
+            let key = speech_native_begin_live(17, "Try again", 24000, epoch, .{}, 1) ?? { assert false; return }
+            let capture = std.hot.try_box_take<AudioCapture>(id) ?? { assert false; return }
+            capture.vpio = false
+            std.hot.box_put(id, move capture)
+            assert !speech_native_push_pcm(key, [0.25f32], true, 2)
+            let restored = std.hot.try_box_take<AudioCapture>(id) ?? { assert false; return }
+            restored.vpio = true
+            std.hot.box_put(id, move restored)
+            let stale = key
+            stale.privacy_epoch += 1
+            assert !speech_native_fallback_live(stale)
+            let held = std.hot.try_box_take<AudioCapture>(id) ?? { assert false; return }
+            let premature = speech_native_fallback_live(key)
+            std.hot.box_put(id, move held)
+            assert !premature
+            assert speech_native_fallback_live(key)
+            assert speech_test_writing("Try again")
+            assert !speech_native_fallback_live(key)
+        }
+    } }
+}
+
+test "speech native replacement flushes before writing the new confirmation even after a busy capture" {
+    provide { std.Unsafe } { provide { UiSystem } {
+        for busy in [false, true] {
+            speech_test_live() { _, id, epoch =>
+                let key = speech_native_begin_live(18, "Previous", 16000, epoch, .{}, 1) ?? { assert false; return }
+                assert speech_native_push_pcm(key, [0.25f32], false, 2)
+                if busy {
+                    let held = std.hot.try_box_take<AudioCapture>(id) ?? { assert false; return }
+                    let bound = speech_bind_confirm_prompt_live(33, "Send mail?", epoch, .{}, 3)
+                    std.hot.box_put(id, move held)
+                    assert bound && !speech_test_writing("Send mail?")
+                    assert !speech_check_confirm_approval_live(33, 4, 5, true, false)
+                    let _ = speech_poll_live(6)
+                } else { assert speech_bind_confirm_prompt_live(33, "Send mail?", epoch, .{}, 3) }
+                assert speech_test_writing("Send mail?")
+                assert !speech_native_drain(key, 7)
+                assert !speech_check_confirm_approval_live(33, 8, 9, true, false)
+            }
+        }
+    } }
+}
+
+test "speech native AV replacement preserves an immediate ID through capture contention" {
+    provide { std.Unsafe } { provide { UiSystem } {
+        speech_test_live() { _, id, epoch =>
+            let key = speech_native_begin_live(18, "Previous", 16000, epoch, .{}, 1) ?? { assert false; return }
+            assert speech_native_push_pcm(key, [0.25f32], false, 2)
+            let held = std.hot.try_box_take<AudioCapture>(id) ?? { assert false; return }
+            let accepted = speech_pcm_dispatch_live(19, "Replacement", epoch, .{}, 3)
+            let repeated = speech_pcm_dispatch_live(19, "Replacement", epoch, .{}, 4)
+            std.hot.box_put(id, move held)
+            assert accepted && repeated
+            let _ = speech_poll_live(6)
+            assert speech_test_writing("Replacement")
+            let old = speech_pcm_poll_receipt(7) ?? { assert false; return }
+            assert old.failed && old.utterance_id == 18
+            let next = speech_pcm_poll_receipt(8) ?? { assert false; return }
+            assert !next.failed && next.utterance_id == 19
+        }
+    } }
+}
+
+test "speech native sustained capture contention times out without replaying a buffered fragment" {
+    provide { std.Unsafe } { provide { UiSystem } {
+        speech_test_live() { _, id, epoch =>
+            let key = speech_native_begin_live(21, "Buffered", 24000, epoch, .{}, 1) ?? { assert false; return }
+            assert speech_native_push_pcm(key, [0.25f32], false, 2)
+            assert !speech_native_fallback_live(key)
+            let held = std.hot.try_box_take<AudioCapture>(id) ?? { assert false; return }
+            let first = speech_native_drain(key, 3)
+            let stalled = speech_native_drain(key, 3 + SPEECH_START_TIMEOUT_MS)
+            std.hot.box_put(id, move held)
+            assert !first && !stalled
+            let receipt = speech_pcm_poll_receipt(1600) ?? { assert false; return }
+            assert receipt.failed && receipt.accepted_frames == 0
+            assert !speech_native_fallback_live(key)
+        }
+    } }
+}
+
+test "speech native late drain credits completed render before testing the timeout" {
+    provide { std.Unsafe } { provide { UiSystem } {
+        speech_test_live() { ctx, _, epoch =>
+            let key = speech_native_begin_live(20, "finished", 16000, epoch, .{}, 1) ?? { assert false; return }
+            let pcm = Vec.filled(1600, 0.25f32)
+            assert speech_native_push_pcm(key, pcm.view_of(), true, 2)
+            audio_playback_render(ctx, audio_scratch(ctx), 1600)
+            assert speech_native_drain(key, 2000)
+            assert speech_native_drain(key, 2008)
+            let receipt = speech_pcm_poll_receipt(2009) ?? { assert false; return }
+            assert receipt.finished && !receipt.failed && receipt.rendered_frames == 1600
+        }
+    } }
+}
+
+test "speech native live rejects stale bindings, flushes on privacy and never retries an accepted utterance via AV" {
+    provide { std.Unsafe } { provide { UiSystem } {
+        speech_test_live() { ctx, id, epoch =>
+            let pcm = Vec.filled(9600, 0.25f32)
+            for i in 1..6 {
+                let key = speech_native_begin_live(i, "private ${i}", 24000, epoch, .{}, 1) ?? { assert false; return }
+                let eligible = false
+                let _ = speech_access() { mut live => eligible = live.can_fallback(key) }
+                assert eligible
+                assert speech_native_push_pcm(key, pcm.view_of(), false, 2)
+                assert speech_native_push_pcm(key, pcm.view_of(), false, 3)
+                assert audio_playback_queued_ms(id) == .Some(400)
+                assert !speech_native_fallback_live(key)
+                let r = speech_pcm_poll_receipt(4) ?? { assert false; return }
+                assert r.accepted_frames == 6400 && r.rendered_frames == 0 && !r.finished
+                if i == 5 {
+                    let held = std.hot.try_box_take<AudioCapture>(id) ?? { assert false; return }
+                    assert !speech_privacy_flush_live(2, 5)
+                    std.hot.box_put(id, move held)
+                    assert speech_privacy_flush_live(2, 6)
+                } else if i == 4 { speech_interrupt_live(5) }
+                else {
+                    let stale = key
+                    if i == 1 { stale.generation += 1 }
+                    if i == 2 { stale.stop_epoch += 1 }
+                    if i == 3 { stale.privacy_epoch += 1 }
+                    assert !speech_native_drain(stale, 5)
+                }
+                assert audio_playback_queued_ms(id) == .Some(0)
+                assert !speech_native_push_pcm(key, pcm.view_of(), true, 7)
+                assert !speech_native_fallback_live(key)
+                let failed = speech_pcm_poll_receipt(8) ?? { assert false; return }
+                assert failed.failed && !failed.finished && failed.utterance_id == i
+                assert failed.accepted_frames == 6400 && failed.rendered_frames == 0
+                assert speech_pcm_poll_receipt(9).is_none()
+                audio_playback_render(ctx, audio_scratch(ctx), 6400)
+            }
+        }
+    } }
+}
+
+test "speech native bounded pending wraps without re-conversion and underrun cannot complete the utterance" {
+    provide { std.Unsafe } { provide { UiSystem } {
+        let ctx = audio_allocate(true)
+        assert ctx != 0
+        defer audio_free(ctx)
+        let id = audio_test_capture(ctx, true)
+        defer audio_test_retire(id)
+        let key = SpeechNativeBinding { utterance_id: 3, generation: 1, stop_epoch: input_stop_epoch(), privacy_epoch: 1 }
+        let b = SpeechNativeBridge { key, capture: id, input_rate: 16000 }
+        let a = Vec.filled(6400, 0.25f32)
+        let c = Vec.filled(3200, -0.5f32)
+        assert audio_playback_enqueue(id, 2, c.view_of())
+        assert b.step(key, std.hot.box_new_shared(key), a.view_of(), false, 1)
+        assert b.count == 3200
+        assert b.step(key, std.hot.box_new_shared(key), c.view_of(), false, 2)
+        assert b.count == 6400
+        assert !b.step(key, std.hot.box_new_shared(key), [0.75f32], true, 3)
+        assert b.count == 6400 && !b.p.terminal_received
+        audio_playback_render(ctx, audio_scratch(ctx), 6400)
+        assert b.step(key, std.hot.box_new_shared(key), [], false, 401)
+        assert b.p.receipt.accepted_frames == 9600 && b.count == 0
+        audio_playback_render(ctx, audio_scratch(ctx), 6400)
+        let dst: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw(audio_scratch(ctx))
+        for i in 0..3200 {
+            assert std.ffi.MutPtr.read_at(dst, i) == 0.25f32
+            assert std.ffi.MutPtr.read_at(dst, 3200 + i) == -0.5f32
+        }
+        audio_playback_render(ctx, audio_scratch(ctx), 160)
+        assert b.step(key, std.hot.box_new_shared(key), [], false, 811)
+        assert b.p.receipt.rendered_frames == 9600 && !b.p.receipt.finished
+        assert b.step(key, std.hot.box_new_shared(key), [0.75f32], true, 812)
+        audio_playback_render(ctx, audio_scratch(ctx), 160)
+        assert b.step(key, std.hot.box_new_shared(key), [], false, 822)
+        assert b.p.receipt.finished && b.p.receipt.rendered_frames == 9601
+    } }
+}
+
+test "speech native changes the output clock only at a drained route boundary" {
+    provide { std.Unsafe } { provide { UiSystem } {
+        let ctx = audio_allocate(true)
+        assert ctx != 0
+        defer audio_free(ctx)
+        let id = audio_test_capture(ctx, true)
+        defer audio_test_retire(id)
+        let key = SpeechNativeBinding { utterance_id: 4, generation: 2, stop_epoch: input_stop_epoch(), privacy_epoch: 1 }
+        let b = SpeechNativeBridge { key, capture: id, input_rate: 16000 }
+        let pcm = Vec.filled(1600, 0.25f32)
+        assert b.step(key, std.hot.box_new_shared(key), pcm.view_of(), false, 1)
+        audio_playback_render(ctx, audio_scratch(ctx), 1600)
+        assert b.step(key, std.hot.box_new_shared(key), [], false, 101)
+        assert b.p.receipt.played_ms == 100
+        let capture = std.hot.try_box_take<AudioCapture>(id) ?? { assert false; return }
+        capture.playback.sample_rate = 48000
+        std.hot.box_put(id, move capture)
+        assert b.step(key, std.hot.box_new_shared(key), pcm.view_of(), true, 102)
+        assert b.p.receipt.accepted_frames == 6400 && audio_playback_queued_ms(id) == .Some(100)
+        audio_playback_render(ctx, audio_scratch(ctx), 4800)
+        assert b.step(key, std.hot.box_new_shared(key), [], false, 202)
+        assert b.p.receipt.rendered_frames == 6400 && b.p.receipt.finished
+        assert b.p.receipt.played_ms == 200 && b.p.receipt.heard_ms == 192
+    } }
+}
+
+test "speech native revoked publication wipes pending PCM and the FIR before enqueue" {
+    provide { std.Unsafe } { provide { UiSystem } {
+        let ctx = audio_allocate(true)
+        assert ctx != 0
+        defer audio_free(ctx)
+        let id = audio_test_capture(ctx, true)
+        defer audio_test_retire(id)
+        let key = SpeechNativeBinding { utterance_id: 7, generation: 2, stop_epoch: input_stop_epoch(), privacy_epoch: 1 }
+        let b = SpeechNativeBridge { key, capture: id, input_rate: 24000 }
+        let gate = std.hot.box_new_shared(key)
+        assert std.hot.try_box_into_inner<SpeechNativeBinding>(gate) == .Some(key)
+        let pcm = Vec.filled(480, 0.75f32)
+        assert !b.step(key, gate, pcm.view_of(), false, 1)
+        assert b.p.receipt.failed && b.count == 0 && b.filter.is_none()
+        assert b.cap_frames == 6400 && b.pending.len() > b.cap_frames
+        assert audio_playback_queued_ms(id) == .Some(0)
+        for sample in b.pending { assert sample == 0.0f32 }
+    } }
+}
+
+test "speech native terminal FIR tail drains beyond a full 400 ms block without exceeding lookahead" {
+    provide { std.Unsafe } { provide { UiSystem } {
+        for rate in [44100u32, 48000u32] {
+            let ctx = audio_allocate(true)
+            assert ctx != 0
+            defer audio_free(ctx)
+            let id = audio_test_capture(ctx, true)
+            defer audio_test_retire(id)
+            let capture = std.hot.try_box_take<AudioCapture>(id) ?? { assert false; return }
+            capture.playback.sample_rate = rate
+            std.hot.box_put(id, move capture)
+            let key = SpeechNativeBinding { utterance_id: 8, generation: 1, stop_epoch: input_stop_epoch(), privacy_epoch: 1 }
+            let b = SpeechNativeBridge { key, capture: id, input_rate: 24000 }
+            let pcm = Vec.filled(9600, 0.25f32)
+            let slice = rate.to_u64() / 100
+            let expected = rate.to_u64() * 800 / 1000
+            assert b.step(key, std.hot.box_new_shared(key), pcm.view_of(), false, 1)
+            for _ in 0..40 { audio_playback_render(ctx, audio_scratch(ctx), slice) }
+            assert b.step(key, std.hot.box_new_shared(key), [], false, 401)
+            assert audio_playback_queued_ms(id) == .Some(0) && !b.p.receipt.finished
+            assert b.step(key, std.hot.box_new_shared(key), pcm.view_of(), true, 402)
+            assert audio_playback_queued_ms(id) == .Some(400) && b.count > 0
+            for _ in 0..40 { audio_playback_render(ctx, audio_scratch(ctx), slice) }
+            assert b.step(key, std.hot.box_new_shared(key), [], false, 802)
+            assert !b.p.receipt.finished && b.p.receipt.accepted_frames == expected
+            assert b.p.receipt.rendered_frames < expected
+            let tail = expected - b.p.receipt.rendered_frames
+            assert tail <= slice
+            audio_playback_render(ctx, audio_scratch(ctx), tail)
+            assert b.step(key, std.hot.box_new_shared(key), [], false, 812)
+            assert b.p.receipt.finished && !b.p.receipt.failed
+            assert b.p.receipt.rendered_frames == expected && b.p.receipt.played_ms == 800
+        }
+    } }
+}
+
 test "speech PCM synthesis end cannot arm approval before bus zero and device latency drain" {
     provide { std.Unsafe } { provide { UiSystem } {
         let ctx = audio_allocate(true)

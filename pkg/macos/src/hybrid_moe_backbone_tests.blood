@@ -1,7 +1,7 @@
 namespace fall.macos
 
 // Exercise the public shader ABI directly, without the backbone's binding code.
-priv fn hybrid_moe_bb_run(m: HybridMoeMetal, name: str, buffers: [MetalBuf], params: [u32], gx: u32, gy: u32, threads: u32 = 32)
+priv fn hybrid_moe_bb_run(m: HybridMoeMetal, name: str, buffers: [MetalBuf], params: [u32], gx: u32, gy: u32, threads: u32 = 32, gz: u32 = 1)
     needs { MetalSystem, std.Unsafe } fails { MetalError } {
     let p = m.gpu.pipeline(name, [])?
     defer p.release()
@@ -9,7 +9,7 @@ priv fn hybrid_moe_bb_run(m: HybridMoeMetal, name: str, buffers: [MetalBuf], par
     e.pipeline(p)
     for i in 0..buffers.len() { e.buffer(i.to_u32(), buffers[i], 0)? }
     e.u32s(buffers.len().to_u32(), params)?
-    e.dispatch(gx, gy, 1, threads, 1, 1)?
+    e.dispatch(gx, gy, gz, threads, 1, 1)?
     e.commit()
     let _ = e.wait()?
 }
@@ -86,18 +86,21 @@ test "hybrid_moe_prefill_gemm_matches_scalar_with_odd_block_and_partial_token_ti
         let input = hybrid_moe_values(59 * 768, 23)
         let x = hybrid_moe_floats(m.gpu, input)?
         defer x.release()
-        for bits in [4u64, 6u64, 32u64] {
-            let name = if bits == 4 { "hybrid_moe_gemm_q4" } else if bits == 6 { "hybrid_moe_gemm_q6" } else { "hybrid_moe_gemm_f32" }
+        for (bits, name, simd) in [
+            (4u64, "hybrid_moe_gemm_q4", false), (6u64, "hybrid_moe_gemm_q6", false),
+            (32u64, "hybrid_moe_gemm_f32", false),
+            (4u64, "hybrid_moe_simd_q4", true), (6u64, "hybrid_moe_simd_q6", true)
+        ] {
             let raw = hybrid_moe_bb_matrix(bits, 3 * 3)
             let w = hybrid_moe_upload(m.gpu, raw)?
             defer w.release()
             let y = hybrid_moe_floats(m.gpu, Vec.filled(64 * 3, -999.0f32))?
             defer y.release()
             let count = 59u32
-            let threads = 32 * ((count + 7) / 8)
-            hybrid_moe_bb_run(m, name, [w, x, y], [3, 768, count, 0], 3, 1, threads)?
+            let (gx, gy, threads) = if simd { (1u32, 2u32, 128u32) } else { (3u32, 1u32, 32 * ((count + 7) / 8)) }
+            hybrid_moe_bb_run(m, name, [w, x, y], [3, 768, count, 0], gx, gy, threads)?
             let plain = hybrid_moe_read(y)?
-            hybrid_moe_bb_run(m, name, [w, x, y], [3, 768, count, 1], 3, 1, threads)?
+            hybrid_moe_bb_run(m, name, [w, x, y], [3, 768, count, 1], gx, gy, threads)?
             let gated = hybrid_moe_read(y)?
             for token in 0u64..59 {
                 let base = token * 768
@@ -109,6 +112,46 @@ test "hybrid_moe_prefill_gemm_matches_scalar_with_odd_block_and_partial_token_ti
                 }
             }
             for i in 177u64..192 { assert hybrid_moe_at(gated, i) == -999.0 }
+        }
+    } }
+}
+
+// Top-k cannot select an expert twice. Exercise the maximum fan-in directly:
+// 64 tokens x eight identical IDs, each with a distinct down-projection input.
+test "hybrid_moe_grouped_down_preserves_all_512_routes_to_one_expert" {
+    provide { std.Unsafe } { provide { MetalSystem } {
+        let m = HybridMoeMetal.open()?
+        defer m.close()
+        let routes: Vec<u8> = []
+        let input = Vec.filled(512 * 256, 0.0f32)
+        for i in 0u64..512 {
+            routes.push_u32_le(255)
+            input[i * 256 + i % 256] = if i < 256 { 1.0f32 } else { -1.0f32 }
+        }
+        let ids = hybrid_moe_upload(m.gpu, routes)?
+        defer ids.release()
+        let x = hybrid_moe_floats(m.gpu, input)?
+        defer x.release()
+        let perm = m.gpu.buffer(512 * 4)?
+        defer perm.release()
+        let tiles = m.gpu.buffer(288 * 16)?
+        defer tiles.release()
+        hybrid_moe_bb_run(m, "hybrid_moe_group_routes", [ids, perm, tiles], [512, 288], 1, 1, 256)?
+        for bits in [4u64, 6u64] {
+            let raw = hybrid_moe_blocks(bits, 256 * 4)
+            let w = hybrid_moe_upload(m.gpu, raw)?
+            defer w.release()
+            let y = hybrid_moe_floats(m.gpu, Vec.filled(512 * 4, -999.0f32))?
+            defer y.release()
+            let name = if bits == 4 { "hybrid_moe_group_down_q4" } else { "hybrid_moe_group_down_q6" }
+            hybrid_moe_bb_run(m, name, [w, x, perm, tiles, y], [4, 256, 8], 1, 1, 32, 288)?
+            let actual = hybrid_moe_read(y)?
+            for i in 0u64..512 {
+                for r in 0u64..4 {
+                    let expected = hybrid_moe_weight(raw, bits, (255 * 4 + r) * 256 + i % 256)
+                    assert hybrid_moe_at(actual, i * 4 + r) == if i < 256 { expected } else { -expected }
+                }
+            }
         }
     } }
 }
@@ -649,6 +692,10 @@ test "hybrid_moe_backbone_forced_swiglu_plus_sigmoid_shared_and_residual_match_c
         let rms = (3.0 + (x*x + y*y) / 2.0).sqrt()
         assert hybrid_moe_bb_close(logits[0].to_f64(), x / rms)
         assert hybrid_moe_bb_close(logits[1].to_f64(), y / rms)
+        let .Some(hidden) = s.last_hidden() else { assert false; return }
+        assert hidden.len() == 2
+        assert hybrid_moe_bb_close(hidden[0].to_f64(), x / rms)
+        assert hybrid_moe_bb_close(hidden[1].to_f64(), y / rms)
     } }
 }
 
@@ -736,6 +783,114 @@ priv fn hybrid_moe_bb_assert_parity(actual: [f32], expected: [f32]) {
     assert dot / (xx * yy).sqrt() > 0.99999
     assert ((xx / yy).sqrt() - 1.0).abs() < 1e-3
     assert max_abs < 1e-2
+}
+
+// Shift a bank of 512 packed rows by one row per expert. This gives each
+// expert distinct weights without materializing 256 matrices on the host.
+priv fn hybrid_moe_bb_bank(gpu: MetalGpu, bits: u64) -> MetalBuf needs { MetalSystem } fails { MetalError } {
+    let stride = if bits == 4 { 144u64 } else { 210u64 }
+    let raw = hybrid_moe_blocks(bits, 512)
+    // Keep SwiGLU and the attention residual in the same range as the input.
+    for row in 0u64..512 {
+        let first = row * stride + if bits == 4 { 0u64 } else { 208u64 }
+        let fields = if bits == 4 { 2u64 } else { 1u64 }
+        for i in 0..fields {
+            let at = first + 2 * i
+            let scale = (hybrid_moe_half(raw, at) / 32.0).to_f32().to_f16().to_bits()
+            raw[at] = (scale & 255).to_u8()
+            raw[at + 1] = (scale >> 8).to_u8()
+        }
+    }
+    // The extra expert lets up use a different slice from gate.
+    let bank = gpu.buffer(257 * 256 * stride)?
+    for expert in 0u64..257 {
+        bank.write(expert * 256 * stride, raw[expert * stride..(expert + 256) * stride])?
+    }
+    bank
+}
+
+priv fn hybrid_moe_bb_routed_spec(b: MetalBuf, q4: MetalBuf, q6: MetalBuf, projection: MetalBuf, spread: bool) -> HybridMoeBackboneSpec {
+    let norm = hybrid_moe_bb_weight(b, 0)
+    let gate = HybridMoeBackboneWeight { buf: q4, offset: 0, dtype: fall.core.GGUF_TYPE_Q4_K }
+    let up = HybridMoeBackboneWeight { buf: q4, offset: 256 * 144, dtype: fall.core.GGUF_TYPE_Q4_K }
+    let down = HybridMoeBackboneWeight { buf: q6, offset: 0, dtype: fall.core.GGUF_TYPE_Q6_K }
+    let layers: Vec<HybridMoeLayerWeights> = []
+    layers.push(HybridMoeLayerWeights {
+        attn_norm: norm.clone(), mixer: .Attention(HybridMoeBackboneAttention {
+            q: gate.clone(), k: up.clone(), v: down.clone(), q_norm: norm.clone(), k_norm: norm.clone()
+        }),
+        attn_output: HybridMoeBackboneWeight { buf: projection, offset: 0, dtype: fall.core.GGUF_TYPE_Q4_K },
+        ffn_norm: norm.clone(), router: hybrid_moe_bb_weight(b, 33 * 256), gate: gate.clone(), up: up.clone(),
+        down: if spread { down.clone() } else { gate.clone() },
+        shared_router: hybrid_moe_bb_weight(b, 256), shared_gate: gate, shared_up: up, shared_down: down
+    })
+    HybridMoeBackboneSpec {
+        width: 256, vocab: 32, capacity: 66, q_heads: 1, kv_heads: 1, head_dim: 256, rope_dim: 64,
+        theta: 10000.0f32, eps: 0.00001f32, k_heads: 1, v_heads: 1, k_dim: 8, v_dim: 8,
+        experts: 256, top_k: 8, ffn_dim: 256, shared_dim: 256, embedding: hybrid_moe_bb_weight(b, 256),
+        output_norm: norm, output: hybrid_moe_bb_weight(b, 256), layers: move layers
+    }
+}
+
+test "hybrid_moe_backbone_quantized_prefill_matches_steps_for_fixed_and_spread_top8" {
+    provide { std.Unsafe } { provide { MetalSystem } {
+        let m = HybridMoeMetal.open()?
+        defer m.close()
+        let q4 = hybrid_moe_bb_bank(m.gpu, 4)?
+        defer q4.release()
+        let q6 = hybrid_moe_bb_bank(m.gpu, 6)?
+        defer q6.release()
+        // Preserve the one-hot routing coordinates through attention, while
+        // keeping nonzero, history-dependent values in the other 224 rows.
+        let rows = Vec.filled(256 * 144, 0u8)
+        q4.read(0, mut rows)?
+        for i in 0u64..32 * 144 { rows[i] = 0 }
+        let projection = hybrid_moe_upload(m.gpu, rows)?
+        defer projection.release()
+        let tokens: Vec<u32> = []
+        for i in 0u32..65 { tokens.push((i * 13 + 7) % 32) }
+        for spread in [false, true] {
+            let values = Vec.filled((33 + 256) * 256, 0.0f32)
+            for j in 0u64..256 { values[j] = 1.0f32 }
+            for id in 0u64..32 {
+                values[(1 + id) * 256 + id] = 1.0f32
+                let group = if spread { id } else { 19u64 }
+                for rank in 0u64..8 {
+                    values[(33 + group * 8 + rank) * 256 + id] = (8 - rank).to_f32() / 64.0f32
+                }
+            }
+            let b = hybrid_moe_floats(m.gpu, values)?
+            defer b.release()
+            let spec = hybrid_moe_bb_routed_spec(b, q4, q6, projection, spread)
+            let s = HybridMoeBackboneState.new(HybridMoeMetal.open()?, move spec, 42, 7)?
+            defer s.release()
+            let empty = s.checkpoint(0, 7)?
+            for count in [1u64, 7u64, 8u64, 9u64, 31u64, 32u64, 33u64, 63u64, 64u64, 65u64] {
+                let logits = s.prefill_tokens_batched(tokens[0..count])?
+                let .Some(hidden) = s.last_hidden() else { assert false; return }
+                assert s.pos == count && s.kv_len(0) == count && hidden.len() == 256
+                // The tied one-hot output projects the first 32 post-norm lanes.
+                assert logits.len() == 32
+                for j in 0u64..32 { assert logits[j] == hidden[j] }
+                let ids = hybrid_moe_read(s.scratch.ids)?
+                let start = if count == 65 { 64u64 } else { 0u64 }
+                for t in start..count {
+                    let group = if spread { tokens[t] } else { 19u32 }
+                    for rank in 0u64..8 {
+                        assert std.bytes.load_u32_le(ids, ((t - start) * 8 + rank) * 4) == group * 8 + rank.to_u32()
+                    }
+                }
+                let continuation = s.step_token(11)?
+                assert s.restore(empty, 7)?
+                for t in 0..count - 1 { let _ = s.step_token(tokens[t])? }
+                hybrid_moe_bb_assert_parity(logits, s.step_token(tokens[count - 1])?)
+                let .Some(expected_hidden) = s.last_hidden() else { assert false; return }
+                hybrid_moe_bb_assert_parity(hidden, expected_hidden)
+                hybrid_moe_bb_assert_parity(continuation, s.step_token(11)?)
+                assert s.restore(empty, 7)?
+            }
+        }
+    } }
 }
 
 test "hybrid_moe_backbone_batched_tokens_and_embeddings_match_sequential_across_tile_sizes" {
@@ -1104,10 +1259,12 @@ test "hybrid_moe_backbone_purge_erases_every_writable_byte_and_revokes_checkpoin
         let prefix = s.prefill_tokens_batched([1, 5, 8])?
         let saved = s.checkpoint(77, 7)?
         assert s.readback == prefix
+        let .Some(hidden) = s.last_hidden() else { assert false; return }
+        assert hidden.len() == 32 && hidden != Vec.filled(32, 0.0f32)
         let writable = s.writable_buffers()
-        // 24 scratch (including routed rows and split-KV partials), two KV,
+        // 26 scratch (including route permutation and tiles), two KV,
         // and per recurrent layer: two duplex pairs plus five saved pairs.
-        assert writable.len() == 24 + 2 + 3 * 14
+        assert writable.len() == 26 + 2 + 3 * 14
         for buf in writable {
             assert buf.raw != b.raw && buf.length > 0
             let poison = Vec.filled(buf.length, 0xa5u8)
@@ -1119,6 +1276,7 @@ test "hybrid_moe_backbone_purge_erases_every_writable_byte_and_revokes_checkpoin
         assert s.checkpoint_label(saved) == .None && !s.restore(saved, 7)? && !s.restore(saved, 8)?
         for buf in writable { assert hybrid_moe_read(buf)? == Vec.filled(buf.length, 0u8) }
         assert s.readback == Vec.filled(prefix.len(), 0.0f32)
+        assert s.last_hidden() == .None
         assert hybrid_moe_read(b)? == weights
         assert s.prefill_tokens_batched([1, 5, 8])? == prefix
         let fresh = s.checkpoint(78, 8)?

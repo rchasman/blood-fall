@@ -9,6 +9,9 @@ pub struct DuplexWorkerModelSession {
     priv model: HybridMoeModel
     priv tok: Option<fall.core.HybridMoeTok>
     priv backbone: HybridMoeBackbone
+    priv audio: Option<OmniAudioMetal> = .None
+    priv vision: Option<OmniVisionMetal> = .None
+    priv last_seq: u64 = 0
     priv stream: fall.core.HybridMoeUtf8Stream
     priv last_logits: Vec<f32> = []
     priv last_tokens: Vec<u32> = []
@@ -74,19 +77,72 @@ pub fn DuplexWorkerModelSession.open(model_path: str, privacy_epoch: u64, kv_cap
         backbone: move backbone, stream: fall.core.HybridMoeUtf8Stream.new(), seed }
 }
 
+// Both tower loaders build all pipelines before the child sends ModelLoaded.
+pub fn DuplexWorkerModelSession.open_media(path: str, privacy_epoch: u64, kv_capacity: u32, seed: u64,
+    audio_model_path: str, vision_model_path: str) -> DuplexWorkerModelSession needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let s = DuplexWorkerModelSession.open(path, privacy_epoch, kv_capacity, seed)?
+    errdefer { let _ = try s.release() }
+    if !audio_model_path.is_empty() { s.audio = .Some(OmniAudioMetal.open(audio_model_path)?) }
+    if !vision_model_path.is_empty() { s.vision = .Some(omni_vision_open(vision_model_path)?) }
+    let width = s.backbone.state.spec.width
+    if s.audio is .Some(a) && a.out_dim != width.to_u64() { fail MetalError { message: "Audio projector width mismatch" } }
+    if s.vision is .Some(v) && v.shape.out != width { fail MetalError { message: "Vision projector width mismatch" } }
+    move s
+}
+
 priv fn DuplexWorkerModelSession.scrub_cpu(mut s: DuplexWorkerModelSession) {
-    for i in 0..s.last_logits.len() { s.last_logits[i] = 0.0f32 }
-    for i in 0..s.last_tokens.len() { s.last_tokens[i] = 0 }
-    for i in 0..s.last_text_bytes.len() { s.last_text_bytes[i] = 0 }
+    std.mem.volatile_zero_slice(mut s.last_logits)
+    std.mem.volatile_zero_slice(mut s.last_tokens)
+    std.mem.volatile_zero_slice(mut s.last_text_bytes)
     s.stream.clear()
+}
+
+priv fn DuplexWorkerModelSession.invalidate_vision(mut s: DuplexWorkerModelSession) {
+    if move std.mem.take(mut s.vision) is .Some(v) {
+        v.gate.omni_vision_invalidate()
+        s.vision = .Some(move v)
+    }
+}
+
+// Revoke the whole session before the first fence. Each close also performs a
+// physical sweep, even if the preceding queue failed. Never publish partial success.
+priv fn DuplexWorkerModelSession.erase(mut s: DuplexWorkerModelSession, epoch: u64, closing: bool) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    s.backbone.state.purge_pending = true
+    if move std.mem.take(mut s.audio) is .Some(a) {
+        a.purge_pending = true
+        s.audio = .Some(move a)
+    }
+    if move std.mem.take(mut s.vision) is .Some(v) {
+        if v.state != .Closed { v.state = .PurgePending }
+        v.gate.omni_vision_invalidate()
+        s.vision = .Some(move v)
+    }
+    s.scrub_cpu()
+    let first_error: Option<str> = .None
+    s.backbone.state.purge_privacy(epoch) catch { MetalError { message } => { first_error = .Some(move message) } }
+    if move std.mem.take(mut s.audio) is .Some(a) {
+        try {
+            if closing { a.close()? } else { a.purge_privacy()? }
+        } catch { MetalError { message } => { if first_error is .None { first_error = .Some(move message) } } }
+        if !closing { s.audio = .Some(move a) }
+    }
+    if move std.mem.take(mut s.vision) is .Some(v) {
+        try {
+            if closing { v.omni_vision_close()? } else { v.omni_vision_purge_privacy()? }
+        } catch { MetalError { message } => { if first_error is .None { first_error = .Some(move message) } } }
+        if !closing { s.vision = .Some(move v) }
+    }
+    if first_error is .Some(message) {
+        s.backbone.state.purge_pending = true
+        fail MetalError { message }
+    }
 }
 
 pub fn DuplexWorkerModelSession.release(mut s: DuplexWorkerModelSession) needs { MetalSystem, std.Unsafe } fails { MetalError } {
     defer s.gpu.close()
     defer s.model.release()
     defer s.backbone.state.release()
-    s.scrub_cpu()
-    s.backbone.state.purge_privacy(s.privacy_epoch)?
+    s.erase(s.privacy_epoch, true)?
 }
 
 priv fn DuplexWorkerModelSession.require_live(mut s: DuplexWorkerModelSession, generation: u64, epoch: u64) fails { MetalError } {
@@ -114,7 +170,8 @@ priv fn DuplexWorkerModelSession.generate(mut s: DuplexWorkerModelSession, promp
     }
     s.scrub_cpu()
     s.last_tokens.clear()
-    s.last_logits = s.backbone.state.prefill_tokens(prompt)?
+    s.last_logits = if prompt.len() == 1 { s.backbone.state.step_token(prompt[0])? }
+        else { s.backbone.state.prefill_tokens_batched(prompt)? }
     let raw = ""
     let reason: fall.core.DuplexFinishReason = .MaxTokens
     for i in 0u64..limit {
@@ -142,7 +199,91 @@ priv fn DuplexWorkerModelSession.generate(mut s: DuplexWorkerModelSession, promp
         tool_args_json: parsed.tool_args_json, tainted: true, context_tokens: s.backbone.state.pos, finish_reason: reason })
 }
 
-pub fn DuplexWorkerModelSession.handle(mut s: DuplexWorkerModelSession, request: fall.core.DuplexIpcRequest) -> fall.core.DuplexIpcResponseV2 needs { MetalSystem, std.Unsafe, CoreSysApi } fails { MetalError } {
+priv fn DuplexWorkerModelSession.inject(mut s: DuplexWorkerModelSession, embeddings: [f32], count: u64) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let pos = s.backbone.state.pos
+    s.scrub_cpu()
+    s.last_logits = if count == 1 { s.backbone.state.step_embedding(embeddings, pos)? }
+        else { s.backbone.state.prefill_embeddings_batched(embeddings, count, pos)? }
+}
+
+priv fn DuplexWorkerModelSession.ingest_audio(mut s: DuplexWorkerModelSession, frames: u32, bytes: [u8]) -> u32 needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    if frames > 3000 || !fall.core.duplex_ipc_valid_mel(frames, bytes) { fail MetalError { message: "Invalid duplex Mel input" } }
+    let .Some(a) = move std.mem.take(mut s.audio) else { fail MetalError { message: "No audio encoder loaded" } }
+    defer {
+        std.mem.volatile_zero_slice(mut a.mel_bytes)
+        std.mem.volatile_zero_slice(mut a.readback)
+        s.audio = .Some(move a)
+    }
+    let mel = [std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4)) for i in 0u64..(bytes.len() / 4)]
+    defer std.mem.volatile_zero_slice(mut mel)
+    let embeddings = a.encode(mel, frames.to_u64())?
+    defer std.mem.volatile_zero_slice(mut embeddings)
+    let count = a.config.audio_tokens_for_mel_frames(frames.to_u64())
+    // A partial pooling window yields no rows and must not advance KV.
+    if count != 0 { s.inject(embeddings, count)? }
+    count.to_u32()
+}
+
+// The change gate compares BGRA at capture resolution, not a lossy resize.
+priv fn duplex_worker_tiles(width: u32, height: u32, channels: u8, bytes: [u8]) -> OmniVisionTiles {
+    let bgra = Vec.filled(width.to_u64() * height.to_u64() * 4, 255u8)
+    if channels == 4 {
+        for i in 0..bytes.len() { bgra[i] = bytes[i] }
+    } else {
+        for i in 0u64..(bytes.len() / 3) {
+            bgra[i * 4] = bytes[i * 3 + 2]
+            bgra[i * 4 + 1] = bytes[i * 3 + 1]
+            bgra[i * 4 + 2] = bytes[i * 3]
+        }
+    }
+    OmniVisionTiles { bgra: move bgra, width, height }
+}
+
+// Sample the centre of each destination pixel only after a positive probe.
+priv fn duplex_worker_resize(frame: OmniVisionTiles, width: u64, height: u64) -> Vec<u8> {
+    let pixels = Vec.filled(width * height * 4, 0u8)
+    let stride = frame.width.to_u64()
+    for y in 0..height {
+        let row = (2 * y + 1) * frame.height.to_u64() / (2 * height) * stride
+        for x in 0..width {
+            let src = (row + (2 * x + 1) * stride / (2 * width)) * 4
+            let dst = (y * width + x) * 4
+            for c in 0u64..4 { pixels[dst + c] = frame.bgra[src + c] }
+        }
+    }
+    move pixels
+}
+
+priv fn DuplexWorkerModelSession.ingest_vision(mut s: DuplexWorkerModelSession, width: u32, height: u32, channels: u8,
+    display: u64, window: u64, bytes: [u8]) -> u32 needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    if !fall.core.duplex_ipc_valid_pixels(width, height, channels, bytes) { fail MetalError { message: "Invalid duplex image" } }
+    let .Some(v) = move std.mem.take(mut s.vision) else { fail MetalError { message: "No vision encoder loaded" } }
+    defer {
+        std.mem.volatile_zero_slice(mut v.readback)
+        s.vision = .Some(move v)
+    }
+    let frame = duplex_worker_tiles(width, height, channels, bytes)
+    defer std.mem.volatile_zero_slice(mut frame.bgra)
+    if !v.gate.omni_vision_probe(frame, display, window) { return 0 }
+    let w = v.shape.width * v.shape.patch
+    let h = v.shape.height * v.shape.patch
+    let count = v.shape.width * v.shape.height / 16
+    if w == width && h == height {
+        s.inject(v.omni_vision_encode(bytes, channels.to_u32())?, count.to_u64())?
+    } else {
+        let pixels = duplex_worker_resize(frame, w.to_u64(), h.to_u64())
+        defer std.mem.volatile_zero_slice(mut pixels)
+        s.inject(v.omni_vision_encode(pixels, 4)?, count.to_u64())?
+    }
+    v.gate.omni_vision_commit(frame, display, window)
+    count
+}
+
+pub fn DuplexWorkerModelSession.handle(mut s: DuplexWorkerModelSession, move request: fall.core.DuplexIpcRequest) -> fall.core.DuplexIpcResponseV2 needs { MetalSystem, std.Unsafe, CoreSysApi } fails { MetalError } {
+    defer duplex_worker_model_clear_request(move request)
+    let active = duplex_worker_seq(request)
+    if active <= s.last_seq { fail MetalError { message: "Stale duplex sequence" } }
+    s.last_seq = active
     let generation = s.generation
     let pos = s.backbone.state.pos
     let rng = s.backbone.state.rng_state
@@ -156,6 +297,16 @@ pub fn DuplexWorkerModelSession.handle(mut s: DuplexWorkerModelSession, request:
         }
     }
     match request {
+        .IngestAudioMel { slot_generation, privacy_epoch, seq, mel_frames, mel_le_bytes, .. } => {
+            s.require_live(slot_generation, privacy_epoch)?
+            let injected_tokens = s.ingest_audio(mel_frames, mel_le_bytes)?
+            .MediaIngested { slot_generation, privacy_epoch, seq, injected_tokens, skipped_unchanged: false, context_tokens: s.backbone.state.pos.to_u32() }
+        },
+        .IngestVisionFrame { slot_generation, privacy_epoch, seq, width, height, channels, display_id, window_id, rgb_bytes } => {
+            s.require_live(slot_generation, privacy_epoch)?
+            let injected_tokens = s.ingest_vision(width, height, channels, display_id.to_u64(), window_id, rgb_bytes)?
+            .MediaIngested { slot_generation, privacy_epoch, seq, injected_tokens, skipped_unchanged: injected_tokens == 0, context_tokens: s.backbone.state.pos.to_u32() }
+        },
         .StepSlot { slot_generation, privacy_epoch, seq, prompt_tokens, max_new_tokens, .. } => {
             s.require_live(slot_generation, privacy_epoch)?
             s.generate(prompt_tokens, max_new_tokens, seq)?
@@ -173,6 +324,7 @@ pub fn DuplexWorkerModelSession.handle(mut s: DuplexWorkerModelSession, request:
             s.require_live(slot_generation, privacy_epoch)?
             let id = s.lookup(checkpoint_id)?
             if !s.backbone.state.restore(id, privacy_epoch)? { fail MetalError { message: "Cannot restore duplex checkpoint" } }
+            s.invalidate_vision()
             // The backbone revokes longer descendants on commit. Only then
             // retire newer labels that shared the restored position.
             for i in 0..s.backbone.state.ring.len() {
@@ -190,21 +342,20 @@ pub fn DuplexWorkerModelSession.handle(mut s: DuplexWorkerModelSession, request:
         },
         .ResetSession { slot_generation, privacy_epoch, seq } => {
             s.require_live(slot_generation, privacy_epoch)?
-            s.scrub_cpu()
-            s.backbone.state.purge_privacy(privacy_epoch)?
+            s.erase(privacy_epoch, false)?
             s.backbone.state.rng_state = s.seed
             .SessionReset { seq }
         },
         .ReplaySuffix { slot_generation, privacy_epoch, seq, suffix_tokens } => {
             s.require_live(slot_generation, privacy_epoch)?
+            if suffix_tokens.len() > 512 { fail MetalError { message: "Replay suffix exceeds 512-token watchdog cap" } }
             s.scrub_cpu()
-            if !suffix_tokens.is_empty() { s.last_logits = s.backbone.state.prefill_tokens(suffix_tokens)? }
+            if !suffix_tokens.is_empty() { s.last_logits = s.backbone.state.prefill_tokens_batched(suffix_tokens)? }
             .SuffixReplayed { context_tokens: s.backbone.state.pos, seq }
         },
         .PurgePrivacy { privacy_epoch, seq } => {
             if privacy_epoch <= s.privacy_epoch || s.generation == std.u64.MAX { fail MetalError { message: "Stale duplex purge" } }
-            s.scrub_cpu()
-            s.backbone.state.purge_privacy(privacy_epoch)?
+            s.erase(privacy_epoch, false)?
             s.privacy_epoch = privacy_epoch
             if s.generation != 0 { s.generation += 1 }
             s.last_checkpoint = 0
