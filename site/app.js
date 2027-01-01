@@ -5,6 +5,40 @@ language.onchange = () => {
   location.assign(language.value === 'en' ? '/' : `/${language.value}/`);
 };
 
+// The three example commands are spoken in the selected recognition language.
+const voiceExamples = {
+  en: ['en-US', 'play film', 'run race', 'what is this?'],
+  zh: ['zh-CN', '播放视频', '开始比赛', '这是什么？'],
+  yue: ['yue-HK', '播片', '開始比賽', '呢個係咩嚟？'],
+  ar: ['ar-SA', 'شغل الفيديو', 'ابدأ السباق', 'ما هذا؟'],
+  de: ['de-DE', 'Film abspielen', 'Rennen starten', 'Was ist das?'],
+  fr: ['fr-FR', 'lance le film', 'lance la course', 'qu’est-ce que c’est ?'],
+  es: ['es-ES', 'reproduce el vídeo', 'inicia la carrera', '¿qué es esto?'],
+  pt: ['pt-BR', 'reproduzir o vídeo', 'iniciar a corrida', 'o que é isso?'],
+  id: ['id-ID', 'putar film', 'mulai balapan', 'apa ini?'],
+  it: ['it-IT', 'riproduci il film', 'avvia la gara', 'che cos’è?'],
+  ko: ['ko-KR', '영상 재생', '경주 시작', '이게 뭐야?'],
+  ru: ['ru-RU', 'включи видео', 'начни гонку', 'что это?'],
+  th: ['th-TH', 'เล่นวิดีโอ', 'เริ่มแข่ง', 'นี่คืออะไร'],
+  vi: ['vi-VN', 'phát phim', 'chạy đua', 'đây là gì?'],
+  ja: ['ja-JP', '動画を再生', 'レースを開始', 'これは何？'],
+  tr: ['tr-TR', 'filmi oynat', 'yarışı başlat', 'bu nedir?'],
+  hi: ['hi-IN', 'वीडियो चलाओ', 'दौड़ शुरू करो', 'यह क्या है?'],
+  ms: ['ms-MY', 'mainkan video', 'mulakan perlumbaan', 'apa ini?'],
+  nl: ['nl-NL', 'speel de film af', 'start de race', 'wat is dit?'],
+  sv: ['sv-SE', 'spela filmen', 'starta loppet', 'vad är det här?'],
+  da: ['da-DK', 'afspil filmen', 'start løbet', 'hvad er det her?'],
+  fi: ['fi-FI', 'toista video', 'aloita kilpailu', 'mikä tämä on?'],
+  pl: ['pl-PL', 'odtwórz film', 'rozpocznij wyścig', 'co to jest?'],
+  cs: ['cs-CZ', 'přehraj video', 'spusť závod', 'co to je?'],
+  fil: ['fil-PH', 'i-play ang video', 'simulan ang karera', 'ano ito?'],
+  fa: ['fa-IR', 'فیلم را پخش کن', 'مسابقه را شروع کن', 'این چیست؟'],
+  el: ['el-GR', 'παίξε το βίντεο', 'ξεκίνα τον αγώνα', 'τι είναι αυτό;'],
+  ro: ['ro-RO', 'redă filmul', 'începe cursa', 'ce este asta?'],
+  hu: ['hu-HU', 'videó lejátszása', 'verseny indítása', 'mi ez?'],
+  mk: ['mk-MK', 'пушти го видеото', 'почни ја трката', 'што е ова?'],
+};
+
 function initPage(messages = {}) {
   const t = text => Object.hasOwn(messages, text) ? messages[text] : text;
   const get = selector => document.querySelector(selector);
@@ -302,10 +336,20 @@ function initPage(messages = {}) {
   const hint = byId('mic-hint');
   const idleLabel = toggle.textContent;
   const idleHint = hint.textContent;
+  const [speechLanguage, ...examples] = voiceExamples[locale];
+  const normalizeSpeech = text => text.normalize('NFC').toLocaleLowerCase(speechLanguage)
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').trim();
+  const aliases = new Map();
+  let activeHint = t('say "play film", "run race", or point & ask "what is this?"');
+  examples.forEach((example, index) => {
+    const command = voiceExamples.en[index + 1];
+    aliases.set(normalizeSpeech(example), command);
+    activeHint = activeHint.replace(command, example);
+  });
   function setDemoActive(active) {
     press(toggle, active);
     toggle.textContent = active ? t('stop voice demo') : idleLabel;
-    hint.textContent = active ? t('say "play film", "run race", or point & ask "what is this?"') : idleHint;
+    hint.textContent = active ? activeHint : idleHint;
   }
   const pill = byId('bf-hud-pill');
   const status = byId('bf-mission');
@@ -359,7 +403,7 @@ function initPage(messages = {}) {
     let lastHandled = '';
     let lastHandledAt = 0;
     function dispatch(text) {
-      const norm = text.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+      const norm = normalizeSpeech(text);
       if (!norm) return;
       if (norm === lastHandled && performance.now() - lastHandledAt < 1800) return;
       if (runVoiceCommand(text)) {
@@ -384,7 +428,7 @@ function initPage(messages = {}) {
     const recognition = current.recognition;
     recognition.continuous = true;
     recognition.interimResults = true;
-    recognition.lang = 'en-US';
+    recognition.lang = speechLanguage;
     recognition.onstart = () => { retries = 0; };
     recognition.onresult = event => {
       if (session !== current || !current.recognition) return;
@@ -632,7 +676,7 @@ function initPage(messages = {}) {
   }
 
   function runVoiceCommand(transcript) {
-    const command = transcript.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    const command = normalizeSpeech(aliases.get(normalizeSpeech(transcript)) ?? transcript);
     if (/^(?:please )?stop(?: listening)?(?: please)?$/.test(command)) { stopMic(); return true; }
     const scroll = command.match(/\b(?:(?:scroll|go) (down|up)|(?:go |back )?to (?:the )?(top|bottom|hero)|\b(hero|top)\b)\b/);
     if (!command) return false;

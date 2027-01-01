@@ -28,6 +28,8 @@
 
 Use voice or text to control macOS apps. Press **⌘⇧Space** to show the HUD, then say or type a request. For example, point at a button and say `click this`, or ask where to find Export to see a circle around the control.
 
+We used [`translator-agent`](https://github.com/rchasman/translator-agent) to localize the [Bloodfall website](https://blood-fall.vercel.app) into all 30 supported voice languages.
+
 ## Local vs Hybrid
 
 ### All-Local (No Internet)
