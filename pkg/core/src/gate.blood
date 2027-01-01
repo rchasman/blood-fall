@@ -24,15 +24,23 @@ pub fn DuplexApproval.authorized(duplex: DuplexApproval) -> bool needs {} {
 /// Commit authorization and consume under one short director lock. No UI,
 /// platform calls or waiting for input may run inside this critical section.
 pub fn DuplexApproval.consume(duplex: DuplexApproval, move token: Approval, fingerprint: str, human: u64, stop: u64, now: u64) -> Permit fails { ApprovalError } {
-    let result: Option<Permit> = std.sync.Shared.with_mutex(duplex.director) { d =>
+    let result: Result<Permit, ApprovalError> = std.sync.Shared.with_mutex(duplex.director) { d =>
         let authorized = gate_check_duplex_binding(d, duplex.binding)
         let permit = Approval.consume_with_binding(move token, fingerprint, human, stop, now, duplex.binding, authorized) catch {
-            ApprovalError.Stale | ApprovalError.Denied | ApprovalError.Blocked(_) => return .None,
+            ApprovalError.Stale => return .Err(.Stale),
+            ApprovalError.Denied => return .Err(.Denied),
+            ApprovalError.Blocked(reason) => return .Err(.Blocked(reason.clone())),
         }
-        .Some(move permit)
+        .Ok(move permit)
     }
-    let .Some(permit) = move result else { fail .Stale }
-    move permit
+    gate_duplex_permit(move result)?
+}
+
+priv fn gate_duplex_permit(move result: Result<Permit, ApprovalError>) -> Permit fails { ApprovalError } {
+    match move result {
+        .Ok(permit) => move permit,
+        .Err(error) => fail error,
+    }
 }
 
 priv fn gate_release_duplex(move duplex: Option<DuplexApproval>) {
@@ -45,14 +53,23 @@ priv fn gate_release_duplex(move duplex: Option<DuplexApproval>) {
     }
 }
 
-// Only the owner of a Started reservation enters here. No undo journal:
-// a compound rollback would need a separate reservation per inverse action.
+// Only Started enters the gate. No director lock spans confirmation, desktop
+// access or posting. Drain exactly once even if the call was revoked meanwhile.
 priv fn gate_apply_duplex_bound(director: std.sync.Shared<std.sync.Mutex<DuplexDirector>>, binding: CallBinding,
     move action: Action, snapshot: Snapshot, frame: Option<Frame>, mode: Mode, epochs: RunEpochs,
-    mut grants: GrantStore, run_id: u64, expected: Option<WindowInfo>) -> ExecOutcome needs { Desktop, Input, Confirm, Clock, Ui } {
+    mut grants: GrantStore, run_id: u64, expected: Option<WindowInfo>, origin: Origin, reverse: Option<UndoChange>,
+    mut journal: UndoJournal, request_id: Option<u64>) -> DuplexExecution needs { Desktop, Input, Confirm, Clock, Ui } {
+    if duplex_action_digest(action, frame) != .Some(binding.args_hash) { return DuplexExecution { dispatch: .RejectedHashConflict } }
+    let dispatch = std.sync.Shared.with_mutex(director) { mut d => d.begin_dispatch(binding) }
+    if dispatch != .Started { return DuplexExecution { dispatch } }
     let duplex: Option<DuplexApproval> = .Some(DuplexApproval { director: director.share(), binding })
-    let journal = UndoJournal.new()
-    gate_checked(move action, snapshot, frame, mode, .Agent, binding.call_id, epochs, mut grants, run_id, expected, .None, mut journal, .None, move duplex)
+    let outcome = gate_checked(move action, snapshot, frame, mode, origin, binding.call_id, epochs, mut grants, run_id, expected, reverse, mut journal, request_id, move duplex)
+    let delivery: ActionDeliveryState = match outcome.delivery {
+        .NotSent => .None, .Confirmed => .Confirmed, .Partial { .. } => .Partial, .Uncertain => .Uncertain,
+    }
+    let at_ms = if outcome.delivered_ms != 0 { outcome.delivered_ms } else { Clock.now_ms() }
+    let effects = std.sync.Shared.with_mutex(director) { mut d => d.complete_call(binding, delivery, at_ms, false) }
+    DuplexExecution { dispatch, outcome: .Some(move outcome), effects }
 }
 
 pub struct ExecOutcome {
@@ -434,15 +451,27 @@ priv fn gate_consume_local(move token: Approval, fingerprint: str, duplex: Optio
     Approval.consume(move token, fingerprint, Input.current_epoch(), Clock.now_ms())?
 }
 
-priv fn gate_allow_arrange(action: Action, live: GateLive, epoch: u64, duplex: Option<DuplexApproval>) -> bool needs { Input, Clock } {
-    if duplex.is_none() { return true }
+priv fn gate_arrange_refusal(action: Action, live: GateLive, epoch: u64, duplex: Option<DuplexApproval>, start: u64) -> Option<ExecOutcome> needs { Input, Clock, Ui } {
+    if duplex.is_none() { return .None }
     try {
         let token = gate_mint_auto(action.clone(), live, epoch, Clock.now_ms(), duplex)?
         let _ = gate_consume_local(move token, live.fingerprint, duplex)?
-        true
+        .None
     } catch {
-        ApprovalError.Stale | ApprovalError.Denied | ApprovalError.Blocked(_) => false,
+        ApprovalError.Stale => .Some(gate_result(start, "Window approval revoked", .Denied)),
+        ApprovalError.Denied => .Some(gate_result(start, "Approval denied", .Denied)),
+        ApprovalError.Blocked(reason) => .Some(gate_result(start, reason, .Denied)),
     }
+}
+
+// A correction invalidates the plan, not the user's decision. Cancellation,
+// privacy and a paused floor are still hard stops, never retryable misses.
+priv fn gate_duplex_revoked(call: DuplexApproval, start: u64) -> ExecOutcome needs { Clock, Ui } {
+    let revised = std.sync.Shared.with_mutex(call.director) { d =>
+        !d.voice.privacy.is_blocked() && !d.bus.paused && d.bus.active_task_id == call.binding.task_id && d.bus.revision != call.binding.revision
+    }
+    if revised { return gate_result(start, "Stale duplex plan", .Missed) }
+    gate_result(start, "Duplex call revoked", .Denied)
 }
 
 priv fn gate_perform(move approval: Approval, live: GateLive, background: bool, start: u64, desc: str, changed: bool, stop_epoch: u64, mut grants: GrantStore, duplex: Option<DuplexApproval>) -> ExecOutcome needs { Input, Clock, Ui } {
@@ -481,7 +510,9 @@ priv fn gate_perform(move approval: Approval, live: GateLive, background: bool, 
 priv fn gate_perform_auto(move action: Action, live: GateLive, epoch: u64, now: u64, background: bool, start: u64,
     desc: str, changed: bool, stop_epoch: u64, mut grants: GrantStore, duplex: Option<DuplexApproval>) -> ExecOutcome needs { Input, Clock, Ui } {
     let token = gate_mint_auto(move action, live, epoch, now, duplex) catch {
-        ApprovalError.Denied | ApprovalError.Stale | ApprovalError.Blocked(_) => return gate_result(start, "Approval binding changed", .Denied),
+        ApprovalError.Stale => return gate_result(start, "Approval binding changed", .Denied),
+        ApprovalError.Denied => return gate_result(start, "Approval denied", .Denied),
+        ApprovalError.Blocked(reason) => return gate_result(start, reason, .Denied),
     }
     gate_perform(move token, live, background, start, desc, changed, stop_epoch, mut grants, duplex)
 }
@@ -491,17 +522,23 @@ priv fn gate_current(epochs: RunEpochs) -> bool needs { Desktop, Input, Ui } {
         (Desktop.target_window().is_some() || Input.current_epoch() == epochs.input_epoch)
 }
 
+priv fn gate_readonly(action: Action, mode: Mode) -> bool {
+    mode == .DryRun || (!(action is .Clipboard) && (mode == .Guide ||
+        (!action.causes_ui_change() && !(action is .Move(_)) && !(action is .Confirm { .. }))))
+}
+
 priv fn gate_checked(move action: Action, snapshot: Snapshot, frame: Option<Frame>, mode: Mode, origin: Origin,
     nonce: u64, epochs: RunEpochs, mut grants: GrantStore, run_id: u64, expected: Option<WindowInfo>, reverse: Option<UndoChange>, mut journal: UndoJournal, request_id: Option<u64>,
-    move duplex: Option<DuplexApproval> = .None) -> ExecOutcome needs { Desktop, Input, Confirm, Clock, Ui } {
+    move duplex: Option<DuplexApproval> = .None, move rollback: Option<DuplexPlan> = .None) -> ExecOutcome needs { Desktop, Input, Confirm, Clock, Ui } {
     defer gate_release_duplex(move duplex)
+    defer gate_release_rollback(move rollback)
     if duplex is .Some(call) && (!call.authorized() || action is .Undo) {
         return gate_result(Clock.now_ms(), "Duplex call unavailable", .Denied)
     }
     if !gate_current(epochs) { return gate_result(Clock.now_ms(), "Stopped (interrupted)", .Denied) }
     let read = action is .Clipboard
     if action is .Script { .. } && (mode == .Guide || mode == .DryRun) { return gate_result(Clock.now_ms(), SCRIPT_MODE_DENIAL, .Denied) }
-    if mode == .DryRun || (!read && (mode == .Guide || (!action.causes_ui_change() && !(action is .Move(_)) && !(action is .Confirm { .. })))) {
+    if gate_readonly(action, mode) {
         return execute_readonly_action(action, snapshot, frame, mode)
     }
     let start = Clock.now_ms()
@@ -511,7 +548,8 @@ priv fn gate_checked(move action: Action, snapshot: Snapshot, frame: Option<Fram
     }
     if action is .Undo {
         if request_id.is_none() { return gate_result(start, "Undo requires a request journal", .Denied) }
-        return gate_undo(mut journal, frame, mode, origin, nonce, epochs)
+        if rollback is .Some(plan) && agent_duplex_preflight(plan, false) is .Some(failure) { return move failure }
+        return gate_undo(mut journal, frame, mode, origin, nonce, epochs, rollback)
     }
     if mode == .Background && action is .Hover(_) { return gate_result(start, "Hover requires foreground input", .Denied) }
     if action is .Stroke { points, pace_ms } {
@@ -692,7 +730,7 @@ priv fn gate_apply(move action: Action, snapshot: Snapshot, frame: Option<Frame>
         .Auto => {
             if action is .Arrange { layout } {
                 if !gate_current(epochs) { return gate_result(start, "Stopped (interrupted)", .Denied) }
-                if !gate_allow_arrange(action, live, epoch, duplex) { return gate_result(start, "Window approval revoked", .Denied) }
+                if gate_arrange_refusal(action, live, epoch, duplex, start) is .Some(failure) { return move failure }
                 return gate_arranged(Desktop.arrange_window(layout), start)
             }
             if action is .ArrangeWindow { window_id, layout } {
@@ -703,7 +741,7 @@ priv fn gate_apply(move action: Action, snapshot: Snapshot, frame: Option<Frame>
                 if expected is .Some(old) && old != win { return gate_result(start, "Window changed", .Missed) }
                 if context_place(win.bundle, win.app, win.title).is_none() { return gate_result(start, "Private window is protected", .Denied) }
                 if !gate_current(epochs) { return gate_result(start, "Stopped (interrupted)", .Denied) }
-                if !gate_allow_arrange(action, live, epoch, duplex) { return gate_result(start, "Window approval revoked", .Denied) }
+                if gate_arrange_refusal(action, live, epoch, duplex, start) is .Some(failure) { return move failure }
                 return gate_arranged(Desktop.arrange_target(win, layout), start)
             }
             if !gate_current(epochs) { return gate_result(start, "Stopped (interrupted)", .Denied) }
@@ -729,7 +767,7 @@ priv fn gate_apply(move action: Action, snapshot: Snapshot, frame: Option<Frame>
                 request.action_desc = match kind { .Jxa => "Run JXA script", .Sh => "Run shell script" }
             }
             let asked: Option<ApprovalChallengeBinding> = if duplex is .Some(call) {
-                if !call.authorized() { return gate_result(start, "Duplex call revoked", .Denied) }
+                if !call.authorized() { return gate_duplex_revoked(call, start) }
                 .Some(ApprovalChallengeBinding { challenge_id: request.nonce, binding: call.binding })
             } else { .None }
             let asked_ms = Clock.now_ms()
@@ -741,7 +779,7 @@ priv fn gate_apply(move action: Action, snapshot: Snapshot, frame: Option<Frame>
             }
             if duplex is .Some(call) && !call.authorized() {
                 Approval.cancel(move token)
-                return gate_result(start, "Duplex call revoked", .Denied)
+                return gate_duplex_revoked(call, start)
             }
             let .Some(fresh) = gate_resolve(action, snapshot, frame) else {
                 Approval.cancel(move token)
@@ -772,7 +810,9 @@ priv fn gate_apply(move action: Action, snapshot: Snapshot, frame: Option<Frame>
             if action is .Confirm { .. } {
                 if duplex.is_some() {
                     let _ = gate_consume_local(move token, fresh.fingerprint, duplex) catch {
-                        ApprovalError.Denied | ApprovalError.Stale | ApprovalError.Blocked(_) => return gate_result(start, "Stale confirmation", .Denied),
+                        ApprovalError.Stale => return gate_result(start, "Stale confirmation", .Denied),
+                        ApprovalError.Denied => return gate_result(start, "Confirmation denied", .Denied),
+                        ApprovalError.Blocked(reason) => return gate_result(start, reason, .Denied),
                     }
                 } else { Approval.cancel(move token) }
                 return gate_result(start, desc, .Passed)
@@ -892,10 +932,35 @@ priv fn gate_restore_layout(rect: Rect, frame: Option<Frame>) -> Option<str> {
     .None
 }
 
-priv fn gate_rollback(change: UndoChange, frame: Option<Frame>, mode: Mode, origin: Origin, nonce: u64, epochs: RunEpochs) -> bool needs { Desktop, Input, Confirm, Clock, Ui } {
-    if !gate_current(epochs) { return false }
+priv fn gate_release_rollback(move rollback: Option<DuplexPlan>) {
+    if move rollback is .Some(plan) { release_duplex_plan(move plan) }
+}
+
+// Inverses cannot use a standing grant or create new undo entries. Both
+// window and control restores pass through the same bound delivery path.
+priv fn gate_inverse(move action: Action, snapshot: Snapshot, frame: Option<Frame>, mode: Mode, origin: Origin, nonce: u64,
+    epochs: RunEpochs, expected: Option<WindowInfo>, reverse: Option<UndoChange>, mut journal: UndoJournal,
+    rollback: Option<DuplexPlan>, mut unstarted: Option<ExecOutcome>) -> bool needs { Desktop, Input, Confirm, Clock, Ui } {
     let grants = GrantStore.new()
-    let journal = UndoJournal.new()
+    if rollback is .Some(plan) {
+        let .Some(binding) = agent_duplex_binding(plan, action, frame) else { return false }
+        let result = gate_apply_duplex_bound(plan.director, binding, move action, snapshot, frame, mode, epochs, mut grants, nonce,
+            expected, origin, reverse, mut journal, .None)
+        let rejected = result.dispatch == .RejectedStale || result.dispatch == .Blocked
+        let out = agent_duplex_outcome(plan, move result)
+        if rejected { unstarted = .Some(move out); return false }
+        return out.ok
+    }
+    gate_checked(move action, snapshot, frame, mode, origin, nonce, epochs, mut grants, nonce, expected, reverse, mut journal, .None).ok
+}
+
+priv fn gate_rollback(change: UndoChange, frame: Option<Frame>, mode: Mode, origin: Origin, nonce: u64, epochs: RunEpochs,
+    mut journal: UndoJournal, rollback: Option<DuplexPlan>, mut unstarted: Option<ExecOutcome>) -> bool needs { Desktop, Input, Confirm, Clock, Ui } {
+    if !gate_current(epochs) { return false }
+    if rollback is .Some(plan) {
+        unstarted = agent_duplex_preflight(plan, false)
+        if unstarted.is_some() { return false }
+    }
     if change is .Window { pid, bundle, title, before, after } {
         let windows = Desktop.window_list()
         let .Some(index) = gate_window_index(windows, pid, bundle, title) else { return false }
@@ -903,8 +968,7 @@ priv fn gate_rollback(change: UndoChange, frame: Option<Frame>, mode: Mode, orig
         if win.frame != after { return false }
         let .Some(layout) = gate_restore_layout(before, frame) else { return false }
         let action = Action.ArrangeWindow { window_id: index, layout }
-        let out = gate_checked(move action, Snapshot.empty(), frame, mode, origin, nonce, epochs, mut grants, nonce, .Some(win.clone()), .None, mut journal, .None)
-        if !out.ok { return false }
+        if !gate_inverse(move action, Snapshot.empty(), frame, mode, origin, nonce, epochs, .Some(win.clone()), .None, mut journal, rollback, mut unstarted) { return false }
         let fresh = Desktop.window_list()
         let .Some(restored) = gate_window_index(fresh, pid, bundle, title) else { return false }
         return fresh[restored - 1].frame == before
@@ -921,8 +985,7 @@ priv fn gate_rollback(change: UndoChange, frame: Option<Frame>, mode: Mode, orig
         },
         _ => return false,
     }
-    let out = gate_checked(action.clone(), snap, .None, mode, origin, nonce, epochs, mut grants, nonce, .None, .Some(change.clone()), mut journal, .None)
-    if !out.ok { return false }
+    if !gate_inverse(action.clone(), snap, .None, mode, origin, nonce, epochs, .None, .Some(change.clone()), mut journal, rollback, mut unstarted) { return false }
     let .Some(live) = gate_resolve(action, snap, .None) else { return false }
     let restored: UndoChange = match change {
         .Text { id, before, after } => .Text { id: id.clone(), before: after.clone(), after: before.clone() },
@@ -932,22 +995,34 @@ priv fn gate_rollback(change: UndoChange, frame: Option<Frame>, mode: Mode, orig
     gate_matches_reverse(live, .Some(restored))
 }
 
-priv fn gate_undo(mut undo: UndoJournal, frame: Option<Frame>, mode: Mode, origin: Origin, nonce: u64, epochs: RunEpochs) -> ExecOutcome needs { Desktop, Input, Confirm, Clock, Ui } {
+priv fn gate_undo(mut undo: UndoJournal, frame: Option<Frame>, mode: Mode, origin: Origin, nonce: u64, epochs: RunEpochs,
+    rollback: Option<DuplexPlan>) -> ExecOutcome needs { Desktop, Input, Confirm, Clock, Ui } {
     let start = Clock.now_ms()
     let steps = undo.pop_request_steps(start)
     let count: u64 = 0
     let reason = ""
+    let verdict = GateVerdict.Passed
     for entry in steps {
         if entry.change is .Barrier(msg) { reason = msg.clone(); break }
-        if !gate_rollback(entry.change, frame, mode, origin, nonce + count, epochs) {
+        let unstarted: Option<ExecOutcome> = .None
+        if !gate_rollback(entry.change, frame, mode, origin, nonce + count, epochs, mut undo, rollback, mut unstarted) {
+            if rollback.is_some() { verdict = .Denied }
             reason = "target changed or unavailable"
+            if unstarted is .Some(failure) {
+                // Only restore entries known never to have entered the gate.
+                // A new explicit undo must bind and revalidate each one again.
+                let i = steps.len()
+                while i > count { i -= 1; undo.record(steps[i]) }
+                reason = failure.message.clone()
+                if !failure.denied { verdict = .Missed }
+            }
             break
         }
         count += 1
     }
     let report = format_undo_report(count, steps.len(), reason)
     Ui.status(report)
-    let result = gate_result(start, report, .Passed)
+    let result = gate_result(start, report, verdict)
     result.ui_changed = count > 0
     result
 }

@@ -74,8 +74,24 @@ test "safety duplex approval rechecks the director after confirmation without in
                 assert replay.dispatch == .Cached && replay.outcome.is_none() && Input.FakeControl.performed_count() == 1
             } else {
                 assert !out.ok && out.delivery == .NotSent && Input.FakeControl.performed_count() == 0
+                if words == "Instead open Calendar" { assert agent_exec_status(out) == .Stale }
+                else { assert agent_exec_status(out) == .Denied }
             }
         }
+    }
+}
+
+// The current token validator only produces Stale. Inject the other variants
+// at the same result boundary used to carry a permit out of the director lock.
+test "safety duplex approval preserves denied and blocked errors outside the lock" {
+    let refusals: Vec<ApprovalError> = [.Denied, .Blocked("secure field"), .Stale]
+    for refusal in refusals {
+        let _ = gate_duplex_permit(.Err(refusal.clone())) catch {
+            ApprovalError.Denied => { assert refusal == .Denied; continue },
+            ApprovalError.Blocked(reason) => { assert refusal == .Blocked(reason.clone()); continue },
+            ApprovalError.Stale => { assert refusal == .Stale; continue },
+        }
+        fail NotFound {}
     }
 }
 
@@ -116,6 +132,191 @@ test "safety auto approval is revoked at the input boundary even at the same rev
 }
 
 priv fn ane_button(id: u64, title: str) -> Element { fake_button(id, title) }
+
+priv fn safety_plan() -> DuplexPlan needs { ApprovalTestSession } {
+    let director = ApprovalTestSession.director()
+    let start = approval_test_call(director, .Key("left"))
+    DuplexPlan { director, outbox: std.sync.Shared.new_mutex<Vec<VoiceTurnEffect>>([]),
+        task_id: start.task_id, planned_revision: start.revision }
+}
+
+priv fn safety_live(plan: DuplexPlan) -> RunResult needs { Desktop, Input, Confirm, Model, Clock, Ui, Trace } {
+    run_live_duplex("Check the screen", .Drive, agent_config(1), AgentThread.new(), plan.director, plan.outbox, plan.task_id, plan.planned_revision)
+}
+
+// The backend consumed and posted before revocation. The late receipt still
+// belongs to the original binding and must not authorize the new revision.
+priv layer Input.ReviseAfterPost(uncertain: bool): Input needs { Input } {
+    fn perform_bound(move approval: Approval, fingerprint: str, x: f64, y: f64, x2: f64, y2: f64, handle: u64, background: bool,
+        duplex: DuplexApproval) -> bool fails { ApprovalError, InputError } {
+        let ok = Input.perform_bound(move approval, fingerprint, x, y, x2, y2, handle, background, duplex)?
+        std.sync.Shared.with_mutex(duplex.director) { mut d =>
+            let _ = duplex_director_step(mut d, .{ text: "Instead open Calendar", onset_ms: 990, at_ms: 1000 })
+        }
+        if uncertain { fail InputError { code: -3, message: "Interrupted", delivery: .Uncertain } }
+        ok
+    }
+    ..
+}
+
+test "safety duplex revoke after consume drains once and delivers late effects to the HUD" {
+    for uncertain in [false, true] {
+        provide { Desktop.Fake, Model.Fake, Input.Fake, Input.ReviseAfterPost(uncertain), Confirm.Allow, Clock.Fake, Ui.Fake, Trace.Off, ApprovalTestSession.Local } {
+            let plan = safety_plan()
+            defer release_duplex_plan(move plan)
+            Desktop.FakeControl.set_snapshot(agent_window("Notes"))
+            Model.FakeControl.set_script(["key left\n"], true)
+            let _ = safety_live(plan)
+            assert Input.FakeControl.performed_actions() == [.Key("left")]
+            let receipts = std.sync.Shared.with_mutex(plan.director) { d =>
+                assert d.bus.revision > plan.planned_revision && d.bus.pending.is_none() && d.bus.needs_reobserve
+                d.bus.receipts.clone()
+            }
+            assert receipts.len() == 1 && receipts[0].binding.revision == plan.planned_revision
+            assert receipts[0].delivery == if uncertain { .Uncertain } else { .Confirmed }
+            let drained = DuplexEffectOutbox.drain(plan.outbox)
+            assert drained.effects.contains(.ReobserveBeforeRetry) == uncertain
+            assert DuplexEffectOutbox.drain(plan.outbox).effects.is_empty()
+        }
+    }
+}
+
+priv layer Model.SteerOnOutput: Model needs { Model, ApprovalTestSession } {
+    fn poll_stream(id: u64) -> StreamPoll {
+        let output = Model.poll_stream(id)
+        if output is .Delta(_) {
+            let director = ApprovalTestSession.director()
+            defer release_test_director(move director)
+            std.sync.Shared.with_mutex(director) { mut d =>
+                let _ = duplex_director_step(mut d, .{ text: "Instead open Calendar", onset_ms: 990, at_ms: 1000 })
+            }
+        }
+        output
+    }
+    ..
+}
+
+test "safety duplex steer after model output rejects the planned revision before dispatch" {
+    provide { Desktop.Fake, Model.Fake, Input.Fake, Confirm.Allow, Clock.Fake, Ui.Fake, Trace.Off, ApprovalTestSession.Local, Model.SteerOnOutput } {
+        let plan = safety_plan()
+        defer release_duplex_plan(move plan)
+        Desktop.FakeControl.set_snapshot(agent_window("Notes"))
+        Model.FakeControl.set_script(["key left\n"], true)
+        let result = safety_live(plan)
+        assert Input.FakeControl.performed_count() == 0
+        assert std.sync.Shared.with_mutex(plan.director) { d => d.bus.revision > plan.planned_revision && d.bus.receipts.is_empty() && d.bus.pending.is_none() }
+        assert result.summary == "Stale duplex plan"
+    }
+}
+
+test "safety duplex live reports confirmation focus loss and marks a successful click only once" {
+    provide { Desktop.Fake, Model.Fake, Input.Fake, Confirm.Refocused, Clock.Fake, Ui.Fake, Trace.Off, ApprovalTestSession.Local } {
+        let plan = safety_plan()
+        defer release_duplex_plan(move plan)
+        let snap = agent_window("Notes")
+        snap.bundle_id = "com.apple.Notes"
+        snap.window_id = 99
+        Desktop.FakeControl.set_snapshot(snap)
+        Model.FakeControl.set_script(["click #1\nkey cmd+shift+q\n"], true)
+        let result = safety_live(plan)
+        let changes = 0u64
+        for event in result.events {
+            if event is .Acted { outcome, delivery, .. } && outcome == "focus changed" && delivery == .NotSent { changes += 1 }
+        }
+        assert changes == 1
+        assert Input.FakeControl.performed_actions() == [.Click(.Element(1))]
+        let markers = [marker for marker in Desktop.FakeControl.marker_history() if marker.is_some()]
+        assert markers == [.Some(Point { x: 26.0, y: 12.0 })]
+        let signals = [signal for signal in Ui.FakeControl.signals() if signal is .Act { .. }]
+        assert signals == [.Act { kind: .Point, x: 26.0, y: 12.0 }]
+    }
+}
+
+test "safety duplex wait does not reserve a desktop call or clear an observation barrier" {
+    provide { Desktop.Fake, Model.Fake, Input.Fake, Confirm.Deny, Clock.Fake, Ui.Fake, Trace.Off, ApprovalTestSession.Local } {
+        let plan = safety_plan()
+        defer release_duplex_plan(move plan)
+        std.sync.Shared.with_mutex(plan.director) { mut d => d.bus.needs_reobserve = true }
+        Desktop.FakeControl.set_snapshot(agent_window("Notes"))
+        Model.FakeControl.set_script(["wait 50\n"], true)
+        let result = safety_live(plan)
+        assert result.executed.contains("wait 50ms")
+        std.sync.Shared.with_mutex(plan.director) { mut d =>
+            assert d.bus.needs_reobserve && d.bus.pending.is_none() && d.bus.receipts.is_empty()
+            assert d.mint_call_id() == 1
+        }
+    }
+}
+
+priv layer Input.ToggleAfterPost: Input needs { Input, Desktop, Desktop.FakeControl } {
+    fn perform_bound(move approval: Approval, fingerprint: str, x: f64, y: f64, x2: f64, y2: f64, handle: u64, background: bool,
+        duplex: DuplexApproval) -> bool fails { ApprovalError, InputError } {
+        let ok = Input.perform_bound(move approval, fingerprint, x, y, x2, y2, handle, background, duplex)?
+        let .Some(snap) = Desktop.focused_context() else { return false }
+        for i in 0..snap.elements.len() {
+            if snap.elements[i].handle == handle {
+                snap.elements[i].value = if snap.elements[i].value == "0" { "1" } else { "0" }
+            }
+        }
+        Desktop.FakeControl.set_snapshot(snap)
+        ok
+    }
+    ..
+}
+
+test "safety duplex Undo uses the request journal and binds each inverse separately" {
+    provide { Desktop.Fake, Model.Fake, Input.Fake, Input.ToggleAfterPost, Confirm.Allow, Clock.Fake, Ui.Fake, Trace.Off, ApprovalTestSession.Local } {
+        let plan = safety_plan()
+        defer release_duplex_plan(move plan)
+        let snap = agent_window_with_buttons("Notes", 2)
+        snap.bundle_id = "com.apple.Notes"
+        snap.pid = 7
+        for i in 0..2 {
+            snap.elements[i].role = "AXCheckBox"
+            snap.elements[i].value = "0"
+        }
+        Desktop.FakeControl.set_snapshot(snap)
+        Model.FakeControl.set_turns([["click #1\n"], ["click #2\n"], ["undo\n"]])
+        let result = run_live_duplex("Check the screen", .Drive, agent_config(3), AgentThread.new(), plan.director, plan.outbox, plan.task_id, plan.planned_revision)
+        assert result.executed.contains("undo")
+        let actions = Input.FakeControl.performed_actions()
+        assert actions == [.Click(.Element(1)), .Click(.Element(2)), .Click(.Element(2)), .Click(.Element(1))]
+        let receipts = std.sync.Shared.with_mutex(plan.director) { d => d.bus.receipts.clone() }
+        assert receipts.len() == 4
+        for i in 0..4 {
+            let binding = receipts[i].binding
+            assert receipts[i].delivery == .Confirmed && binding.args_hash == actions[i].digest_u64()
+            assert binding.task_id == plan.task_id && binding.revision == plan.planned_revision
+            assert binding.call_id == i + 1
+        }
+        let .Some(final) = Desktop.focused_context() else { fail NotFound {} }
+        assert final.elements == snap.elements
+    }
+}
+
+test "safety duplex interrupted Undo keeps unstarted inverses and never claims success" {
+    provide { Desktop.Fake, Input.Fake, Input.ToggleAfterPost, Input.ReviseAfterPost(false), Confirm.Allow, Clock.Fake, Ui.Fake, ApprovalTestSession.Local } {
+        let plan = safety_plan()
+        let snap = agent_window_with_buttons("Notes", 2)
+        snap.bundle_id = "com.apple.Notes"
+        snap.pid = 7
+        let undo = UndoJournal.new()
+        for i in 0..2 {
+            snap.elements[i].role = "AXCheckBox"
+            snap.elements[i].value = "1"
+            let id = gate_identity(snap, snap.elements[i])
+            undo.record(.{ request_id: 12, recorded_ms: Clock.now_ms(), label: "Toggle $i", change: .Toggle { id, before_on: false, after_on: true } })
+        }
+        Desktop.FakeControl.set_snapshot(snap)
+        let epochs = RunEpochs { input_epoch: Input.current_epoch(), stop_epoch: Input.stop_epoch(), ui_epoch: Ui.cancel_epoch() }
+        let grants = GrantStore.new()
+        let out = gate_checked(.Undo, snap, .None, .Drive, .Agent, 100, epochs, mut grants, 77, .None, .None, mut undo, .Some(13), .None, .Some(move plan))
+        assert Input.FakeControl.performed_actions() == [.Click(.Element(2))]
+        assert !out.ok && out.ui_changed && out.message.contains("Undid 1 of 2 steps")
+        let remaining = undo.pop_request_steps(Clock.now_ms())
+        assert remaining.len() == 1 && remaining[0].label == "Toggle 0"
+    }
+}
 
 priv fn fake_button(id: u64, title: str) -> Element {
     Element { id, handle: id, role: "AXButton", subrole: "", title: title.clone(), value: "", placeholder: "",

@@ -1,0 +1,366 @@
+namespace fall.macos
+
+pub shareable extern service DuplexWorkerApi {
+    @indirect fn pair(f: u64, domain: i32, kind: i32, protocol: i32, @ptr mut fds: [i32]) -> i32
+    @indirect fn signal(f: u64, pid: i32, sig: i32) -> i32
+    @indirect fn executable(f: u64, @ptr mut path: [u8], mut size: u32) -> i32
+    @indirect fn parent(f: u64) -> i32
+    @indirect fn limit(f: u64, resource: i32, @ptr mut limits: [u64]) -> i32
+    @indirect fn sandbox(f: u64, @ptr profile: [u8], flags: u64, error: u64) -> i32
+    @indirect fn exit_now(f: u64, status: i32)
+}
+
+pub bundle DuplexWorkerSystem = { LibDl, CoreSysApi, ScriptApi, DuplexWorkerApi, std.os.Libc }
+
+// A single linear owner holds the unreaped PID and the one outstanding exchange.
+// A failed wait permanently disarms this owner, even if kill succeeded.
+pub linear struct DuplexWorker {
+    pid: i32 = -1
+    fd: i32 = -1
+    confirmed: bool = true
+    generation: u64 = 0
+    last_seq: u64 = 0
+    load_timeout_ms: u64
+    step_timeout_ms: u64
+}
+
+pub fn duplex_worker_new(load_timeout_ms: u64, step_timeout_ms: u64) -> DuplexWorker {
+    DuplexWorker { load_timeout_ms, step_timeout_ms }
+}
+
+pub fn duplex_worker_generation(worker: DuplexWorker) -> u64 { worker.generation }
+
+pub fn duplex_worker_reaped(worker: DuplexWorker) -> bool { worker.generation != 0 && worker.pid < 0 && worker.confirmed }
+
+priv fn duplex_worker_stop(mut worker: DuplexWorker) -> bool needs { DuplexWorkerSystem } {
+    if worker.pid < 0 { return worker.confirmed }
+    let pid = worker.pid
+    let status = 0i32
+    let waited = script_wait(pid, mut status, 1)
+    if waited == 0 {
+        // No other thread consumes this PID. The kernel reserves it until waitpid.
+        let sent = DuplexWorkerApi.signal(sys_sym("kill"), pid, 9) == 0
+        // A failed signal must not block indefinitely waiting on a live child.
+        waited = script_wait(pid, mut status, if sent { 0 } else { 1 })
+    }
+    if worker.fd >= 0 { script_close(worker.fd); worker.fd = -1 }
+    if waited == 0 { return false }
+    worker.pid = -1
+    worker.confirmed = waited == pid && (status & 127) != 127
+    worker.confirmed
+}
+
+pub fn duplex_worker_close(move worker: DuplexWorker) -> bool needs { DuplexWorkerSystem } {
+    let confirmed = duplex_worker_stop(mut worker)
+    let DuplexWorker { .. } = move worker
+    confirmed
+}
+
+priv fn duplex_worker_pair() -> Option<(i32, i32)> needs { DuplexWorkerSystem } {
+    let fds: Vec<i32> = [-1, -1]
+    // AF_UNIX, SOCK_STREAM. Protect both ends from unrelated execs and SIGPIPE.
+    if DuplexWorkerApi.pair(sys_sym("socketpair"), 1, 1, 0, mut fds.slice_mut(0, 2)) != 0 { return .None }
+    for fd in fds {
+        if fd <= 2 || (std.os.Libc.fcntl(fd, std.os.F_SETFD, std.os.FD_CLOEXEC) ?? -1) != 0 ||
+            (std.os.Libc.setsockopt(fd, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, std.os.SockOpt { value: 1 }, 4) ?? -1) != 0 {
+            script_close(fds[0])
+            script_close(fds[1])
+            return .None
+        }
+    }
+    .Some((fds[0], fds[1]))
+}
+
+priv fn duplex_worker_launch(args: [str], socket: i32) -> i32 needs { DuplexWorkerSystem } {
+    let attr = 0u64
+    if ScriptApi.setup(sys_sym("posix_spawnattr_init"), mut attr) != 0 { return -1 }
+    defer { let _ = ScriptApi.setup(sys_sym("posix_spawnattr_destroy"), mut attr) }
+    // CLOEXEC_DEFAULT | SETSIGDEF | SETSIGMASK. Do not inherit the desktop
+    // agent's signal mask, ignored termination signals or TCC responsibility.
+    let disclaim = dl_sym(DL_RTLD_DEFAULT, "responsibility_spawnattrs_setdisclaim")
+    let defaults = 0x85007u32
+    let mask = 0u32
+    if disclaim == 0 || ScriptApi.flags(sys_sym("posix_spawnattr_setflags"), mut attr, 0x400c) != 0 ||
+        ScriptApi.sigset(sys_sym("posix_spawnattr_setsigdefault"), mut attr, mut defaults) != 0 ||
+        ScriptApi.sigset(sys_sym("posix_spawnattr_setsigmask"), mut attr, mut mask) != 0 ||
+        ScriptApi.disclaim(disclaim, mut attr, 1) != 0 { return -1 }
+    let actions = 0u64
+    if ScriptApi.setup(sys_sym("posix_spawn_file_actions_init"), mut actions) != 0 { return -1 }
+    defer { let _ = ScriptApi.setup(sys_sym("posix_spawn_file_actions_destroy"), mut actions) }
+    // Only descriptor 3 is inherited. Reserve standard streams so a model or
+    // kqueue descriptor cannot become the destination for runtime diagnostics.
+    let open = sys_sym("posix_spawn_file_actions_addopen")
+    for fd in [0i32, 1, 2] {
+        if ScriptApi.open_input(open, mut actions, fd, nul_bytes("/dev/null").view_of(), 2, 0) != 0 { return -1 }
+    }
+    if ScriptApi.redirect(sys_sym("posix_spawn_file_actions_adddup2"), mut actions, socket, 3) != 0 { return -1 }
+    let command = [nul_bytes(s) for s in args]
+    defer script_keep_strings(command)
+    let argv = script_vector(command)
+    let envp: Vec<u64> = [c"BLOODFALL_DUPLEX_CHILD=1".as_ptr(), 0]
+    let pid = 0i32
+    if ScriptApi.spawn(sys_sym("posix_spawn"), mut pid, argv[0], mut actions, mut attr, argv, envp) != 0 { return -1 }
+    pid
+}
+
+priv fn duplex_worker_spawn_args(mut worker: DuplexWorker, args: [str]) -> bool needs { DuplexWorkerSystem } {
+    if !worker.confirmed || args.is_empty() || worker.generation == 0xffff_ffff_ffff_ffff { return false }
+    let (parent, child) = duplex_worker_pair() ?? return false
+    defer script_close(child)
+    if (std.os.Libc.fcntl(parent, std.os.F_SETFL, std.os.O_NONBLOCK) ?? -1) != 0 {
+        script_close(parent)
+        return false
+    }
+    let pid = duplex_worker_launch(args, child)
+    if pid <= 0 { script_close(parent); return false }
+    worker.pid = pid
+    worker.fd = parent
+    worker.generation += 1
+    worker.last_seq = 0
+    worker.confirmed = false
+    true
+}
+
+priv fn duplex_worker_executable() -> Option<str> needs { DuplexWorkerSystem } {
+    let size = 4096u32
+    let path = std.bytes.Bytes.new()
+    path.resize(size.to_u64(), 0)
+    if DuplexWorkerApi.executable(sys_sym("_NSGetExecutablePath"), mut path.slice_mut(0, 4096), mut size) != 0 { return .None }
+    let end = 0u64
+    while end < path.len() && path.byte(end) != 0 { end += 1 }
+    if end == path.len() || end == 0 || path.byte(0) != '/' { return .None }
+    .Some(std.text.from_utf8_slice(path.view_of()[0..end]) ?? return .None)
+}
+
+// Zero deadline is reserved for the blocking child end. The parent uses one
+// absolute deadline for writing, reading the prefix and reading the entire body.
+priv fn duplex_worker_ready(fd: i32, events: i16, deadline: u64) -> bool needs { DuplexWorkerSystem } {
+    if deadline == 0 { return true }
+    let batch = std.os.poll_batch(fd, events)
+    loop {
+        let now = sys_now_ms()
+        if now >= deadline { return false }
+        let ready = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), (deadline - now).to_i32()) catch {
+            std.os.Errno { code } => { if code == std.os.EINTR { continue }; return false },
+        }
+        return ready == 1 && sys_now_ms() < deadline
+    }
+}
+
+priv fn duplex_worker_write(fd: i32, bytes: [u8], deadline: u64) -> bool needs { DuplexWorkerSystem } {
+    let at = 0u64
+    while at < bytes.len() {
+        if !duplex_worker_ready(fd, std.os.POLLOUT, deadline) { return false }
+        let n = std.os.Libc.write(fd, bytes[at..bytes.len()]) catch {
+            std.os.Errno { code } => { if code == std.os.EINTR || code == std.os.EAGAIN { continue }; return false },
+        }
+        if n <= 0 { return false }
+        at += n.to_u64()
+    }
+    true
+}
+
+priv fn duplex_worker_fill(fd: i32, mut buffer: std.bytes.Bytes, end: u64, deadline: u64) -> bool needs { DuplexWorkerSystem } {
+    let at = buffer.len()
+    buffer.resize(end, 0)
+    while at < end {
+        if !duplex_worker_ready(fd, std.os.POLLIN, deadline) { return false }
+        let n = std.os.Libc.read(fd, mut buffer.slice_mut(at, end)) catch {
+            std.os.Errno { code } => { if code == std.os.EINTR || code == std.os.EAGAIN { continue }; return false },
+        }
+        if n <= 0 { return false }
+        at += n.to_u64()
+    }
+    true
+}
+
+priv fn duplex_worker_read(fd: i32, deadline: u64) -> Option<std.bytes.Bytes> needs { DuplexWorkerSystem } {
+    let frame = std.bytes.Bytes.new()
+    if !duplex_worker_fill(fd, mut frame, 4, deadline) { return .None }
+    let size = fall.core.duplex_ipc_payload_length(frame.view_of()) ?? return .None
+    if !duplex_worker_fill(fd, mut frame, 4 + size, deadline) { return .None }
+    .Some(move frame)
+}
+
+priv fn duplex_worker_seq(request: fall.core.DuplexIpcRequest) -> u64 {
+    match request {
+        .LoadModel { seq, .. } => seq,
+        .StepSlot { seq, .. } => seq,
+        .RestoreCheckpoint { seq, .. } => seq,
+        .PurgePrivacy { seq, .. } => seq,
+        _ => 0,
+    }
+}
+
+priv fn duplex_worker_matches(request: fall.core.DuplexIpcRequest, reply: fall.core.DuplexIpcResponse) -> bool {
+    let active = duplex_worker_seq(request)
+    match reply {
+        .HandshakeOk { build_id } => {
+            if request is .Handshake { build_id: expected } { return expected == build_id && !expected.is_empty() }
+            false
+        },
+        .ModelLoaded { seq } => seq == active && request is .LoadModel { .. },
+        .SlotProposal { seq, slot_generation, .. } => {
+            if request is .StepSlot { slot_generation: expected, .. } { return seq == active && slot_generation == expected }
+            false
+        },
+        .CheckpointRestored { seq } => seq == active && request is .RestoreCheckpoint { .. },
+        .PurgeAck { seq, privacy_epoch } => {
+            if request is .PurgePrivacy { privacy_epoch: expected, .. } { return seq == active && privacy_epoch == expected }
+            false
+        },
+        .Error { seq, .. } => seq == active && active != 0,
+    }
+}
+
+priv fn duplex_worker_round_trip(worker: DuplexWorker, request: fall.core.DuplexIpcRequest, timeout_ms: u64) -> Option<fall.core.DuplexIpcResponse> needs { DuplexWorkerSystem } {
+    if timeout_ms == 0 || timeout_ms > 2147483647 { return .None }
+    let deadline = sys_now_ms() + timeout_ms
+    let out = fall.core.duplex_ipc_encode_request(request) ?? return .None
+    if !duplex_worker_write(worker.fd, out.view_of(), deadline) { return .None }
+    let frame = duplex_worker_read(worker.fd, deadline) ?? return .None
+    let reply = fall.core.duplex_ipc_decode_response(frame.view_of()) ?? return .None
+    if !duplex_worker_matches(request, reply) || sys_now_ms() >= deadline { return .None }
+    // The worker may describe a tool, but cannot declare its output trusted.
+    match move reply {
+        .SlotProposal { slot_generation, seq, text, tool_name, tool_args_json, .. } =>
+            .Some(.SlotProposal { slot_generation, seq, text, tool_name, tool_args_json, tainted: true }),
+        other => .Some(move other),
+    }
+}
+
+priv fn duplex_worker_handshake(mut worker: DuplexWorker, build_id: str) -> bool needs { DuplexWorkerSystem } {
+    let hello: fall.core.DuplexIpcRequest = .Handshake { build_id: build_id.clone() }
+    if duplex_worker_round_trip(worker, hello, worker.load_timeout_ms) is .Some(_) { return true }
+    let _ = duplex_worker_stop(mut worker)
+    false
+}
+
+// Restart explicitly, never replay an old request into a fresh generation.
+pub fn duplex_worker_spawn(mut worker: DuplexWorker, build_id: str) -> bool needs { DuplexWorkerSystem } {
+    let binary = duplex_worker_executable() ?? return false
+    if !duplex_worker_spawn_args(mut worker, [binary, "--duplex-worker", "--ipc-fd", "3"]) { return false }
+    duplex_worker_handshake(mut worker, build_id)
+}
+
+// One synchronous exchange at a time. A repeated seq cannot consume a stale
+// completion. Unexpected frames and incomplete writes also poison the stream.
+pub fn duplex_worker_exchange(mut worker: DuplexWorker, request: fall.core.DuplexIpcRequest) -> Option<fall.core.DuplexIpcResponse> needs { DuplexWorkerSystem } {
+    let seq = duplex_worker_seq(request)
+    if worker.fd < 0 || seq <= worker.last_seq { return .None }
+    worker.last_seq = seq
+    let timeout = if request is .LoadModel { .. } { worker.load_timeout_ms } else { worker.step_timeout_ms }
+    let result = duplex_worker_round_trip(worker, request, timeout)
+    if result is .None { let _ = duplex_worker_stop(mut worker) }
+    result
+}
+
+pub fn duplex_worker_purge(mut worker: DuplexWorker, privacy_epoch: u64, seq: u64) -> bool needs { DuplexWorkerSystem } {
+    if worker.generation == 0 { return false }
+    if duplex_worker_exchange(mut worker, .PurgePrivacy { privacy_epoch, seq }) is .Some(.PurgeAck { .. }) { return true }
+    duplex_worker_stop(mut worker)
+}
+
+// Only the already-connected socket is needed. No network, device, display,
+// TCC, audio, AX, filesystem write or general Mach lookup grants.
+priv fn duplex_worker_profile(path: str) -> Option<str> {
+    if !path.starts_with("/") || path == "/" || path.contains("\"") || path.contains("\\") { return .None }
+    for b in std.bytes.of_str(path) { if b < 32 || b == 127 { return .None } }
+    let profile = "(version 1)(deny default)(deny network-inbound network-outbound)"
+    profile.push("(allow file-read* (subpath \"$path\"))")
+    profile.push("(allow sysctl-read)")
+    profile.push("(allow mach-lookup (global-name \"com.apple.MTLCompilerService\") (global-name \"com.apple.MetalCompilerService\"))")
+    profile.push("(allow iokit-open (iokit-user-client-class \"AGXDeviceUserClient\") (iokit-user-client-class \"AGXSharedUserClient\"))")
+    .Some(move profile)
+}
+
+priv fn duplex_worker_sandbox(model_dir: str) -> bool needs { DuplexWorkerSystem } {
+    let path = agent_realpath(model_dir) ?? return false
+    let profile = duplex_worker_profile(path) ?? return false
+    let init = dl_sym(DL_RTLD_DEFAULT, "sandbox_init")
+    if init == 0 {
+        let lib = LibDl.dlopen(nul_bytes("/usr/lib/libsandbox.1.dylib").view_of(), DL_RTLD_NOW)
+        if lib == 0 { return false }
+        init = dl_sym(lib, "sandbox_init")
+    }
+    init != 0 && DuplexWorkerApi.sandbox(init, nul_bytes(profile).view_of(), 0, 0) == 0
+}
+
+priv fn duplex_worker_watch(queue: i32) needs { std.os.KqueueSys, LibDl, DuplexWorkerApi } {
+    let event = std.os.Kevent64 { ident: 0, filter: 0, flags: 0, udata: 0 }
+    let change = event
+    loop {
+        let _ = std.os.KqueueSys.kevent64_one(queue, change, 0, mut event, 1, 0, .None) catch {
+            std.os.Errno { code } => { if code == std.os.EINTR { continue }; break },
+        }
+        break
+    }
+    // The only registration is NOTE_EXIT. A broken watcher also fails closed.
+    DuplexWorkerApi.exit_now(sys_sym("_exit"), 1)
+}
+
+// Register synchronously and re-check getppid to close the startup race. The
+// thread remains independent of model inference and any blocking IPC reads.
+priv fn duplex_worker_harden_child(model_dir: str) -> Option<std.sys.Thread<()>> needs { DuplexWorkerSystem, std.os.KqueueSys, std.sys.Threads } {
+    let limits: Vec<u64> = [0, 0]
+    if DuplexWorkerApi.limit(sys_sym("setrlimit"), 4, mut limits.slice_mut(0, 2)) != 0 { return .None }
+    let parent = DuplexWorkerApi.parent(sys_sym("getppid"))
+    if parent <= 1 { return .None }
+    let queue = std.os.KqueueSys.kqueue() ?? return .None
+    let change = std.os.Kevent64 { ident: parent.to_u64(), filter: -5, flags: std.os.EV_ADD, fflags: 0x80000000, udata: 0 }
+    let receipt = change
+    if (std.os.KqueueSys.kevent64_one(queue, change, 1, mut receipt, 0, 0, .None) ?? -1) != 0 ||
+        DuplexWorkerApi.parent(sys_sym("getppid")) != parent {
+        script_close(queue)
+        return .None
+    }
+    let .Ok(thread) = std.sys.Thread.spawn(queue, { move fd => duplex_worker_watch(fd) }) else {
+        script_close(queue)
+        return .None
+    }
+    if !duplex_worker_sandbox(model_dir) {
+        DuplexWorkerApi.exit_now(sys_sym("_exit"), 1)
+        std.sys.Thread.join(move thread)
+        return .None
+    }
+    .Some(move thread)
+}
+
+// Echo implementation only. No model state persists across requests and no
+// desktop services are available. A future backend must erase before PurgeAck.
+priv fn duplex_worker_echo(request: fall.core.DuplexIpcRequest) -> Option<fall.core.DuplexIpcResponse> {
+    match request {
+        .LoadModel { seq, .. } => .Some(.ModelLoaded { seq }),
+        .StepSlot { slot_generation, seq, .. } => .Some(.SlotProposal { slot_generation, seq, text: "", tool_name: .None, tool_args_json: "{}", tainted: true }),
+        .RestoreCheckpoint { seq, .. } => .Some(.CheckpointRestored { seq }),
+        .PurgePrivacy { seq, privacy_epoch } => .Some(.PurgeAck { privacy_epoch, seq }),
+        _ => .None,
+    }
+}
+
+priv fn duplex_worker_serve(fd: i32, build_id: str) -> i32 needs { DuplexWorkerSystem } {
+    let hello = duplex_worker_read(fd, 0) ?? return 1
+    let .Some(.Handshake { build_id: expected }) = fall.core.duplex_ipc_decode_request(hello.view_of()) else { return 1 }
+    if expected != build_id || expected.is_empty() { return 1 }
+    let ack = fall.core.duplex_ipc_encode_response(.HandshakeOk { build_id: build_id.clone() }) ?? return 1
+    if !duplex_worker_write(fd, ack.view_of(), 0) { return 1 }
+    loop {
+        let frame = duplex_worker_read(fd, 0) ?? return 1
+        let request = fall.core.duplex_ipc_decode_request(frame.view_of()) ?? return 1
+        if request is .Shutdown { return 0 }
+        let reply = duplex_worker_echo(request) ?? return 1
+        let encoded = fall.core.duplex_ipc_encode_response(reply) ?? return 1
+        if !duplex_worker_write(fd, encoded.view_of(), 0) { return 1 }
+    }
+}
+
+// Dispatch before fall.macos.Live, with only Threads.Live and these externs.
+// The child must never return to the UI main path.
+pub fn duplex_worker_child_main(ipc_fd: i32, build_id: str, model_dir: str) needs { DuplexWorkerSystem, std.os.KqueueSys, std.sys.Threads } {
+    let exit = sys_sym("_exit")
+    if ipc_fd < 3 { DuplexWorkerApi.exit_now(exit, 1); return }
+    let .Some(thread) = duplex_worker_harden_child(model_dir) else { DuplexWorkerApi.exit_now(exit, 1); return }
+    let code = duplex_worker_serve(ipc_fd, build_id)
+    DuplexWorkerApi.exit_now(exit, code)
+    std.sys.Thread.join(move thread)
+}

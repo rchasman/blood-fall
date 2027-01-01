@@ -1,0 +1,618 @@
+namespace fall.macos
+
+/// Owns the read-only mapping, not the GPU. All runners borrow it during a step.
+pub struct HybridMoeModel {
+    pub mapped: MetalMappedFile
+    pub plan: fall.core.HybridMoeModelPlan
+}
+
+priv fn hybrid_moe_cfg_header(mapped: MetalMappedFile) -> (fall.core.GgufFile, u64) needs { MetalSystem } fails { MetalError } {
+    let size = std.num.min(mapped.len(), 65536u64)
+    while size <= 128 * 1024 * 1024 {
+        let prefix = Vec.with_capacity<u8>(size)
+        for buf in mapped.buffers() {
+            let chunk = Vec.filled(std.num.min(buf.length, size - prefix.len()), 0u8)
+            buf.read(0, mut chunk)?
+            prefix.append_move(move chunk)
+            if prefix.len() == size { break }
+        }
+        match fall.core.gguf_parse_prefix_kquant_stream(prefix, mapped.len()) {
+            .Ok(file) => return (move file, std.bytes.load_u64_le(prefix, 8)),
+            .Err(message) => fail MetalError { message: move message },
+            .NeedMore(next) => { size = next },
+        }
+    }
+    fail MetalError { message: "Oversize qwen35moe GGUF metadata" }
+}
+
+pub fn HybridMoeModel.open(gpu: MetalGpu, path: str, max_segment_bytes: u64) -> HybridMoeModel needs { MetalSystem } fails { MetalError } {
+    let mapped = gpu.map_file_segmented(path, max_segment_bytes)?
+    errdefer mapped.release()
+    let (header, tensor_count) = hybrid_moe_cfg_header(mapped)?
+    let stride = mapped.buffers()[0].length
+    let plan = match fall.core.HybridMoeModelPlan.build(header, mapped.len(), stride) {
+        .Ok(value) => move value,
+        .Err(message) => fail MetalError { message: move message },
+    }
+    if plan.refs.len() != tensor_count { fail MetalError { message: "Unexpected qwen35moe tensor descriptors" } }
+    for t in plan.refs {
+        let actual = mapped.resolve_range(t.segment * stride + t.offset, t.byte_len)
+        if actual != .Some((t.segment, t.offset)) { fail MetalError { message: "Invalid mapped qwen35moe tensor span" } }
+    }
+    HybridMoeModel { mapped: move mapped, plan: move plan }
+}
+
+pub fn HybridMoeModel.release(model: HybridMoeModel) needs { MetalSystem } { model.mapped.release() }
+
+// The mapping is only a source of bytes. No Metal kernel, packed dot-product,
+// or GPU state is shared with this reference. Accumulate in double precision.
+priv fn hybrid_moe_scalar_half(raw: [u8], start: u64) -> f64 {
+    std.f16.from_bits(std.bytes.load_u16_le(raw, start)).to_f64()
+}
+
+priv fn hybrid_moe_scalar_signed(b: u8) -> f64 {
+    if b < 128 { b.to_f64() } else { b.to_f64() - 256.0 }
+}
+
+/// Decode one logical weight in a validated GGUF row. The caller must pass
+/// complete blocks of a supported dtype and an in-bounds element index.
+pub fn hybrid_moe_scalar_weight(raw: [u8], dtype: u32, i: u64) -> f64 {
+    if dtype == fall.core.GGUF_TYPE_F32 { return std.f32.from_bits(std.bytes.load_u32_le(raw, 4 * i)).to_f64() }
+    if dtype == fall.core.GGUF_TYPE_F16 { return hybrid_moe_scalar_half(raw, 2 * i) }
+    if dtype == fall.core.GGUF_TYPE_Q8_0 {
+        let start = i / 32 * 34
+        return hybrid_moe_scalar_half(raw, start) * hybrid_moe_scalar_signed(raw[start + 2 + i % 32])
+    }
+    let j = i % 256
+    if dtype == fall.core.GGUF_TYPE_Q4_K {
+        let start = i / 256 * 144
+        let group = j / 32
+        let s = start + 4 + group % 4
+        let scale = if group < 4 { raw[s] % 64 } else { raw[s + 8] % 16 + raw[s] / 64 * 16 }
+        let minimum = if group < 4 { raw[s + 4] % 64 } else { raw[s + 8] / 16 + raw[s + 4] / 64 * 16 }
+        let packed = raw[start + 16 + j / 64 * 32 + j % 32]
+        let q = if group % 2 == 0 { packed % 16 } else { packed / 16 }
+        return hybrid_moe_scalar_half(raw, start) * scale.to_f64() * q.to_f64() - hybrid_moe_scalar_half(raw, start + 2) * minimum.to_f64()
+    }
+    // Q6_K: each half-block has four 32-element planes of two high bits.
+    let start = i / 256 * 210
+    let lo = raw[start + j / 128 * 64 + j % 64]
+    let hi = raw[start + 128 + j / 128 * 32 + j % 32]
+    let shifts = [1u64, 4u64, 16u64, 64u64]
+    let q = if j % 128 < 64 { lo % 16 } else { lo / 16 }
+    let code = q.to_f64() + 16.0 * (hi.to_u64() / shifts[j / 32 % 4] % 4).to_f64() - 32.0
+    hybrid_moe_scalar_half(raw, start + 208) * hybrid_moe_scalar_signed(raw[start + 192 + j / 16]) * code
+}
+
+priv fn hybrid_moe_scalar_read(m: HybridMoeModel, t: fall.core.HybridMoeTensorRef, index: u64, count: u64) -> Vec<u8> needs { MetalSystem } fails { MetalError } {
+    let len = t.byte_len / count
+    let raw = Vec.filled(len, 0u8)
+    m.mapped.buffers()[t.segment].read(t.offset + index * len, mut raw)?
+    raw
+}
+
+// Read only one embedding row, or a complete vector (including a conv kernel).
+priv fn hybrid_moe_scalar_vector(m: HybridMoeModel, t: fall.core.HybridMoeTensorRef, row: u64, count: u64) -> Vec<f64> needs { MetalSystem } fails { MetalError } {
+    let raw = hybrid_moe_scalar_read(m, t, row, count)?
+    let out = Vec.filled(t.d0 * t.d1 / count, 0.0f64)
+    for i in 0..out.len() { out[i] = hybrid_moe_scalar_weight(raw, t.dtype, i) }
+    out
+}
+
+priv fn hybrid_moe_scalar_mv(m: HybridMoeModel, t: fall.core.HybridMoeTensorRef, x: [f64], expert: u64) -> Vec<f64> needs { MetalSystem } fails { MetalError } {
+    let raw = hybrid_moe_scalar_read(m, t, expert, t.d2)?
+    let y = Vec.filled(t.d1, 0.0f64)
+    for row in 0..t.d1 {
+        let dot = 0.0f64
+        for col in 0..t.d0 { dot += x[col] * hybrid_moe_scalar_weight(raw, t.dtype, row * t.d0 + col) }
+        y[row] = dot
+    }
+    y
+}
+
+priv fn hybrid_moe_scalar_sigmoid(x: f64) -> f64 { 1.0 / (1.0 + (-x).exp()) }
+priv fn hybrid_moe_scalar_silu(x: f64) -> f64 { x * hybrid_moe_scalar_sigmoid(x) }
+
+priv fn hybrid_moe_scalar_norm(m: HybridMoeModel, t: fall.core.HybridMoeTensorRef, x: [f64]) -> Vec<f64> needs { MetalSystem } fails { MetalError } {
+    let w = hybrid_moe_scalar_vector(m, t, 0, 1)?
+    let y = Vec.filled(x.len(), 0.0f64)
+    for h in 0u64..(x.len() / w.len()) {
+        let base = h * w.len()
+        let sum = 0.0f64
+        for i in 0..w.len() { sum += x[base + i] * x[base + i] }
+        let rms = (sum / w.len().to_f64() + m.plan.config.layer_norm_rms_epsilon.to_f64()).sqrt()
+        for i in 0..w.len() { y[base + i] = x[base + i] * w[i] / rms }
+    }
+    y
+}
+
+priv struct HybridMoeScalarLayer {
+    delta: Vec<f64>, conv: Vec<f64>, keys: Vec<f64>, values: Vec<f64>
+}
+
+pub struct HybridMoeScalarState {
+    pub pos: u64, pub rng: u64
+    priv mapping: u64
+    priv layers: Vec<HybridMoeScalarLayer>
+}
+
+pub struct HybridMoeScalarRunner { pub state: HybridMoeScalarState }
+
+pub fn HybridMoeScalarRunner.new(m: HybridMoeModel, seed: u64) -> HybridMoeScalarRunner {
+    let c = m.plan.config
+    let layers: Vec<HybridMoeScalarLayer> = []
+    for layer in m.plan.layers {
+        let cells = if layer.full { 0u64 } else { c.ssm_inner_size * c.ssm_state_size }
+        let history = if layer.full { 0u64 } else { layer.attn_qkv.d1 * (c.ssm_conv_kernel - 1) }
+        layers.push(HybridMoeScalarLayer { delta: Vec.filled(cells, 0.0f64), conv: Vec.filled(history, 0.0f64), keys: [], values: [] })
+    }
+    HybridMoeScalarRunner { state: HybridMoeScalarState { pos: 0, rng: if seed == 0 { 1u64 } else { seed },
+        mapping: m.mapped.buffers()[0].raw, layers: move layers } }
+}
+
+priv fn hybrid_moe_scalar_snapshot(s: HybridMoeScalarState, with_kv: bool) -> HybridMoeScalarState {
+    let layers: Vec<HybridMoeScalarLayer> = []
+    for layer in s.layers {
+        layers.push(HybridMoeScalarLayer { delta: layer.delta.clone(), conv: layer.conv.clone(),
+            keys: if with_kv { layer.keys.clone() } else { [] }, values: if with_kv { layer.values.clone() } else { [] } })
+    }
+    HybridMoeScalarState { pos: s.pos, rng: s.rng, mapping: s.mapping, layers: move layers }
+}
+
+pub fn HybridMoeScalarState.checkpoint(s: HybridMoeScalarState) -> HybridMoeScalarState {
+    hybrid_moe_scalar_snapshot(s, true)
+}
+
+// Per-step undo needs only the overwritten cells. The KV history is append-only.
+priv fn hybrid_moe_scalar_rollback(mut s: HybridMoeScalarState, before: HybridMoeScalarState, kv_width: u64) {
+    for i in 0..s.layers.len() {
+        if before.layers[i].delta.len() == 0 {
+            s.layers[i].keys.truncate(before.pos * kv_width)
+            s.layers[i].values.truncate(before.pos * kv_width)
+        } else {
+            s.layers[i].delta = before.layers[i].delta.clone()
+            s.layers[i].conv = before.layers[i].conv.clone()
+        }
+    }
+}
+
+pub fn HybridMoeScalarState.restore(mut s: HybridMoeScalarState, snapshot: HybridMoeScalarState) {
+    s = snapshot.checkpoint()
+}
+
+pub fn HybridMoeScalarRunner.checkpoint(r: HybridMoeScalarRunner) -> HybridMoeScalarState { r.state.checkpoint() }
+pub fn HybridMoeScalarRunner.restore(mut r: HybridMoeScalarRunner, snapshot: HybridMoeScalarState) { r.state.restore(snapshot) }
+
+// Each channel keeps k-1 inputs, oldest first. The current projection is the
+// last tap. Normalize Q and K independently before broadcasting to value heads.
+priv fn hybrid_moe_scalar_convolve(mut history: Vec<f64>, mut qkv: Vec<f64>, kernel: [f64], c: fall.core.HybridMoeConfig) {
+    let k = c.ssm_conv_kernel
+    for i in 0..qkv.len() {
+        let start = i * (k - 1)
+        let sum = qkv[i] * kernel[i * k + k - 1]
+        for j in 0u64..(k - 1) {
+            sum += history[start + j] * kernel[i * k + j]
+            history[start + j] = if j + 2 == k { qkv[i] } else { history[start + j + 1] }
+        }
+        qkv[i] = hybrid_moe_scalar_silu(sum)
+    }
+    let d = c.ssm_state_size
+    for head in 0u64..(2 * c.ssm_group_count) {
+        let sum = 0.0f64
+        for i in 0..d { sum += qkv[head * d + i] * qkv[head * d + i] }
+        let norm = sum.sqrt().max(c.layer_norm_rms_epsilon.to_f64())
+        for i in 0..d { qkv[head * d + i] /= norm }
+    }
+}
+
+/// One row-major [value, key] state matrix. Inputs are unit Q/K vectors,
+/// log-rate ssm_a, biased alpha (alpha + dt), and the unactivated beta logit.
+pub fn hybrid_moe_scalar_delta_head(mut state: [f64], q: [f64], k: [f64], v: [f64], a: f64, bias: f64, beta: f64) -> Vec<f64> needs {} {
+    let softplus = bias.max(0.0) + (1.0 + (-bias.abs()).exp()).ln()
+    let decay = (-a.exp() * softplus).exp()
+    let rate = hybrid_moe_scalar_sigmoid(beta)
+    let y = Vec.filled(v.len(), 0.0f64)
+    for row in 0..v.len() {
+        let start = row * k.len()
+        let prediction = 0.0f64
+        for j in 0..k.len() { prediction += state[start + j] * k[j] }
+        let update = rate * (v[row] - decay * prediction)
+        for j in 0..k.len() {
+            let next = decay * state[start + j] + update * k[j]
+            state[start + j] = next
+            y[row] += next * q[j]
+        }
+    }
+    y
+}
+
+priv fn hybrid_moe_scalar_delta(m: HybridMoeModel, layer: fall.core.HybridMoeLayerPlan, mut cache: HybridMoeScalarLayer, x: [f64]) -> Vec<f64> needs { MetalSystem } fails { MetalError } {
+    let c = m.plan.config
+    let qkv = hybrid_moe_scalar_mv(m, layer.attn_qkv, x, 0)?
+    let kernel = hybrid_moe_scalar_vector(m, layer.ssm_conv1d, 0, 1)?
+    hybrid_moe_scalar_convolve(mut cache.conv, mut qkv, kernel, c)
+    let a = hybrid_moe_scalar_vector(m, layer.ssm_a, 0, 1)?
+    let dt = hybrid_moe_scalar_vector(m, layer.ssm_dt, 0, 1)?
+    let alpha = hybrid_moe_scalar_mv(m, layer.ssm_alpha, x, 0)?
+    let beta = hybrid_moe_scalar_mv(m, layer.ssm_beta, x, 0)?
+    let dk = c.ssm_state_size
+    let dv = c.ssm_inner_size / c.ssm_time_step_rank
+    let width = dk * c.ssm_group_count
+    let y = Vec.with_capacity<f64>(c.ssm_inner_size)
+    for head in 0..c.ssm_time_step_rank {
+        // GGUF repeats the entire group of Q/K heads across value heads.
+        let q = head % c.ssm_group_count * dk
+        let k = width + q
+        let v = 2 * width + head * dv
+        let start = head * dv * dk
+        let result = hybrid_moe_scalar_delta_head(mut cache.delta[start..(start + dv * dk)],
+            qkv[q..(q + dk)], qkv[k..(k + dk)], qkv[v..(v + dv)], a[head], alpha[head] + dt[head], beta[head])
+        y.append_move(move result)
+    }
+    let gated = hybrid_moe_scalar_norm(m, layer.ssm_norm, y)?
+    let gate = hybrid_moe_scalar_mv(m, layer.attn_gate, x, 0)?
+    for i in 0..gated.len() { gated[i] *= hybrid_moe_scalar_silu(gate[i]) }
+    hybrid_moe_scalar_mv(m, layer.ssm_out, gated, 0)?
+}
+
+priv fn hybrid_moe_scalar_softmax(mut scores: Vec<f64>) {
+    let peak = scores[0]
+    for score in scores { peak = peak.max(score) }
+    let sum = 0.0f64
+    for i in 0..scores.len() {
+        scores[i] = (scores[i] - peak).exp()
+        sum += scores[i]
+    }
+    for i in 0..scores.len() { scores[i] /= sum }
+}
+
+// Text-only M-RoPE: all three position axes coincide. Rotate split halves
+// of the rotary prefix, leaving the rest of each Q/K head untouched.
+priv fn hybrid_moe_scalar_rope(mut x: Vec<f64>, c: fall.core.HybridMoeConfig, pos: u64) {
+    let half = c.rope_dimension_count / 2
+    for j in 0..half {
+        let angle = pos.to_f64() / std.f64.pow(c.rope_freq_base.to_f64(), j.to_f64() / half.to_f64())
+        let sin = angle.sin()
+        let cos = angle.cos()
+        for head in 0u64..(x.len() / c.key_length) {
+            let i = head * c.key_length + j
+            let a = x[i]
+            let b = x[i + half]
+            x[i] = cos * a - sin * b
+            x[i + half] = sin * a + cos * b
+        }
+    }
+}
+
+priv fn hybrid_moe_scalar_attention(m: HybridMoeModel, layer: fall.core.HybridMoeLayerPlan, mut cache: HybridMoeScalarLayer, pos: u64, x: [f64]) -> Vec<f64> needs { MetalSystem } fails { MetalError } {
+    let c = m.plan.config
+    let d = c.key_length
+    let kv = d * c.head_count_kv
+    let packed = hybrid_moe_scalar_mv(m, layer.attn_q, x, 0)?
+    let query = Vec.filled(c.head_count * d, 0.0f64)
+    // GGUF packs [Q, gate] within each query head, not two whole matrices.
+    for h in 0..c.head_count {
+        for j in 0..d { query[h * d + j] = packed[2 * h * d + j] }
+    }
+    let q = hybrid_moe_scalar_norm(m, layer.attn_q_norm, query)?
+    let key = hybrid_moe_scalar_mv(m, layer.attn_k, x, 0)?
+    let k = hybrid_moe_scalar_norm(m, layer.attn_k_norm, key)?
+    let v = hybrid_moe_scalar_mv(m, layer.attn_v, x, 0)?
+    hybrid_moe_scalar_rope(mut q, c, pos)
+    hybrid_moe_scalar_rope(mut k, c, pos)
+    cache.keys.append_move(move k)
+    cache.values.append_move(move v)
+    let y = Vec.filled(q.len(), 0.0f64)
+    for h in 0..c.head_count {
+        let group = h / (c.head_count / c.head_count_kv)
+        let scores = Vec.filled(pos + 1, 0.0f64)
+        for t in 0..scores.len() {
+            let base = t * kv + group * d
+            let dot = 0.0f64
+            for j in 0..d { dot += q[h * d + j] * cache.keys[base + j] }
+            scores[t] = dot / d.to_f64().sqrt()
+        }
+        hybrid_moe_scalar_softmax(mut scores)
+        for j in 0..d {
+            let sum = 0.0f64
+            for t in 0..scores.len() { sum += scores[t] * cache.values[t * kv + group * d + j] }
+            y[h * d + j] = sum * hybrid_moe_scalar_sigmoid(packed[(2 * h + 1) * d + j])
+        }
+    }
+    hybrid_moe_scalar_mv(m, layer.attn_output, y, 0)?
+}
+
+priv fn hybrid_moe_scalar_random(mut seed: u64) -> u64 {
+    seed = seed ^ (seed << 13)
+    seed = seed ^ (seed >> 7)
+    seed = seed ^ (seed << 17)
+    seed
+}
+
+// Descending score, lower ID first on ties. Keep only the requested prefix.
+priv fn hybrid_moe_scalar_top(scores: [f64], count: u64) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for id in 0..scores.len() {
+        let at = ids.len()
+        if at == count && scores[id] <= scores[ids[at - 1]] { continue }
+        if at < count { ids.push(id) } else { at -= 1 }
+        while at > 0 && scores[id] > scores[ids[at - 1]] {
+            ids[at] = ids[at - 1]
+            at -= 1
+        }
+        ids[at] = id
+    }
+    ids
+}
+
+priv fn hybrid_moe_scalar_probabilities(scores: [f64], ids: [u64]) -> Vec<f64> {
+    let probs: Vec<f64> = []
+    for id in ids { probs.push(scores[id]) }
+    hybrid_moe_scalar_softmax(mut probs)
+    probs
+}
+
+priv fn hybrid_moe_scalar_expert(m: HybridMoeModel, x: [f64], id: u64, gate: fall.core.HybridMoeTensorRef,
+    up: fall.core.HybridMoeTensorRef, down: fall.core.HybridMoeTensorRef) -> Vec<f64> needs { MetalSystem } fails { MetalError } {
+    let g = hybrid_moe_scalar_mv(m, gate, x, id)?
+    let u = hybrid_moe_scalar_mv(m, up, x, id)?
+    for i in 0..u.len() { u[i] *= hybrid_moe_scalar_silu(g[i]) }
+    hybrid_moe_scalar_mv(m, down, u, id)?
+}
+
+priv fn hybrid_moe_scalar_ffn(m: HybridMoeModel, layer: fall.core.HybridMoeLayerPlan, x: [f64], forced: [u32], index: u64) -> Vec<f64> needs { MetalSystem } fails { MetalError } {
+    let scores = hybrid_moe_scalar_mv(m, layer.ffn_gate_inp, x, 0)?
+    let count = m.plan.config.expert_used_count
+    // Top-k is invariant under softmax. Normalizing the selected logits gives
+    // exactly the renormalized router weights, even for forced low-score IDs.
+    let ids = hybrid_moe_scalar_top(scores, count)
+    if forced.len() != 0 {
+        for j in 0..count { ids[j] = forced[index * count + j].to_u64() }
+    }
+    let probs = hybrid_moe_scalar_probabilities(scores, ids)
+    let y = Vec.filled(x.len(), 0.0f64)
+    for j in 0..count {
+        let expert = hybrid_moe_scalar_expert(m, x, ids[j], layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps)?
+        for i in 0..y.len() { y[i] += probs[j] * expert[i] }
+    }
+    let shared = hybrid_moe_scalar_expert(m, x, 0, layer.ffn_gate_shexp, layer.ffn_up_shexp, layer.ffn_down_shexp)?
+    let gate = hybrid_moe_scalar_mv(m, layer.ffn_gate_inp_shexp, x, 0)?
+    let scale = hybrid_moe_scalar_sigmoid(gate[0])
+    for i in 0..y.len() { y[i] += scale * shared[i] }
+    y
+}
+
+/// Supply either no overrides or exactly expert_used_count distinct IDs per
+/// layer in layer-major order. Validate before changing any recurrent state.
+pub fn HybridMoeScalarRunner.step_forced(mut r: HybridMoeScalarRunner, m: HybridMoeModel, token: u32, forced: [u32]) -> Vec<f32> needs { MetalSystem } fails { MetalError } {
+    let c = m.plan.config
+    let vocab = m.plan.token_embd.d1
+    if r.state.mapping != m.mapped.buffers()[0].raw || r.state.layers.len() != c.block_count {
+        fail MetalError { message: "Scalar state belongs to another qwen35moe mapping" }
+    }
+    if token.to_u64() >= vocab || r.state.pos >= c.context_length { fail MetalError { message: "Invalid qwen35moe token or context exhausted" } }
+    if forced.len() != 0 {
+        let count = c.expert_used_count
+        if forced.len() != c.block_count * count { fail MetalError { message: "Invalid forced routing length" } }
+        for i in 0..forced.len() {
+            if forced[i].to_u64() >= c.expert_count { fail MetalError { message: "Invalid forced expert ID" } }
+            for j in (i / count * count)..i {
+                if forced[i] == forced[j] { fail MetalError { message: "Duplicate forced expert ID" } }
+            }
+        }
+    }
+    let hidden = hybrid_moe_scalar_vector(m, m.plan.token_embd, token.to_u64(), vocab)?
+    let pos = r.state.pos
+    let before = hybrid_moe_scalar_snapshot(r.state, false)
+    errdefer hybrid_moe_scalar_rollback(mut r.state, before, c.head_count_kv * c.key_length)
+    for i in 0..c.block_count {
+        let layer = m.plan.layers[i]
+        let x = hybrid_moe_scalar_norm(m, layer.attn_norm, hidden)?
+        let projected = if layer.full {
+            hybrid_moe_scalar_attention(m, layer, mut r.state.layers[i], pos, x)?
+        } else {
+            hybrid_moe_scalar_delta(m, layer, mut r.state.layers[i], x)?
+        }
+        for j in 0..hidden.len() { hidden[j] += projected[j] }
+        let normalized = hybrid_moe_scalar_norm(m, layer.post_attention_norm, hidden)?
+        let ff = hybrid_moe_scalar_ffn(m, layer, normalized, forced, i)?
+        for j in 0..hidden.len() { hidden[j] += ff[j] }
+    }
+    let final_input = hybrid_moe_scalar_norm(m, m.plan.output_norm, hidden)?
+    let logits = hybrid_moe_scalar_mv(m, m.plan.output, final_input, 0)?
+    let result: Vec<f32> = []
+    for value in logits {
+        if !value.to_f32().is_finite() { fail MetalError { message: "Non-finite qwen35moe output" } }
+        result.push(value.to_f32())
+    }
+    r.state.pos += 1
+    result
+}
+
+pub fn HybridMoeScalarRunner.step(mut r: HybridMoeScalarRunner, m: HybridMoeModel, token: u32) -> Vec<f32> needs { MetalSystem } fails { MetalError } {
+    let automatic: Vec<u32> = []
+    r.step_forced(m, token, automatic)?
+}
+
+pub fn HybridMoeScalarRunner.sample(mut r: HybridMoeScalarRunner, logits: [f32], top_k: u64, top_p: f64) -> u32 fails { MetalError } {
+    if logits.len() == 0 || top_k == 0 || !top_p.is_finite() || top_p <= 0.0 || top_p > 1.0 {
+        fail MetalError { message: "Invalid qwen35moe sampling parameters" }
+    }
+    let scores: Vec<f64> = []
+    for value in logits {
+        if !value.is_finite() { fail MetalError { message: "Non-finite qwen35moe logit" } }
+        scores.push(value.to_f64())
+    }
+    let ids = hybrid_moe_scalar_top(scores, std.num.min(top_k, logits.len()))
+    let probs = hybrid_moe_scalar_probabilities(scores, ids)
+    let mass = 0.0f64
+    let n = 0u64
+    while n < ids.len() && mass < top_p {
+        mass += probs[n]
+        n += 1
+    }
+    let bits = hybrid_moe_scalar_random(mut r.state.rng)
+    let pick = (bits >> 11).to_f64() / 9007199254740992.0 * mass
+    let cumulative = 0.0f64
+    for j in 0..n {
+        cumulative += probs[j]
+        if pick < cumulative { return ids[j].to_u32() }
+    }
+    ids[n - 1].to_u32()
+}
+
+// Synthetic GGUF v3. Offsets are patched after the header size is known so
+// no quantized block (or tensor) crosses a 1 MiB file mapping boundary.
+priv fn hybrid_moe_cfg_text(mut bytes: Vec<u8>, text: str) {
+    bytes.push_u64_le(text.len())
+    for i in 0u64..text.len() { bytes.push(text.byte(i)) }
+}
+
+priv fn hybrid_moe_cfg_word(mut bytes: Vec<u8>, key: str, n: u32) {
+    hybrid_moe_cfg_text(mut bytes, "qwen35moe.$key")
+    bytes.push_u32_le(4)
+    bytes.push_u32_le(n)
+}
+
+priv struct HybridMoeModelFixture {
+    header: Vec<u8>
+    tensors: Vec<(u64, u32, u64, bool)>
+}
+
+priv fn HybridMoeModelFixture.tensor(mut f: HybridMoeModelFixture, name: str, dtype: u32, shape: [u64]) {
+    hybrid_moe_cfg_text(mut f.header, name)
+    f.header.push_u32_le(shape.len().to_u32())
+    let n = 1u64
+    for d in shape {
+        n *= d
+        f.header.push_u64_le(d)
+    }
+    f.header.push_u32_le(dtype)
+    f.tensors.push((f.header.len(), dtype, n, name.ends_with("norm.weight")))
+    f.header.push_u64_le(0)
+}
+
+priv fn hybrid_moe_cfg_payload(mut out: Vec<u8>, mut seed: u64, dtype: u32, n: u64, norm: bool) {
+    if dtype == fall.core.GGUF_TYPE_F32 {
+        for _ in 0u64..n {
+            let x = (hybrid_moe_scalar_random(mut seed) % 129).to_f32() - 64.0f32
+            let w = if norm { 1.0f32 + x / 1024.0f32 } else { x / 1024.0f32 }
+            out.push_u32_le(w.to_bits())
+        }
+        return
+    }
+    for _ in 0u64..(n / 256) {
+        if dtype == fall.core.GGUF_TYPE_Q4_K {
+            // Each of the eight sub-blocks has scale and minimum index 1.
+            out.push_u16_le((1.0f32 / 256.0f32).to_f16().to_bits())
+            out.push_u16_le((7.5f32 / 256.0f32).to_f16().to_bits())
+            for _ in 0u64..8 { out.push(1) }
+            for _ in 0u64..4 { out.push(17) }
+            for _ in 0u64..16 { out.push_u64_le(hybrid_moe_scalar_random(mut seed)) }
+        } else {
+            // 128 low bytes, 64 high bytes, sixteen signed sub-scales, d.
+            for _ in 0u64..24 { out.push_u64_le(hybrid_moe_scalar_random(mut seed)) }
+            for i in 0u64..16 { out.push(if i % 2 == 0 { 1u8 } else { 255u8 }) }
+            out.push_u16_le((1.0f32 / 1024.0f32).to_f16().to_bits())
+        }
+    }
+}
+
+pub fn hybrid_moe_write_synthetic_gguf(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let header: Vec<u8> = [71, 71, 85, 70, 3, 0, 0, 0]
+    header.push_u64_le(76)
+    header.push_u64_le(25)
+    hybrid_moe_cfg_text(mut header, "general.quantization_version")
+    header.push_u32_le(4)
+    header.push_u32_le(2)
+    hybrid_moe_cfg_text(mut header, "general.alignment")
+    header.push_u32_le(4)
+    header.push_u32_le(16384)
+    hybrid_moe_cfg_text(mut header, "general.architecture")
+    header.push_u32_le(8)
+    hybrid_moe_cfg_text(mut header, "qwen35moe")
+    hybrid_moe_cfg_word(mut header, "block_count", 4)
+    hybrid_moe_cfg_word(mut header, "embedding_length", 256)
+    hybrid_moe_cfg_word(mut header, "feed_forward_length", 256)
+    hybrid_moe_cfg_word(mut header, "context_length", 128)
+    hybrid_moe_cfg_word(mut header, "attention.head_count", 4)
+    hybrid_moe_cfg_word(mut header, "attention.head_count_kv", 2)
+    hybrid_moe_cfg_word(mut header, "attention.key_length", 64)
+    hybrid_moe_cfg_word(mut header, "attention.value_length", 64)
+    hybrid_moe_cfg_text(mut header, "qwen35moe.attention.layer_norm_rms_epsilon")
+    header.push_u32_le(6)
+    header.push_u32_le(1e-6f32.to_bits())
+    hybrid_moe_cfg_word(mut header, "rope.dimension_count", 32)
+    hybrid_moe_cfg_text(mut header, "qwen35moe.rope.freq_base")
+    header.push_u32_le(6)
+    header.push_u32_le(10000000.0f32.to_bits())
+    hybrid_moe_cfg_text(mut header, "qwen35moe.rope.dimension_sections")
+    header.push_u32_le(9)
+    header.push_u32_le(4)
+    header.push_u64_le(3)
+    for section in [6u32, 5u32, 5u32] { header.push_u32_le(section) }
+    hybrid_moe_cfg_word(mut header, "expert_count", 4)
+    hybrid_moe_cfg_word(mut header, "expert_used_count", 2)
+    hybrid_moe_cfg_word(mut header, "expert_feed_forward_length", 256)
+    hybrid_moe_cfg_word(mut header, "expert_shared_feed_forward_length", 256)
+    hybrid_moe_cfg_word(mut header, "ssm.conv_kernel", 4)
+    hybrid_moe_cfg_word(mut header, "ssm.state_size", 64)
+    hybrid_moe_cfg_word(mut header, "ssm.group_count", 2)
+    hybrid_moe_cfg_word(mut header, "ssm.time_step_rank", 4)
+    hybrid_moe_cfg_word(mut header, "ssm.inner_size", 256)
+    hybrid_moe_cfg_word(mut header, "full_attention_interval", 4)
+    let f = HybridMoeModelFixture { header: move header, tensors: [] }
+    let q4 = fall.core.GGUF_TYPE_Q4_K
+    let q6 = fall.core.GGUF_TYPE_Q6_K
+    let fp = fall.core.GGUF_TYPE_F32
+    f.tensor("token_embd.weight", q4, [256, 64])
+    f.tensor("output_norm.weight", fp, [256])
+    f.tensor("output.weight", q6, [256, 64])
+    for i in 0u64..4 {
+        let b = "blk.$i"
+        f.tensor("$b.attn_norm.weight", fp, [256])
+        f.tensor("$b.post_attention_norm.weight", fp, [256])
+        f.tensor("$b.ffn_gate_inp.weight", fp, [256, 4])
+        f.tensor("$b.ffn_gate_exps.weight", q4, [256, 256, 4])
+        f.tensor("$b.ffn_up_exps.weight", q4, [256, 256, 4])
+        f.tensor("$b.ffn_down_exps.weight", q6, [256, 256, 4])
+        f.tensor("$b.ffn_gate_inp_shexp.weight", fp, [256])
+        f.tensor("$b.ffn_gate_shexp.weight", q4, [256, 256])
+        f.tensor("$b.ffn_up_shexp.weight", q4, [256, 256])
+        f.tensor("$b.ffn_down_shexp.weight", q6, [256, 256])
+        if i == 3 {
+            f.tensor("$b.attn_q.weight", q4, [256, 512])
+            f.tensor("$b.attn_k.weight", q4, [256, 128])
+            f.tensor("$b.attn_v.weight", q6, [256, 128])
+            f.tensor("$b.attn_q_norm.weight", fp, [64])
+            f.tensor("$b.attn_k_norm.weight", fp, [64])
+            f.tensor("$b.attn_output.weight", q4, [256, 256])
+        } else {
+            f.tensor("$b.attn_qkv.weight", q4, [256, 512])
+            f.tensor("$b.attn_gate.weight", q4, [256, 256])
+            f.tensor("$b.ssm_conv1d.weight", fp, [4, 512])
+            f.tensor("$b.ssm_a", fp, [4])
+            f.tensor("$b.ssm_alpha.weight", fp, [256, 4])
+            f.tensor("$b.ssm_beta.weight", fp, [256, 4])
+            f.tensor("$b.ssm_dt.bias", fp, [4])
+            f.tensor("$b.ssm_norm.weight", fp, [64])
+            f.tensor("$b.ssm_out.weight", q6, [256, 256])
+        }
+    }
+    // With 16 KiB alignment the header and globals use four pages. Each
+    // recurrent layer uses 64 pages, ending with the four-page ssm_out.
+    // The final attention layer uses 60. Only GGUF alignment padding is needed.
+    while f.header.len() % 16384 != 0 { f.header.push(0) }
+    let start = f.header.len()
+    let seed = 987654321u64
+    for (slot, dtype, n, norm) in f.tensors {
+        let offset = f.header.len() - start
+        for j in 0u64..8 {
+            f.header[slot + j] = (offset % 256).to_u8()
+            offset /= 256
+        }
+        hybrid_moe_cfg_payload(mut f.header, mut seed, dtype, n, norm)
+        while f.header.len() % 16384 != 0 { f.header.push(0) }
+    }
+    std.sys.Fs.write(path, f.header)?
+}

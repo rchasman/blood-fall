@@ -255,11 +255,220 @@ pub fn SpeechStage.matches_recent_tts(st: SpeechStage, text: str, now_ms: u64) -
         (draw_age(now_ms, st.previous_end_ms) < SPEECH_ECHO_TAIL_MS && speech_overlaps(st.previous_text, words))
 }
 
+@derive(Copy, Eq)
+pub struct SpeechPcmReceipt {
+    pub utterance_id: u64 = 0, pub played_ms: u64 = 0, pub heard_ms: u64 = 0,
+    pub finished: bool = false, pub failed: bool = false,
+    pub terminal_ms: u64 = 0, pub heard_complete_at_ms: u64 = 0,
+}
+
+// S owns the only producer and the only reader of the ring's span ledger.
+// `completed` excludes the current partial span, whose snapshots are cumulative.
+@derive(std.Default)
+struct SpeechPcmState {
+    generation: u64 = 0, ring_generation: u64 = 0, rate: u32 = 0,
+    utterance: u64 = 0, terminal_received: bool = false, all_enqueued: bool = false,
+    enqueued: u64 = 0, completed: u64 = 0, rendered: u64 = 0,
+    latency_ms: u64 = 0, progress_ms: u64 = 0, receipt: SpeechPcmReceipt = .{},
+}
+
+// A busy audio lease is not a dead capture. Never keep it across Q or ObjC.
+priv fn speech_pcm_output(id: u64) -> Option<(u32, u64)> {
+    if id == 0 { return .Some((0, 0)) }
+    match std.hot.try_box_claim<AudioCapture>(id) {
+        .Busy => .None,
+        .Invalid => .Some((0, 0)),
+        .Claimed(capture) => {
+            defer std.hot.box_put(id, move capture)
+            if !capture.vpio || capture.duplex_status != .FullDuplexVpio { return .Some((0, 0)) }
+            .Some((capture.playback.sample_rate, capture.playback.generation))
+        },
+    }
+}
+
+priv fn SpeechPcmState.observe(mut p: SpeechPcmState, span: AudioPlaybackSnapshot, now_ms: u64) {
+    if span.generation != p.ring_generation || span.utterance_id != p.receipt.utterance_id { return }
+    if span.flushed || span.sample_rate != p.rate || p.completed + span.total_frames > p.enqueued {
+        p.receipt.failed = true
+        return
+    }
+    let rendered = p.completed + span.rendered_frames
+    if rendered > p.rendered {
+        p.progress_ms = now_ms
+        p.rendered = rendered
+        p.latency_ms = span.device_latency_ms
+        p.receipt.played_ms = rendered * 1000 / p.rate.to_u64()
+        if p.receipt.played_ms > p.latency_ms {
+            p.receipt.heard_ms = std.num.max(p.receipt.heard_ms, p.receipt.played_ms - p.latency_ms)
+        }
+    }
+    if span.rendered_frames == span.total_frames { p.completed += span.total_frames }
+}
+
+priv fn SpeechPcmState.pump(mut p: SpeechPcmState, q: SpeechPcmQueue, capture: u64, now_ms: u64) needs { LibDl, std.Unsafe, AudioApi } {
+    if draw_age(now_ms, p.progress_ms) >= SPEECH_START_TIMEOUT_MS { p.receipt.failed = true; return }
+    let .Some((rate, ring_generation)) = speech_pcm_output(capture) else { return }
+    if rate != p.rate || ring_generation != p.ring_generation { p.receipt.failed = true; return }
+    if p.receipt.finished { return }
+    // Consume completed spans once. A partial snapshot stays at the FIFO head.
+    while audio_playback_progress(capture) is .Some(span) {
+        p.observe(span, now_ms)
+        if p.receipt.failed { return }
+        if !span.flushed && span.rendered_frames < span.total_frames { break }
+    }
+    if !p.all_enqueued {
+        let queued = audio_playback_queued_ms(capture) ?? return
+        let room = fall.core.VOICE_PLAYBACK_LOOKAHEAD_CAP_MS - queued
+        let chunk = q.chunk(p.generation, rate, p.enqueued, room * rate.to_u64() / 1000)
+        p.terminal_received = chunk.terminal_received
+        if chunk.failed { p.receipt.failed = true; return }
+        if !chunk.samples.is_empty() {
+            if !audio_playback_enqueue(capture, p.receipt.utterance_id, chunk.samples.view_of()) { return }
+            p.enqueued += chunk.samples.len()
+            p.progress_ms = now_ms
+        }
+        p.all_enqueued = chunk.all_enqueued
+    }
+    if p.terminal_received && p.all_enqueued && p.enqueued != 0 && p.rendered >= p.enqueued {
+        p.receipt.finished = true
+        p.receipt.terminal_ms = now_ms
+        p.receipt.heard_complete_at_ms = now_ms + p.latency_ms
+    }
+}
+
 // The HUD publishes one process-lifetime slot. Only this owner sends messages
 // to the retained synthesizer. It never borrows the HUD or a voice mailbox.
 struct SpeechLive {
     stage: SpeechStage, synth: u64 = 0, utterance: u64 = 0, unavailable: bool = false,
-    capture_id: u64 = 0, flush_pending: bool = false
+    capture_id: u64 = 0, flush_pending: bool = false,
+    queue: SpeechPcmQueue = .{}, queue_ready: bool = false, pcm: SpeechPcmState = .{},
+    terminals: Vec<SpeechPcmReceipt> = [],
+}
+
+// A cancelled writer may still call its block after stop returns. Quarantine
+// both +1 references without keeping the worker, S, or Q alive for the wait.
+fn speech_pcm_release_pair(synth: u64, utterance: u64, terminal: bool) needs { LibDl, ObjcApi } {
+    if utterance == 0 { return }
+    if terminal {
+        let rt = ObjcRt.open()
+        rt.with_pool() {
+            LibDl.call_ptr_void(rt.release, utterance)
+            LibDl.call_ptr_void(rt.release, synth)
+        }
+        return
+    }
+    let when = ObjcApi.dispatch_time(sys_sym("dispatch_time"), 0, 30_000_000_000)
+    let queue = LibDl.dispatch_queue(sys_sym("dispatch_get_global_queue"), 0, 0)
+    let release = sys_sym("objc_release")
+    for obj in [utterance, synth] { ObjcApi.dispatch_after(sys_sym("dispatch_after_f"), when, queue, obj, release) }
+}
+
+fn SpeechLive.begin_pcm(mut live: SpeechLive, rt: ObjcRt, utterance_id: u64, now_ms: u64) -> u64 needs { LibDl, ObjcApi, std.Unsafe } {
+    let .Some((rate, ring_generation)) = speech_pcm_output(live.capture_id) else { return 0 }
+    if rate == 0 || utterance_id == 0 { return 0 }
+    if !live.queue_ready {
+        live.queue = speech_pcm_queue_new(rt)
+        live.queue_ready = live.queue.id != 0
+    }
+    let generation = live.queue.begin()
+    if generation == 0 { return 0 }
+    live.pcm = SpeechPcmState { generation, ring_generation, rate, progress_ms: now_ms, receipt: .{ utterance_id } }
+    generation
+}
+
+priv fn SpeechLive.reject(mut live: SpeechLive, id: u64, now_ms: u64) {
+    if id != 0 { live.terminals.push(SpeechPcmReceipt { utterance_id: id, terminal_ms: now_ms, failed: true }) }
+}
+
+fn SpeechLive.next_receipt(mut live: SpeechLive) -> Option<SpeechPcmReceipt> {
+    if !live.terminals.is_empty() {
+        let receipt = live.terminals.remove(0) catch { NotFound { .. } => return .None }
+        return .Some(receipt)
+    }
+    if live.pcm.generation == 0 || live.pcm.receipt.finished { return .None }
+    .Some(live.pcm.receipt)
+}
+
+priv fn SpeechLive.end_pcm(mut live: SpeechLive, failed: bool, now_ms: u64) needs { LibDl, ObjcApi, AudioApi, std.Unsafe } {
+    let p = std.mem.take(mut live.pcm)
+    live.queue.invalidate(p.generation)
+    if failed {
+        p.receipt.failed = true
+        p.receipt.finished = false
+        p.receipt.terminal_ms = now_ms
+        p.receipt.heard_complete_at_ms = 0
+        let _ = live.flush_ring()
+        speech_stop(live.synth)
+    }
+    live.terminals.push(p.receipt)
+    speech_pcm_release_pair(live.synth, p.utterance, p.terminal_received)
+    if p.utterance != 0 { live.synth = 0 }
+}
+
+priv fn SpeechStage.apply_pcm(mut st: SpeechStage, receipt: SpeechPcmReceipt, now_ms: u64) {
+    if receipt.utterance_id != st.active_id { return }
+    if receipt.failed { let _ = st.cancel(now_ms); return }
+    if receipt.played_ms != 0 { st.phase = .Playing }
+    if !receipt.finished || now_ms < receipt.heard_complete_at_ms { return }
+    if st.bound_token.is_some() && !st.bound_failed {
+        if receipt.played_ms < st.min_play_ms { let _ = st.cancel(now_ms); return }
+        // One bounded key segment represents the complete, unclipped prompt.
+        let _ = fall.core.voice_turn_step(mut st.turn, .PlaybackProgress { utterance_id: st.bound_utterance_id,
+            played_ms: fall.core.VOICE_PLAYBACK_LOOKAHEAD_CAP_MS, finished: true, at_ms: receipt.heard_complete_at_ms })
+    }
+    st.note_finished(receipt.heard_complete_at_ms)
+}
+
+fn speech_pcm_pump_once(mut live: SpeechLive, now_ms: u64) needs { LibDl, ObjcApi, AudioApi, std.Unsafe } {
+    if live.pcm.generation == 0 { return }
+    if !live.pcm.receipt.failed { live.pcm.pump(live.queue, live.capture_id, now_ms) }
+    let r = live.pcm.receipt
+    live.stage.apply_pcm(r, now_ms)
+    if r.failed || (r.finished && now_ms >= r.heard_complete_at_ms) { live.end_pcm(r.failed, now_ms) }
+}
+
+// Only S registers the subclass. NSThread retains itself until -main returns.
+priv fn speech_pcm_worker(rt: ObjcRt, generation: u64) -> bool needs { LibDl, ObjcApi } {
+    let cls = rt.cls("BFBloodSpeechThread")
+    if cls == 0 {
+        cls = rt.define_class("NSThread", "BFBloodSpeechThread")
+        if !rt.add_method(cls, "main", std.ffi.CFn.raw(ObjcApi.speech_pcm_callback()), "v@:") { return false }
+        rt.register_class(cls)
+    }
+    let thread = rt.msg0(cls, rt.sel("new"))
+    if thread == 0 { return false }
+    defer LibDl.call_ptr_void(rt.release, thread)
+    publish_runtime_slot(thread, c"fall.macos.SpeechGeneration".as_ptr(), generation, rt.cf_release)
+    rt.msg0_void(thread, rt.sel("start"))
+    true
+}
+
+// HUD polls and this worker are serialized by S, including the gap between
+// copying Q and publishing audio. Neither monitor is held while waiting.
+fn speech_pcm_pump_loop(thread: u64) needs { LibDl, ObjcApi, CoreSysApi, AudioApi, std.Unsafe } {
+    let generation = runtime_slot(thread, c"fall.macos.SpeechGeneration".as_ptr())
+    if generation == 0 { return }
+    loop {
+        let delay = 0u64
+        speech_with() { mut live =>
+            if live.pcm.generation != generation { return }
+            speech_pcm_pump_once(mut live, sys_now_ms())
+            if live.pcm.generation == generation {
+                delay = if live.pcm.enqueued == 0 { 5u64 } else { 20u64 }
+            }
+        }
+        if delay == 0 { return }
+        sys_sleep_ms(delay)
+    }
+}
+
+pub fn speech_pcm_poll_receipt(now_ms: u64) -> Option<SpeechPcmReceipt> needs { LibDl, ObjcApi, AudioApi, std.Unsafe } {
+    let result: Option<SpeechPcmReceipt> = .None
+    speech_with() { mut live =>
+        speech_pcm_pump_once(mut live, now_ms)
+        result = live.next_receipt()
+    }
+    result
 }
 
 priv fn speech_setup_live(rt: ObjcRt, testing: bool) -> bool needs { LibDl, ObjcApi, std.sys.Env } {
@@ -294,7 +503,7 @@ priv fn speech_with(work: (mut SpeechLive) -> ()) needs { LibDl } {
     let _ = speech_access(work)
 }
 
-priv fn SpeechLive.prepare(mut live: SpeechLive, rt: ObjcRt) -> bool needs { LibDl, ObjcApi } {
+fn SpeechLive.prepare(mut live: SpeechLive, rt: ObjcRt) -> bool needs { LibDl, ObjcApi } {
     if live.synth != 0 { return true }
     if live.unavailable { return false }
     let cls = rt.cls("AVSpeechSynthesizer")
@@ -315,9 +524,11 @@ priv fn speech_stop(synth: u64) needs { LibDl, ObjcApi } {
     rt.with_pool() { let _ = rt.msg1_u8(synth, rt.sel("stopSpeakingAtBoundary:"), 0) }
 }
 
-fn speech_set_capture_live(id: u64) needs { LibDl } {
+fn speech_set_capture_live(id: u64) needs { LibDl, CoreSysApi, ObjcApi, AudioApi, std.Unsafe } {
     speech_with() { mut live =>
-        if live.capture_id != id { live.flush_pending = false }
+        if live.capture_id == id { return }
+        if live.pcm.generation != 0 { let _ = live.flush(sys_now_ms()) }
+        live.flush_pending = false
         live.capture_id = id
     }
 }
@@ -334,9 +545,16 @@ priv fn SpeechLive.flush_ring(mut live: SpeechLive) -> bool needs { std.Unsafe, 
     true
 }
 
+fn SpeechLive.stop_backend(mut live: SpeechLive, now_ms: u64) needs { LibDl, ObjcApi, std.Unsafe, AudioApi } {
+    if live.pcm.generation != 0 { live.end_pcm(true, now_ms) }
+    else { speech_stop(live.synth) }
+}
+
 fn SpeechLive.flush(mut live: SpeechLive, now_ms: u64) -> bool needs { LibDl, ObjcApi, std.Unsafe, AudioApi } {
     let _ = live.stage.cancel(now_ms)
-    speech_stop(live.synth)
+    let pcm = live.pcm.generation != 0
+    live.stop_backend(now_ms)
+    if pcm { return !live.flush_pending }
     live.flush_ring()
 }
 
@@ -358,8 +576,7 @@ fn speech_privacy_flush_live(privacy_epoch: u64, now_ms: u64) -> bool needs { Li
 priv fn speech_sync_live(epoch: u64, now_ms: u64) needs { LibDl, ObjcApi, std.Unsafe, AudioApi } {
     speech_with() { mut live =>
         let _ = live.stage.sync_epoch(epoch, now_ms)
-        speech_stop(live.synth)
-        let _ = live.flush_ring()
+        let _ = live.flush(now_ms)
     }
 }
 
@@ -378,21 +595,33 @@ priv fn SpeechLive.release_synth(mut live: SpeechLive) needs { LibDl, ObjcApi } 
 
 pub fn speech_teardown_live(now_ms: u64) needs { LibDl, ObjcApi, AudioApi, std.Unsafe } {
     speech_with() { mut live =>
-        let _ = live.stage.cancel(now_ms)
+        let _ = live.flush(now_ms)
         live.release_synth()
-        let _ = live.flush_ring()
+    }
+}
+
+priv fn SpeechLive.reject_next(mut live: SpeechLive, now_ms: u64) {
+    let id = live.stage.next_id
+    live.stage.next_id += 1
+    live.reject(id, now_ms)
+}
+
+fn SpeechLive.stage_reply(mut live: SpeechLive, text: str, epoch: u64, privacy: SpeechPrivacyGate, now_ms: u64) needs { LibDl, ObjcApi, std.Unsafe, AudioApi } {
+    if privacy.privacy_epoch != live.stage.privacy_epoch || epoch != live.stage.epoch {
+        if !text.is_empty() { live.reject_next(now_ms) }
+        return
+    }
+    if !live.stage.pending_text.is_empty() { live.reject_next(now_ms) }
+    live.stage.stage_candidate(text, epoch, privacy)
+    if !text.is_empty() && live.stage.pending_text.is_empty() { live.reject_next(now_ms) }
+    if !privacy.allows_speech() {
+        live.stage.update_privacy(privacy, now_ms)
+        let _ = live.flush(now_ms)
     }
 }
 
 priv fn speech_stage_live(text: str, epoch: u64, privacy: SpeechPrivacyGate, now_ms: u64) needs { LibDl, ObjcApi, std.Unsafe, AudioApi } {
-    speech_with() { mut live =>
-        live.stage.stage_candidate(text, epoch, privacy)
-        if !privacy.allows_speech() {
-            live.stage.update_privacy(privacy, now_ms)
-            speech_stop(live.synth)
-            let _ = live.flush_ring()
-        }
-    }
+    speech_with() { mut live => live.stage_reply(text, epoch, privacy, now_ms) }
 }
 
 priv fn speech_pending_live() -> str needs { LibDl } {
@@ -401,31 +630,64 @@ priv fn speech_pending_live() -> str needs { LibDl } {
     text
 }
 
-priv fn SpeechLive.dispatch(mut live: SpeechLive, rt: ObjcRt, clean: str, epoch: u64, privacy_epoch: u64) needs { UiSystem, std.Unsafe } {
+priv fn SpeechLive.dispatch(mut live: SpeechLive, rt: ObjcRt, id: u64, clean: str, epoch: u64, privacy_epoch: u64) needs { UiSystem, std.Unsafe } {
+    let now = sys_now_ms()
     if live.flush_pending || privacy_epoch != live.stage.privacy_epoch || !live.prepare(rt) {
-        let _ = live.stage.cancel(sys_now_ms())
+        live.reject(id, now)
+        let _ = live.stage.cancel(now)
         return
     }
     let value = rt.ns_string(clean)
     let utterance = if value == 0 { 0u64 } else { rt.msg1(live.utterance, rt.sel("speechUtteranceWithString:"), value) }
     if utterance == 0 || epoch != input_stop_epoch() || input_shortcut_edges().held || !speech_privacy_flags(rt).allows_speech() {
-        let _ = live.stage.cancel(sys_now_ms())
+        live.reject(id, now)
+        let _ = live.stage.cancel(now)
         return
     }
-    rt.msg1_void(live.synth, rt.sel("speakUtterance:"), utterance)
+    // Only the initial routing decision may select the system speaker. A
+    // stalled, flushed or retired writer never replays through speakUtterance:.
+    let duplex = false
+    if live.capture_id != 0 {
+        match audio_capture_health_poll(live.capture_id) {
+            .Ready(health) => duplex = health.duplex_status == .FullDuplexVpio,
+            .Busy => duplex = true,
+            .Closed => live.capture_id = 0,
+        }
+    }
+    if !duplex {
+        live.reject(id, now)
+        rt.msg1_void(live.synth, rt.sel("speakUtterance:"), utterance)
+        return
+    }
+    let generation = live.begin_pcm(rt, id, now)
+    let block = speech_pcm_block(rt, live.queue, generation)
+    if block == 0 || !speech_pcm_worker(rt, generation) {
+        live.queue.invalidate(generation)
+        live.pcm = SpeechPcmState {}
+        live.reject(id, now)
+        let _ = live.stage.cancel(now)
+        return
+    }
+    live.pcm.utterance = LibDl.call_ptr_ptr(rt.retain, utterance)
+    rt.msg2_void(live.synth, rt.sel("writeUtterance:toBufferCallback:"), utterance, block)
 }
 
 fn speech_bind_confirm_prompt_live(token: u64, text: str, epoch: u64, privacy: SpeechPrivacyGate, now_ms: u64) -> bool needs { UiSystem, std.Unsafe } {
     let bound = false
     speech_with() { mut live =>
         // An asynchronous stop on an older synth must not count as this prompt starting.
-        if privacy.privacy_epoch == live.stage.privacy_epoch { live.release_synth() }
+        if privacy.privacy_epoch == live.stage.privacy_epoch {
+            if live.pcm.generation != 0 { live.end_pcm(true, now_ms) }
+            live.release_synth()
+        }
+        let id = live.stage.next_id
         let clean = live.stage.bind_confirm(token, text, epoch, privacy, now_ms)
         bound = live.stage.bound_token == .Some(token)
         if clean is .Some(words) {
             let rt = ObjcRt.open()
-            rt.with_pool() { live.dispatch(rt, words, epoch, privacy.privacy_epoch) }
-        }
+            rt.with_pool() { live.dispatch(rt, id, words, epoch, privacy.privacy_epoch) }
+        } else if live.stage.next_id == id { live.reject_next(now_ms) }
+        else { live.reject(id, now_ms) }
     }
     bound
 }
@@ -436,23 +698,64 @@ priv fn speech_check_confirm_approval_live(token: u64, onset_ms: u64, at_ms: u64
     ok && accepted
 }
 
-fn speech_deny_confirm_live(token: u64, onset_ms: u64, at_ms: u64, physical_input: bool) needs { LibDl, ObjcApi } {
+fn speech_deny_confirm_live(token: u64, onset_ms: u64, at_ms: u64, physical_input: bool) needs { LibDl, ObjcApi, AudioApi, std.Unsafe } {
     speech_with() { mut live =>
-        if live.stage.deny_confirm(token, onset_ms, at_ms, physical_input) { speech_stop(live.synth) }
+        if live.stage.deny_confirm(token, onset_ms, at_ms, physical_input) { live.stop_backend(at_ms) }
     }
 }
 
 fn speech_retire_confirm_prompt_live(token: u64, now_ms: u64) needs { LibDl, ObjcApi } {
     speech_with() { mut live =>
-        if live.stage.retire_confirm(token, now_ms) { speech_stop(live.synth) }
+        if !live.stage.retire_confirm(token, now_ms) { return }
+        // The token-retirement caller holds no raw audio capability. Invalidate
+        // immediately and let the already-running pump perform the checked flush.
+        if live.pcm.generation != 0 {
+            live.queue.invalidate(live.pcm.generation)
+            live.flush_pending = true
+            live.pcm.receipt.failed = true
+        }
+        speech_stop(live.synth)
     }
 }
 
 // PTT interrupts audio, but a press after completion may answer inside the tail.
-fn speech_interrupt_live(now_ms: u64) needs { LibDl, ObjcApi } {
+fn speech_interrupt_live(now_ms: u64) needs { LibDl, ObjcApi, AudioApi, std.Unsafe } {
     speech_with() { mut live =>
-        if live.stage.interrupt_playback(now_ms) { speech_stop(live.synth) }
+        if live.stage.interrupt_playback(now_ms) { live.stop_backend(now_ms) }
     }
+}
+
+fn SpeechLive.submit(mut live: SpeechLive, rt: ObjcRt, id: u64, text: str, epoch: u64, privacy: SpeechPrivacyGate, now_ms: u64) needs { UiSystem, std.Unsafe } {
+    let replace = live.stage.speaking() || live.pcm.generation != 0
+    let .Some((_, clean)) = live.stage.commit_final(text, epoch, privacy, now_ms) else {
+        if !privacy.allows_speech() && privacy.privacy_epoch == live.stage.privacy_epoch { let _ = live.flush(now_ms) }
+        live.reject(id, now_ms)
+        return
+    }
+    if replace { live.stop_backend(now_ms) }
+    live.stage.active_id = id
+    live.dispatch(rt, id, clean, epoch, privacy.privacy_epoch)
+}
+
+// A host with its own ledger must supply its SpeakImmediate ID rather than
+// guess the next local SpeechStage ID. False means no owner could accept it.
+pub fn speech_pcm_dispatch_live(utterance_id: u64, text: str, epoch: u64, privacy: SpeechPrivacyGate, now_ms: u64) -> bool needs { UiSystem, std.Unsafe } {
+    if utterance_id == 0 { return false }
+    let rt = ObjcRt.open()
+    let accepted = false
+    rt.with_pool() {
+        speech_with() { mut live =>
+            accepted = true
+            // Never let a ledger credit the suffix of a clipped utterance.
+            let count = 0u64
+            for _ in text.chars() {
+                count += 1
+                if count > 240 { live.reject(utterance_id, now_ms); return }
+            }
+            live.submit(rt, utterance_id, text, epoch, privacy, now_ms)
+        }
+    }
+    accepted
 }
 
 // Only consume the candidate still owned by this epoch. PTT can cancel it
@@ -464,10 +767,8 @@ priv fn speech_speak_live(text: str, epoch: u64, privacy: SpeechPrivacyGate, now
     rt.with_pool() {
         speech_with() { mut live =>
             if live.stage.pending_text != text || live.stage.pending_epoch != epoch { return }
-            let replace = live.stage.speaking()
-            let .Some((_, clean)) = live.stage.commit_final(text, epoch, privacy, now_ms) else { return }
-            if replace { speech_stop(live.synth) }
-            live.dispatch(rt, clean, epoch, privacy.privacy_epoch)
+            let id = live.stage.next_id
+            live.submit(rt, id, text, epoch, privacy, now_ms)
         }
     }
 }
@@ -476,8 +777,9 @@ pub fn speech_poll_live(now_ms: u64) -> bool needs { LibDl, ObjcApi, std.Unsafe,
     let protected = false
     speech_with() { mut live =>
         if live.flush_pending { let _ = live.flush_ring() }
-        protected = live.flush_pending || !live.stage.pending_text.is_empty() || (live.stage.bound_token.is_some() && !live.stage.bound_failed)
-        if !live.stage.speaking() { return }
+        speech_pcm_pump_once(mut live, now_ms)
+        protected = live.flush_pending || live.pcm.generation != 0 || !live.stage.pending_text.is_empty() || (live.stage.bound_token.is_some() && !live.stage.bound_failed)
+        if live.pcm.generation != 0 || !live.stage.speaking() { return }
         let rt = ObjcRt.open()
         let synth = live.synth
         let speaking = rt.with_pool() { rt.msg0_u8(synth, rt.sel("isSpeaking")) != 0 }

@@ -1,0 +1,408 @@
+namespace fall.core
+
+test "duplex_slot_only_the_current_worker_key_advances_the_turn" {
+    let s = DuplexSlot {}
+    assert s.phase == .Idle && s.seq == 0 && s.slot_generation == 1 && s.privacy_epoch == 1
+    assert s.rollover_threshold == 12288
+    let start = duplex_slot_step(mut s, .Submit { revision: 7, taint: .Clean })
+    assert s.seq != 0 && start == .Run { phase: .Ingest, slot_generation: 1, seq: s.seq }
+    let first = s.seq
+    let done = DuplexSlotEvent.Completed { slot_generation: 1, seq: first, context_tokens: 10, taint: .Clean }
+    assert duplex_slot_step(mut s, .Completed { slot_generation: 2, seq: first, context_tokens: 99, taint: .PrivateBlocked }) == .Ignored
+    assert duplex_slot_step(mut s, .Completed { slot_generation: 1, seq: 0, context_tokens: 99, taint: .PrivateBlocked }) == .Ignored
+    assert s.phase == .Ingest && s.context_tokens == 0 && s.taint == .Clean
+    let next = duplex_slot_step(mut s, done)
+    assert next == .Run { phase: .Decide, slot_generation: 1, seq: s.seq }
+    assert s.seq != first && s.seq != 0 && s.context_tokens == 10
+    assert duplex_slot_step(mut s, .Completed { slot_generation: 1, seq: first, context_tokens: 99, taint: .PrivateBlocked }) == .Ignored
+    assert duplex_slot_step(mut s, .WorkerFailed { slot_generation: 1, seq: first }) == .Ignored
+    assert s.phase == .Decide && s.context_tokens == 10 && s.taint == .Clean
+}
+
+priv fn duplex_slot_complete(mut s: DuplexSlot, tokens: u64) -> DuplexSlotEffect needs {} {
+    let event = DuplexSlotEvent.Completed { slot_generation: s.slot_generation, seq: s.seq, context_tokens: tokens, taint: .Clean }
+    duplex_slot_step(mut s, event)
+}
+
+priv fn duplex_slot_save(mut s: DuplexSlot, id: u64, mark: u64, suffix: u64) -> DuplexSlotEffect needs {} {
+    let event = DuplexSlotEvent.Checkpoint { slot_generation: s.slot_generation, privacy_epoch: s.privacy_epoch,
+        after_seq: s.last_seq, checkpoint_id: id, heard_ms_mark: mark, retained_suffix_start: suffix }
+    duplex_slot_step(mut s, event)
+}
+
+priv fn duplex_slot_restart_key(s: DuplexSlot, effect: DuplexSlotEffect, prior: u64) -> u64 needs {} {
+    let .KillAndRestartWorker { slot_generation } = effect else { assert false; return 0 }
+    assert slot_generation > prior && slot_generation == s.slot_generation
+    assert s.phase == .Dead && s.seq == 0 && s.last_seq == 0
+    slot_generation
+}
+
+priv fn duplex_slot_turn(mut s: DuplexSlot, revision: u64, tokens: u64) needs {} {
+    let start = duplex_slot_step(mut s, .Submit { revision, taint: .Clean })
+    assert start == .Run { phase: .Ingest, slot_generation: s.slot_generation, seq: s.seq }
+    for phase in [DuplexSlotPhase.Decide, DuplexSlotPhase.Speak, DuplexSlotPhase.Commit] {
+        let next = duplex_slot_complete(mut s, tokens)
+        assert next == .Run { phase, slot_generation: s.slot_generation, seq: s.seq }
+    }
+    assert duplex_slot_complete(mut s, tokens) == .Accepted
+    assert s.phase == .Idle && s.seq == 0 && s.context_tokens == tokens
+}
+
+test "duplex_slot_checkpoint_identity_marks_and_heard_boundary_survive_rollback" {
+    let s = DuplexSlot {}
+    assert duplex_slot_step(mut s, .Submit { revision: 0, taint: .Clean }) == .Rejected
+    assert duplex_slot_save(mut s, 1, 0, 0) == .Accepted
+    duplex_slot_turn(mut s, 7, 40)
+    assert duplex_slot_save(mut s, 3, 100, 8) == .Accepted
+    assert duplex_slot_save(mut s, 3, 101, 8) == .Rejected
+    assert duplex_slot_save(mut s, 2, 101, 8) == .Rejected
+    assert duplex_slot_save(mut s, 4, 99, 8) == .Rejected
+    assert duplex_slot_save(mut s, 4, 101, 41) == .Rejected
+    let after_seq = s.last_seq
+    assert duplex_slot_step(mut s, .Checkpoint { slot_generation: 2, privacy_epoch: 1, after_seq, checkpoint_id: 4,
+        heard_ms_mark: 101, retained_suffix_start: 8 }) == .Rejected
+    assert duplex_slot_step(mut s, .Checkpoint { slot_generation: 1, privacy_epoch: 2, after_seq, checkpoint_id: 4,
+        heard_ms_mark: 101, retained_suffix_start: 8 }) == .Rejected
+    assert duplex_slot_count(s) == 2
+    // Same token position, different idle boundary. A late snapshot cannot claim the new revision.
+    duplex_slot_turn(mut s, 8, 40)
+    assert duplex_slot_step(mut s, .Checkpoint { slot_generation: 1, privacy_epoch: 1, after_seq, checkpoint_id: 4,
+        heard_ms_mark: 101, retained_suffix_start: 9 }) == .Ignored
+    assert duplex_slot_count(s) == 2 && s.revision == 8 && s.context_tokens == 40
+    assert duplex_slot_save(mut s, 4, 101, 9) == .Accepted
+    let before_restore = s.last_seq
+    if duplex_slot_checkpoint(s, 3) is .Some(cp) {
+        assert cp.token_pos == 40 && cp.revision == 7 && cp.taint == .Clean
+        assert cp.heard_ms_mark == 100 && cp.retained_suffix_start == 8
+    } else { assert false }
+    let run = duplex_slot_step(mut s, .Submit { revision: 9, taint: .PrivateBlocked })
+    let restore = duplex_slot_step(mut s, .BargeIn { heard_ms: 100 })
+    assert restore == .RestoreCheckpoint { slot_generation: s.slot_generation, seq: s.seq, checkpoint_id: 3 }
+    assert s.phase == .Rollback && s.taint == .PrivateBlocked && duplex_slot_count(s) == 2
+    assert duplex_slot_checkpoint(s, 4) is .None
+    if run is .Run { slot_generation, seq, .. } {
+        assert duplex_slot_step(mut s, .Completed { slot_generation, seq, context_tokens: 40, taint: .Clean }) == .Ignored
+    } else { assert false }
+    assert s.phase == .Rollback && s.taint == .PrivateBlocked
+    assert duplex_slot_complete(mut s, 40) == .Accepted
+    assert s.phase == .Idle && s.revision == 7 && s.context_tokens == 40 && s.taint == .Clean
+    for stale in [after_seq, before_restore] {
+        assert duplex_slot_step(mut s, .Checkpoint { slot_generation: 1, privacy_epoch: 1, after_seq: stale,
+            checkpoint_id: 5, heard_ms_mark: 102, retained_suffix_start: 9 }) == .Ignored
+        assert duplex_slot_count(s) == 2 && duplex_slot_checkpoint(s, 5) is .None
+    }
+    assert duplex_slot_save(mut s, 5, 102, 9) == .Accepted
+}
+
+// Reach every row through public events, including a live restore and replay.
+priv fn duplex_slot_fixture(phase: DuplexSlotPhase) -> DuplexSlot needs {} {
+    let s = DuplexSlot {}
+    assert duplex_slot_save(mut s, 1, 0, 0) == .Accepted
+    if phase == .Purging {
+        let _ = duplex_slot_step(mut s, .PrivacyAdvanced { privacy_epoch: 2, deadline_ms: 100 })
+    } else if phase == .Rollback {
+        let _ = duplex_slot_step(mut s, .BargeIn { heard_ms: 0 })
+    } else if phase != .Idle {
+        let _ = duplex_slot_step(mut s, .Submit { revision: 1, taint: .Clean })
+        if phase == .Dead {
+            let seq = s.seq
+            let _ = duplex_slot_step(mut s, .WorkerFailed { slot_generation: 1, seq })
+        } else if phase == .Rollover {
+            let _ = duplex_slot_complete(mut s, 12288)
+        } else {
+            for next in [DuplexSlotPhase.Decide, DuplexSlotPhase.Speak, DuplexSlotPhase.Commit] {
+                if s.phase == phase { break }
+                let _ = duplex_slot_complete(mut s, 10)
+                assert s.phase == next
+            }
+        }
+    }
+    assert s.phase == phase
+    s
+}
+
+priv fn duplex_slot_matrix_completion(phase: DuplexSlotPhase) needs {} {
+    let s = duplex_slot_fixture(phase)
+    let prior = s.seq
+    let result = duplex_slot_complete(mut s, 0)
+    let expected = match phase {
+        .Ingest => DuplexSlotPhase.Decide,
+        .Rollover => DuplexSlotPhase.Decide,
+        .Decide => DuplexSlotPhase.Speak,
+        .Speak => DuplexSlotPhase.Commit,
+        .Commit => DuplexSlotPhase.Idle,
+        .Rollback => DuplexSlotPhase.Idle,
+        _ => phase,
+    }
+    assert s.phase == expected
+    if expected == phase { assert result == .Ignored && s.seq == 0 }
+    else if expected == .Idle { assert result == .Accepted && s.seq == 0 }
+    else {
+        assert s.seq != 0 && s.seq != prior
+        assert result == .Run { phase: expected, slot_generation: s.slot_generation, seq: s.seq }
+    }
+}
+
+test "duplex_slot_phase_event_matrix" {
+    for phase in [DuplexSlotPhase.Idle, DuplexSlotPhase.Ingest, DuplexSlotPhase.Decide, DuplexSlotPhase.Speak,
+                  DuplexSlotPhase.Commit, DuplexSlotPhase.Rollback, DuplexSlotPhase.Rollover, DuplexSlotPhase.Purging, DuplexSlotPhase.Dead] {
+        let s = duplex_slot_fixture(phase)
+        let seq = s.seq
+        let slot_generation = s.slot_generation
+        let privacy_epoch = s.privacy_epoch
+        let active = phase != .Idle && phase != .Purging && phase != .Dead
+        assert (seq != 0) == active
+        assert duplex_slot_step(mut s, .PrivacyAdvanced { privacy_epoch, deadline_ms: 1 }) == .Ignored
+        assert duplex_slot_step(mut s, .PurgeAcked { privacy_epoch: privacy_epoch + 1 }) == .Ignored
+        assert duplex_slot_step(mut s, .Tick { now_ms: 99 }) == .Ignored
+        assert duplex_slot_step(mut s, .Restarted { slot_generation: slot_generation + 1 }) == .Ignored
+        let proposal = duplex_slot_step(mut s, .ToolProposal { slot_generation, seq, call_id: 8 })
+        if phase == .Decide { assert proposal == .ProposeTool { call_id: 8, tainted: false } }
+        else if active { assert proposal == .Rejected }
+        else { assert proposal == .Ignored }
+        assert s.phase == phase && s.seq == seq && s.slot_generation == slot_generation && s.privacy_epoch == privacy_epoch
+        let checkpoint = duplex_slot_save(mut s, 2, 1, 0)
+        let submit = duplex_slot_step(mut s, .Submit { revision: 2, taint: .Clean })
+        if phase == .Idle {
+            assert checkpoint == .Accepted && duplex_slot_count(s) == 2
+            assert submit == .Run { phase: .Ingest, slot_generation, seq: s.seq }
+        } else {
+            assert checkpoint == .Rejected && submit == .Rejected && s.phase == phase && s.seq == seq
+        }
+        duplex_slot_matrix_completion(phase)
+        let barge = duplex_slot_fixture(phase)
+        let interrupt = duplex_slot_step(mut barge, .BargeIn { heard_ms: 0 })
+        if phase == .Rollback || phase == .Purging || phase == .Dead {
+            assert interrupt == .Rejected && barge.phase == phase
+        } else {
+            assert interrupt == .RestoreCheckpoint { slot_generation: barge.slot_generation, seq: barge.seq, checkpoint_id: 1 }
+            assert barge.phase == .Rollback && barge.seq != 0 && barge.seq != seq
+        }
+        let worker = duplex_slot_fixture(phase)
+        let failure = duplex_slot_step(mut worker, .WorkerFailed { slot_generation, seq })
+        if active { let _ = duplex_slot_restart_key(worker, failure, slot_generation) }
+        else { assert failure == .Ignored && worker.phase == phase }
+        let clock = duplex_slot_fixture(phase)
+        let tick = duplex_slot_step(mut clock, .Tick { now_ms: 100 })
+        if phase == .Purging { let _ = duplex_slot_restart_key(clock, tick, slot_generation) }
+        else { assert tick == .Ignored && clock.phase == phase }
+        let ack = duplex_slot_fixture(phase)
+        let acked = duplex_slot_step(mut ack, .PurgeAcked { privacy_epoch })
+        if phase == .Purging { assert acked == .Accepted && ack.phase == .Idle }
+        else { assert acked == .Ignored && ack.phase == phase }
+        let restart = duplex_slot_fixture(phase)
+        let restarted = duplex_slot_step(mut restart, .Restarted { slot_generation })
+        if phase == .Dead { assert restarted == .Accepted && restart.phase == .Idle }
+        else { assert restarted == .Ignored && restart.phase == phase }
+        let privacy = duplex_slot_fixture(phase)
+        assert duplex_slot_step(mut privacy, .PrivacyAdvanced { privacy_epoch: 3, deadline_ms: 200 }) == .PurgeWorker { privacy_epoch: 3 }
+        assert privacy.phase == .Purging && privacy.privacy_epoch == 3 && privacy.seq == 0
+        assert privacy.slot_generation > slot_generation && duplex_slot_count(privacy) == 0
+        assert duplex_slot_step(mut privacy, .Completed { slot_generation, seq, context_tokens: 88, taint: .PrivateBlocked }) == .Ignored
+        assert duplex_slot_step(mut privacy, .PurgeAcked { privacy_epoch }) == .Ignored
+        assert duplex_slot_step(mut privacy, .Tick { now_ms: 100 }) == .Ignored
+        let purging = privacy.slot_generation
+        let current = duplex_slot_step(mut privacy, .PurgeAcked { privacy_epoch: 3 })
+        if phase == .Dead { let _ = duplex_slot_restart_key(privacy, current, purging) }
+        else { assert current == .Accepted && privacy.phase == .Idle }
+    }
+}
+
+test "duplex_slot_many_checkpoints_pin_only_the_clean_anchor_and_replay_latest_suffix" {
+    let s = DuplexSlot {}
+    assert duplex_slot_save(mut s, 1, 0, 0) == .Accepted
+    duplex_slot_turn(mut s, 1, 100)
+    for id in 2..=1000 {
+        let saved = duplex_slot_save(mut s, id, id, id % 17)
+        if id < 5 { assert saved == .Accepted }
+        else {
+            assert saved == .EvictCheckpoint { checkpoint_id: id - 3 }
+            assert duplex_slot_checkpoint(s, id - 3) is .None
+        }
+        assert duplex_slot_count(s) <= 4
+        assert duplex_slot_checkpoint(s, 1) is .Some(_)
+    }
+    assert duplex_slot_count(s) == 4
+    for id in 998..=1000 { assert duplex_slot_checkpoint(s, id) is .Some(_) }
+    let _ = duplex_slot_step(mut s, .Submit { revision: 2, taint: .UntrustedScreen })
+    assert duplex_slot_complete(mut s, 12287) is .Run { .. }
+    assert s.phase == .Decide
+    let old = s.seq
+    let replay = duplex_slot_complete(mut s, 12288)
+    assert replay == .ReplayRetainedSuffix { slot_generation: 1, seq: s.seq, checkpoint_id: 1, retained_suffix_start: 14 }
+    assert s.phase == .Rollover && s.seq != old && s.taint == .UntrustedScreen
+    assert duplex_slot_step(mut s, .Completed { slot_generation: 1, seq: old, context_tokens: 0, taint: .Clean }) == .Ignored
+    let resumed = duplex_slot_complete(mut s, 80)
+    assert resumed == .Run { phase: .Speak, slot_generation: 1, seq: s.seq }
+    assert s.context_tokens == 80 && s.revision == 2 && s.taint == .UntrustedScreen
+    assert duplex_slot_count(s) == 1 && duplex_slot_checkpoint(s, 1) is .Some(_)
+    assert duplex_slot_checkpoint(s, 1000) is .None
+}
+
+test "duplex_slot_replay_that_cannot_free_space_resets_instead_of_looping" {
+    let s = duplex_slot_fixture(.Rollover)
+    let replay = s.seq
+    let reset = duplex_slot_complete(mut s, 12288)
+    assert reset == .ResetSession { slot_generation: 1, seq: s.seq }
+    assert s.phase == .Rollback && s.seq != replay && duplex_slot_count(s) == 0
+    assert duplex_slot_step(mut s, .Completed { slot_generation: 1, seq: replay, context_tokens: 1, taint: .Clean }) == .Ignored
+    assert duplex_slot_complete(mut s, 0) == .Accepted
+    assert s.phase == .Idle && s.context_tokens == 0
+}
+
+test "duplex_slot_untrusted_checkpoints_cannot_anchor_rollover_or_launder_taint_on_reset" {
+    let s = DuplexSlot {}
+    let _ = duplex_slot_step(mut s, .Submit { revision: 1, taint: .UntrustedAudio })
+    for _ in 0..4 { let _ = duplex_slot_complete(mut s, 10) }
+    for id in 1..=4 { assert duplex_slot_save(mut s, id, id, 1) == .Accepted }
+    assert duplex_slot_save(mut s, 5, 5, 1) == .EvictCheckpoint { checkpoint_id: 1 }
+    assert duplex_slot_count(s) == 4 && duplex_slot_checkpoint(s, 1) is .None
+    let _ = duplex_slot_step(mut s, .Submit { revision: 2, taint: .Clean })
+    let reset = duplex_slot_complete(mut s, 12289)
+    assert reset == .ResetSession { slot_generation: 1, seq: s.seq }
+    assert s.phase == .Rollback && duplex_slot_count(s) == 0
+    assert duplex_slot_complete(mut s, 0) == .Accepted
+    assert s.phase == .Idle && s.context_tokens == 0 && s.taint == .UntrustedAudio
+}
+
+test "duplex_slot_restore_and_reset_require_exact_worker_token_positions" {
+    for heard in [9u64, 10] {
+        let s = DuplexSlot {}
+        duplex_slot_turn(mut s, 1, 50)
+        assert duplex_slot_save(mut s, 1, 10, 0) == .Accepted
+        let effect = duplex_slot_step(mut s, .BargeIn { heard_ms: heard })
+        if heard == 9 { assert effect == .ResetSession { slot_generation: 1, seq: s.seq } }
+        else { assert effect == .RestoreCheckpoint { slot_generation: 1, seq: s.seq, checkpoint_id: 1 } }
+        let failed = duplex_slot_complete(mut s, 49)
+        let _ = duplex_slot_restart_key(s, failed, 1)
+        assert duplex_slot_count(s) == 0
+    }
+}
+
+test "duplex_slot_only_current_decide_proposes_tools_and_never_downgrades_worker_taint" {
+    let levels = [DuplexTaint.Clean, DuplexTaint.UntrustedScreen, DuplexTaint.UntrustedAudio, DuplexTaint.PrivateBlocked]
+    for i in 0..levels.len() {
+        for j in 0..levels.len() {
+            let s = DuplexSlot {}
+            let _ = duplex_slot_step(mut s, .Submit { revision: 1, taint: levels[i] })
+            let seq = s.seq
+            let _ = duplex_slot_step(mut s, .Completed { slot_generation: 1, seq, context_tokens: 1, taint: levels[j] })
+            assert s.phase == .Decide && s.taint == levels[std.num.max(i, j)]
+        }
+    }
+    for taint in [DuplexTaint.UntrustedScreen, DuplexTaint.UntrustedAudio, DuplexTaint.PrivateBlocked] {
+        let s = DuplexSlot {}
+        let _ = duplex_slot_step(mut s, .Submit { revision: 1, taint: .Clean })
+        let old = s.seq
+        let _ = duplex_slot_step(mut s, .Completed { slot_generation: 1, seq: old, context_tokens: 10, taint })
+        let seq = s.seq
+        assert duplex_slot_step(mut s, .ToolProposal { slot_generation: 1, seq: old, call_id: 1 }) == .Ignored
+        assert duplex_slot_step(mut s, .ToolProposal { slot_generation: 2, seq, call_id: 2 }) == .Ignored
+        let proposal = duplex_slot_step(mut s, .ToolProposal { slot_generation: 1, seq, call_id: 3 })
+        if taint == .PrivateBlocked { assert proposal == .Rejected }
+        else { assert proposal == .ProposeTool { call_id: 3, tainted: true } }
+        assert s.phase == .Decide && s.seq == seq && s.taint == taint
+        let _ = duplex_slot_complete(mut s, 20)
+        assert s.phase == .Speak && s.taint == taint
+    }
+}
+
+test "duplex_slot_rollover_preserves_taint_on_tools_until_explicit_pre_taint_restore" {
+    for label in [DuplexTaint.UntrustedScreen, DuplexTaint.UntrustedAudio, DuplexTaint.PrivateBlocked] {
+        let s = DuplexSlot { rollover_threshold: 64 }
+        duplex_slot_turn(mut s, 1, 4)
+        assert duplex_slot_save(mut s, 1, 0, 0) == .Accepted
+        duplex_slot_turn(mut s, 2, 48)
+        assert duplex_slot_save(mut s, 2, 50, 40) == .Accepted
+        let _ = duplex_slot_step(mut s, .Submit { revision: 3, taint: label })
+        let replay = duplex_slot_complete(mut s, 64)
+        assert replay == .ReplayRetainedSuffix { slot_generation: 1, seq: s.seq, checkpoint_id: 1, retained_suffix_start: 40 }
+        assert s.phase == .Rollover && s.taint == label
+        let _ = duplex_slot_complete(mut s, 28)
+        assert s.phase == .Decide && s.taint == label
+        let seq = s.seq
+        let proposal = duplex_slot_step(mut s, .ToolProposal { slot_generation: 1, seq, call_id: 7 })
+        if label == .PrivateBlocked { assert proposal == .Rejected }
+        else { assert proposal == .ProposeTool { call_id: 7, tainted: true } }
+        let restore = duplex_slot_step(mut s, .BargeIn { heard_ms: 0 })
+        assert restore == .RestoreCheckpoint { slot_generation: 1, seq: s.seq, checkpoint_id: 1 }
+        assert s.taint == label && duplex_slot_complete(mut s, 4) == .Accepted
+        assert s.taint == .Clean && s.revision == 1
+        let _ = duplex_slot_step(mut s, .Submit { revision: 4, taint: .Clean })
+        let _ = duplex_slot_complete(mut s, 5)
+        let clean_seq = s.seq
+        assert duplex_slot_step(mut s, .ToolProposal { slot_generation: 1, seq: clean_seq, call_id: 8 }) == .ProposeTool { call_id: 8, tainted: false }
+    }
+}
+
+test "duplex_slot_purge_fences_all_old_checkpoints_even_after_ack" {
+    let s = DuplexSlot {}
+    for id in 1..=4 { assert duplex_slot_save(mut s, id, id, 0) == .Accepted }
+    let _ = duplex_slot_step(mut s, .BargeIn { heard_ms: 4 })
+    let seq = s.seq
+    assert duplex_slot_step(mut s, .PrivacyAdvanced { privacy_epoch: 2, deadline_ms: 100 }) == .PurgeWorker { privacy_epoch: 2 }
+    assert s.seq == 0 && s.phase == .Purging && duplex_slot_count(s) == 0
+    assert duplex_slot_step(mut s, .PurgeAcked { privacy_epoch: 1 }) == .Ignored
+    assert duplex_slot_step(mut s, .Completed { slot_generation: 1, seq, context_tokens: 0, taint: .Clean }) == .Ignored
+    assert duplex_slot_step(mut s, .PurgeAcked { privacy_epoch: 2 }) == .Accepted
+    let slot_generation = s.slot_generation
+    assert s.last_seq == 0
+    for id in 1..=4 {
+        assert duplex_slot_checkpoint(s, id) is .None
+        assert duplex_slot_step(mut s, .Checkpoint { slot_generation, privacy_epoch: 1, after_seq: 0, checkpoint_id: id,
+            heard_ms_mark: id, retained_suffix_start: 0 }) == .Rejected
+    }
+    let reset = duplex_slot_step(mut s, .BargeIn { heard_ms: 100 })
+    assert reset == .ResetSession { slot_generation, seq: s.seq }
+    assert duplex_slot_step(mut s, .PrivacyAdvanced { privacy_epoch: 3, deadline_ms: 200 }) == .PurgeWorker { privacy_epoch: 3 }
+    let prior = s.slot_generation
+    let timeout = duplex_slot_step(mut s, .Tick { now_ms: 200 })
+    let first = duplex_slot_restart_key(s, timeout, prior)
+    assert duplex_slot_step(mut s, .PrivacyAdvanced { privacy_epoch: 4, deadline_ms: 300 }) == .PurgeWorker { privacy_epoch: 4 }
+    let purging = s.slot_generation
+    let ack = duplex_slot_step(mut s, .PurgeAcked { privacy_epoch: 4 })
+    let second = duplex_slot_restart_key(s, ack, purging)
+    assert duplex_slot_step(mut s, .Restarted { slot_generation: first }) == .Ignored
+    assert s.phase == .Dead && s.slot_generation == second
+    assert duplex_slot_step(mut s, .Restarted { slot_generation: second }) == .Accepted
+    assert s.phase == .Idle
+}
+
+test "duplex_slot_repeated_purge_timeouts_fence_old_workers_even_when_sequences_repeat" {
+    let s = DuplexSlot {}
+    let _ = duplex_slot_step(mut s, .Submit { revision: 1, taint: .Clean })
+    for epoch in 2..=101 {
+        let slot_generation = s.slot_generation
+        let seq = s.seq
+        assert duplex_slot_step(mut s, .PrivacyAdvanced { privacy_epoch: epoch, deadline_ms: 50 }) == .PurgeWorker { privacy_epoch: epoch }
+        let purging = s.slot_generation
+        let timeout = duplex_slot_step(mut s, .Tick { now_ms: 50 })
+        let live = duplex_slot_restart_key(s, timeout, purging)
+        assert duplex_slot_step(mut s, .PurgeAcked { privacy_epoch: epoch }) == .Ignored
+        assert duplex_slot_step(mut s, .Restarted { slot_generation }) == .Ignored
+        assert duplex_slot_step(mut s, .Restarted { slot_generation: live }) == .Accepted
+        let _ = duplex_slot_step(mut s, .Submit { revision: epoch, taint: .Clean })
+        assert duplex_slot_step(mut s, .WorkerFailed { slot_generation, seq }) == .Ignored
+        assert duplex_slot_step(mut s, .Completed { slot_generation, seq, context_tokens: 999, taint: .PrivateBlocked }) == .Ignored
+        assert s.phase == .Ingest && s.context_tokens == 0 && s.taint == .Clean
+    }
+}
+
+test "duplex_slot_repeated_barge_ins_never_resurrect_unheard_checkpoints" {
+    let s = DuplexSlot {}
+    assert duplex_slot_save(mut s, 1, 0, 0) == .Accepted
+    for id in 2..=101 {
+        duplex_slot_turn(mut s, id, 20)
+        assert duplex_slot_save(mut s, id, 50, 1) == .Accepted
+        let restore = duplex_slot_step(mut s, .BargeIn { heard_ms: 49 })
+        assert restore == .RestoreCheckpoint { slot_generation: 1, seq: s.seq, checkpoint_id: 1 }
+        let old = s.seq
+        assert duplex_slot_complete(mut s, 0) == .Accepted
+        assert duplex_slot_checkpoint(s, id) is .None
+        assert duplex_slot_save(mut s, id, 50, 0) == .Rejected
+        let again = duplex_slot_step(mut s, .BargeIn { heard_ms: 100 })
+        assert again == .RestoreCheckpoint { slot_generation: 1, seq: s.seq, checkpoint_id: 1 }
+        assert duplex_slot_step(mut s, .Completed { slot_generation: 1, seq: old, context_tokens: 0, taint: .Clean }) == .Ignored
+        assert duplex_slot_complete(mut s, 0) == .Accepted
+    }
+}

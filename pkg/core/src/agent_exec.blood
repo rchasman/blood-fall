@@ -165,23 +165,88 @@ priv layer AgentExecutor.Live: AgentExecutor needs { Desktop, Input, Confirm, Co
     }
 }
 
-/// Reserve once, release the director lock while asking, and drain even a
-/// revoked call. Only the delivery receipt crosses back into the director.
+// The launch revision belongs to the plan, not to the time the model returns.
+// Never read a newer revision while minting an action or an inverse.
+priv struct DuplexPlan {
+    priv director: std.sync.Shared<std.sync.Mutex<DuplexDirector>>
+    priv outbox: std.sync.Shared<std.sync.Mutex<Vec<VoiceTurnEffect>>>
+    priv task_id: u64
+    priv planned_revision: u64
+}
+
+priv fn agent_duplex_binding(plan: DuplexPlan, action: Action, frame: Option<Frame>) -> Option<CallBinding> {
+    let args_hash = duplex_action_digest(action, frame)?
+    let call_id = std.sync.Shared.with_mutex(plan.director) { mut d => d.mint_call_id() }
+    .Some(CallBinding { task_id: plan.task_id, revision: plan.planned_revision, call_id, args_hash })
+}
+
+// Reading or waiting cannot clear an observation barrier. It still requires
+// the same live task, an unpaused floor and an open privacy gate.
+priv fn agent_duplex_preflight(plan: DuplexPlan, readonly: bool) -> Option<ExecOutcome> needs { Clock, Ui } {
+    let (current, blocked) = std.sync.Shared.with_mutex(plan.director) { d =>
+        (d.active_binding_revision() == .Some((plan.task_id, plan.planned_revision)),
+            d.voice.privacy.is_blocked() || d.bus.paused || (!readonly && (d.bus.needs_reobserve || d.bus.pending.is_some())))
+    }
+    if !current { return .Some(gate_result(Clock.now_ms(), "Stale duplex plan", .Missed)) }
+    if blocked { return .Some(agent_error("Duplex call unavailable")) }
+    .None
+}
+
+priv fn release_duplex_plan(move plan: DuplexPlan) {
+    let DuplexPlan { director, outbox, .. } = plan
+    std.sync.Shared.release_mutex(move director)
+    std.sync.Shared.release_mutex(move outbox)
+}
+
+// complete_call has released the director before we touch the outbox or UI.
+priv fn agent_duplex_outcome(plan: DuplexPlan, move result: DuplexExecution) -> ExecOutcome needs { Clock, Ui } {
+    if !result.effects.is_empty() {
+        std.sync.Shared.with_mutex(plan.outbox) { mut queue =>
+            for effect in result.effects { queue.push(effect.clone()) }
+        }
+    }
+    if result.outcome is .Some(out) { return move out }
+    if result.dispatch == .RejectedStale { return gate_result(Clock.now_ms(), "Stale duplex plan", .Missed) }
+    agent_error("Duplex call unavailable")
+}
+
+priv layer AgentExecutor.Duplex(plan: DuplexPlan): AgentExecutor needs { AgentExecutor, Desktop, Input, Confirm, ConfirmationFocus, Clock, Ui } {
+    fn execute(action: Action, snapshot: Snapshot, frame: Option<Frame>, mode: Mode, origin: Origin, nonce: u64, expected: Option<WindowInfo>, epochs: RunEpochs, mut grants: GrantStore, run_id: u64, mut undo: UndoJournal, request_id: u64) -> ExecOutcome {
+        if gate_readonly(action, mode) {
+            if agent_duplex_preflight(plan, true) is .Some(failure) { return move failure }
+            return AgentExecutor.execute(action, snapshot, frame, mode, origin, nonce, expected, epochs, mut grants, run_id, mut undo, request_id)
+        }
+        // Undo itself never occupies the single desktop slot. Each inverse does.
+        if action is .Undo {
+            let rollback = DuplexPlan { director: plan.director.share(), outbox: plan.outbox.share(), task_id: plan.task_id, planned_revision: plan.planned_revision }
+            return provide { Confirm.AgentFocus(snapshot.clone()) } {
+                gate_checked(.Undo, snapshot, frame, mode, origin, nonce, epochs, mut grants, run_id, expected, .None, mut undo, .Some(request_id), .None, .Some(move rollback))
+            }
+        }
+        let .Some(binding) = agent_duplex_binding(plan, action, frame) else { return agent_error("Invalid duplex action") }
+        let result = agent_dispatch_duplex_scoped(plan.director, binding, action.clone(), snapshot, frame, mode, epochs,
+            mut grants, run_id, expected, origin, mut undo, .Some(request_id))
+        agent_duplex_outcome(plan, move result)
+    }
+    ..
+}
+
 pub fn agent_dispatch_duplex(director: std.sync.Shared<std.sync.Mutex<DuplexDirector>>, binding: CallBinding,
     move action: Action, snapshot: Snapshot, frame: Option<Frame>, mode: Mode, epochs: RunEpochs,
     mut grants: GrantStore, run_id: u64, expected: Option<WindowInfo> = .None) -> DuplexExecution needs { Desktop, Input, Confirm, Clock, Ui } {
-    if duplex_action_digest(action, frame) != .Some(binding.args_hash) { return DuplexExecution { dispatch: .RejectedHashConflict } }
-    let dispatch = std.sync.Shared.with_mutex(director) { mut d => d.begin_dispatch(binding) }
-    if dispatch != .Started { return DuplexExecution { dispatch } }
-    let outcome = provide { ConfirmationFocus.Local, Input.AgentMarker, Ui.ConfirmationStatus, Confirm.AgentFocus(snapshot.clone()) } {
-        gate_apply_duplex_bound(director, binding, move action, snapshot, frame, mode, epochs, mut grants, run_id, expected)
+    let journal = UndoJournal.new()
+    provide { ConfirmationFocus.Local, Input.AgentMarker, Ui.ConfirmationStatus } {
+        agent_dispatch_duplex_scoped(director, binding, move action, snapshot, frame, mode, epochs, mut grants, run_id, expected, .Agent, mut journal, .None)
     }
-    let delivery: ActionDeliveryState = match outcome.delivery {
-        .NotSent => .None, .Confirmed => .Confirmed, .Partial { .. } => .Partial, .Uncertain => .Uncertain,
+}
+
+pub fn agent_dispatch_duplex_scoped(director: std.sync.Shared<std.sync.Mutex<DuplexDirector>>, binding: CallBinding,
+    move action: Action, snapshot: Snapshot, frame: Option<Frame>, mode: Mode, epochs: RunEpochs,
+    mut grants: GrantStore, run_id: u64, expected: Option<WindowInfo>, origin: Origin, mut journal: UndoJournal,
+    request_id: Option<u64>) -> DuplexExecution needs { ConfirmationFocus, Desktop, Input, Confirm, Clock, Ui } {
+    provide { Confirm.AgentFocus(snapshot.clone()) } {
+        gate_apply_duplex_bound(director, binding, move action, snapshot, frame, mode, epochs, mut grants, run_id, expected, origin, .None, mut journal, request_id)
     }
-    let at_ms = if outcome.delivered_ms != 0 { outcome.delivered_ms } else { Clock.now_ms() }
-    let effects = std.sync.Shared.with_mutex(director) { mut d => d.complete_call(binding, delivery, at_ms, false) }
-    DuplexExecution { dispatch, outcome: .Some(move outcome), effects }
 }
 
 priv fn agent_target_surface(expected: Snapshot, live: Snapshot) -> bool {
@@ -361,18 +426,33 @@ pub fn run_readonly(prompt: str, mode: Mode, config: AgentConfig, thread: AgentT
     provide { AgentExecutor.Readonly } { agent_run(prompt, mode, config, thread, Clock.now_ms()) }
 }
 
+priv fn agent_missing_tap(prompt: str, start: u64) -> RunResult needs { Clock, Ui, Trace } {
+    let result = agent_new()
+    result.heard = prompt.clone()
+    result.summary = "Drive mode requires an active safety event tap (grant Accessibility)"
+    result.events = [.Heard { text: prompt.clone(), at_ms: start }, .Fault { kind: result.summary.clone(), at_ms: Clock.now_ms() }]
+    Ui.error(result.summary)
+    agent_report(move result, start)
+}
+
 pub fn run_live(prompt: str, mode: Mode, config: AgentConfig, thread: AgentThread) -> RunResult needs { Desktop, Input, Confirm, Model, Clock, Ui, Trace } {
     if mode == .DryRun { return run_readonly(prompt, mode, config, thread) }
     let start = Clock.now_ms()
-    if mode == .Drive && !Input.is_tap_operational() {
-        let result = agent_new()
-        result.heard = prompt.clone()
-        result.summary = "Drive mode requires an active safety event tap (grant Accessibility)"
-        result.events = [.Heard { text: prompt.clone(), at_ms: start }, .Fault { kind: result.summary.clone(), at_ms: Clock.now_ms() }]
-        Ui.error(result.summary)
-        return agent_report(move result, start)
-    }
+    if mode == .Drive && !Input.is_tap_operational() { return agent_missing_tap(prompt, start) }
     provide { ConfirmationFocus.Local, Input.AgentMarker, Ui.ConfirmationStatus, AgentExecutor.Live } { agent_run(prompt, mode, config, thread, start) }
+}
+
+pub fn run_live_duplex(prompt: str, mode: Mode, config: AgentConfig, thread: AgentThread,
+    director: std.sync.Shared<std.sync.Mutex<DuplexDirector>>, outbox: std.sync.Shared<std.sync.Mutex<Vec<VoiceTurnEffect>>>,
+    task_id: u64, planned_revision: u64) -> RunResult needs { Desktop, Input, Confirm, Model, Clock, Ui, Trace } {
+    if mode == .DryRun { return run_readonly(prompt, mode, config, thread) }
+    let start = Clock.now_ms()
+    if mode == .Drive && !Input.is_tap_operational() { return agent_missing_tap(prompt, start) }
+    let plan = DuplexPlan { director: director.share(), outbox: outbox.share(), task_id, planned_revision }
+    defer release_duplex_plan(move plan)
+    provide { ConfirmationFocus.Local, Input.AgentMarker, Ui.ConfirmationStatus, AgentExecutor.Live, AgentExecutor.Duplex(plan) } {
+        agent_run(prompt, mode, config, thread, start)
+    }
 }
 
 priv fn agent_form_focus(mut run: RunState, snap: Snapshot) {
