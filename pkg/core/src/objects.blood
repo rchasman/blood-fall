@@ -1,0 +1,700 @@
+namespace fall.core
+
+@derive(Copy, Eq)
+pub enum ObjectKind { Moving, Still, Changing }
+
+// Integer grid positions are sample centers, not top-left corners.
+@derive(Eq)
+pub struct VisualObject {
+    pub id: u64 = 0
+    pub kind: ObjectKind = .Still
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub w: f64 = 0.0
+    pub h: f64 = 0.0
+    pub min_x: u32 = 0
+    pub min_y: u32 = 0
+    pub max_x: u32 = 0
+    pub max_y: u32 = 0
+    pub tip_x: f64 = 0.0
+    pub tip_y: f64 = 0.0
+    pub cvx: f64 = 0.0
+    pub cvy: f64 = 0.0
+    pub vx: f64 = 0.0
+    pub vy: f64 = 0.0
+    pub rgb: u32 = 0
+    pub area: u32 = 0
+    pub click_x: u32 = 0
+    pub click_y: u32 = 0
+    pub verified_ms: u64 = 0
+    pub last_seen_ms: u64 = 0
+    pub stable_frames: u32 = 1
+    pub score: f64 = 0.0
+}
+
+pub struct ObjectSnapshot {
+    pub epoch: u64 = 0
+    pub captured_ms: u64 = 0
+    pub view: Rect = Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+    pub cols: u32 = 0
+    pub rows: u32 = 0
+    pub objects: Vec<VisualObject> = []
+}
+
+priv struct ObjectTrack {
+    priv obj: VisualObject
+    priv history: Vec<VisualObject> = []
+}
+
+pub struct ObjectTracker {
+    pub epoch: u64 = 0
+    pub next_id: u64 = 1
+    priv observed_ms: u64 = 0
+    pub prev_ms: u64 = 0
+    pub cols: u32 = 0
+    pub rows: u32 = 0
+    pub view: Rect = Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+    pub cut_recovering: bool = false
+    pub cut_quiet_frames: u32 = 0
+    pub last_publish_ms: u64 = 0
+    pub active_sense_count: u64 = 0
+    pub last_proc_ms: u64 = 0
+    pub published_ids: Vec<u64> = []
+    priv publish_age: Vec<u32> = []
+    priv tracks: Vec<ObjectTrack> = []
+    priv keyframe_rgb: Vec<u32> = []
+    priv prev_rgb: Vec<u32> = []
+    priv last_rgb: Vec<u32> = []
+    priv surfaces: Vec<bool> = []
+    priv marked_id: u64 = 0
+    priv drift: u64 = 0
+}
+
+priv fn obj_delta(a: u32, b: u32) -> u32 needs {} {
+    if a == b { return 0 }
+    let r = (a / 65536).to_i32() - (b / 65536).to_i32()
+    let g = (a / 256 % 256).to_i32() - (b / 256 % 256).to_i32()
+    let blue = (a % 256).to_i32() - (b % 256).to_i32()
+    std.num.max(std.num.max(r.abs(), g.abs()), blue.abs()).to_u32()
+}
+
+priv fn obj_root(mut parents: Vec<u64>, start: u64) -> u64 needs {} {
+    let i = start
+    while parents[i] != i {
+        parents[i] = parents[parents[i]]
+        i = parents[i]
+    }
+    i
+}
+
+// Run labels rather than one node per pixel keep large flat surfaces cheap.
+priv fn obj_surfaces(rgb: Vec<u32>, cols: u64) -> Vec<bool> needs {} {
+    let parents: Vec<u64> = []
+    let sizes: Vec<u64> = []
+    let labels = Vec.filled(rgb.len(), 0u64)
+    for y in 0..rgb.len() / cols {
+        let root = 0u64
+        let above = rgb.len()
+        for x in 0..cols {
+            let i = y * cols + x
+            if x == 0 || obj_delta(rgb[i], rgb[i - 1]) > 24 {
+                root = parents.len()
+                parents.push(root)
+                sizes.push(0)
+                above = rgb.len()
+            }
+            if y > 0 && labels[i - cols] != above && obj_delta(rgb[i], rgb[i - cols]) <= 24 {
+                above = labels[i - cols]
+                let other = obj_root(mut parents, above)
+                if other != root {
+                    if sizes[other] > sizes[root] {
+                        parents[root] = other
+                        sizes[other] += sizes[root]
+                        root = other
+                    } else {
+                        parents[other] = root
+                        sizes[root] += sizes[other]
+                    }
+                }
+            }
+            sizes[root] += 1
+            labels[i] = root
+        }
+    }
+    // Only perimeter runs can connect a medium-size region to the border.
+    let border = Vec.filled(sizes.len(), false)
+    for x in 0..cols {
+        border[obj_root(mut parents, labels[x])] = true
+        border[obj_root(mut parents, labels[rgb.len() - cols + x])] = true
+    }
+    for y in 0..rgb.len() / cols {
+        border[obj_root(mut parents, labels[y * cols])] = true
+        border[obj_root(mut parents, labels[(y + 1) * cols - 1])] = true
+    }
+    let large = Vec.filled(sizes.len(), false)
+    for i in 0..sizes.len() {
+        let root = obj_root(mut parents, i)
+        large[i] = sizes[root] > rgb.len() / 10 || (border[root] && sizes[root] > rgb.len() / 50)
+    }
+    [large[label] for label in labels]
+}
+
+priv fn obj_bin(c: u32) -> u64 needs {} {
+    (c / 1048576 * 256 + c / 4096 % 16 * 16 + c / 16 % 16).to_u64()
+}
+
+priv fn obj_distance(x: f64, y: f64) -> f64 needs {} { x * x + y * y }
+
+// Mask states: 0 background, 1 growable, 2 appeared, 3/4 visited body/edge.
+priv fn obj_neighbor(mut mask: Vec<u8>, mut q: Vec<u64>, rgb: Vec<u32>, i: u64, j: u64, motion: bool) -> f64 needs {} {
+    if mask[j] == 0 { return obj_delta(rgb[i], rgb[j]).to_f64() }
+    if mask[j] == 2 || (mask[j] == 1 && (!motion || obj_delta(rgb[i], rgb[j]) <= 24)) {
+        mask[j] += 2
+        q.push(j)
+    }
+    -1.0
+}
+
+priv fn obj_component(rgb: Vec<u32>, cols: u64, mut mask: Vec<u8>, seed: u64, motion: bool, mut q: Vec<u64>, hist: Vec<u64>, mut counts: Vec<u64>) -> VisualObject needs {} {
+    q.clear()
+    q.push(seed)
+    mask[seed] += 2
+    let o = VisualObject { min_x: cols.to_u32(), min_y: (rgb.len() / cols).to_u32() }
+    let edge = 0u64
+    let contrast = 0.0
+    let ring = 0u64
+    let mode = 0u64
+    let k = 0u64
+    while k < q.len() {
+        let i = q[k]
+        k += 1
+        let x = i % cols
+        let y = i / cols
+        o.x += x.to_f64()
+        o.y += y.to_f64()
+        o.min_x = std.num.min(o.min_x, x.to_u32())
+        o.max_x = std.num.max(o.max_x, x.to_u32())
+        o.min_y = std.num.min(o.min_y, y.to_u32())
+        o.max_y = std.num.max(o.max_y, y.to_u32())
+        let bin = obj_bin(rgb[i])
+        counts[bin] += 1
+        if counts[bin] > mode { mode = counts[bin]; o.rgb = rgb[i] }
+        if mask[i] == 4 {
+            edge += 1
+            o.tip_x += x.to_f64()
+            o.tip_y += y.to_f64()
+            for row in y - std.num.min(y, 2u64)..std.num.min(y + 3, rgb.len() / cols) {
+                for col in x - std.num.min(x, 2u64)..std.num.min(x + 3, cols) {
+                    let j = row * cols + col
+                    if mask[j] == 2 { mask[j] = 4; q.push(j) }
+                }
+            }
+        }
+        if motion && q.len() >= rgb.len() / 10 { continue }
+        for d in 0..4u64 {
+            if (d == 0 && x == 0) || (d == 1 && x + 1 == cols) || (d == 2 && i < cols) || (d == 3 && i + cols >= rgb.len()) { continue }
+            let j = if d == 0 { i - 1 } else if d == 1 { i + 1 } else if d == 2 { i - cols } else { i + cols }
+            let delta = obj_neighbor(mut mask, mut q, rgb, i, j, motion)
+            if delta >= 0.0 { contrast += delta; ring += 1 }
+        }
+    }
+    o.area = q.len().to_u32()
+    o.w = (o.max_x + 1 - o.min_x).to_f64()
+    o.h = (o.max_y + 1 - o.min_y).to_f64()
+    o.x /= q.len().to_f64()
+    o.y /= q.len().to_f64()
+    if edge > 0 && edge * 2 < q.len() && std.num.max(o.w, o.h) >= 2.0 * std.num.min(o.w, o.h) {
+        o.tip_x /= edge.to_f64()
+        o.tip_y /= edge.to_f64()
+    } else { o.tip_x = o.x; o.tip_y = o.y }
+    let best = 1.0e30
+    for i in q {
+        counts[obj_bin(rgb[i])] = 0
+        let dist = obj_distance((i % cols).to_f64() - o.x, (i / cols).to_f64() - o.y)
+        if dist < best { best = dist; o.click_x = (i % cols).to_u32(); o.click_y = (i / cols).to_u32() }
+    }
+    if motion { o.kind = .Changing }
+    else if ring > 0 {
+        let rarity = 1.0 / (1.0 + hist[obj_bin(o.rgb)].to_f64() / rgb.len().to_f64() * 100.0)
+        o.score = contrast / ring.to_f64() * rarity * q.len().to_f64() / (o.w * o.h)
+    }
+    o
+}
+
+priv fn obj_screen(view: Rect, cols: u32, rows: u32, x: f64, y: f64) -> Point needs {} {
+    Point { x: view.x + (x + 0.5) * view.width / cols.to_f64(), y: view.y + (y + 0.5) * view.height / rows.to_f64() }
+}
+
+priv fn obj_detect(t: ObjectTracker, mut mask: Vec<u8>, motion: bool, mark: Option<Point>) -> Vec<VisualObject> needs {} {
+    let hist = Vec.filled(4096, 0u64)
+    let counts = Vec.filled(4096, 0u64)
+    if !motion { for c in t.last_rgb { hist[obj_bin(c)] += 1 } }
+    let found: Vec<VisualObject> = []
+    let q: Vec<u64> = []
+    let cols = t.cols.to_u64()
+    let best = 576.0
+    for seed in 0..mask.len() {
+        if mask[seed] != (if motion { 2u8 } else { 1u8 }) { continue }
+        let o = obj_component(t.last_rgb, cols, mut mask, seed, motion, mut q, hist, mut counts)
+        if q.len() < 6 || q.len() > mask.len() / 10 { continue }
+        o.last_seen_ms = t.prev_ms
+        o.verified_ms = t.observed_ms
+        if mark is .Some(pt) {
+            for i in q {
+                let p = obj_screen(t.view, t.cols, t.rows, (i % cols).to_f64(), (i / cols).to_f64())
+                let d = obj_distance(pt.x - p.x, pt.y - p.y)
+                if d <= best { best = d; found.clear(); found.push(o.clone()) }
+            }
+        } else { found.push(o) }
+    }
+    if motion { found.sort_by(|a, b| if a.area > b.area { .Less } else if a.area < b.area { .Greater } else { .Equal }) }
+    else { found.sort_by(|a, b| if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal }) }
+    if found.len() > 32 { return found.slice(0, 32) }
+    found
+}
+
+priv fn objects_segment(mut t: ObjectTracker, mark: Option<Point>) -> Vec<VisualObject> needs {} {
+    t.surfaces = obj_surfaces(t.last_rgb, t.cols.to_u64())
+    let mask = [if s { 0u8 } else { 1u8 } for s in t.surfaces]
+    obj_detect(t, mut mask, false, mark)
+}
+
+pub fn objects_resolve_target(t: ObjectTracker, id: u64, expected_epoch: u64, now_ms: u64, latency_ms: u64) -> Result<Point, str> needs {} {
+    if t.epoch == expected_epoch && !t.cut_recovering && !t.view.is_empty() {
+        for track in t.tracks {
+            let o = track.obj
+            if o.id != id || o.last_seen_ms != t.prev_ms || now_ms < o.verified_ms || now_ms - o.verified_ms > 150 { continue }
+            // The anchor was chosen inside this capture's mask. Translate the
+            // whole mask with its centroid, never with the growing tip.
+            if o.click_x >= t.cols || o.click_y >= t.rows || t.surfaces[o.click_y.to_u64() * t.cols.to_u64() + o.click_x.to_u64()] { continue }
+            let age = now_ms - std.num.min(now_ms, o.last_seen_ms)
+            let dt = (age.to_f64() + std.num.min(latency_ms, 100u64).to_f64()) / 1000.0
+            let dx = o.cvx * dt
+            let dy = o.cvy * dt
+            if o.kind == .Moving && dx.abs() + dy.abs() > 200.0 { continue }
+            let x = o.click_x.to_f64() + dx
+            let y = o.click_y.to_f64() + dy
+            if x < 0.0 || y < 0.0 || x >= t.cols.to_f64() || y >= t.rows.to_f64() { continue }
+            let p = obj_screen(t.view, t.cols, t.rows, x, y)
+            if p.x >= t.view.x && p.y >= t.view.y && p.x < t.view.x + t.view.width && p.y < t.view.y + t.view.height { return .Ok(p) }
+        }
+    }
+    .Err("obj $id lost")
+}
+
+priv fn obj_add(mut t: ObjectTracker, detection: VisualObject) -> VisualObject needs {} {
+    let o = detection.clone()
+    o.id = t.next_id
+    t.next_id += 1
+    t.tracks.push(ObjectTrack { obj: o.clone(), history: [o.clone()] })
+    o
+}
+
+// One dummy column per detection permits unmatched objects. Hungarian dual
+// potentials keep the one-to-one minimum cost bounded even at crossings.
+priv fn obj_assign(tracks: Vec<ObjectTrack>, found: Vec<VisualObject>) -> Vec<u64> needs {} {
+    let n = found.len()
+    let m = tracks.len() + n
+    let cost: Vec<f64> = []
+    for o in found {
+        for tr in tracks {
+            let old = tr.obj
+            let dt = (o.last_seen_ms - old.last_seen_ms).to_f64() / 1000.0
+            let d = obj_distance(old.x + old.cvx * dt - o.x, old.y + old.cvy * dt - o.y).sqrt()
+            let ratio = std.num.max(o.area, old.area).to_f64() / std.num.min(o.area, old.area).to_f64()
+            let color = obj_delta(old.rgb, o.rgb)
+            let gate = std.num.clamp(dt * 240.0, 24.0, 80.0)
+            let penalty = color.to_f64() * 0.08 + (ratio - 1.0) * 6.0
+            let reject = d > gate || ratio > 4.0 || (d > 24.0 && (color > 24 || ratio > 1.5))
+            // Normalize to the dummy assignment price even on long gaps.
+            cost.push(if reject { 100.0 } else { d * 24.0 / gate + penalty })
+        }
+        for _ in 0..n { cost.push(36.0) }
+    }
+    let u = [0.0f64 for _ in 0..n + 1]
+    let v = [0.0f64 for _ in 0..m + 1]
+    let owner = [0u64 for _ in 0..m + 1]
+    let way = [0u64 for _ in 0..m + 1]
+    for row in 1u64..n + 1 {
+        owner[0] = row
+        let j = 0u64
+        let slack = [1.0e30f64 for _ in 0..m + 1]
+        let seen = [false for _ in 0..m + 1]
+        while owner[j] != 0 {
+            seen[j] = true
+            let i = owner[j]
+            let delta = 1.0e30
+            let next = 0u64
+            for k in 1u64..m + 1 {
+                if seen[k] { continue }
+                let c = cost[(i - 1) * m + k - 1] - u[i] - v[k]
+                if c < slack[k] { slack[k] = c; way[k] = j }
+                if slack[k] < delta { delta = slack[k]; next = k }
+            }
+            for k in 0..m + 1 {
+                if seen[k] { u[owner[k]] += delta; v[k] -= delta }
+                else { slack[k] -= delta }
+            }
+            j = next
+        }
+        while j != 0 { owner[j] = owner[way[j]]; j = way[j] }
+    }
+    let matched = [tracks.len() for _ in 0..n]
+    for j in 1u64..tracks.len() + 1 {
+        if owner[j] > 0 { matched[owner[j] - 1] = j - 1 }
+    }
+    matched
+}
+
+priv fn obj_tip(o: VisualObject) -> bool needs {} { o.x != o.tip_x || o.y != o.tip_y }
+
+priv fn obj_observe(mut tr: ObjectTrack, detection: VisualObject) needs {} {
+    let old = tr.obj
+    let o = detection.clone()
+    o.id = old.id
+    if old.last_seen_ms == o.last_seen_ms {
+        // Publishing the same frame is not another motion observation.
+        if old.kind != .Still { tr.obj.score = o.score }
+        return
+    }
+    o.stable_frames = old.stable_frames + 1
+    if o.kind != .Still {
+        let first = tr.history[0]
+        let shift = obj_distance(o.x - first.x, o.y - first.y)
+        let leading = obj_tip(o) && obj_tip(old) && obj_distance(o.tip_x - old.tip_x, o.tip_y - old.tip_y) >= 2.25
+        if shift >= 2.25 || leading || obj_distance(o.x - old.x, o.y - old.y) >= 2.25 { o.kind = .Moving }
+        if o.kind == .Moving {
+            let base = if tr.history.len() >= 5 { tr.history[1] } else { first }
+            let scale = 1000.0 / (o.last_seen_ms - base.last_seen_ms).to_f64()
+            o.cvx = (o.x - base.x) * scale
+            o.cvy = (o.y - base.y) * scale
+        }
+        if obj_tip(o) != obj_tip(old) { tr.history.clear() }
+        if tr.history.len() >= 5 { tr.history = tr.history.slice(1, 5) }
+        if o.kind == .Moving && !tr.history.is_empty() {
+            let start = tr.history[0]
+            let scale = 1000.0 / (o.last_seen_ms - start.last_seen_ms).to_f64()
+            o.vx = (o.tip_x - start.tip_x) * scale
+            o.vy = (o.tip_y - start.tip_y) * scale
+        }
+    } else { tr.history.clear() }
+    tr.history.push(o.clone())
+    tr.obj = o
+}
+
+priv fn obj_associate(mut t: ObjectTracker, found: Vec<VisualObject>, motion: bool) needs {} {
+    let matched = obj_assign(t.tracks, found)
+    let used = [false for _ in t.tracks]
+    for i in 0..found.len() {
+        let j = matched[i]
+        if j < used.len() { obj_observe(mut t.tracks[j], found[i]); used[j] = true }
+    }
+    if motion {
+        for j in 0..used.len() {
+            if used[j] { continue }
+            let o = t.tracks[j].obj.clone()
+            let i = o.click_y.to_u64() * t.cols.to_u64() + o.click_x.to_u64()
+            if t.surfaces[i] || obj_delta(t.last_rgb[i], t.prev_rgb[i]) > 20 { continue }
+            o.kind = .Still
+            o.tip_x = o.x
+            o.tip_y = o.y
+            o.cvx = 0.0
+            o.cvy = 0.0
+            o.vx = 0.0
+            o.vy = 0.0
+            o.last_seen_ms = t.prev_ms
+            o.verified_ms = t.observed_ms
+            obj_observe(mut t.tracks[j], o)
+        }
+    }
+    for i in 0..found.len() {
+        if matched[i] != used.len() { continue }
+        if motion && t.tracks.len() >= 32 {
+            let victim = t.tracks.len()
+            for j in 0..t.tracks.len() {
+                let o = t.tracks[j].obj
+                if o.kind != .Still || o.id == t.marked_id || t.published_ids.contains(o.id) { continue }
+                if victim == t.tracks.len() || o.score < t.tracks[victim].obj.score { victim = j }
+            }
+            if victim < t.tracks.len() { let _ = t.tracks.remove(victim) catch { NotFound { .. } => return } }
+        }
+        if t.tracks.len() < 32 { let _ = obj_add(mut t, found[i]) }
+    }
+}
+
+// Propagate exposed surface colors into the vacated region, including the
+// interior of a wide trailing strip. Never seed motion from that strip.
+priv fn obj_motion(mut t: ObjectTracker, changed: Vec<u64>) -> Vec<VisualObject> needs {} {
+    let cols = t.cols.to_u64()
+    let n = t.last_rgb.len()
+    let mask = [if s { 0u8 } else { 1u8 } for s in t.surfaces]
+    for i in changed { mask[i] = 2 }
+    let queue: Vec<u64> = []
+    for i in changed {
+        if (i % cols > 0 && mask[i - 1] == 0 && obj_delta(t.last_rgb[i], t.last_rgb[i - 1]) <= 24) ||
+            (i % cols + 1 < cols && mask[i + 1] == 0 && obj_delta(t.last_rgb[i], t.last_rgb[i + 1]) <= 24) ||
+            (i >= cols && mask[i - cols] == 0 && obj_delta(t.last_rgb[i], t.last_rgb[i - cols]) <= 24) ||
+            (i + cols < n && mask[i + cols] == 0 && obj_delta(t.last_rgb[i], t.last_rgb[i + cols]) <= 24) {
+            mask[i] = 0
+            queue.push(i)
+        }
+    }
+    let k = 0u64
+    while k < queue.len() {
+        let i = queue[k]
+        k += 1
+        for d in 0..4u64 {
+            if (d == 0 && i % cols == 0) || (d == 1 && i % cols + 1 == cols) || (d == 2 && i < cols) || (d == 3 && i + cols >= n) { continue }
+            let j = if d == 0 { i - 1 } else if d == 1 { i + 1 } else if d == 2 { i - cols } else { i + cols }
+            if mask[j] == 2 && obj_delta(t.last_rgb[i], t.last_rgb[j]) <= 24 { mask[j] = 0; queue.push(j) }
+        }
+    }
+    for i in changed { t.surfaces[i] = mask[i] == 0 }
+    obj_detect(t, mut mask, true, .None)
+}
+
+priv fn obj_clear(mut t: ObjectTracker, recovering: bool) needs {} {
+    t.epoch += 1
+    t.tracks.clear()
+    t.marked_id = 0
+    t.published_ids.clear()
+    t.publish_age.clear()
+    t.surfaces.clear()
+    t.cut_recovering = recovering
+    t.cut_quiet_frames = 0
+    t.drift = 0
+    t.keyframe_rgb = t.last_rgb.clone()
+}
+
+pub fn objects_update(mut t: ObjectTracker, grid: SenseGrid, view: Rect) needs {} {
+    let n = grid.cols.to_u64() * grid.rows.to_u64()
+    let reset = t.cols != grid.cols || t.rows != grid.rows || t.view != view
+    if n == 0 || n > 4294967295 || grid.rgb.len() != n * 3 || view.is_empty() {
+        if !t.last_rgb.is_empty() { t.last_rgb.clear(); obj_clear(mut t, true); t.cols = 0 }
+        return
+    }
+    let observed = if grid.observed_ms == 0 { grid.captured_ms } else { grid.observed_ms }
+    if !reset && grid.captured_ms < t.prev_ms { return }
+    if !reset && grid.captured_ms == t.prev_ms {
+        t.observed_ms = std.num.max(t.observed_ms, observed)
+        for tr in mut t.tracks {
+            if tr.obj.last_seen_ms == t.prev_ms { tr.obj.verified_ms = std.num.max(tr.obj.verified_ms, observed) }
+        }
+        return
+    }
+    t.observed_ms = observed
+    t.cols = grid.cols
+    t.rows = grid.rows
+    t.view = view
+    t.prev_ms = grid.captured_ms
+    t.prev_rgb = move t.last_rgb
+    t.last_rgb = [grid.rgb[i * 3].to_u32() * 65536 + grid.rgb[i * 3 + 1].to_u32() * 256 + grid.rgb[i * 3 + 2].to_u32() for i in 0..n]
+    let changed: Vec<u64> = []
+    let segment = reset
+    if reset { obj_clear(mut t, false) }
+    else {
+        let drift = 0u64
+        for i in 0..n {
+            if obj_delta(t.last_rgb[i], t.prev_rgb[i]) > 20 { changed.push(i) }
+            if obj_delta(t.last_rgb[i], t.keyframe_rgb[i]) > 20 { drift += 1 }
+        }
+        if t.cut_recovering {
+            if changed.len() * 10 < n { t.cut_quiet_frames += 1 } else { t.cut_quiet_frames = 0 }
+            if t.cut_quiet_frames < 2 { return }
+            t.cut_recovering = false
+            t.keyframe_rgb = t.last_rgb.clone()
+            t.drift = 0
+            segment = true
+        } else if changed.len() * 5 > n * 2 || (drift * 100 > n * 55 && t.drift * 10 < n) {
+            obj_clear(mut t, true)
+            return
+        } else { t.drift = drift }
+    }
+    if segment {
+        let found = objects_segment(mut t, .None)
+        obj_associate(mut t, found, false)
+        return
+    }
+    let remaining = t.tracks.len()
+    while remaining > 0 {
+        remaining -= 1
+        if t.prev_ms > t.tracks[remaining].obj.verified_ms && t.prev_ms - t.tracks[remaining].obj.verified_ms > 300 {
+            let _ = t.tracks.remove(remaining) catch { NotFound { .. } => return }
+        }
+    }
+    let found: Vec<VisualObject> = []
+    if !changed.is_empty() { found = obj_motion(mut t, changed) }
+    obj_associate(mut t, found, true)
+}
+
+priv fn obj_age(t: ObjectTracker, id: u64) -> u32 needs {} {
+    for i in 0..t.published_ids.len() { if t.published_ids[i] == id { return t.publish_age[i] } }
+    0
+}
+
+pub fn objects_snapshot(t: ObjectTracker) -> ObjectSnapshot needs {} {
+    let s = ObjectSnapshot { epoch: t.epoch, captured_ms: t.prev_ms, view: t.view, cols: t.cols, rows: t.rows }
+    let marked_still = false
+    for tr in t.tracks {
+        if tr.obj.id == t.marked_id && tr.obj.last_seen_ms == t.prev_ms {
+            s.objects.push(tr.obj.clone())
+            marked_still = tr.obj.kind == .Still
+            break
+        }
+    }
+    for still in [false, true] {
+        let candidates: Vec<VisualObject> = []
+        for tr in t.tracks {
+            let o = tr.obj
+            if o.id == t.marked_id || o.last_seen_ms != t.prev_ms || (o.kind == .Still) != still { continue }
+            if !still && o.stable_frames < 3 { continue }
+            candidates.push(o.clone())
+        }
+        candidates.sort_by(|a, b| if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal })
+        let limit = if still { 12u64 } else if marked_still { 9u64 } else { 8u64 }
+        // Reserve retained slots before filling gaps. Otherwise a new high
+        // score could pull an incumbent out of a later slot prematurely.
+        let count = std.num.min(limit - s.objects.len(), candidates.len())
+        let slots = Vec.filled(count, candidates.len())
+        let used = Vec.filled(candidates.len(), false)
+        for slot in 0..count {
+            let index = s.objects.len() + slot
+            if index >= t.published_ids.len() || t.publish_age[index] > 2 { continue }
+            for j in 0..candidates.len() {
+                if candidates[j].id == t.published_ids[index] { slots[slot] = j; used[j] = true; break }
+            }
+        }
+        let next = 0u64
+        for slot in 0..count {
+            if slots[slot] == candidates.len() {
+                while used[next] { next += 1 }
+                slots[slot] = next
+                next += 1
+            }
+            s.objects.push(candidates[slots[slot]].clone())
+        }
+    }
+    s
+}
+
+pub fn objects_publish_now(mut t: ObjectTracker, grid: SenseGrid, view: Rect) -> ObjectSnapshot needs {} {
+    let initial = t.cols != grid.cols || t.rows != grid.rows || t.view != view || t.cut_recovering
+    objects_update(mut t, grid, view)
+    if !initial && !t.cut_recovering && !t.last_rgb.is_empty() {
+        let found = objects_segment(mut t, .None)
+        obj_associate(mut t, found, false)
+    }
+    let s = objects_snapshot(t)
+    let ages = [if obj_age(t, o.id) >= 3 { 1u32 } else { obj_age(t, o.id) + 1 } for o in s.objects]
+    t.published_ids = [o.id for o in s.objects]
+    t.publish_age = move ages
+    t.last_publish_ms = t.prev_ms
+    t.marked_id = 0
+    s
+}
+
+pub fn objects_mark(mut t: ObjectTracker, screen_pt: Point) -> Option<VisualObject> needs {} {
+    if t.cut_recovering || t.last_rgb.is_empty() { return .None }
+    let found = objects_segment(mut t, .Some(screen_pt))
+    if found.is_empty() { return .None }
+    let o = found[0].clone()
+    for tr in t.tracks {
+        let old = tr.obj
+        if old.last_seen_ms == t.prev_ms && old.click_x >= o.min_x && old.click_x <= o.max_x && old.click_y >= o.min_y && old.click_y <= o.max_y &&
+            (old.click_x == o.click_x && old.click_y == o.click_y || old.min_x == o.min_x && old.min_y == o.min_y && old.max_x == o.max_x && old.max_y == o.max_y) {
+            o = old.clone()
+            break
+        }
+    }
+    if o.id == 0 {
+        if t.tracks.len() >= 32 {
+            let victim = 31u64
+            while victim > 0 && obj_age(t, t.tracks[victim].obj.id) > 0 { victim -= 1 }
+            let _ = t.tracks.remove(victim) catch { NotFound { .. } => return .None }
+        }
+        o = obj_add(mut t, o)
+    }
+    obj_pin(mut t, o.id)
+    .Some(o)
+}
+
+// Preserve exactly the mask source and IDs needed to interpret a later mark,
+// not the motion history, previous frame or keyframe.
+priv fn objects_for_mark(t: ObjectTracker) -> ObjectTracker needs {} {
+    let retained = ObjectTracker { epoch: t.epoch, next_id: t.next_id, view: t.view, cols: t.cols, rows: t.rows,
+        prev_ms: t.prev_ms, observed_ms: t.observed_ms, last_rgb: t.last_rgb.clone() }
+    for tr in t.tracks {
+        if tr.obj.last_seen_ms == t.prev_ms { retained.tracks.push(ObjectTrack { obj: tr.obj.clone() }) }
+    }
+    retained
+}
+
+priv fn objects_mark_shown(mut t: ObjectTracker, saved: Option<ObjectTracker>, pt: Point) -> Option<VisualObject> needs {} {
+    let .Some(shown) = saved else { return .None }
+    if shown.epoch != t.epoch || shown.view != t.view { return .None }
+    let copy = shown.clone()
+    let old = objects_mark(mut copy, pt)?
+    // Only transfer a known identity. A newly allocated ID on the historical
+    // image might already have been assigned to another live detection.
+    if old.id >= shown.next_id { return .None }
+    for tr in t.tracks {
+        if tr.obj.id == old.id && tr.obj.last_seen_ms == t.prev_ms {
+            obj_pin(mut t, old.id)
+            return .Some(old)
+        }
+    }
+    .None
+}
+
+priv fn obj_pin(mut t: ObjectTracker, id: u64) needs {} {
+    t.marked_id = id
+    let ids: Vec<u64> = [id]
+    let ages: Vec<u32> = [1u32]
+    for i in 0..t.published_ids.len() {
+        if t.published_ids[i] != id && ids.len() < 12 { ids.push(t.published_ids[i]); ages.push(t.publish_age[i]) }
+    }
+    t.published_ids = move ids
+    t.publish_age = move ages
+    t.last_publish_ms = t.prev_ms
+}
+
+priv fn obj_scale(s: ObjectSnapshot, mapper: CoordinateMapper) -> Point needs {} {
+    let b = mapper.display.bounds
+    Point { x: s.view.width / s.cols.to_f64() * mapper.image_width.to_f64() / b.width,
+        y: s.view.height / s.rows.to_f64() * mapper.image_height.to_f64() / b.height }
+}
+
+priv fn obj_round(x: f64) -> i64 needs {} {
+    if x < 0.0 { return (x - 0.5).to_i64() }
+    (x + 0.5).to_i64()
+}
+
+pub fn objects_prompt_table(s: ObjectSnapshot, mapper: CoordinateMapper) -> str needs {} {
+    let table = ""
+    if s.cols == 0 || s.rows == 0 || mapper.display.bounds.is_empty() { return table }
+    let scale = obj_scale(s, mapper)
+    for o in s.objects {
+        let .Some(p) = screen_to_picture(mapper, obj_screen(s.view, s.cols, s.rows, o.x, o.y)) else { continue }
+        if table.is_empty() { table.push("[Canvas objects: pixels in this screenshot; ids expire on scene change]") }
+        let kind = match o.kind { .Moving => "moving", .Changing => "changing", .Still => "still" }
+        table.push("\nobj ${o.id} $kind ${obj_round(p.x)},${obj_round(p.y)} ${obj_round(o.w * scale.x)}x${obj_round(o.h * scale.y)}")
+        if o.kind == .Moving { table.push(" v=${obj_round(o.vx * scale.x)},${obj_round(o.vy * scale.y)}") }
+        let dx = (o.tip_x - o.x) * scale.x
+        let dy = (o.tip_y - o.y) * scale.y
+        if obj_distance(dx, dy) >= 9.0 { table.push(" tip=${obj_round(p.x + dx)},${obj_round(p.y + dy)}") }
+        table.push(" ${policy_hex(o.rgb)}")
+    }
+    table
+}
+
+pub fn objects_overlay_boxes(s: ObjectSnapshot, mapper: CoordinateMapper) -> Vec<(u64, Rect)> needs {} {
+    let boxes: Vec<(u64, Rect)> = []
+    if s.cols == 0 || s.rows == 0 || mapper.display.bounds.is_empty() { return boxes }
+    let scale = obj_scale(s, mapper)
+    for o in s.objects {
+        let .Some(p) = screen_to_picture(mapper, obj_screen(s.view, s.cols, s.rows, o.x, o.y)) else { continue }
+        boxes.push((o.id, Rect { x: p.x + (o.min_x.to_f64() - o.x - 0.5) * scale.x,
+            y: p.y + (o.min_y.to_f64() - o.y - 0.5) * scale.y, width: o.w * scale.x, height: o.h * scale.y }))
+    }
+    boxes
+}

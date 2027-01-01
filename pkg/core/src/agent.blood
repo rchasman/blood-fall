@@ -25,6 +25,9 @@ priv struct Epochs {
 
 @derive(Copy)
 pub struct RunEpochs {
+    // One dispatch only, never written back into the run's baseline epochs.
+    pub object_id: u64 = 0
+    pub object_bound_ms: u64 = 0
     pub ui_epoch: u64
     pub stop_epoch: u64
     pub input_epoch: u64
@@ -53,6 +56,11 @@ priv fn Epochs.baseline(e: Epochs) -> RunEpochs {
 }
 
 priv struct Step {
+    priv object_bound: Option<(u64, u64)> = .None
+    priv shown_objects: Option<ObjectTracker> = .None
+    priv objects_snap: Option<ObjectSnapshot> = .None
+    priv object_receipts: Vec<(u64, str)> = []
+    priv object_quality: f64 = 0.75
     priv trace: TurnTraceSummary = TurnTraceSummary {}
     priv event: Telemetry
     priv surface: Option<str> = .None
@@ -101,6 +109,11 @@ priv struct Step {
 }
 
 priv struct RunState {
+    priv objects: ObjectTracker = ObjectTracker {}
+    priv objects_snap: Option<ObjectSnapshot> = .None
+    priv live_canvas_sensor: bool = false
+    priv object_focus: str = ""
+    priv object_latency_ms: u64 = 0
     priv rollup: RunTraceSummary = RunTraceSummary {}
     priv news: NewsLog = news_log_new()
     priv news_focus: str = ""
@@ -131,6 +144,8 @@ priv struct RunState {
 }
 
 priv fn agent_dsl_input(mut run: RunState, mut step: Step, raw: Action) -> Result<Action, str> needs { Desktop, Ui, Clock } {
+    if agent_object_id(raw) is .Some(id) { return .Err("obj $id lost") }
+    if raw is .Mark(_) { return .Err("Mark requires a live screenshot") }
     let checked = turn_check_input(mut run, mut step, raw, 200)
     if !(checked is .Continue) {
         if checked is .Failed(reason) { return .Err(reason.clone()) }
@@ -469,6 +484,15 @@ priv fn agent_dispatch(mut run: RunState, mut step: Step, batch: Vec<Action>, co
                 continue
             }
         }
+        if action is .Mark(pic) { return agent_mark_object(mut run, step, pic) }
+        step.object_bound = .None
+        let handle = agent_object_id(action)
+        if handle is .Some(id) {
+            action = match move agent_bind_objects(mut run, mut step, action, id) {
+                .Ok(bound) => bound,
+                .Err(reason) => return agent_look_receipt(mut run, reason),
+            }
+        }
         step.failed_action = action.describe()
         match turn_admit(run, step, action) {
             .Allow => {},
@@ -545,7 +569,8 @@ priv fn agent_dispatch(mut run: RunState, mut step: Step, batch: Vec<Action>, co
         }
         let is_await = resolved is .AwaitText { .. } || resolved is .AwaitValue { .. }
         let mutates_ui = resolved.causes_ui_change()
-        let acted = agent_act(mut run, mut step, resolved, config)
+        let binding = if handle.is_some() { agent_object_receipt(raw, resolved) } else { "" }
+        let acted = agent_act(mut run, mut step, resolved, config, binding)
         if commit is .Some(c) && (acted is .Continue || acted is .Finished(_) || acted is .Look) { commit_settled(mut run, c) }
         if !(acted is .Continue) { return acted }
         if action is .Click(.Element(id)) && step.snap.find_element(id) is .Some(el) && agent_is_toggle_role(el.short_role()) {
@@ -596,7 +621,7 @@ priv fn agent_edit_preference(action: Action, heard: Vec<str>, snap: Snapshot) -
     .Ok("remember -> saved ${saved.key}")
 }
 
-priv fn agent_act(mut run: RunState, mut step: Step, action: Action, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Model, Ui, Clock, Trace } {
+priv fn agent_act(mut run: RunState, mut step: Step, action: Action, config: AgentConfig, binding: str = "") -> StepOutcome needs { AgentExecutor, Desktop, Model, Ui, Clock, Trace } {
     if run.policy.unattended && step.frame.is_none() && (action is .NeedVision || action is .Zoom { .. }) {
         return agent_transient(mut run, .Transient("Screen capture unavailable. Observe again."))
     }
@@ -658,6 +683,7 @@ priv fn agent_act(mut run: RunState, mut step: Step, action: Action, config: Age
         return agent_await_condition(mut run, mut step, action, config.ax_max_elements)
     }
     let out = agent_execute_timed(mut run, mut step, action, .Agent)
+    if out.object_expired { return agent_look_receipt(mut run, out.message) }
     let pre_ms = out.duration_ms
     let guard = agent_expect(mut out, action, step, config, run)
     let status = agent_log_action(mut run, action, out)
@@ -737,8 +763,12 @@ priv fn agent_act(mut run: RunState, mut step: Step, action: Action, config: Age
         .Zoom { at, width, height } => return agent_zoom(mut run, step, at, width, height),
         _ => {},
     }
+    if !binding.is_empty() {
+        step.object_receipts.push((step.actions.len(), binding.clone()))
+        run.transcript.receipt = binding.clone()
+    }
     step.actions.push(action.clone())
-    agent_applied(mut run, action)
+    agent_applied(mut run, action, binding)
     .Continue
 }
 
@@ -839,8 +869,9 @@ priv fn agent_stream_messages(mut run: RunState, mut step: Step, config: AgentCo
     let watch = agent_watch_deliberation(run, command)
     while !agent_cancelled(run.auth.epochs) {
         agent_observation_baseline(mut run, mut step)
+        agent_canvas_publish(mut run, mut step, config.jpeg_quality)
         let built = prompt_build(mut run, step, command, attempt, config)
-        agent_prompt_extra(mut run, step, route_is_motion(step.route), config.enable_watchers, mut built.messages, config.enable_policy_vm)
+        agent_prompt_extra(mut run, step, route_is_motion(step.route), config.enable_watchers, mut built.messages)
         let retry = false
         let outcome = agent_stream_attempt(mut run, mut step, config, move built, watch && interrupts < 2) catch {
             ModelError { code, message } => {
@@ -952,6 +983,11 @@ priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentCon
         }
         let poll = Model.poll_stream(id)
         let now = Clock.now_ms()
+        // Keep IDs alive across a long model round trip. Never change the
+        // snapshot (including the epoch) that was actually sent to the model.
+        if step.objects_snap is .Some(shown) && now >= run.objects.last_proc_ms + 33 {
+            let _ = agent_canvas_tick(mut run, shown.view, now)
+        }
         if watch && !sent_motion && now >= next_focus && agent_monitor_focus(step) {
             next_focus = now + 180u64
             if agent_stream_focus_changed(step.snap) {
@@ -1145,6 +1181,7 @@ priv fn agent_next(mut run: RunState, config: AgentConfig) -> StepOutcome needs 
 }
 
 priv fn agent_run(prompt: str, mode: Mode, config: AgentConfig, thread: AgentThread, start: u64) -> RunResult needs { AgentExecutor, Desktop, Model, Clock, Ui, Trace } {
+    defer Desktop.set_live_canvas(false)
     defer Desktop.set_last_click_marker(.None)
     Trace.line("run start mode=${mode.name()} prompt=${redact_utterance(prompt)}")
     let run = agent_start(prompt, mode, thread, start, agent_epochs())
