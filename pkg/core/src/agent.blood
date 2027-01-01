@@ -56,7 +56,27 @@ priv fn Epochs.baseline(e: Epochs) -> RunEpochs {
     RunEpochs { ui_epoch: e.ui, stop_epoch: e.stop, input_epoch: e.input }
 }
 
+// Scoped to one unfinished DSL line. Not Copy, never cloned or reused as an
+// Approval: the executor still mints and consumes one Approval per delivery.
+priv struct StreamTypeGrant {
+    priv pid: i32
+    priv window_id: u64
+    priv element_id: u64
+    priv identity: UndoIdentity
+    priv stop_epoch: u64
+    priv privacy_epoch: u64
+    priv max_bytes: u64 = 8192
+    priv emitted_prefix: str = ""
+    priv before: Option<str> = .None
+    priv finishing: bool = false
+    priv sent: u64 = 0
+    priv uncertain: bool = false
+}
+
 priv struct Step {
+    priv typing: Option<StreamTypeGrant> = .None
+    priv prompt_privacy_epoch: u64 = 0
+    priv stream_type_blocked: bool = false
     priv object_bound: Option<(u64, u64)> = .None
     priv order_deadline_ms: u64 = 0
     priv shown_objects: Option<ObjectTracker> = .None
@@ -73,6 +93,9 @@ priv struct Step {
     priv last_act_ms: u64 = 0
     priv receipt_ax: u64 = 0
     priv verified_ax: Option<u64> = .None
+    priv delivered_input: bool = false
+    priv transition_ms: u64 = 0
+    priv settle_limit: u64 = 0
     priv pixel_changed: bool = false
     priv pending_requires: Vec<Action> = []
     priv shown_seq: u64 = 0
@@ -261,10 +284,14 @@ priv fn agent_execute_timed(mut run: RunState, mut step: Step, action: Action, o
     let out = agent_execute(mut run, mut step, action, origin)
     if out.delivery != .NotSent { step.trace.inputs += 1 }
     if action is .Wait(_) || action is .WaitChange(_) { run.rollup.wait_ms += out.duration_ms.to_u64() }
-    if action.causes_ui_change() || out.ui_changed {
+    // A later refusal is not a new receipt and cannot relax settlement for
+    // the last delivered input.
+    if (action.causes_ui_change() || out.ui_changed) && (!step.delivered_input || out.delivery != .NotSent) {
         step.last_act_ax = before_ax
         step.last_act_ms = Clock.now_ms()
         step.receipt_ax = Desktop.ax_change_count()
+        step.delivered_input = out.delivery != .NotSent
+        step.transition_ms = 0
         step.verified_ax = .None
     }
     out
@@ -439,6 +466,7 @@ priv fn agent_dispatch(mut run: RunState, mut step: Step, batch: Vec<Action>, co
             let notice = goal_apply(mut run.transcript.goals, op, at, step.ui_changed, run.transcript.last_journal_summary)
             Trace.line("goal ok=${notice.is_empty()} count=${run.transcript.goals.items.len()}")
             if !notice.is_empty() {
+                step.stream_type_blocked = true
                 let prior = run.transcript.goals.notice
                 let combined = if prior.is_empty() { notice.clone() } else { "$prior; $notice" }
                 run.transcript.goals.notice = log_clip(combined, 237)
@@ -679,7 +707,7 @@ priv fn agent_act(mut run: RunState, mut step: Step, action: Action, config: Age
         run.transcript.receipt_ax = .None
         run.transcript.receipt = match agent_edit_preference(action, run.transcript.heard, step.snap) {
             .Ok(receipt) => { agent_applied(mut run, action); receipt.clone() },
-            .Err(reason) => reason.clone(),
+            .Err(reason) => { step.stream_type_blocked = true; reason.clone() },
         }
         run.transcript.events.push(.Acted { label: action_log_label(action), outcome: run.transcript.receipt.clone(), at_ms: Clock.now_ms() })
         return .Continue
@@ -698,7 +726,14 @@ priv fn agent_act(mut run: RunState, mut step: Step, action: Action, config: Age
     if action is .AwaitText { .. } || action is .AwaitValue { .. } || action is .AwaitNews { .. } {
         return agent_await_condition(mut run, mut step, action, config.ax_max_elements)
     }
-    let out = agent_execute_timed(mut run, mut step, action, .Agent)
+    let out = if action is .Type(full) && step.typing.is_some() {
+        let .Some(grant) = std.mem.replace(mut step.typing, .None) else { return .Look }
+        let delivered = stream_type_send(mut run, mut step, mut grant, full)
+        let pending = !grant.finishing
+        step.typing = .Some(move grant)
+        if pending && delivered.ok { step.previewed = true; return .Continue }
+        delivered
+    } else { agent_execute_timed(mut run, mut step, action, .Agent) }
     if out.object_expired { return agent_look_receipt(mut run, out.message) }
     let pre_ms = out.duration_ms
     let guard = agent_expect(mut out, action, step, config, run)
@@ -711,8 +746,11 @@ priv fn agent_act(mut run: RunState, mut step: Step, action: Action, config: Age
         return .Look
     }
     if action is .Expect(_) {
-        if guard is .Verified(started, revision) && started > step.last_act_ms && revision > step.receipt_ax {
+        step.verified_ax = .None
+        if guard is .Verified(started, revision) && started > step.last_act_ms && revision > step.receipt_ax && Desktop.ax_change_count() == revision {
             step.verified_ax = .Some(revision)
+            step.transition_ms = Clock.now_ms()
+            step.settle_limit = config.ax_max_elements
         }
         step.event.guard_ms += out.duration_ms - pre_ms
         step.event.guard_timeout = guard == .Missed
@@ -738,6 +776,8 @@ priv fn agent_act(mut run: RunState, mut step: Step, action: Action, config: Age
             return agent_refuse(mut run, step, action, out.message, Clock.now_ms())
         }
         if out.denied || agent_cancelled(run.auth.epochs) { return agent_fault(run, out, status) }
+        // A retry could replay text that was already delivered.
+        if step.typing.is_some() { return agent_look_receipt(mut run, out.message) }
         if status == .UncertainClick {
             run.transcript.receipt = "Click may have landed. Check the screen before retrying."
             return .Look
@@ -948,6 +988,185 @@ priv fn agent_stream_focus_changed(snap: Snapshot) -> bool needs { Desktop } {
         live.pid != snap.pid || live.window_id != snap.window_id)
 }
 
+priv fn stream_type_allowed(ctx: Snapshot, el: Element, text: str) -> bool needs {} {
+    if ctx.pid <= 0 || ctx.window_id == 0 || ctx.bundle_id.is_empty() || is_excluded_bundle(ctx.bundle_id) { return false }
+    if !el.enabled || !el.focused || el.id == 0 || el.handle == 0 || el.short_role() != "input" || gate_secure_field(el) { return false }
+    if is_no_paste_context(.Some(ctx.clone())) || is_dev_console_context(ctx, .Some(el.clone())) { return false }
+    if !undo_text_allowed(gate_identity(ctx, el), "", "") { return false }
+    classify_action(.Type(text.clone()), .Some(ctx.clone()), .Some(el.clone()), .None, .None, .Agent) == .Auto
+}
+
+priv fn stream_type_live(grant: StreamTypeGrant, snap: Snapshot, text: str) -> Option<Element> needs { Desktop, AgentExecutor } {
+    let live = Desktop.focused_context()?
+    if !agent_target_surface(snap, live) || live.pid != grant.pid || live.window_id != grant.window_id { return .None }
+    let info = Desktop.focus_info(25)?
+    if info.secure || info.pid != grant.pid { return .None }
+    let el = Desktop.revalidate(snap.id, grant.element_id)?
+    if el.id != grant.element_id || !undo_identity_matches(grant.identity, gate_identity(live, el)) { return .None }
+    if !stream_type_allowed(live, el, text) || AgentExecutor.stop_epoch() != grant.stop_epoch || Desktop.history_epoch() != grant.privacy_epoch { return .None }
+    .Some(move el)
+}
+
+priv fn stream_type_open(run: RunState, step: Step, prefix: str) -> Option<StreamTypeGrant> needs { Desktop, AgentExecutor, Ui } {
+    if run.mode != .Drive || step.stream_type_blocked || step.snap_stale || !step.pending_requires.is_empty() || !step.pending_cases.is_empty() || step.pending_cases_bad { return .None }
+    // Let whole-action repeat checks decide before posting any shared prefix.
+    for action in run.turn.last_actions {
+        if action is .Type(text) && text.starts_with(prefix) { return .None }
+    }
+    if agent_cancelled(run.auth.epochs) || !AgentExecutor.tap_ready() { return .None }
+    let snap = step.snap
+    let focused: Option<u64> = .None
+    for el in snap.elements {
+        if !el.focused { continue }
+        if focused.is_some() || !stream_type_allowed(snap, el, prefix) { return .None }
+        focused = .Some(el.id)
+    }
+    let element_id = focused?
+    let field = snap.find_element(element_id)?
+    let grant = StreamTypeGrant { pid: snap.pid, window_id: snap.window_id, element_id, identity: gate_identity(snap, field),
+        stop_epoch: run.auth.epochs.stop_epoch, privacy_epoch: step.prompt_privacy_epoch }
+    if prefix.len() > grant.max_bytes { return .None }
+    let live = stream_type_live(grant, snap, prefix)?
+    grant.before = gate_plain_value(snap, live)
+    .Some(move grant)
+}
+
+priv fn stream_type_send(mut run: RunState, mut step: Step, mut grant: StreamTypeGrant, full: str) -> ExecOutcome needs { Desktop, AgentExecutor, Ui, Clock } {
+    let start = grant.emitted_prefix.len()
+    if full.len() > grant.max_bytes || full.len() <= start || !full.starts_with(grant.emitted_prefix) { return agent_error("Type prefix changed") }
+    let suffix = full[start..full.len()]
+    let .Some(el) = stream_type_live(grant, step.snap, full) else { return agent_error("Type target or epoch changed") }
+    if !stream_type_allowed(step.snap, el, suffix) || agent_cancelled(run.auth.epochs) { return agent_error("Type policy changed") }
+    // The gate normally records a barrier per Type. Isolate these entries and
+    // journal the entire edit once on close, including on interrupted streams.
+    let journal = std.mem.replace(mut run.auth.undo, UndoJournal.new())
+    let actions_before = step.event.action_count
+    let prev_deadline = step.order_deadline_ms
+    step.order_deadline_ms = Clock.now_ms() + 150
+    let out = agent_execute_timed(mut run, mut step, .Type(suffix.clone()), .Agent)
+    step.order_deadline_ms = prev_deadline
+    run.auth.undo = move journal
+    if !grant.finishing { step.event.action_count = actions_before }
+    match out.delivery {
+        .Confirmed => { grant.sent += std.text.char_count(suffix); grant.emitted_prefix = full.clone() },
+        .Partial { sent, .. } => grant.sent += sent,
+        .Uncertain => grant.uncertain = true,
+        .NotSent => {},
+    }
+    if out.delivery != .Confirmed || out.prompted { out.ok = false }
+    // A final key in the same delta must not follow an edit that shifted
+    // focus, even if the shift happened during the last native delivery.
+    if out.ok && grant.finishing && (agent_cancelled(run.auth.epochs) || stream_type_live(grant, step.snap, full).is_none()) {
+        out.ok = false
+        out.message = "Type target changed during delivery"
+    }
+    out
+}
+
+priv fn stream_type_close(mut run: RunState, mut step: Step, complete: bool) needs { Desktop, AgentExecutor, Ui, Clock } {
+    let .Some(grant) = std.mem.replace(mut step.typing, .None) else { return }
+    if grant.sent > 0 || grant.uncertain {
+        let change: UndoChange = .Barrier("unverified text edit")
+        if !grant.uncertain && !agent_cancelled(run.auth.epochs) && grant.before is .Some(before) &&
+            stream_type_live(grant, step.snap, grant.emitted_prefix) is .Some(el) && gate_plain_value(step.snap, el) is .Some(after) &&
+            !grant.emitted_prefix.is_empty() && grant.sent == std.text.char_count(grant.emitted_prefix) &&
+            after == "$before${grant.emitted_prefix}" && undo_text_allowed(grant.identity, before, after) {
+            change = .Text { id: grant.identity.clone(), before: before.clone(), after: after.clone() }
+        }
+        run.auth.undo.record(UndoEntry { request_id: run.auth.request_id, recorded_ms: Clock.now_ms(), label: "type", change })
+    }
+    if complete { return }
+    let count = if grant.uncertain { "${grant.sent} confirmed characters (last delivery uncertain)" } else { "${grant.sent} characters" }
+    let message = "Type interrupted after $count. Remaining batch cancelled."
+    run.transcript.receipt_ax = .None
+    if !run.transcript.receipt.is_empty() { run.transcript.receipt.push(" ") }
+    run.transcript.receipt.push(message)
+    run.transcript.events.push(.Fault { kind: message.clone(), at_ms: Clock.now_ms() })
+    Ui.status(message)
+}
+
+priv fn stream_type_finish(mut run: RunState, mut step: Step, batch: Vec<Action>, config: AgentConfig, mut dispatch_ms: u64) -> StepOutcome needs { AgentExecutor, Desktop, Model, Ui, Clock, Trace } {
+    if batch.len() != 1 || !(batch[0] is .Type(_)) { return .Look }
+    let .Some(grant) = std.mem.replace(mut step.typing, .None) else { return .Look }
+    grant.finishing = true
+    step.typing = .Some(move grant)
+    let d0 = Clock.now_ms()
+    delegate_overlap(mut run.delegate)
+    let result = agent_dispatch(mut run, mut step, batch, config, true)
+    let d1 = Clock.now_ms()
+    dispatch_ms += d1 - std.num.min(d1, d0)
+    if result is .Continue { stream_type_close(mut run, mut step, true) }
+    result
+}
+
+priv fn agent_stream_delta(mut run: RunState, mut step: Step, mut parser: DslStreamParser, chunk: str, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Model, Ui, Clock, Trace } {
+    let elapsed = 0u64
+    agent_stream_delta_timed(mut run, mut step, mut parser, chunk, config, mut elapsed)
+}
+
+priv fn agent_stream_delta_timed(mut run: RunState, mut step: Step, mut parser: DslStreamParser, chunk: str, config: AgentConfig, mut dispatch_ms: u64) -> StepOutcome needs { AgentExecutor, Desktop, Model, Ui, Clock, Trace } {
+    let offset = 0u64
+    let batch: Vec<Action> = []
+    for i in 0..chunk.len() {
+        if chunk.byte(i) != '\n' { continue }
+        let buffered = parser.feed(chunk[offset..i])
+        for action in buffered { batch.push(action.clone()) }
+        let typing = dsl_has_type_command(parser)
+        let line = parser.feed("\n")
+        offset = i + 1
+        if parser.runaway().is_some() { break }
+        if step.typing.is_some() {
+            let result = stream_type_finish(mut run, mut step, line, config, mut dispatch_ms)
+            if !(result is .Continue) { return result }
+        } else if typing && line.is_empty() {
+            if !batch.is_empty() {
+                let d0 = Clock.now_ms()
+                delegate_overlap(mut run.delegate)
+                let result = agent_dispatch(mut run, mut step, batch, config, true)
+                let d1 = Clock.now_ms()
+                dispatch_ms += d1 - std.num.min(d1, d0)
+                if !(result is .Continue) { return result }
+            }
+            return agent_look_receipt(mut run, "Malformed type. 0 characters typed. Remaining batch cancelled.")
+        } else { for action in line { batch.push(action.clone()) } }
+    }
+    if offset < chunk.len() {
+        let extra = parser.feed(chunk[offset..chunk.len()])
+        for action in extra { batch.push(action.clone()) }
+    }
+    if parser.runaway() is .Some(reason) {
+        if step.typing.is_some() { return .Look }
+        return .Retry("Model stream looped ($reason); escalating.")
+    }
+    if !batch.is_empty() {
+        let d0 = Clock.now_ms()
+        delegate_overlap(mut run.delegate)
+        let result = agent_dispatch(mut run, mut step, batch, config, true)
+        let d1 = Clock.now_ms()
+        dispatch_ms += d1 - std.num.min(d1, d0)
+        if !(result is .Continue) { return result }
+    }
+    let .Some(prefix) = parser.partial_type() else {
+        // Once a safe prefix exists, an incomplete escape or scalar keeps
+        // that prefix. Losing it means this line can no longer be trusted.
+        return if step.typing.is_some() { .Look } else { .Continue }
+    }
+    if Desktop.history_epoch() != step.prompt_privacy_epoch { return agent_look_receipt(mut run, "Privacy context changed during type") }
+    if step.typing is .Some(current) {
+        if !prefix.starts_with(current.emitted_prefix) { return .Look }
+        if prefix.len() < current.emitted_prefix.len() + 24 { return .Continue }
+    } else {
+        step.typing = stream_type_open(run, step, prefix)
+        if step.typing.is_none() { return .Continue }
+    }
+    let d0 = Clock.now_ms()
+    delegate_overlap(mut run.delegate)
+    let acted = agent_dispatch(mut run, mut step, [.Type(move prefix)], config, true)
+    let d1 = Clock.now_ms()
+    dispatch_ms += d1 - std.num.min(d1, d0)
+    acted
+}
+
 priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentConfig, move built: BuiltPrompt, watch: bool) -> StepOutcome needs { AgentExecutor, Desktop, Model, Clock, Ui, Trace } fails { ModelError } {
     let started = Clock.now_ms()
     let dispatch_ms = 0u64
@@ -966,9 +1185,13 @@ priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentCon
     let planner = step.route == .Planner
     Ui.signal(.Wait { planner, retry: false })
     if agent_expired(run) { return turn_fault(run, .Expired) }
+    step.prompt_privacy_epoch = if built.prior_from_desktop { built.prior_epoch } else { Desktop.history_epoch() }
     let id = prompt_send(move built, config, step.route)?
     agent_regime_start(mut run, step, config)
-    defer { if !step.streamed_say.is_empty() { Ui.say("") } }
+    defer {
+        if !step.streamed_say.is_empty() { Ui.say("") }
+        if step.typing.is_some() { stream_type_close(mut run, mut step, false) }
+    }
     defer delegate_overlap(mut run.delegate)
     let parser = DslStreamParser.new()
     let sent_motion = route_is_motion(step.route)
@@ -1032,6 +1255,7 @@ priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentCon
         let elapsed = wall_ms - std.num.min(wall_ms, dispatch_ms)
         if elapsed >= total_limit || (first_delta && elapsed >= first_limit) {
             Model.cancel_stream(id)
+            if step.typing.is_some() { return .Look }
             fail ModelError { code: 408, message: "Model stream timed out" }
         }
         match poll {
@@ -1050,17 +1274,9 @@ priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentCon
                     run.transcript.annotations_seen = std.num.max(run.transcript.annotations_seen, run.transcript.annotations_offered)
                     step.event.ttft_ms = (Clock.now_ms() - started).to_f64()
                 }
-                let batch = parser.feed(chunk)
-                if parser.runaway() is .Some(reason) { return agent_abort(id, .Retry("Model stream looped ($reason); escalating.")) }
-                if !batch.is_empty() {
-                    sample.dispatched = true
-                    let d0 = Clock.now_ms()
-                    delegate_overlap(mut run.delegate)
-                    let acted = agent_dispatch(mut run, mut step, batch, config, true)
-                    let d1 = Clock.now_ms()
-                    dispatch_ms += d1 - std.num.min(d1, d0)
-                    if !(acted is .Continue) { return agent_abort(id, move acted) }
-                }
+                let acted = agent_stream_delta_timed(mut run, mut step, mut parser, chunk, config, mut dispatch_ms)
+                if step.reply_parsed { sample.dispatched = true }
+                if !(acted is .Continue) { return agent_abort(id, move acted) }
                 if chunk.contains("\n") { step.streamed_say = "" }
                 if parser.partial_say() is .Some(partial) && partial.len() > step.streamed_say.len() {
                     let held = agent_hold_for_speech(mut run, mut step)
@@ -1073,9 +1289,17 @@ priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentCon
             },
             .Done(res) => {
                 delegate_overlap(mut run.delegate)
-                return agent_drain(mut run, mut step, res, parser.finish(res.normal_stop), config)
+                let tail = parser.finish(res.normal_stop)
+                if step.typing.is_none() { return agent_drain(mut run, mut step, res, tail, config) }
+                if !res.normal_stop || parser.runaway().is_some() { return .Look }
+                let finished = stream_type_finish(mut run, mut step, tail, config, mut dispatch_ms)
+                if !(finished is .Continue) { return finished }
+                return agent_drain(mut run, mut step, res, [], config)
             },
-            .Failed(message) => fail ModelError { code: 0, message: message.clone() },
+            .Failed(message) => {
+                if step.typing.is_some() { return agent_abort(id, .Look) }
+                fail ModelError { code: 0, message: message.clone() }
+            },
         }
     }
 }

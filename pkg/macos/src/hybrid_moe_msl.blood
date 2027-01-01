@@ -743,5 +743,426 @@ kernel void hybrid_moe_add_rmsnorm(device float *hidden [[buffer(0)]],
     float inv = rsqrt(simd_sum(ss)/float(p.width) + p.eps);
     for (uint i = lane; i < p.width; i += 32) norm[i] = hidden[i]*inv*weight[i];
 }
+
+// One threadgroup per (head, shard). Eight independent online softmax scans
+// have the same layout for a prefill query and a split decode query.
+struct HybridMoeScan {
+    float peaks[8], totals[8];
+    float4 values[8*64];
+};
+static inline float3 hybrid_moe_scan_256(device const float4 *q, device const half4 *keys,
+    device const half4 *vals, uint kv, uint heads, uint begin, uint end,
+    threadgroup HybridMoeScan &s, uint tid, uint lane, uint sg) {
+    float4 q0 = q[lane], q1 = q[lane+32], a = 0, b = 0;
+    float peak = -1.0e30f, total = 0;
+    for (uint t = begin+sg; t < end; t += 8) {
+        ulong i = (ulong(t)*heads+kv)*64+lane;
+        float score = simd_sum(dot(q0,float4(keys[i])) + dot(q1,float4(keys[i+32])))/16.0f;
+        float next = max(peak,score);
+        float old = precise::exp(peak-next), prob = precise::exp(score-next);
+        total = total*old + prob;
+        a = a*old + prob*float4(vals[i]);
+        b = b*old + prob*float4(vals[i+32]);
+        peak = next;
+    }
+    if (!lane) { s.peaks[sg] = peak; s.totals[sg] = total; }
+    s.values[sg*64+lane] = a;
+    s.values[sg*64+lane+32] = b;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float high = simd_max(lane < 8 ? s.peaks[lane] : -1.0e30f);
+    float scale = lane < 8 && s.totals[lane] > 0 ? precise::exp(s.peaks[lane]-high) : 0;
+    float denom = simd_sum(lane < 8 ? s.totals[lane]*scale : 0.0f);
+    float out = 0;
+    #pragma clang loop unroll(full)
+    for (uint r = 0; r < 8; ++r) out += s.values[r*64+tid/4][tid%4]*simd_broadcast(scale,r);
+    return float3(high,denom,out);
+}
+
+kernel void hybrid_moe_gqa_split_kv(device const float4 *q [[buffer(0)]],
+    device const float *gate [[buffer(1)]], device const half4 *keys [[buffer(2)]],
+    device const half4 *vals [[buffer(3)]], device float *parts [[buffer(4)]],
+    constant HybridMoeBackboneAttn &p [[buffer(5)]], uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup HybridMoeScan s;
+    uint len = p.pos+1, span = (len+15)/16, begin = tg.y*span;
+    device float *dst = parts + (tg.x*16+tg.y)*258;
+    if (begin >= len) {
+        if (!tid) { dst[0] = -1.0e30f; dst[1] = 0; }
+        dst[2+tid] = 0;
+        return;
+    }
+    uint kv = tg.x/(p.q_heads/p.kv_heads);
+    float3 v = hybrid_moe_scan_256(q+tg.x*64,keys,vals,kv,p.kv_heads,begin,min(begin+span,len),s,tid,lane,sg);
+    if (!tid) { dst[0] = v.x; dst[1] = v.y; }
+    dst[2+tid] = v.z;
+}
+
+kernel void hybrid_moe_gqa_merge(device const float *parts [[buffer(0)]],
+    device const float *gate [[buffer(1)]], device float *y [[buffer(2)]],
+    constant HybridMoeBackboneAttn &p [[buffer(3)]], uint h [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    device const float *src = parts + h*16*258;
+    float mass = lane < 16 ? src[lane*258+1] : 0;
+    float peak = mass > 0 ? src[lane*258] : -1.0e30f;
+    float high = simd_max(peak);
+    float scale = mass > 0 ? precise::exp(peak-high) : 0;
+    float denom = simd_sum(mass*scale), sum = 0;
+    #pragma clang loop unroll(full)
+    for (uint r = 0; r < 16; ++r) {
+        float factor = simd_broadcast(scale,r);
+        if (factor > 0) sum += src[r*258+2+tid]*factor;
+    }
+    uint i = h*256+tid;
+    y[i] = sum/denom*hybrid_moe_bb_sigmoid(gate[i]);
+}
+
+kernel void hybrid_moe_batch_attn_256(device const float4 *q [[buffer(0)]],
+    device const float *gate [[buffer(1)]], device const half4 *keys [[buffer(2)]],
+    device const half4 *vals [[buffer(3)]], device float *y [[buffer(4)]],
+    constant HybridMoeBackboneAttn &p [[buffer(5)]], uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup HybridMoeScan s;
+    uint h = tg.y*p.q_heads+tg.x, kv = tg.x/(p.q_heads/p.kv_heads);
+    float3 v = hybrid_moe_scan_256(q+h*64,keys,vals,kv,p.kv_heads,0,p.pos+tg.y+1,s,tid,lane,sg);
+    uint i = h*256+tid;
+    y[i] = v.z/v.y*hybrid_moe_bb_sigmoid(gate[i]);
+}
+
+// Each threadgroup owns one output column for the entire chunk. Stage a
+// 512-element K tile once, then reuse it in up to eight SIMD groups, each
+// keeping eight token accumulators in registers. No padded matrix reads.
+struct HybridMoeGemm { uint rows, cols, count, silu_mul; };
+static inline void hybrid_moe_gemm_store(device float *y, constant HybridMoeGemm &p,
+    uint row, uint first, uint lane, thread float *acc) {
+    #pragma clang loop unroll(full)
+    for (uint t = 0; t < 8; ++t) {
+        float sum = simd_sum(acc[t]);
+        if (!lane && first+t < p.count) {
+            ulong i = ulong(first+t)*p.rows+row;
+            y[i] = p.silu_mul ? hybrid_moe_bb_silu(y[i])*sum : sum;
+        }
+    }
+}
+
+kernel void hybrid_moe_gemm_f32(device const float *w [[buffer(0)]],
+    device const float *x [[buffer(1)]], device float *y [[buffer(2)]],
+    constant HybridMoeGemm &p [[buffer(3)]], uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint threads [[threads_per_threadgroup]]) {
+    threadgroup float tile[512];
+    float acc[8] = {};
+    for (uint base = 0; base < p.cols; base += 512) {
+        uint n = min(512u,p.cols-base);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < n; i += threads) tile[i] = w[ulong(row)*p.cols+base+i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = lane; i < n; i += 32) {
+            float v = tile[i];
+            #pragma clang loop unroll(full)
+            for (uint t = 0; t < 8; ++t) {
+                uint token = sg*8+t;
+                if (token < p.count) acc[t] += v*x[ulong(token)*p.cols+base+i];
+            }
+        }
+    }
+    hybrid_moe_gemm_store(y,p,row,sg*8,lane,acc);
+}
+
+// Match the vector GEMV's affine correction and reduction order. Each lane
+// unpacks its sixteen weights once per tile, not once per token.
+static inline void hybrid_moe_gemm_block(threadgroup const HybridMoeQ4Vec &b,
+    device const float4 *x, uint stride, uint count, uint lane, thread float *acc) {
+    uint group = (lane/4)%4;
+    uint2 shift = uint2(0,8)+(group%2)*16;
+    uint4 h = b.header;
+    uint2 packed = b.weights[lane%16];
+    float2 dm = float2(as_type<half2>(h.x));
+    uint2 a = uint2(h.y) >> shift, m = uint2(h.z) >> shift, ext = uint2(h.w) >> shift;
+    float2 sc = float2(group < 2 ? a & 63u : (ext & 15u) | ((a & 192u) >> 2));
+    float2 mn = float2(group < 2 ? m & 63u : ((ext >> 4) & 15u) | ((m & 192u) >> 2));
+    uint2 low = packed & 0x0f0f0f0fu, high = packed & 0xf0f0f0f0u;
+    float4 l0 = float4(as_type<uchar4>(low.x)), l1 = float4(as_type<uchar4>(low.y));
+    float4 h0 = float4(as_type<uchar4>(high.x)), h1 = float4(as_type<uchar4>(high.y));
+    #pragma clang loop unroll(full)
+    for (uint t = 0; t < 8; ++t) if (t < count) {
+        uint i = t*stride + group*16 + (lane%4)*2;
+        float4 lo0 = x[i], lo1 = x[i+1], hi0 = x[i+8], hi1 = x[i+9];
+        float2 sx = float2(dot(lo0+lo1,float4(1)),dot(hi0+hi1,float4(1)));
+        float lo = dot(lo0,l0)+dot(lo1,l1), hi = dot(hi0,h0)+dot(hi1,h1);
+        acc[t] += dm.x*dot(sc,float2(lo,hi/16.0f)) - dm.y*dot(mn,sx);
+    }
+}
+
+static inline void hybrid_moe_gemm_block(threadgroup const HybridMoeQ6 &b,
+    device const float4 *x, uint stride, uint count, uint lane, thread float *acc) {
+    uint h = (lane/8)%2, j = lane%8;
+    uchar4 high = uchar4(b.qh[h*8+j]);
+    float part[8] = {};
+    #pragma clang loop unroll(full)
+    for (uint k = 0; k < 4; ++k) {
+        uchar4 low = uchar4(b.ql[h*16+(k%2)*8+j]);
+        uchar4 q = ((low >> (4*(k/2))) & uchar(15)) | (((high >> (2*k)) & uchar(3)) << 4);
+        float sc = float(b.scales[h*8+2*k+j/4]);
+        float4 v = float4(q)-32.0f;
+        #pragma clang loop unroll(full)
+        for (uint t = 0; t < 8; ++t) if (t < count) part[t] += sc*dot(x[t*stride+h*32+k*8+j],v);
+    }
+    #pragma clang loop unroll(full)
+    for (uint t = 0; t < 8; ++t) acc[t] += float(b.d)*part[t];
+}
+
+template<typename W>
+static inline void hybrid_moe_gemm_quant(device const W *w, device const float4 *x,
+    device float *y, constant HybridMoeGemm &p, threadgroup W *tile,
+    uint row, uint tid, uint lane, uint sg, uint threads) {
+    float acc[8] = {};
+    uint blocks = p.cols/256, stride = p.cols/4;
+    for (uint base = 0; base < blocks; base += 2) {
+        uint n = min(2u,blocks-base);
+        device const ushort *src = (device const ushort *)(w+ulong(row)*blocks+base);
+        threadgroup ushort *dst = (threadgroup ushort *)tile;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < n*(sizeof(W)/2); i += threads) dst[i] = src[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint b = lane/16;
+        if (b < n) hybrid_moe_gemm_block(tile[b],x+ulong(sg*8)*stride+(base+b)*64,
+                                        stride,p.count-sg*8,lane,acc);
+    }
+    hybrid_moe_gemm_store(y,p,row,sg*8,lane,acc);
+}
+
+kernel void hybrid_moe_gemm_q4(device const HybridMoeQ4Vec *w [[buffer(0)]],
+    device const float4 *x [[buffer(1)]], device float *y [[buffer(2)]],
+    constant HybridMoeGemm &p [[buffer(3)]], uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint threads [[threads_per_threadgroup]]) {
+    threadgroup HybridMoeQ4Vec tile[2];
+    hybrid_moe_gemm_quant(w,x,y,p,tile,row,tid,lane,sg,threads);
+}
+
+kernel void hybrid_moe_gemm_q6(device const HybridMoeQ6 *w [[buffer(0)]],
+    device const float4 *x [[buffer(1)]], device float *y [[buffer(2)]],
+    constant HybridMoeGemm &p [[buffer(3)]], uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint threads [[threads_per_threadgroup]]) {
+    threadgroup HybridMoeQ6 tile[2];
+    hybrid_moe_gemm_quant(w,x,y,p,tile,row,tid,lane,sg,threads);
+}
+
+// History is channel-major, samples are token-major. Sliding three registers
+// also retains the correct old suffix when there are only one or two samples.
+kernel void hybrid_moe_batch_conv(device const float *x [[buffer(0)]],
+    device const float *w [[buffer(1)]], device const float *src [[buffer(2)]],
+    device float *dst [[buffer(3)]], device float *y [[buffer(4)]],
+    constant uint2 &p [[buffer(5)]], uint c [[thread_position_in_grid]]) {
+    if (c >= p.x) return;
+    float3 prev = float3(src[3*c],src[3*c+1],src[3*c+2]);
+    float4 taps = float4(w[4*c],w[4*c+1],w[4*c+2],w[4*c+3]);
+    for (uint t = 0; t < p.y; ++t) {
+        ulong i = ulong(t)*p.x+c;
+        float4 window = float4(prev,x[i]);
+        y[i] = hybrid_moe_bb_silu(dot(window,taps));
+        prev = window.yzw;
+    }
+    dst[3*c] = prev.x; dst[3*c+1] = prev.y; dst[3*c+2] = prev.z;
+}
+
+kernel void hybrid_moe_batch_prep(device const float *conv [[buffer(0)]],
+    device const float *alpha [[buffer(1)]], device const float *beta_raw [[buffer(2)]],
+    device const float *a [[buffer(3)]], device const float *dt_bias [[buffer(4)]],
+    device float *q [[buffer(5)]], device float *k [[buffer(6)]], device float *v [[buffer(7)]],
+    device float *decay [[buffer(8)]], device float *beta [[buffer(9)]],
+    constant HybridMoeBackboneDeltaDims &p [[buffer(10)]], uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    uint h = tg.x, span = p.k_heads*p.k_dim;
+    ulong row = ulong(tg.y)*p.v_heads+h;
+    conv += ulong(tg.y)*(2*span+p.v_heads*p.v_dim);
+    device const float *qh = conv+(h%p.k_heads)*p.k_dim, *kh = qh+span;
+    float qi = rsqrt(hybrid_moe_bb_norm2(qh,p.k_dim,lane)+1e-6f)*rsqrt(float(p.k_dim));
+    float ki = rsqrt(hybrid_moe_bb_norm2(kh,p.k_dim,lane)+1e-6f);
+    for (uint i = lane; i < p.k_dim; i += 32) {
+        q[row*p.k_dim+i] = qh[i]*qi;
+        k[row*p.k_dim+i] = kh[i]*ki;
+    }
+    for (uint i = lane; i < p.v_dim; i += 32) v[row*p.v_dim+i] = conv[2*span+h*p.v_dim+i];
+    if (!lane) {
+        float dt = alpha[row]+dt_bias[h], tail = precise::exp(-abs(dt));
+        float sp = max(dt,0.0f)+(tail < 1e-4f ? tail : precise::log(1.0f+tail));
+        decay[row] = precise::exp(a[h]*sp);
+        beta[row] = hybrid_moe_bb_sigmoid(beta_raw[row]);
+    }
+}
+
+static inline float4 hybrid_moe_delta_load(device const float *x, uint dim, uint lane) {
+    if (dim == 128) return ((device const float4 *)x)[lane];
+    float4 v = 0;
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 4; ++i) if (lane+i*32 < dim) v[i] = x[lane+i*32];
+    return v;
+}
+
+// p = [value dimension, key dimension, heads, tokens]. Factor decay out of
+// the prediction dot just like decode. Never form products of chunk decays.
+kernel void hybrid_moe_batch_delta(device const float *src [[buffer(0)]],
+    device float *dst [[buffer(1)]], device const float *q [[buffer(2)]],
+    device const float *k [[buffer(3)]], device const float *v [[buffer(4)]],
+    device const float *decay [[buffer(5)]], device const float *beta [[buffer(6)]],
+    device float *y [[buffer(7)]], constant uint4 &p [[buffer(8)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    ulong base = (ulong(tg.y)*p.x+tg.x)*p.y;
+    float4 s = hybrid_moe_delta_load(src+base,p.y,lane);
+    for (uint t = 0; t < p.w; ++t) {
+        ulong h = ulong(t)*p.z+tg.y, row = h*p.x+tg.x;
+        float4 key = hybrid_moe_delta_load(k+h*p.y,p.y,lane);
+        float4 query = hybrid_moe_delta_load(q+h*p.y,p.y,lane);
+        float fade = decay[h];
+        float delta = beta[h]*(v[row]-fade*simd_sum(dot(s,key)));
+        s = fade*s+delta*key;
+        float sum = simd_sum(dot(s,query));
+        if (!lane) y[row] = sum;
+    }
+    if (p.y == 128) ((device float4 *)(dst+base))[lane] = s;
+    else {
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 4; ++i) if (lane+i*32 < p.y) dst[base+lane+i*32] = s[i];
+    }
+}
+
+kernel void hybrid_moe_batch_rope(device const float *packed [[buffer(0)]],
+    device const float *k [[buffer(1)]], device const float *v [[buffer(2)]],
+    device const float *q_norm [[buffer(3)]], device const float *k_norm [[buffer(4)]],
+    device float *q [[buffer(5)]], device float *gate [[buffer(6)]],
+    device half *cache_k [[buffer(7)]], device half *cache_v [[buffer(8)]],
+    constant HybridMoeBackboneRope &p [[buffer(9)]], uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    bool query = tg.x < p.q_heads;
+    uint d = p.head_dim, h = query ? tg.x : tg.x-p.q_heads;
+    uint base = (tg.y*(query ? p.q_heads : p.kv_heads)+h)*d;
+    ulong slot = ulong(p.kv_slot)*p.kv_heads*d+base;
+    device const float *src = query ? packed+2*base : k+base;
+    device const float *weight = query ? q_norm : k_norm;
+    float inv = rsqrt(hybrid_moe_bb_norm2(src,d,lane)/float(d)+p.eps);
+    uint split = p.rope_dim/2;
+    for (uint i = lane; i < split; i += 32) {
+        float angle = float(p.pos+tg.y)*pow(p.theta,-float(i)/float(split));
+        float c, s = precise::sincos(angle,c);
+        float a = src[i]*inv*weight[i], b = src[i+split]*inv*weight[i+split];
+        float lo = a*c-b*s, hi = a*s+b*c;
+        if (query) { q[base+i] = lo; q[base+i+split] = hi; }
+        else { cache_k[slot+i] = half(lo); cache_k[slot+i+split] = half(hi); }
+    }
+    for (uint i = lane; i < d; i += 32) {
+        if (query) {
+            gate[base+i] = src[d+i];
+            if (i >= p.rope_dim) q[base+i] = src[i]*inv*weight[i];
+        } else {
+            cache_v[slot+i] = half(v[base+i]);
+            if (i >= p.rope_dim) cache_k[slot+i] = half(src[i]*inv*weight[i]);
+        }
+    }
+}
+
+kernel void hybrid_moe_batch_router(device const float *logits [[buffer(0)]],
+    device uint *ids [[buffer(1)]], device float *probs [[buffer(2)]],
+    constant uint2 &p [[buffer(3)]], uint t [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    logits += ulong(t)*p.x;
+    ids += t*p.y; probs += t*p.y;
+    float last = 0, peak = 0, total = 0;
+    uint prev = 0;
+    for (uint rank = 0; rank < p.y; ++rank) {
+        float best = -FLT_MAX;
+        uint id = UINT_MAX;
+        for (uint i = lane; i < p.x; i += 32) {
+            float z = logits[i];
+            if ((as_type<uint>(z) & 0x7f800000u) == 0x7f800000u) z = -FLT_MAX;
+            if (rank && (z > last || (z == last && i <= prev))) continue;
+            if (z > best || (z == best && i < id)) { best = z; id = i; }
+        }
+        last = simd_max(best);
+        prev = simd_min(best == last ? id : UINT_MAX);
+        if (!rank) peak = last;
+        float a = precise::exp(last-peak);
+        total += a;
+        if (!lane) { ids[rank] = prev; probs[rank] = a; }
+    }
+    if (!lane) for (uint r = 0; r < p.y; ++r) probs[r] /= total;
+}
+
+// One owner per [token, rank, row], including the down projection. Never
+// let independent ranks update hidden, even when many tokens route alike.
+static inline void hybrid_moe_expert_store(device float *y, ulong i, float sum, uint mode) {
+    y[i] = mode == 1 ? hybrid_moe_bb_silu(y[i])*sum : sum;
+}
+
+kernel void hybrid_moe_batch_expert_q4(device const HybridMoeQ4Vec *w [[buffer(0)]],
+    device const float4 *x [[buffer(1)]], device const uint *ids [[buffer(2)]],
+    device float *y [[buffer(3)]], constant HybridMoeBackboneFfn &p [[buffer(4)]],
+    uint3 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    uint route = tg.z*p.k+tg.y, first = tg.x*4;
+    ulong row = ulong(ids[route])*p.rows+first;
+    x += ulong(p.mode == 2 ? route : tg.z)*(p.cols/4);
+    float4 sums = simd_sum(hybrid_moe_row4(w,x,row,p.cols,lane,p.rows-first));
+    if (!lane) for (uint i = 0; i < 4 && first+i < p.rows; ++i)
+        hybrid_moe_expert_store(y,ulong(route)*p.rows+first+i,sums[i],p.mode);
+}
+
+template<typename W>
+static inline void hybrid_moe_batch_expert(device const W *w, device const float *x,
+    device const uint *ids, device float *y, constant HybridMoeBackboneFfn &p, uint3 tg, uint lane) {
+    uint route = tg.z*p.k+tg.y;
+    ulong row = ulong(ids[route])*p.rows+tg.x;
+    x += ulong(p.mode == 2 ? route : tg.z)*p.cols;
+    float sum = simd_sum(hybrid_moe_bb_row(w,x,row,p.cols,lane));
+    if (!lane) hybrid_moe_expert_store(y,ulong(route)*p.rows+tg.x,sum,p.mode);
+}
+
+kernel void hybrid_moe_batch_expert_q6(device const HybridMoeQ6 *w [[buffer(0)]],
+    device const float *x [[buffer(1)]], device const uint *ids [[buffer(2)]],
+    device float *y [[buffer(3)]], constant HybridMoeBackboneFfn &p [[buffer(4)]],
+    uint3 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    hybrid_moe_batch_expert(w,x,ids,y,p,tg,lane);
+}
+
+kernel void hybrid_moe_batch_expert_f32(device const float *w [[buffer(0)]],
+    device const float *x [[buffer(1)]], device const uint *ids [[buffer(2)]],
+    device float *y [[buffer(3)]], constant HybridMoeBackboneFfn &p [[buffer(4)]],
+    uint3 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    hybrid_moe_batch_expert(w,x,ids,y,p,tg,lane);
+}
+
+// p.gated is zero after attention, otherwise the number of routed ranks.
+kernel void hybrid_moe_batch_residual(device float *hidden [[buffer(0)]],
+    device const float *src [[buffer(1)]], device const float *score [[buffer(2)]],
+    device const float *weight [[buffer(3)]], device float *norm [[buffer(4)]],
+    device const float *routed [[buffer(5)]], device const float *probs [[buffer(6)]],
+    constant HybridMoeResidual &p [[buffer(7)]], uint t [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint threads [[threads_per_threadgroup]]) {
+    threadgroup float sums[8];
+    float scale = p.gated ? hybrid_moe_bb_sigmoid(score[t]) : 1.0f;
+    uint base = t*p.width;
+    float ss = 0;
+    for (uint i = tid; i < p.width; i += threads) {
+        float acc = 0;
+        for (uint r = 0; r < p.gated; ++r) {
+            uint route = t*p.gated+r;
+            acc += probs[route]*routed[route*p.width+i];
+        }
+        float h = (hidden[base+i]+acc)+src[base+i]*scale;
+        hidden[base+i] = h;
+        ss += h*h;
+    }
+    float total = simd_sum(ss);
+    if (threads == 256) {
+        if (!lane) sums[sg] = total;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        total = simd_sum(lane < 8 ? sums[lane] : 0.0f);
+    }
+    float inv = rsqrt(total/float(p.width)+p.eps);
+    for (uint i = tid; i < p.width; i += threads) norm[base+i] = hidden[base+i]*inv*weight[i];
+}
 "#
 }

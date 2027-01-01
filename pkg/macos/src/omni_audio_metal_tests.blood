@@ -1,0 +1,426 @@
+namespace fall.macos
+
+priv fn omni_audio_fixture_config() -> fall.core.OmniEncAudioConfig {
+    fall.core.OmniEncAudioConfig { encoder_layers: 2, d_model: 128, encoder_attention_heads: 2,
+        encoder_ffn_dim: 256, audio_pool_step: 5, n_mel: 80, n_fft: 201 }
+}
+
+priv fn OmniAudioMetal.open_synthetic(path: str) -> OmniAudioMetal needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let config = omni_audio_fixture_config()
+    omni_audio_open(path, .Some(config), 96)?
+}
+
+// Keep the unencoded coefficients for the scalar oracle. It never consults the
+// Metal layout, the GGUF parser or the GPU's choice of intermediate buffers.
+priv struct OmniAudioFixture {
+    bytes: Vec<u8>, payload: Vec<u8>, dimensions: Vec<u64>, values: Map<str, Vec<f32>>, seed: u64
+}
+
+priv fn omni_audio_text(mut bytes: Vec<u8>, text: str) {
+    bytes.push_u64_le(text.len())
+    for i in 0..text.len() { bytes.push(text.byte(i)) }
+}
+
+priv fn omni_audio_add_tensor(mut f: OmniAudioFixture, name: str, shape: [u64], half: bool, base: f32, scale: f32) {
+    omni_audio_text(mut f.bytes, name)
+    f.bytes.push_u32_le(shape.len().to_u32())
+    f.dimensions.push(f.bytes.len())
+    let size = 1u64
+    for d in shape { f.bytes.push_u64_le(d); size *= d }
+    f.bytes.push_u32_le(if half { fall.core.GGUF_TYPE_F16 } else { fall.core.GGUF_TYPE_F32 })
+    f.bytes.push_u64_le(f.payload.len())
+    let values = Vec.with_capacity<f32>(size)
+    for _i in 0..size {
+        f.seed = (f.seed * 48271) % 2147483647
+        let x = base + ((f.seed % 255).to_f32() - 127.0f32) * scale
+        values.push(x)
+        if half {
+            // Small integers times powers of two: every nonzero coefficient is
+            // a normal binary16 with no discarded mantissa bits.
+            let bits = x.to_bits()
+            let h = if x == 0.0f32 { 0u32 } else { ((bits >> 16) & 32768) | (((bits & 0x7fffffff) >> 13) - 114688) }
+            f.payload.push_u16_le(h.to_u16())
+        } else { f.payload.push_u32_le(x.to_bits()) }
+    }
+    f.values.insert(name.clone(), move values)
+    while f.payload.len() % 32 != 0 { f.payload.push(0) }
+}
+
+priv fn omni_audio_fixture_norm(mut f: OmniAudioFixture, name: str) {
+    let d = omni_audio_fixture_config().d_model
+    omni_audio_add_tensor(mut f, "$name.weight", [d], false, 1.0f32, 1.0f32 / 1024.0f32)
+    omni_audio_add_tensor(mut f, "$name.bias", [d], false, 0.0f32, 1.0f32 / 2048.0f32)
+}
+
+priv fn omni_audio_fixture_linear(mut f: OmniAudioFixture, name: str, input: u64, output: u64) {
+    omni_audio_add_tensor(mut f, "$name.weight", [input, output], true, 0.0f32, 1.0f32 / 1024.0f32)
+    if !name.ends_with(".key") {
+        omni_audio_add_tensor(mut f, "$name.bias", [output], false, 0.0f32, 1.0f32 / 2048.0f32)
+    }
+}
+
+priv fn omni_audio_fixture() -> OmniAudioFixture {
+    let f = OmniAudioFixture { bytes: [], payload: [], dimensions: [], values: Map.new(), seed: 12345 }
+    f.bytes.push_u32_le(0x46554747)
+    f.bytes.push_u32_le(3)
+    f.bytes.push_u64_le(41)
+    f.bytes.push_u64_le(8)
+    omni_audio_text(mut f.bytes, "general.architecture")
+    f.bytes.push_u32_le(8)
+    omni_audio_text(mut f.bytes, "whisper")
+    let keys = ["encoder_layers", "d_model", "encoder_attention_heads", "encoder_ffn_dim", "audio_pool_step", "n_mel", "n_fft"]
+    let config = omni_audio_fixture_config()
+    let d = config.d_model
+    let sizes = [config.encoder_layers, d, config.encoder_attention_heads, config.encoder_ffn_dim,
+                 config.audio_pool_step, config.n_mel, config.n_fft]
+    for i in 0..keys.len() {
+        omni_audio_text(mut f.bytes, keys[i])
+        f.bytes.push_u32_le(4)
+        f.bytes.push_u32_le(sizes[i].to_u32())
+    }
+    for i in [1u64, 2] {
+        let input = if i == 1 { config.n_mel } else { d }
+        omni_audio_add_tensor(mut f, "encoder.conv$i.weight", [3, input, d], true, 0.0f32, 1.0f32 / 2048.0f32)
+        omni_audio_add_tensor(mut f, "encoder.conv$i.bias", [1, d], false, 0.0f32, 1.0f32 / 2048.0f32)
+    }
+    omni_audio_add_tensor(mut f, "encoder.positional_embedding", [d, 1500], false, 0.0f32, 1.0f32 / 1024.0f32)
+    for layer in 0..config.encoder_layers {
+        let p = "encoder.blocks.$layer"
+        omni_audio_fixture_norm(mut f, "$p.attn_ln")
+        for op in ["query", "key", "value", "out"] { omni_audio_fixture_linear(mut f, "$p.attn.$op", d, d) }
+        omni_audio_fixture_norm(mut f, "$p.mlp_ln")
+        omni_audio_fixture_linear(mut f, "$p.mlp.0", d, config.encoder_ffn_dim)
+        omni_audio_fixture_linear(mut f, "$p.mlp.2", config.encoder_ffn_dim, d)
+    }
+    omni_audio_fixture_norm(mut f, "encoder.ln_post")
+    omni_audio_fixture_linear(mut f, "audio_projector.linear1", d, 96)
+    omni_audio_fixture_linear(mut f, "audio_projector.linear2", 96, 96)
+    while f.bytes.len() % 32 != 0 { f.bytes.push(0) }
+    for byte in f.payload { f.bytes.push(byte) }
+    f
+}
+
+// Integrate the normal density by its power series in f64, independently
+// of the GPU's erfc polynomial. Beyond five sigma the GELU tail is < 1.5e-6.
+priv fn omni_audio_scalar_gelu(x: f32) -> f32 {
+    if x.abs() > 5.0f32 { return x.max(0.0f32) }
+    let z = x.to_f64()
+    let term = 1.0f64
+    let sum = term
+    for i in 1u64..65 {
+        term *= -0.5 * z * z / i.to_f64()
+        sum += term / (2 * i + 1).to_f64()
+        if term.abs() < 1e-15 { break }
+    }
+    (z * (0.5 + z * 0.3989422804014327 * sum)).to_f32()
+}
+
+// Keep both convolution inputs channel-major. Transpose only after conv2.
+priv fn omni_audio_scalar_conv(f: OmniAudioFixture, x: [f32], frames: u64, stride: u64) -> Vec<f32> {
+    let w = f.values.lookup("encoder.conv$stride.weight") ?? return []
+    let b = f.values.lookup("encoder.conv$stride.bias") ?? return []
+    let channels = x.len() / frames
+    let y: Vec<f32> = []
+    for o in 0..b.len() {
+        for t in 0..((frames + stride - 1) / stride) {
+            let sum = b[o]
+            for c in 0..channels {
+                for k in 0u64..3 {
+                    let index = t * stride + k
+                    if index > 0 && index <= frames { sum += x[c * frames + index - 1] * w[(o * channels + c) * 3 + k] }
+                }
+            }
+            y.push(omni_audio_scalar_gelu(sum))
+        }
+    }
+    y
+}
+
+priv fn omni_audio_scalar_norm(f: OmniAudioFixture, name: str, x: [f32]) -> Vec<f32> {
+    let w = f.values.lookup("$name.weight") ?? return []
+    let b = f.values.lookup("$name.bias") ?? return []
+    let y: Vec<f32> = []
+    let d = w.len()
+    for row in 0..(x.len() / d) {
+        let mean = 0.0f32
+        for j in 0..d { mean += x[row * d + j] }
+        mean /= d.to_f32()
+        let variance = 0.0f32
+        for j in 0..d {
+            let delta = x[row * d + j] - mean
+            variance += delta * delta
+        }
+        let sigma = (variance / d.to_f32() + 1e-5f32).sqrt()
+        for j in 0..d { y.push((x[row * d + j] - mean) / sigma * w[j] + b[j]) }
+    }
+    y
+}
+
+priv fn omni_audio_scalar_linear(f: OmniAudioFixture, name: str, x: [f32], width: u64) -> Vec<f32> {
+    let w = f.values.lookup("$name.weight") ?? return []
+    let b = f.values.lookup("$name.bias") ?? Vec.filled(w.len() / width, 0.0f32)
+    let y: Vec<f32> = []
+    for row in 0..(x.len() / width) {
+        for o in 0..b.len() {
+            let sum = b[o]
+            for i in 0..width { sum += x[row * width + i] * w[o * width + i] }
+            y.push(sum)
+        }
+    }
+    y
+}
+
+priv fn omni_audio_scalar_attention(q: [f32], k: [f32], v: [f32], rows: u64) -> Vec<f32> {
+    let config = omni_audio_fixture_config()
+    let d = config.d_model
+    let width = d / config.encoder_attention_heads
+    let y = Vec.filled(rows * d, 0.0f32)
+    let scores = Vec.filled(rows, 0.0f32)
+    for t in 0..rows {
+        for head in 0..config.encoder_attention_heads {
+            let dst = t * d + head * width
+            let peak = -1e30f32
+            for s in 0..rows {
+                let dot = 0.0f32
+                for i in 0..width { dot += q[dst + i] * k[s * d + head * width + i] }
+                scores[s] = dot / width.to_f32().sqrt()
+                peak = peak.max(scores[s])
+            }
+            let mass = 0.0f32
+            for s in 0..rows {
+                scores[s] = (scores[s] - peak).exp()
+                mass += scores[s]
+            }
+            for s in 0..rows {
+                let probability = scores[s] / mass
+                for i in 0..width { y[dst + i] += probability * v[s * d + head * width + i] }
+            }
+        }
+    }
+    y
+}
+
+priv fn omni_audio_scalar_encode(f: OmniAudioFixture, mel: [f32], frames: u64) -> Vec<f32> needs {} {
+    let first = omni_audio_scalar_conv(f, mel, frames, 1)
+    let second = omni_audio_scalar_conv(f, first, frames, 2)
+    let pos = f.values.lookup("encoder.positional_embedding") ?? return []
+    let rows = (frames + 1) / 2
+    let config = omni_audio_fixture_config()
+    let d = config.d_model
+    let x: Vec<f32> = []
+    for t in 0..rows {
+        for c in 0..d { x.push(second[c * rows + t] + pos[t * d + c]) }
+    }
+    for layer in 0..config.encoder_layers {
+        let p = "encoder.blocks.$layer"
+        let normalized = omni_audio_scalar_norm(f, "$p.attn_ln", x)
+        let q = omni_audio_scalar_linear(f, "$p.attn.query", normalized, d)
+        let k = omni_audio_scalar_linear(f, "$p.attn.key", normalized, d)
+        let v = omni_audio_scalar_linear(f, "$p.attn.value", normalized, d)
+        let context = omni_audio_scalar_attention(q, k, v, rows)
+        let attention = omni_audio_scalar_linear(f, "$p.attn.out", context, d)
+        for i in 0..x.len() { x[i] += attention[i] }
+        let pre = omni_audio_scalar_norm(f, "$p.mlp_ln", x)
+        let hidden = omni_audio_scalar_linear(f, "$p.mlp.0", pre, d)
+        for i in 0..hidden.len() { hidden[i] = omni_audio_scalar_gelu(hidden[i]) }
+        let residual = omni_audio_scalar_linear(f, "$p.mlp.2", hidden, config.encoder_ffn_dim)
+        for i in 0..x.len() { x[i] += residual[i] }
+    }
+    let post = omni_audio_scalar_norm(f, "encoder.ln_post", x)
+    let projected = omni_audio_scalar_linear(f, "audio_projector.linear1", post, d)
+    for i in 0..projected.len() { projected[i] = projected[i].max(0.0f32) }
+    let output = omni_audio_scalar_linear(f, "audio_projector.linear2", projected, 96)
+    let pooled: Vec<f32> = []
+    for t in 0..(rows / 5) {
+        for c in 0u64..96 {
+            let sum = 0.0f32
+            for i in 0u64..5 { sum += output[(t * 5 + i) * 96 + c] }
+            pooled.push(sum / 5.0f32)
+        }
+    }
+    pooled
+}
+
+priv fn omni_audio_test_mel(frames: u64) -> Vec<f32> {
+    [((i * 73 + i / 7 * 37) % 521).to_f32() / 260.0f32 - 1.0f32 for i in 0u64..(frames * 80)]
+}
+
+test "omni_audio synthetic parity against independent scalar encoder" {
+    provide { std.Unsafe, std.sys.Host } { provide { MetalSystem } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("synthetic.gguf")?
+        let f = omni_audio_fixture()
+        std.sys.Fs.write(path, f.bytes)?
+        let state = OmniAudioMetal.open_synthetic(path)?
+        defer state.close()?
+        let lengths = [1u64, 9, 10, 11, 25, 73]
+        let counts = [0u64, 1, 1, 1, 2, 7]
+        for index in 0..lengths.len() {
+            let frames = lengths[index]
+            let mel = omni_audio_test_mel(frames)
+            let actual = state.encode(mel, frames)?
+            let expected = omni_audio_scalar_encode(f, mel, frames)
+            let tokens = state.config.audio_tokens_for_mel_frames(frames)
+            assert tokens == counts[index]
+            assert actual.len() == tokens * 96 && actual.len() == expected.len()
+            for token in 0..tokens {
+                let dot = 0.0
+                let aa = 0.0
+                let bb = 0.0
+                let worst = 0.0f64
+                for i in 0u64..96 {
+                    let a = actual[token * 96 + i].to_f64()
+                    let b = expected[token * 96 + i].to_f64()
+                    assert a.is_finite() && b.is_finite()
+                    dot += a * b
+                    aa += a * a
+                    bb += b * b
+                    worst = worst.max((a - b).abs())
+                }
+                assert aa > 0.0 && bb > 0.0
+                let cosine = dot / (aa * bb).sqrt()
+                let ratio = (aa / bb).sqrt()
+                std.sys.Stdio.eprintln("omni_audio synthetic parity T=$frames token=$token cosine=$cosine norm_ratio=$ratio max_abs=$worst")
+                assert cosine > 0.9999 && (ratio - 1.0).abs() < 1e-3 && worst < 1e-2
+            }
+        }
+    } }
+}
+
+test "omni_audio checks dimensions and dtype of each encoder and projector tensor" {
+    let f = omni_audio_fixture()
+    assert f.dimensions.len() == 41
+    // The prefix describes a virtual file large enough even if the final
+    // tensor doubles in size. Each mutation must reach layout validation.
+    let file_len = f.bytes.len() * 2
+    for offset in f.dimensions {
+        let rank = std.bytes.load_u32_le(f.bytes, offset - 4).to_u64()
+        for index in 0..(rank + 1) {
+            let field = offset + 8 * index
+            let original = f.bytes[field]
+            // Increment one extent (including 256 -> 257), or swap F32=0 and F16=1.
+            f.bytes[field] = if index < rank { original + 1 } else { original ^ 1u8 }
+            let .Ok(file) = fall.core.gguf_parse_prefix(f.bytes, file_len) else { assert false; return }
+            let reason = if index < rank { "dimensions" } else { "type" }
+            let rejected = try {
+                let _ = omni_audio_layout(file, omni_audio_fixture_config(), 96)?
+                false
+            } catch { MetalError { message } => message.contains(reason) }
+            assert rejected
+            f.bytes[field] = original
+        }
+    }
+}
+
+test "omni_audio rejects invalid frame counts, mel lengths and nonfinite features" {
+    provide { std.Unsafe, std.sys.Host } { provide { MetalSystem } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("input.gguf")?
+        let f = omni_audio_fixture()
+        std.sys.Fs.write(path, f.bytes)?
+        let rejected = try {
+            let unexpected = OmniAudioMetal.open(path)?
+            unexpected.close()?
+            false
+        } catch { MetalError { .. } => true }
+        assert rejected
+        let state = OmniAudioMetal.open_synthetic(path)?
+        defer state.close()?
+        for frames in [0u64, 3001, 9] {
+            let mel = omni_audio_test_mel(if frames == 9 { 8u64 } else { frames })
+            let bad_shape = try {
+                let _ = state.encode(mel, frames)?
+                false
+            } catch { MetalError { .. } => true }
+            assert bad_shape
+        }
+        for bits in [0x7fc00000u32, 0x7f800000, 0xff800000] {
+            let mel = omni_audio_test_mel(1)
+            mel[79] = std.f32.from_bits(bits)
+            let nonfinite = try {
+                let _ = state.encode(mel, 1)?
+                false
+            } catch { MetalError { .. } => true }
+            assert nonfinite
+        }
+    } }
+}
+
+test "omni_audio privacy purge wipes full allocations and retries after a read-only buffer" {
+    provide { std.Unsafe, std.sys.Host } { provide { MetalSystem } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("privacy.gguf")?
+        let f = omni_audio_fixture()
+        std.sys.Fs.write(path, f.bytes)?
+        let state = OmniAudioMetal.open_synthetic(path)?
+        defer state.close()?
+        let mel = omni_audio_test_mel(73)
+        let before = state.encode(mel, 73)?
+        assert state.scratch.len() >= 3 && !before.is_empty()
+        for inject in [false, true] {
+            assert state.mel_bytes.len() == mel.len() * 4 && state.readback.len() == before.len()
+            for i in 0..state.mel_bytes.len() { state.mel_bytes[i] = 165 }
+            for i in 0..state.readback.len() { state.readback[i] = -3.0f32 }
+            for buffer in state.scratch { buffer.write(0, Vec.filled(buffer.length, 165u8))? }
+            if inject {
+                // Keep every writable allocation in the sweep. Restore ownership
+                // before any assertion or error can run the deferred close.
+                let middle = state.scratch.len() / 2
+                let saved = state.scratch[middle]
+                state.scratch.push(saved)
+                state.scratch[middle] = state.weights
+                let failed = try {
+                    state.purge_privacy()?
+                    false
+                } catch { MetalError { message } => message.contains("read-only") }
+                state.scratch[middle] = saved
+                let _ = state.scratch.pop()?
+                assert failed
+            } else { state.purge_privacy()? }
+            assert state.mel_bytes == Vec.filled(mel.len() * 4, 0u8)
+            assert state.readback.len() == before.len()
+            for x in state.readback { assert x.to_bits() == 0 }
+            for buffer in state.scratch {
+                let bytes = Vec.filled(buffer.length, 255u8)
+                buffer.read(0, mut bytes)?
+                assert bytes == Vec.filled(buffer.length, 0u8)
+            }
+            let mapped = Vec.filled(f.bytes.len(), 0u8)
+            state.weights.read(0, mut mapped)?
+            assert mapped == f.bytes
+            if inject {
+                let blocked = try {
+                    let _ = state.encode(mel, 73)?
+                    false
+                } catch { MetalError { .. } => true }
+                assert blocked
+                state.purge_privacy()?
+            }
+            let after = state.encode(mel, 73)?
+            assert before == after
+        }
+    } }
+}
+
+test "omni_audio real GGUF opt-in T=9 inference" {
+    provide { std.Unsafe, std.sys.Host } { provide { MetalSystem } {
+        let path = std.sys.Env.var("BLOODFALL_MINICPM_AUDIO_GGUF") ?? ""
+        if path.is_empty() {
+            std.sys.Stdio.eprintln("SKIPPED omni_audio real GGUF: BLOODFALL_MINICPM_AUDIO_GGUF is unset")
+            return
+        }
+        let state = OmniAudioMetal.open(path)?
+        defer state.close()?
+        let output = state.encode(omni_audio_test_mel(9), 9)?
+        assert output.len() == 2048 && state.config.audio_tokens_for_mel_frames(9) == 1
+        let energy = 0.0
+        for x in output {
+            assert x.is_finite()
+            energy += x.to_f64() * x.to_f64()
+        }
+        assert energy > 0.0
+    } }
+}

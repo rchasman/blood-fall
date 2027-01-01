@@ -1,0 +1,220 @@
+namespace fall.macos
+
+pub fn omni_vision_msl() -> str {
+    r#"
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void omni_vision_patch(device const uchar *pixels [[buffer(0)]],
+    device const half *weights [[buffer(1)]], device const float *bias [[buffer(2)]],
+    device const half *positions [[buffer(3)]], device float *output [[buffer(4)]],
+    constant uint *p [[buffer(5)]], uint2 id [[thread_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    uint width = p[0], height = p[1], patch = p[2], d = p[3], channels = p[4], side = p[5];
+    uint x = id.y % width, y = id.y / width;
+    uint area = patch * patch, stride = 3 * area;
+    // Share planar RGB samples across output channels, including partial groups.
+    threadgroup float samples[128];
+    float acc = 0.0f;
+    for (uint base = 0; base < stride; base += 128) {
+        uint i = base + tid;
+        if (i < stride) {
+            uint c = i / area, px = x * patch + i % patch, py = y * patch + i % area / patch;
+            uint offset = (py * width * patch + px) * channels;
+            samples[tid] = float(pixels[offset + (channels == 4 ? 2 - c : c)]) / 127.5f - 1.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (id.x < d) {
+            for (uint j = 0; j < min(128u, stride - base); ++j)
+                acc = fma(samples[j], float(weights[id.x * stride + base + j]), acc);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (id.x < d) {
+        uint pos = (y * side / height) * side + x * side / width;
+        output[id.y * d + id.x] = acc + bias[id.x] + float(positions[pos * d + id.x]);
+    }
+}
+
+static inline float omni_vision_sum(float value, threadgroup float *partial, uint lane, uint sg) {
+    float subtotal = simd_sum(value);
+    if (lane == 0) partial[sg] = subtotal;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = simd_sum(lane < 4 ? partial[lane] : 0.0f);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return total;
+}
+
+kernel void omni_vision_norm(device const float *input [[buffer(0)]],
+    device const float *weight [[buffer(1)]], device const float *bias [[buffer(2)]],
+    device float *output [[buffer(3)]], constant uint *p [[buffer(4)]],
+    uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float partial[4];
+    uint d = p[0], base = row * d;
+    float sum = 0.0f;
+    for (uint i = tid; i < d; i += 128) sum += input[base + i];
+    float mean = omni_vision_sum(sum, partial, lane, sg) / float(d);
+    float squares = 0.0f;
+    for (uint i = tid; i < d; i += 128) {
+        float delta = input[base + i] - mean;
+        squares = fma(delta, delta, squares);
+    }
+    float inv = rsqrt(omni_vision_sum(squares, partial, lane, sg) / float(d) + 1e-6f);
+    for (uint i = tid; i < d; i += 128)
+        output[base + i] = (input[base + i] - mean) * inv * weight[i] + bias[i];
+}
+
+// Chebyshev fits from qwen_msl: erf(z)/z - 1 near zero, scaled erfc above 1.
+static inline float omni_vision_erf(float x) {
+    const float z = abs(x), u = z * z;
+    if (z < 1.0f) {
+        float r = fma(-9.6670445799e-6f, u, 0.0001126595902f);
+        r = fma(r, u, -0.00084840804033f);
+        r = fma(r, u, 0.0052210318077f);
+        r = fma(r, u, -0.026865430728f);
+        r = fma(r, u, 0.11283782495f);
+        r = fma(r, u, -0.37612638468f);
+        return fma(fma(r, u, 0.12837916706f), x, x);
+    }
+    if (z >= 4.0f) return copysign(1.0f, x);
+    const float t = 1.0f / (1.0f + z) - 0.375f;
+    float r = fma(-0.60016186768f, t, -0.28060613671f);
+    r = fma(r, t, 0.53273650611f);
+    r = fma(r, t, -0.1531889993f);
+    r = fma(r, t, -0.4299033275f);
+    r = fma(r, t, 0.4507747165f);
+    r = fma(r, t, 1.0009191662f);
+    return copysign(fma(-precise::exp(-u), fma(r, t, 0.2962874769f), 1.0f), x);
+}
+
+kernel void omni_vision_linear(device const float *input [[buffer(0)]],
+    device const half *weights [[buffer(1)]], device const float *bias [[buffer(2)]],
+    device const float *residual [[buffer(3)]], device float *output [[buffer(4)]],
+    constant uint *p [[buffer(5)]], uint2 tg [[threadgroup_position_in_grid]],
+    uint2 t [[thread_position_in_threadgroup]]) {
+    uint tokens = p[0], inner = p[1], cols = p[2], mode = p[3];
+    uint row = tg.y * 16 + t.y, col = tg.x * 16 + t.x, wrow = tg.x * 16 + t.y;
+    threadgroup float a[16][16];
+    threadgroup float b[16][17];
+    float acc = 0.0f;
+    for (uint base = 0; base < inner; base += 16) {
+        uint k = base + t.x;
+        a[t.y][t.x] = row < tokens && k < inner ? input[row * inner + k] : 0.0f;
+        b[t.y][t.x] = wrow < cols && k < inner ? float(weights[wrow * inner + k]) : 0.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < 16; ++j) acc = fma(a[t.y][j], b[t.x][j], acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (row >= tokens || col >= cols) return;
+    uint index = row * cols + col;
+    float x = acc + bias[col];
+    if (mode == 1) x = 0.5f * x * (1.0f + tanh(0.7978845608f * x * (1.0f + 0.044715f * x * x)));
+    if (mode == 2) x += output[index];
+    if (mode == 3) x += residual[index];
+    if (mode == 4) x = 0.5f * x * (1.0f + omni_vision_erf(x * 0.7071067811865475f));
+    output[index] = x;
+}
+
+// Grid (ceil(tokens/4), heads, 1), 128 threads. Each SIMD group owns a query.
+// Lanes hold up to three channels each and one probability per 32-key tile.
+kernel void omni_vision_attention(device const float *q [[buffer(0)]],
+    device const float *k [[buffer(1)]], device const float *v [[buffer(2)]],
+    device float *output [[buffer(3)]], constant uint *p [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    uint tokens = p[0], dim = p[2], stride = p[1] * dim;
+    uint row = 4 * tg.x + sg, head = tg.y * dim;
+    uint offset = row * stride + head;
+    threadgroup float keys[32][96], values[32][96];
+    float3 query = 0.0f, acc = 0.0f;
+    for (uint i = 0; i < 3; ++i) {
+        uint c = lane + 32 * i;
+        if (row < tokens && c < dim) query[i] = q[offset + c];
+    }
+    float scale = rsqrt(float(dim)), peak = -INFINITY, mass = 0.0f;
+    for (uint base = 0; base < tokens; base += 32) {
+        uint count = min(32u, tokens - base);
+        for (uint i = tid; i < count * 96; i += 128) {
+            uint j = i / 96, c = i % 96, idx = (base + j) * stride + head + c;
+            keys[j][c] = c < dim ? k[idx] : 0.0f;
+            values[j][c] = c < dim ? v[idx] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (row < tokens) {
+            float score = -INFINITY;
+            for (uint j = 0; j < count; ++j) {
+                float3 key(keys[j][lane], keys[j][lane + 32], keys[j][lane + 64]);
+                float s = simd_sum(dot(query, key)) * scale;
+                if (j == lane) score = s;
+            }
+            float next = max(peak, simd_max(score));
+            float factor = exp(peak - next);
+            float prob = lane < count ? exp(score - next) : 0.0f;
+            acc *= factor;
+            mass = mass * factor + simd_sum(prob);
+            peak = next;
+            for (uint j = 0; j < count; ++j) {
+                float3 val(values[j][lane], values[j][lane + 32], values[j][lane + 64]);
+                acc += simd_broadcast(prob, j) * val;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (row < tokens) {
+        for (uint i = 0; i < 3; ++i) {
+            uint c = lane + 32 * i;
+            if (c < dim) output[offset + c] = acc[i] / mass;
+        }
+    }
+}
+
+// Top left, top right, bottom left, bottom right in the original raster.
+static inline uint4 omni_vision_window_tokens(uint window, uint width) {
+    uint x = window % (width / 2), y = window / (width / 2);
+    return 2 * (y * width + x) + uint4(0, 1, width, width + 1);
+}
+
+// Grid (tokens/4, heads, 1), 128 threads. Each SIMD group owns one query
+// in a 2x2 window. Gather and scatter at raster offsets, not packed rows.
+kernel void omni_vision_window_attention(device const float *q [[buffer(0)]],
+    device const float *k [[buffer(1)]], device const float *v [[buffer(2)]],
+    device float *output [[buffer(3)]], constant uint *p [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    uint width = p[0], dim = p[2], stride = p[1] * dim;
+    uint4 offsets = omni_vision_window_tokens(tg.x, width) * stride + tg.y * dim;
+    uint offset = offsets[sg];
+    float4 scores = 0.0f;
+    for (uint c = lane; c < dim; c += 32) {
+        float4 keys(k[offsets.x + c], k[offsets.y + c], k[offsets.z + c], k[offsets.w + c]);
+        scores += q[offset + c] * keys;
+    }
+    for (uint j = 0; j < 4; ++j) scores[j] = simd_sum(scores[j]);
+    scores *= rsqrt(float(dim));
+    float peak = max(max(scores.x, scores.y), max(scores.z, scores.w));
+    float4 prob = exp(scores - peak);
+    prob /= prob.x + prob.y + prob.z + prob.w;
+    for (uint c = lane; c < dim; c += 32) {
+        float4 values(v[offsets.x + c], v[offsets.y + c], v[offsets.z + c], v[offsets.w + c]);
+        output[offset + c] = dot(prob, values);
+    }
+}
+
+kernel void omni_vision_merge(device const float *input [[buffer(0)]],
+    device float *concat [[buffer(1)]], device float *mean [[buffer(2)]],
+    constant uint *p [[buffer(3)]], uint2 id [[thread_position_in_grid]]) {
+    uint width = p[0], d = p[1];
+    if (id.x >= d) return;
+    uint4 tokens = omni_vision_window_tokens(id.y, width);
+    float sum = 0.0f;
+    for (uint j = 0; j < 4; ++j) {
+        float value = input[tokens[j] * d + id.x];
+        concat[(4 * id.y + j) * d + id.x] = value;
+        sum += value;
+    }
+    mean[id.y * d + id.x] = sum * 0.25f;
+}
+"#
+}

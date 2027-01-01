@@ -1,0 +1,189 @@
+namespace fall.macos
+
+// Grids count threadgroups. Conv and linear: (ceil(outputs/32), ceil(rows/32), 1)
+// with 128 threads. Norm: (rows, 1, 1), attention: (rows, heads, 1), both with
+// 32 threads. Position and pool: ceil(output elements/256) groups of 256.
+pub fn omni_audio_msl() -> str {
+    r#"
+#include <metal_stdlib>
+using namespace metal;
+
+// Whisper's Gaussian CDF, using Abramowitz-Stegun 7.1.26 for erfc.
+static inline float omni_audio_gelu(float x) {
+    float z = abs(x) * 0.7071067811865475f;
+    float t = 1.0f / (1.0f + 0.3275911f * z);
+    float p = ((((1.061405429f*t - 1.453152027f)*t + 1.421413741f)*t
+                - 0.284496736f)*t + 0.254829592f)*t;
+    float tail = 0.5f * p * exp(-z*z);
+    return x * (x < 0.0f ? tail : 1.0f - tail);
+}
+
+// Four SIMD groups compute 16x16 quadrants. Keep activations and accumulators
+// in float. Stage contiguous GGUF rows, transposing the weights on matrix load.
+struct OmniAudioTile {
+    float a[32][32];
+    half w[32][32];
+};
+
+template<bool Conv>
+static inline void omni_audio_product(device const float *x, device const half *w,
+                                      device const float *bias, device float *out,
+                                      constant uint *p, threadgroup OmniAudioTile &tile,
+                                      uint2 group, uint tid, uint sg) {
+    uint stride = Conv ? p[3] : 1;
+    uint rows = (p[0] + stride - 1) / stride, channels = p[1], cols = p[2];
+    uint width = Conv ? 3 * channels : channels, mode = Conv ? 1 : p[3];
+    uint row0 = group.y * 32, col0 = group.x * 32;
+    uint y = (sg / 2) * 16, z = (sg % 2) * 16;
+    simdgroup_float8x8 acc[2][2];
+    for (uint i = 0; i < 2; ++i)
+        for (uint j = 0; j < 2; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float,8,8>(0.0f);
+
+    for (uint base = 0; base < width; base += 32) {
+        uint c = (tid % 8) * 4, k = base + c;
+        for (uint r = tid / 8; r < 32; r += 16) {
+            uint row = row0 + r, col = col0 + r;
+            float4 a = 0.0f;
+            half4 b = half4(0);
+            if (col < cols && k + 4 <= width) {
+                b = *(device const packed_half4 *)(w + col * width + k);
+            } else if (col < cols) {
+                for (uint j = 0; j < 4 && k+j < width; ++j) b[j] = w[col * width + k+j];
+            }
+            if (row < rows) {
+                if (Conv) {
+                    // GGUF [out][channel][tap]. Left underflow also fails t < input_time.
+                    for (uint j = 0; j < 4 && k+j < width; ++j) {
+                        uint ch = (k+j) / 3, t = row * stride + (k+j) % 3 - 1;
+                        if (t < p[0]) a[j] = x[stride == 1 ? ch * p[0] + t : t * channels + ch];
+                    }
+                } else if (k + 4 <= width) {
+                    a = *(device const packed_float4 *)(x + row * width + k);
+                } else {
+                    for (uint j = 0; j < 4 && k+j < width; ++j) a[j] = x[row * width + k+j];
+                }
+            }
+            *(threadgroup packed_float4 *)&tile.a[r][c] = a;
+            *(threadgroup packed_half4 *)&tile.w[r][c] = b;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (uint k0 = 0; k0 < 32; k0 += 8) {
+            simdgroup_float8x8 a0, a1;
+            simdgroup_half8x8 b0, b1;
+            simdgroup_load(a0, &tile.a[y][k0], 32);
+            simdgroup_load(a1, &tile.a[y+8][k0], 32);
+            simdgroup_load(b0, &tile.w[z][k0], 32, ulong2(0), true);
+            simdgroup_load(b1, &tile.w[z+8][k0], 32, ulong2(0), true);
+            simdgroup_multiply_accumulate(acc[0][0], a0, b0, acc[0][0]);
+            simdgroup_multiply_accumulate(acc[0][1], a0, b1, acc[0][1]);
+            simdgroup_multiply_accumulate(acc[1][0], a1, b0, acc[1][0]);
+            simdgroup_multiply_accumulate(acc[1][1], a1, b1, acc[1][1]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint i = 0; i < 2; ++i)
+        for (uint j = 0; j < 2; ++j)
+            simdgroup_store(acc[i][j], &tile.a[y+8*i][z+8*j], 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint col = col0 + tid % 32;
+    if (col >= cols) return;
+    for (uint r = tid / 32; r < 32 && row0+r < rows; r += 4) {
+        uint idx = (row0+r) * cols + col;
+        float v = tile.a[r][tid % 32];
+        if (mode != 3) v += bias[col];
+        if (mode == 1) v = omni_audio_gelu(v);
+        if (mode == 2) v = max(v, 0.0f);
+        if (mode == 4) v += out[idx];
+        out[idx] = v;
+    }
+}
+
+kernel void omni_audio_conv(device const float *x [[buffer(0)]], device const half *w [[buffer(1)]],
+                            device const float *b [[buffer(2)]], device float *out [[buffer(3)]],
+                            constant uint *p [[buffer(4)]], uint2 group [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup OmniAudioTile tile;
+    omni_audio_product<true>(x, w, b, out, p, tile, group, tid, sg);
+}
+
+kernel void omni_audio_linear(device const float *x [[buffer(0)]], device const half *w [[buffer(1)]],
+                              device const float *b [[buffer(2)]], device float *out [[buffer(3)]],
+                              constant uint *p [[buffer(4)]], uint2 group [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup OmniAudioTile tile;
+    omni_audio_product<false>(x, w, b, out, p, tile, group, tid, sg);
+}
+
+kernel void omni_audio_position(device float *x [[buffer(0)]], device const float *pos [[buffer(1)]],
+                                constant uint *p [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i < p[0] * p[1]) x[i] += pos[i];
+}
+
+kernel void omni_audio_norm(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
+                            device const float *b [[buffer(2)]], device float *out [[buffer(3)]],
+                            constant uint *p [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+    if (row >= p[0]) return;
+    uint d = p[1], base = row * d;
+    float sum = 0.0f;
+    for (uint i = lane; i < d; i += 32) sum += x[base+i];
+    float mean = simd_sum(sum) / float(d);
+    float squares = 0.0f;
+    for (uint i = lane; i < d; i += 32) {
+        float centered = x[base+i] - mean;
+        squares += centered * centered;
+    }
+    float scale = rsqrt(simd_sum(squares) / float(d) + 1e-5f);
+    for (uint i = lane; i < d; i += 32) out[base+i] = (x[base+i] - mean) * scale * w[i] + b[i];
+}
+
+// Each SIMD lane owns two of the 64 head channels. Merge eight keys at a time into
+// the running softmax; no causal mask, score matrix or intermediate buffers.
+kernel void omni_audio_attention(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],
+                                 device const float *v [[buffer(2)]], device float *out [[buffer(3)]],
+                                 constant uint *p [[buffer(4)]], uint2 group [[threadgroup_position_in_grid]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+    uint n = p[0], d = p[1];
+    if (group.x >= n || group.y >= p[2]) return;
+    uint offset = group.y * 64 + lane, dst = group.x * d + offset;
+    float2 query(q[dst], q[dst+32]);
+    float scale = 0.125f; // 1 / sqrt(64)
+    float peak = -INFINITY, denom = 0.0f;
+    float2 acc = 0.0f;
+    for (uint base = 0; base < n; base += 8) {
+        uint count = min(8u, n - base);
+        float scores[8], next = peak;
+        for (uint j = 0; j < count; ++j) {
+            uint idx = (base+j) * d + offset;
+            float2 key(k[idx], k[idx+32]);
+            scores[j] = simd_sum(dot(query, key)) * scale;
+            next = max(next, scores[j]);
+        }
+        float correction = exp(peak - next);
+        acc *= correction;
+        denom *= correction;
+        for (uint j = 0; j < count; ++j) {
+            uint idx = (base+j) * d + offset;
+            float weight = exp(scores[j] - next);
+            acc += weight * float2(v[idx], v[idx+32]);
+            denom += weight;
+        }
+        peak = next;
+    }
+    out[dst] = acc.x / denom;
+    out[dst+32] = acc.y / denom;
+}
+
+kernel void omni_audio_pool(device const float *x [[buffer(0)]], device float *out [[buffer(1)]],
+                            constant uint *p [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    uint d = p[1], step = p[2];
+    if (i >= p[0] * d) return;
+    uint base = (i / d) * step * d + i % d;
+    float sum = 0.0f;
+    for (uint j = 0; j < step; ++j) sum += x[base + j*d];
+    out[i] = sum / float(step);
+}
+"#
+}
