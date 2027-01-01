@@ -22,85 +22,67 @@ priv struct OmniTtsLayout {
     projection: OmniTtsProjector, scale: u64, bias: u64
 }
 
-priv fn omni_tts_header(mapping: MetalBuf) -> fall.core.GgufFile needs { MetalSystem } fails { MetalError } {
-    let size = std.num.min(mapping.length, 65536u64)
-    while size <= 16 * 1024 * 1024 {
-        let bytes = Vec.filled(size, 0u8)
-        mapping.read(0, mut bytes)?
-        match fall.core.gguf_parse_prefix(bytes, mapping.length) {
-            .Ok(file) => return move file,
-            .Err(message) => fail MetalError { message: move message },
-            .NeedMore(next) => { size = next },
-        }
-    }
-    fail MetalError { message: "Oversize TTS GGUF header" }
-}
-
-// The shared GGUF parser already checks payload bounds and duplicate names.
 // Matrices are input-major within each output row, vectors are FP32.
-priv fn omni_tts_offset(file: fall.core.GgufFile, name: str, width: u32, rows: u32 = 0) -> u64 fails { MetalError } {
-    let t = file.find_tensor(name) ?? fail MetalError { message: "Missing TTS tensor: $name" }
-    let valid = if rows == 0 { t.n_dims == 1 && t.dtype == fall.core.GGUF_TYPE_F32 }
-        else { t.n_dims == 2 && t.dtype == fall.core.GGUF_TYPE_F16 && t.d1 == rows.to_u64() }
-    if !valid || t.d0 != width.to_u64() || t.offset % 4 != 0 {
-        fail MetalError { message: "Invalid TTS tensor type, dimensions or alignment: $name" }
+priv fn omni_tts_offset(file: fall.core.GgufFile, file_len: u64, name: str, width: u32, rows: u32 = 0) -> u64 fails { MetalError } {
+    if rows == 0 {
+        return omni_gguf_tensor_offset(file, file_len, name, fall.core.GGUF_TYPE_F32, [width.to_u64()])?
     }
-    t.offset
+    omni_gguf_tensor_offset(file, file_len, name, fall.core.GGUF_TYPE_F16, [width.to_u64(), rows.to_u64()])?
 }
 
-priv fn omni_tts_projector(file: fall.core.GgufFile, prefix: str, c: OmniTtsConfig) -> OmniTtsProjector fails { MetalError } {
+priv fn omni_tts_projector(file: fall.core.GgufFile, file_len: u64, prefix: str, c: OmniTtsConfig) -> OmniTtsProjector fails { MetalError } {
     OmniTtsProjector {
-        w1: omni_tts_offset(file, "${prefix}linear1.weight", c.input, c.hidden)?,
-        b1: omni_tts_offset(file, "${prefix}linear1.bias", c.hidden)?,
-        w2: omni_tts_offset(file, "${prefix}linear2.weight", c.hidden, c.hidden)?,
-        b2: omni_tts_offset(file, "${prefix}linear2.bias", c.hidden)?,
+        w1: omni_tts_offset(file, file_len, "${prefix}linear1.weight", c.input, c.hidden)?,
+        b1: omni_tts_offset(file, file_len, "${prefix}linear1.bias", c.hidden)?,
+        w2: omni_tts_offset(file, file_len, "${prefix}linear2.weight", c.hidden, c.hidden)?,
+        b2: omni_tts_offset(file, file_len, "${prefix}linear2.bias", c.hidden)?,
     }
 }
 
-priv fn omni_tts_layout(file: fall.core.GgufFile, proj: fall.core.GgufFile, c: OmniTtsConfig) -> OmniTtsLayout fails { MetalError } {
-    if proj.kv_str("general.architecture") != .Some("minicpmo-projector") || proj.tensor_count() != 4 {
-        fail MetalError { message: "Invalid MiniCPM-o TTS projector GGUF" }
-    }
-    if file.kv_str("general.architecture") != .Some("llama") || file.tensor_count() != 17 + 9 * c.layers.to_u64() ||
-       file.kv_u32("llama.block_count") != .Some(c.layers) || file.kv_u32("llama.context_length") != .Some(c.context) ||
+// Only descriptor mutation tests lack backing mappings.
+priv fn omni_tts_layout(file: fall.core.GgufFile, proj: fall.core.GgufFile, c: OmniTtsConfig,
+                        file_len: u64 = std.u64.MAX, proj_len: u64 = std.u64.MAX) -> OmniTtsLayout fails { MetalError } {
+    omni_gguf_validate_layout(proj, proj_len, "minicpmo-projector", 4)?
+    omni_gguf_validate_layout(file, file_len, "llama", 17 + 9 * c.layers.to_u64())?
+    if file.kv_u32("llama.block_count") != .Some(c.layers) || file.kv_u32("llama.context_length") != .Some(c.context) ||
        file.kv_u32("llama.embedding_length") != .Some(c.hidden) || file.kv_u32("llama.feed_forward_length") != .Some(c.inter) ||
        file.kv_u32("llama.attention.head_count") != .Some(c.heads) || file.kv_u32("llama.attention.head_count_kv") != .Some(c.heads) ||
        file.kv_u32("llama.attention.key_length") != .Some(64u32) || file.kv_u32("llama.attention.value_length") != .Some(64u32) ||
        file.kv_u32("llama.rope.dimension_count") != .Some(64u32) || file.kv_f32("llama.rope.freq_base") != .Some(10000.0f32) ||
        file.kv_f32("llama.attention.layer_norm_rms_epsilon") != .Some(1e-6f32) {
-        fail MetalError { message: "Invalid MiniCPM-o Llama TTS metadata or tensor count" }
+        fail MetalError { message: "Invalid MiniCPM-o Llama TTS metadata" }
     }
     let h = c.hidden
-    let separate = omni_tts_projector(proj, "", c)?
-    let semantic = omni_tts_projector(file, "projector_semantic.", c)?
+    let separate = omni_tts_projector(proj, proj_len, "", c)?
+    let semantic = omni_tts_projector(file, file_len, "projector_semantic.", c)?
     // Validate the entire export, including the unused generic and speaker tables.
-    let _ = omni_tts_offset(file, "token_embd.weight", h, c.tokens)?
-    let _ = omni_tts_projector(file, "projector_spk.", c)?
-    let _ = omni_tts_offset(file, "projector_spk_norm.weight", h)?
-    let _ = omni_tts_offset(file, "projector_spk_norm.bias", h)?
+    let _ = omni_tts_offset(file, file_len, "token_embd.weight", h, c.tokens)?
+    let _ = omni_tts_projector(file, file_len, "projector_spk.", c)?
+    let _ = omni_tts_offset(file, file_len, "projector_spk_norm.weight", h)?
+    let _ = omni_tts_offset(file, file_len, "projector_spk_norm.bias", h)?
     let blocks: Vec<OmniTtsBlock> = []
     for i in 0u32..c.layers {
         let p = "blk.$i"
         blocks.push(OmniTtsBlock {
-            attn_norm: omni_tts_offset(file, "$p.attn_norm.weight", h)?,
-            q: omni_tts_offset(file, "$p.attn_q.weight", h, h)?,
-            k: omni_tts_offset(file, "$p.attn_k.weight", h, h)?,
-            v: omni_tts_offset(file, "$p.attn_v.weight", h, h)?,
-            out: omni_tts_offset(file, "$p.attn_output.weight", h, h)?,
-            ffn_norm: omni_tts_offset(file, "$p.ffn_norm.weight", h)?,
-            gate: omni_tts_offset(file, "$p.ffn_gate.weight", h, c.inter)?,
-            up: omni_tts_offset(file, "$p.ffn_up.weight", h, c.inter)?,
-            down: omni_tts_offset(file, "$p.ffn_down.weight", c.inter, h)?,
+            attn_norm: omni_tts_offset(file, file_len, "$p.attn_norm.weight", h)?,
+            q: omni_tts_offset(file, file_len, "$p.attn_q.weight", h, h)?,
+            k: omni_tts_offset(file, file_len, "$p.attn_k.weight", h, h)?,
+            v: omni_tts_offset(file, file_len, "$p.attn_v.weight", h, h)?,
+            out: omni_tts_offset(file, file_len, "$p.attn_output.weight", h, h)?,
+            ffn_norm: omni_tts_offset(file, file_len, "$p.ffn_norm.weight", h)?,
+            gate: omni_tts_offset(file, file_len, "$p.ffn_gate.weight", h, c.inter)?,
+            up: omni_tts_offset(file, file_len, "$p.ffn_up.weight", h, c.inter)?,
+            down: omni_tts_offset(file, file_len, "$p.ffn_down.weight", c.inter, h)?,
         })
     }
     OmniTtsLayout {
-        text: omni_tts_offset(file, "emb_text.weight", h, c.texts)?,
-        code: omni_tts_offset(file, "emb_code.0.weight", h, c.codes)?,
-        head: omni_tts_offset(file, "head_code.0.weight", h, c.codes)?,
-        norm: omni_tts_offset(file, "output_norm.weight", h)?, blocks: move blocks,
+        text: omni_tts_offset(file, file_len, "emb_text.weight", h, c.texts)?,
+        code: omni_tts_offset(file, file_len, "emb_code.0.weight", h, c.codes)?,
+        head: omni_tts_offset(file, file_len, "head_code.0.weight", h, c.codes)?,
+        norm: omni_tts_offset(file, file_len, "output_norm.weight", h)?, blocks: move blocks,
         projection: if c.external { separate } else { semantic },
-        scale: omni_tts_offset(file, "projector_semantic_norm.weight", h)?,
-        bias: omni_tts_offset(file, "projector_semantic_norm.bias", h)?,
+        scale: omni_tts_offset(file, file_len, "projector_semantic_norm.weight", h)?,
+        bias: omni_tts_offset(file, file_len, "projector_semantic_norm.bias", h)?,
     }
 }
 
@@ -166,7 +148,8 @@ priv fn omni_tts_open_configured(path: str, projector: str, capacity: u32, c: Om
     errdefer weights.release()
     let (projection, _) = gpu.map_file(projector)?
     errdefer projection.release()
-    let layout = omni_tts_layout(omni_tts_header(weights)?, omni_tts_header(projection)?, c)?
+    let layout = omni_tts_layout(omni_gguf_read_header(weights, 16 * 1024 * 1024)?,
+                                 omni_gguf_read_header(projection, 16 * 1024 * 1024)?, c, weights.length, projection.length)?
     let pipes: Vec<MetalPipe> = []
     errdefer omni_tts_release_pipes(pipes)
     let kernels = OmniTtsKernels {
@@ -387,20 +370,13 @@ pub fn omni_tts_sample(logits: [f32], k: u32, temperature: f32, draw: f32) -> u3
     ids[n - 1].to_u32()
 }
 
-/// Fence first, then visit every CPU and GPU allocation even on failure.
+/// Clear CPU staging before the fallible GPU fence and scratch wipe.
 pub fn OmniTtsMetal.omni_tts_purge_privacy(mut d: OmniTtsMetal) needs { MetalSystem, std.Unsafe } fails { MetalError } {
     d.purge_pending = true
     d.position = 0
-    let first_error: Option<str> = try {
-        let fence = d.gpu.begin_serial()?
-        fence.commit()
-        let _ = fence.wait()?
-        .None
-    } catch { MetalError { message } => .Some(move message) }
     std.mem.volatile_zero_slice(mut d.upload)
     std.mem.volatile_zero_slice(mut d.readback)
-    for b in d.scratch { b.zero_best_effort(mut first_error) }
-    if first_error is .Some(message) { fail MetalError { message } }
+    omni_gguf_purge_buffers(d.gpu, d.scratch)?
     d.purge_pending = false
 }
 
