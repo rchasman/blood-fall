@@ -1,0 +1,335 @@
+namespace fall.macos
+
+// Use the Token2Wav inventory and layer checks shared with HiFT. The table
+// reader can cross into the first tensor on its final read, so scrub that
+// transient prefix even when parsing fails. Only offsets survive open.
+priv fn omni_conformer_header(mapping: MetalBuf, arch: str, count: u64) -> fall.core.GgufFile needs { MetalSystem } fails { MetalError } {
+    let size = std.num.min(mapping.length, 512u64)
+    while size <= 1048576 {
+        let bytes = Vec.filled(size, 0u8)
+        defer std.mem.volatile_zero_slice(mut bytes)
+        mapping.read(0, mut bytes)?
+        match fall.core.gguf_parse_prefix(bytes, mapping.length) {
+            .Ok(file) => {
+                omni_vocoder_inventory(file, arch, count)?
+                return move file
+            },
+            .NeedMore(next) => { size = next },
+            .Err(message) => fail MetalError { message: move message },
+        }
+    }
+    fail MetalError { message: "Oversize Conformer GGUF table" }
+}
+
+priv struct OmniConformerBlock {
+    norm_mha: OmniVocoderLayer, norm_ff: OmniVocoderLayer
+    q: OmniVocoderLayer, k: OmniVocoderLayer, v: OmniVocoderLayer, out: OmniVocoderLayer
+    pos: OmniVocoderLayer, bias_u: u64, bias_v: u64
+    ff1: OmniVocoderLayer, ff2: OmniVocoderLayer
+}
+
+priv struct OmniConformerLayout {
+    embedding: u64, speaker: OmniVocoderLayer, projection: OmniVocoderLayer
+    embed: OmniVocoderLayer, embed_norm: OmniVocoderLayer, conv1: OmniVocoderLayer, conv2: OmniVocoderLayer
+    up: OmniVocoderLayer, up_embed: OmniVocoderLayer, up_norm: OmniVocoderLayer, after_norm: OmniVocoderLayer
+    blocks: Vec<OmniConformerBlock>, spk_cb: u64, cnn: u64, att: u64
+}
+
+priv fn omni_conformer_block(file: fall.core.GgufFile, name: str, width: u64, heads: u64) -> OmniConformerBlock fails { MetalError } {
+    let a = "$name.self_attn"
+    let pos = omni_vocoder_tensor(file, "$a.linear_pos.weight", [width, width])?
+    OmniConformerBlock {
+        norm_mha: omni_vocoder_layer(file, "$name.norm_mha", [width])?,
+        norm_ff: omni_vocoder_layer(file, "$name.norm_ff", [width])?,
+        q: omni_vocoder_layer(file, "$a.linear_q", [width, width])?,
+        k: omni_vocoder_layer(file, "$a.linear_k", [width, width])?,
+        v: omni_vocoder_layer(file, "$a.linear_v", [width, width])?,
+        out: omni_vocoder_layer(file, "$a.linear_out", [width, width])?,
+        pos: OmniVocoderLayer { weight: pos, bias: 0, kernel: 1, input: width.to_u32(), output: width.to_u32() },
+        bias_u: omni_vocoder_tensor(file, "$a.pos_bias_u", [width / heads, heads])?,
+        bias_v: omni_vocoder_tensor(file, "$a.pos_bias_v", [width / heads, heads])?,
+        ff1: omni_vocoder_layer(file, "$name.feed_forward.w_1", [width, 4 * width])?,
+        ff2: omni_vocoder_layer(file, "$name.feed_forward.w_2", [4 * width, width])?,
+    }
+}
+
+priv fn omni_conformer_layout(extra: MetalBuf, encoder: MetalBuf, prompt: MetalBuf, width: u64, heads: u64,
+        context: u64, vocab: u64) -> OmniConformerLayout needs { MetalSystem } fails { MetalError } {
+    let flow = omni_conformer_header(extra, "flow_extra", 5)?
+    let file = omni_conformer_header(encoder, "upsample_encoder_v2", 206)?
+    let cache = omni_conformer_header(prompt, "t2w_prompt_cache", 5)?
+    let blocks: Vec<OmniConformerBlock> = []
+    for i in 0u64..6 { blocks.push(omni_conformer_block(file, "encoders.$i", width, heads)?) }
+    for i in 0u64..4 { blocks.push(omni_conformer_block(file, "up_encoders.$i", width, heads)?) }
+    // The private miniature fixture omits the estimator payloads. Public open
+    // always requires both complete tensors, even though this stage skips them.
+    if width == 512 {
+        let _ = omni_vocoder_tensor(cache, "prompt_cache.estimator_cnn_cache", [1024, 2, 80, 2])?
+        let _ = omni_vocoder_tensor(cache, "prompt_cache.estimator_att_cache", [128, 302, 640, 2])?
+    } else {
+        let _ = omni_vocoder_tensor(cache, "prompt_cache.estimator_cnn_cache", [1])?
+        let _ = omni_vocoder_tensor(cache, "prompt_cache.estimator_att_cache", [1])?
+    }
+    OmniConformerLayout {
+        embedding: omni_vocoder_tensor(flow, "input_embedding.weight", [width, vocab])?,
+        speaker: omni_vocoder_layer(flow, "spk_embed_affine_layer", [192, 80])?,
+        projection: omni_vocoder_layer(flow, "encoder_proj", [width, 80])?,
+        embed: omni_vocoder_layer(file, "embed.out.0", [width, width])?,
+        embed_norm: omni_vocoder_layer(file, "embed.out.1", [width])?,
+        conv1: omni_vocoder_layer(file, "pre_lookahead_layer.conv1", [4, width, width])?,
+        conv2: omni_vocoder_layer(file, "pre_lookahead_layer.conv2", [3, width, width])?,
+        up: omni_vocoder_layer(file, "up_layer.conv", [5, width, width])?,
+        up_embed: omni_vocoder_layer(file, "up_embed.out.0", [width, width])?,
+        up_norm: omni_vocoder_layer(file, "up_embed.out.1", [width])?,
+        after_norm: omni_vocoder_layer(file, "after_norm", [width])?,
+        blocks: move blocks,
+        spk_cb: omni_vocoder_tensor(cache, "prompt_cache.spk_cb", [192, 1])?,
+        cnn: omni_vocoder_tensor(cache, "prompt_cache.conformer_cnn_cache", [width, 6, 1])?,
+        att: omni_vocoder_tensor(cache, "prompt_cache.conformer_att_cache", [2 * (width / heads), 2 * context, heads, 10])?,
+    }
+}
+
+@derive(Copy)
+priv struct OmniConformerKernels {
+    product: MetalPipe, norm: MetalPipe, pe: MetalPipe, attention: MetalPipe, speaker: MetalPipe
+}
+
+priv struct OmniConformerBuffers {
+    codes: MetalBuf, stream: MetalBuf, tmp: MetalBuf, hidden: MetalBuf
+    q: MetalBuf, k: MetalBuf, v: MetalBuf, pe: MetalBuf, pos: MetalBuf, mu: MetalBuf, spk: MetalBuf
+}
+
+/// UpsampleConformerEncoderV2. Mappings are read-only; scratch owns only
+/// newBuffer allocations. Keep the three files intact until close returns.
+pub struct OmniConformerMetal {
+    priv gpu: MetalGpu, priv extra: MetalBuf, priv encoder: MetalBuf, priv prompt: MetalBuf
+    priv layout: OmniConformerLayout, priv kernels: OmniConformerKernels, priv buffers: OmniConformerBuffers
+    priv max_codes: u64, priv width: u32, priv heads: u32, priv context: u32, priv vocab: u32
+    priv pipes: Vec<MetalPipe>, priv scratch: Vec<MetalBuf>, priv purge_pending: bool
+    priv code_bytes: Vec<u8>, priv mu: Vec<f32>, priv spk: Vec<f32>
+}
+
+/// Caller-owned, frame-major [2 * codes.len(), 80] and [80] respectively.
+pub struct OmniConformerOutput { pub mu: Vec<f32>, pub spk: Vec<f32> }
+
+priv fn omni_conformer_pipe(gpu: MetalGpu, mut pipes: Vec<MetalPipe>, name: str, threads: u64) -> MetalPipe needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let p = gpu.pipeline("omni_conformer_$name", [])?
+    pipes.push(p)
+    if p.info(1) != 32 || p.info(0) < threads { fail MetalError { message: "Incompatible Conformer SIMD geometry" } }
+    p
+}
+
+// Compare in place: only the per-head verdicts cross back to the CPU.
+priv fn omni_conformer_check_cache(gpu: MetalGpu, prompt: MetalBuf, att: u64, width: u64, heads: u64,
+        context: u64) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let p = gpu.pipeline("omni_conformer_validate", [])?
+    defer p.release()
+    if p.info(1) != 32 || p.info(0) < 32 { fail MetalError { message: "Incompatible cache validation SIMD geometry" } }
+    let checks = 6 * heads
+    let flags = gpu.buffer(checks * 4)?
+    defer flags.release()
+    let e = gpu.begin_serial()?
+    e.pipeline(p)
+    e.buffer(0, prompt, att)?
+    e.buffer(1, flags, 0)?
+    e.u32s(2, [context.to_u32(), (width / heads).to_u32()])?
+    e.dispatch(checks.to_u32(), 1, 1, 32, 1, 1)?
+    e.commit()
+    let _ = e.wait()?
+    let results = Vec.filled(checks, 0.0f32)
+    flags.read_f32(0, mut results)?
+    for ok in results {
+        if ok != 1.0f32 { fail MetalError { message: "Conformer prompt frame 0 differs from frame $context" } }
+    }
+}
+
+pub fn OmniConformerMetal.open(dir: str, max_codes: u64) -> OmniConformerMetal needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    omni_conformer_open(dir, max_codes, 512, 8, 151, 6561)?
+}
+
+priv fn omni_conformer_open(dir: str, max_codes: u64, width: u64, heads: u64, context: u64, vocab: u64) -> OmniConformerMetal needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    // Bound both writable allocations and the single softmax row in threadgroup memory.
+    if max_codes == 0 || max_codes > 1500 { fail MetalError { message: "Invalid Conformer code capacity" } }
+    let gpu = MetalGpu.open_safe_math(omni_conformer_msl())?
+    errdefer gpu.close()
+    let (extra, _) = gpu.map_file("$dir/flow_extra.gguf")?
+    errdefer extra.release()
+    let (encoder, _) = gpu.map_file("$dir/encoder.gguf")?
+    errdefer encoder.release()
+    let (prompt, _) = gpu.map_file("$dir/prompt_cache.gguf")?
+    errdefer prompt.release()
+    let layout = omni_conformer_layout(extra, encoder, prompt, width, heads, context, vocab)?
+    omni_conformer_check_cache(gpu, prompt, layout.att, width, heads, context)?
+    let pipes: Vec<MetalPipe> = []
+    errdefer omni_vocoder_release_pipes(pipes)
+    let kernels = OmniConformerKernels {
+        product: omni_conformer_pipe(gpu, mut pipes, "product", 128)?,
+        norm: omni_conformer_pipe(gpu, mut pipes, "norm", 32)?,
+        pe: omni_conformer_pipe(gpu, mut pipes, "pe", 128)?,
+        attention: omni_conformer_pipe(gpu, mut pipes, "attention", 32)?,
+        speaker: omni_conformer_pipe(gpu, mut pipes, "speaker", 32)?,
+    }
+    let scratch: Vec<MetalBuf> = []
+    errdefer omni_vocoder_release_buffers(scratch)
+    let rows = 2 * max_codes
+    let elements = rows * width
+    let positions = (2 * (rows + 2 * context) - 1) * width
+    let buffers = OmniConformerBuffers {
+        codes: omni_vocoder_buffer(gpu, mut scratch, max_codes)?,
+        stream: omni_vocoder_buffer(gpu, mut scratch, elements)?, tmp: omni_vocoder_buffer(gpu, mut scratch, elements)?,
+        hidden: omni_vocoder_buffer(gpu, mut scratch, 4 * elements)?,
+        q: omni_vocoder_buffer(gpu, mut scratch, elements)?, k: omni_vocoder_buffer(gpu, mut scratch, elements)?,
+        v: omni_vocoder_buffer(gpu, mut scratch, elements)?, pe: omni_vocoder_buffer(gpu, mut scratch, positions)?,
+        pos: omni_vocoder_buffer(gpu, mut scratch, positions)?, mu: omni_vocoder_buffer(gpu, mut scratch, rows * 80)?,
+        spk: omni_vocoder_buffer(gpu, mut scratch, 80)?,
+    }
+    OmniConformerMetal {
+        gpu, extra, encoder, prompt, layout: move layout, kernels, buffers, max_codes,
+        width: width.to_u32(), heads: heads.to_u32(), context: context.to_u32(), vocab: vocab.to_u32(),
+        pipes: move pipes, scratch: move scratch, purge_pending: false,
+        code_bytes: Vec.with_capacity<u8>(max_codes * 4), mu: [], spk: Vec.filled(80, 0.0f32),
+    }
+}
+
+// Product modes: ordinary, bias-free, residual, SiLU, gather codes, LeakyReLU.
+// The two causal filters see disjoint slices of the mapped six-frame CNN cache.
+priv fn OmniConformerMetal.omni_conformer_product(s: OmniConformerMetal, e: MetalEnc, weights: MetalBuf, layer: OmniVocoderLayer,
+        x: MetalBuf, y: MetalBuf, rows: u32, mode: u32, cached: bool) needs { MetalSystem } fails { MetalError } {
+    let offset = if mode == 4 { s.layout.embedding } else { 0u64 }
+    let cnn = s.layout.cnn + if layer.kernel == 5 { 2 * s.width.to_u64() * 4 } else { 0u64 }
+    e.pipeline(s.kernels.product)
+    e.buffer(0, x, offset)?
+    e.buffer(1, weights, layer.weight)?
+    e.buffer(2, weights, layer.bias)?
+    e.buffer(3, y, 0)?
+    e.buffer(4, s.prompt, cnn)?
+    e.buffer(5, s.buffers.codes, 0)?
+    e.u32s(6, [rows, layer.input, layer.output, layer.kernel, mode, if cached { 1u32 } else { 0u32 }])?
+    e.dispatch((layer.output + 31) / 32, (rows + 31) / 32, 1, 128, 1, 1)?
+}
+
+priv fn OmniConformerMetal.omni_conformer_norm(s: OmniConformerMetal, e: MetalEnc, layer: OmniVocoderLayer,
+        x: MetalBuf, y: MetalBuf, rows: u32, eps: f32, scale: f32) needs { MetalSystem } fails { MetalError } {
+    e.pipeline(s.kernels.norm)
+    e.buffer(0, x, 0)?
+    e.buffer(1, s.encoder, layer.weight)?
+    e.buffer(2, s.encoder, layer.bias)?
+    e.buffer(3, y, 0)?
+    e.u32s(4, [s.width, eps.to_bits(), scale.to_bits()])?
+    e.dispatch(rows, 1, 1, 32, 1, 1)?
+}
+
+priv fn OmniConformerMetal.omni_conformer_stack(s: OmniConformerMetal, e: MetalEnc, rows: u32, context: u32,
+        start: u64, end: u64) needs { MetalSystem } fails { MetalError } {
+    let b = s.buffers
+    let keys = context + rows
+    let positions = keys * 2 - 1
+    // PE is shared by all blocks at this resolution. Only its projection changes.
+    e.pipeline(s.kernels.pe)
+    e.buffer(0, b.pe, 0)?
+    e.u32s(1, [keys, s.width])?
+    e.dispatch((positions * s.width + 127) / 128, 1, 1, 128, 1, 1)?
+    let stride = 2 * s.context
+    let layer_bytes = stride.to_u64() * 2 * s.width.to_u64() * 4
+    for i in start..end {
+        let block = s.layout.blocks[i]
+        s.omni_conformer_norm(e, block.norm_mha, b.stream, b.tmp, rows, 1e-12f32, 1.0f32)?
+        s.omni_conformer_product(e, s.encoder, block.q, b.tmp, b.q, rows, 0, false)?
+        s.omni_conformer_product(e, s.encoder, block.k, b.tmp, b.k, rows, 0, false)?
+        s.omni_conformer_product(e, s.encoder, block.v, b.tmp, b.v, rows, 0, false)?
+        s.omni_conformer_product(e, s.encoder, block.pos, b.pe, b.pos, positions, 1, false)?
+        // Only live K/V occupy scratch. The physical head stride stays 302
+        // even for the low-rate layers that attend to just the first 151.
+        e.pipeline(s.kernels.attention)
+        e.buffer(0, b.q, 0)?
+        e.buffer(1, b.k, 0)?
+        e.buffer(2, b.v, 0)?
+        e.buffer(3, b.pos, 0)?
+        e.buffer(4, s.encoder, block.bias_u)?
+        e.buffer(5, s.encoder, block.bias_v)?
+        e.buffer(6, s.prompt, s.layout.att + i * layer_bytes)?
+        e.buffer(7, b.tmp, 0)?
+        e.u32s(8, [rows, s.width, s.heads, context, stride])?
+        e.threadgroup_mem(0, (keys.to_u64() + 3) / 4 * 16)?
+        e.dispatch(rows, s.heads, 1, 32, 1, 1)?
+        s.omni_conformer_product(e, s.encoder, block.out, b.tmp, b.stream, rows, 2, false)?
+        s.omni_conformer_norm(e, block.norm_ff, b.stream, b.tmp, rows, 1e-12f32, 1.0f32)?
+        s.omni_conformer_product(e, s.encoder, block.ff1, b.tmp, b.hidden, rows, 3, false)?
+        s.omni_conformer_product(e, s.encoder, block.ff2, b.hidden, b.stream, rows, 2, false)?
+    }
+}
+
+priv fn OmniConformerMetal.omni_conformer_forward(s: OmniConformerMetal, n: u32, cached: bool) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let b = s.buffers
+    let scale = s.width.to_f32().sqrt()
+    let context = if cached { s.context } else { 0u32 }
+    let e = s.gpu.begin_serial()?
+    e.pipeline(s.kernels.speaker)
+    e.buffer(0, s.prompt, s.layout.spk_cb)?
+    e.buffer(1, s.extra, s.layout.speaker.weight)?
+    e.buffer(2, s.extra, s.layout.speaker.bias)?
+    e.buffer(3, b.spk, 0)?
+    e.dispatch(80, 1, 1, 32, 1, 1)?
+    s.omni_conformer_product(e, s.encoder, s.layout.embed, s.extra, b.tmp, n, 4, false)?
+    s.omni_conformer_norm(e, s.layout.embed_norm, b.tmp, b.stream, n, 1e-5f32, scale)?
+    s.omni_conformer_product(e, s.encoder, s.layout.conv1, b.stream, b.tmp, n, 5, false)?
+    s.omni_conformer_product(e, s.encoder, s.layout.conv2, b.tmp, b.stream, n, 2, cached)?
+    s.omni_conformer_stack(e, n, context, 0, 6)?
+    s.omni_conformer_product(e, s.encoder, s.layout.up, b.stream, b.tmp, 2 * n, 0, cached)?
+    s.omni_conformer_product(e, s.encoder, s.layout.up_embed, b.tmp, b.hidden, 2 * n, 0, false)?
+    s.omni_conformer_norm(e, s.layout.up_norm, b.hidden, b.stream, 2 * n, 1e-5f32, scale)?
+    s.omni_conformer_stack(e, 2 * n, 2 * context, 6, 10)?
+    s.omni_conformer_norm(e, s.layout.after_norm, b.stream, b.tmp, 2 * n, 1e-5f32, 1.0f32)?
+    s.omni_conformer_product(e, s.extra, s.layout.projection, b.tmp, b.mu, 2 * n, 0, false)?
+    e.commit()
+    let _ = e.wait()?
+}
+
+/// Speech codes exclude EOS. Uncached mode disables CNN and attention context,
+/// not the reference speaker. Returned vectors are independent of later purges.
+pub fn OmniConformerMetal.encode(mut s: OmniConformerMetal, codes: [u32], cached: bool) -> OmniConformerOutput needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    if s.purge_pending { fail MetalError { message: "Conformer privacy purge incomplete" } }
+    if codes.is_empty() || codes.len() > s.max_codes { fail MetalError { message: "Invalid Conformer code count" } }
+    for code in codes { if code >= s.vocab { fail MetalError { message: "Invalid Conformer speech code" } } }
+    errdefer { s.purge_privacy() catch { MetalError { .. } => { s.purge_pending = true } } }
+    std.mem.volatile_zero_slice(mut s.code_bytes)
+    s.code_bytes.clear()
+    for code in codes { s.code_bytes.push_u32_le(code) }
+    s.buffers.codes.write(0, s.code_bytes)?
+    s.omni_conformer_forward(codes.len().to_u32(), cached)?
+    std.mem.volatile_zero_slice(mut s.mu)
+    s.mu = Vec.filled(codes.len() * 160, 0.0f32)
+    s.buffers.mu.read_f32(0, mut s.mu)?
+    s.buffers.spk.read_f32(0, mut s.spk)?
+    for x in s.mu { if !x.is_finite() { fail MetalError { message: "Nonfinite Conformer projection" } } }
+    for x in s.spk { if !x.is_finite() { fail MetalError { message: "Nonfinite Conformer speaker" } } }
+    OmniConformerOutput { mu: s.mu.clone(), spk: s.spk.clone() }
+}
+
+/// Always sweep every allocation, including after a fence or buffer error.
+/// Only a subsequent successful sweep permits encoding another utterance.
+pub fn OmniConformerMetal.purge_privacy(mut s: OmniConformerMetal) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    s.purge_pending = true
+    let first_error: Option<str> = try {
+        let fence = s.gpu.begin_serial()?
+        fence.commit()
+        let _ = fence.wait()?
+        .None
+    } catch { MetalError { message } => .Some(move message) }
+    std.mem.volatile_zero_slice(mut s.code_bytes)
+    std.mem.volatile_zero_slice(mut s.mu)
+    std.mem.volatile_zero_slice(mut s.spk)
+    for b in s.scratch { b.zero_best_effort(mut first_error) }
+    if first_error is .Some(message) { fail MetalError { message } }
+    s.purge_pending = false
+}
+
+pub fn OmniConformerMetal.close(mut s: OmniConformerMetal) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    defer s.gpu.close()
+    defer s.extra.release()
+    defer s.encoder.release()
+    defer s.prompt.release()
+    defer omni_vocoder_release_pipes(s.pipes)
+    defer omni_vocoder_release_buffers(s.scratch)
+    s.purge_privacy()?
+}

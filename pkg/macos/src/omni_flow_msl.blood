@@ -1,0 +1,161 @@
+namespace fall.macos
+
+priv fn omni_flow_msl() -> str {
+    r#"
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void omni_flow_pack(device const float *x [[buffer(0)]], device const float *mu [[buffer(1)]],
+                           device const float *spk [[buffer(2)]], device float *packed [[buffer(3)]],
+                           constant uint *p [[buffer(4)]], uint gid [[thread_position_in_grid]]) {
+    uint row = gid / 320, c = gid % 320, n = p[0];
+    if (row >= 2 * n) return;
+    float v = 0.0f;
+    if (c < 80) v = x[(row % n) * 80 + c];
+    else if (row < n && c < 160) v = mu[row * 80 + c - 80];
+    else if (row < n && c < 240) v = spk[c - 160];
+    packed[gid] = v;
+}
+
+// GGUF tap is innermost. Keep each lane's two left rows separate from live x.
+static inline float omni_flow_patch(device const float *x, device const float *cache,
+                                    constant uint *p, uint row, uint k) {
+    uint n = p[0] / 2, d = p[1], c = k / 3, lag = 2 - k % 3;
+    uint t = row % n;
+    if (t >= lag) return x[(row - lag) * d + c];
+    if (p[4] == 0) return 0.0f;
+    return cache[row / n * p[5] + (2 + t - lag) * 2 * d + p[6] + c];
+}
+
+// Four SIMD groups each compute one 16x16 quadrant of a 32x32 tile.
+kernel void omni_flow_gemm(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
+                           device const float *b [[buffer(2)]], device float *out [[buffer(3)]],
+                           device const float *cache [[buffer(4)]], constant uint *p [[buffer(5)]],
+                           uint gid [[thread_position_in_grid]]) {
+    uint rows = p[0], channels = p[1], cols = p[2], mode = p[3];
+    uint tiles = (cols + 31) / 32, group = gid / 128, tid = gid % 128;
+    uint row0 = group / tiles * 32, col0 = group % tiles * 32;
+    uint y = (tid / 64) * 16, z = (tid / 32 % 2) * 16, lane = tid % 32;
+    threadgroup float a[32][32], weights[32][32];
+    simdgroup_float8x8 acc[2][2];
+    for (uint i = 0; i < 2; ++i)
+        for (uint j = 0; j < 2; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float,8,8>(0.0f);
+
+    uint width = mode == 4 ? channels * 3 : channels;
+    for (uint base = 0; base < width; base += 32) {
+        uint k = base + lane;
+        for (uint r = tid / 32; r < 32; r += 4) {
+            uint t = row0 + r, o = col0 + r;
+            float v = 0.0f;
+            if (t < rows && k < width) {
+                v = mode == 4 ? omni_flow_patch(x, cache, p, t, k) : x[t * channels + k];
+            }
+            a[r][lane] = v;
+            weights[r][lane] = o < cols && k < width ? w[o * width + k] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (uint k0 = 0; k0 < 32; k0 += 8) {
+            simdgroup_float8x8 a0, a1, w0, w1;
+            simdgroup_load(a0, &a[y][k0], 32);
+            simdgroup_load(a1, &a[y+8][k0], 32);
+            simdgroup_load(w0, &weights[z][k0], 32, ulong2(0), true);
+            simdgroup_load(w1, &weights[z+8][k0], 32, ulong2(0), true);
+            simdgroup_multiply_accumulate(acc[0][0], a0, w0, acc[0][0]);
+            simdgroup_multiply_accumulate(acc[0][1], a0, w1, acc[0][1]);
+            simdgroup_multiply_accumulate(acc[1][0], a1, w0, acc[1][0]);
+            simdgroup_multiply_accumulate(acc[1][1], a1, w1, acc[1][1]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint i = 0; i < 2; ++i)
+        for (uint j = 0; j < 2; ++j)
+            simdgroup_store(acc[i][j], &a[y+8*i][z+8*j], 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint o = col0 + lane;
+    if (o >= cols) return;
+    for (uint r = tid / 32; r < 32 && row0 + r < rows; r += 4) {
+        float v = a[r][lane] + b[o];
+        if (mode == 1) {
+            float e = exp(-abs(v));
+            v *= (v < 0.0f ? e : 1.0f) / (1.0f + e);
+        }
+        if (mode == 2 && o / channels % 3 == 1) v += 1.0f;
+        if (mode == 3) v *= 0.5f * (1.0f + tanh(0.79788456f * v * (1.0f + 0.044715f * v * v)));
+        out[(row0 + r) * cols + o] = v;
+    }
+}
+
+// One SIMD group per row. The modulation projection already added one to scale.
+kernel void omni_flow_norm(device const float *x [[buffer(0)]], device const float *scale [[buffer(1)]],
+                           device const float *shift [[buffer(2)]], device float *out [[buffer(3)]],
+                           constant uint *p [[buffer(4)]], uint gid [[thread_position_in_grid]]) {
+    uint width = p[0], mode = p[1], base = gid / 32 * width, lane = gid % 32;
+    float sum = 0.0f;
+    for (uint c = lane; c < width; c += 32) sum += x[base + c];
+    float mean = simd_sum(sum) / float(width);
+    float squares = 0.0f;
+    for (uint c = lane; c < width; c += 32) {
+        float delta = x[base + c] - mean;
+        squares += delta * delta;
+    }
+    float eps = mode == 0 ? 1.0e-6f : 1.0e-5f;
+    float inv = rsqrt(simd_sum(squares) / float(width) + eps);
+    for (uint c = lane; c < width; c += 32) {
+        float v = (x[base + c] - mean) * inv * scale[c] + shift[c];
+        if (mode == 2 && v <= 20.0f) v *= tanh(log(1.0f + exp(v)));
+        out[base + c] = v;
+    }
+}
+
+// One SIMD group owns a query head. Online softmax rescales the value sum
+// and denominator together when a new maximum arrives, without a score buffer.
+kernel void omni_flow_attn(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],
+                           device const float *v [[buffer(2)]], device const float *cache [[buffer(3)]],
+                           device float *out [[buffer(4)]], constant uint *p [[buffer(5)]],
+                           uint gid [[thread_position_in_grid]]) {
+    uint n = p[0], heads = p[1], prefix = p[2], group = gid / 32;
+    uint branch = group / (n * heads), head = group % heads, c = gid % 32;
+    uint query = group * 64 + c, live = (branch * n * heads + head) * 64 + c;
+    uint history = branch * p[3] + head * prefix * 128 + c;
+    float2 queryPair = float2(q[query], q[query + 32]);
+    float2 sum = float2(0.0f);
+    float peak = -INFINITY, denom = 0.0f;
+    for (uint t = 0; t < prefix + n; ++t) {
+        float2 key, value;
+        if (t < prefix) {
+            uint i = history + t * 128;
+            key = float2(cache[i], cache[i + 32]);
+            value = float2(cache[i + 64], cache[i + 96]);
+        } else {
+            uint i = live + (t - prefix) * heads * 64;
+            key = float2(k[i], k[i + 32]);
+            value = float2(v[i], v[i + 32]);
+        }
+        float score = simd_sum(dot(queryPair, key)) * 0.125f;
+        float nextPeak = max(peak, score);
+        float rescale = exp(peak - nextPeak), weight = exp(score - nextPeak);
+        sum = sum * rescale + value * weight;
+        denom = denom * rescale + weight;
+        peak = nextPeak;
+    }
+    out[query] = sum.x / denom;
+    out[query + 32] = sum.y / denom;
+}
+
+kernel void omni_flow_gate(device float *h [[buffer(0)]], device const float *out [[buffer(1)]],
+                           device const float *gate [[buffer(2)]], constant uint *p [[buffer(3)]],
+                           uint gid [[thread_position_in_grid]]) {
+    if (gid < p[0]) h[gid] += gate[gid % p[1]] * out[gid];
+}
+
+// Same two words as [count, dt.to_bits()] on the host.
+struct OmniFlowEulerParams { uint count; float dt; };
+
+kernel void omni_flow_euler(device float *x [[buffer(0)]], device const float *v [[buffer(1)]],
+                            constant OmniFlowEulerParams &p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+    if (gid < p.count) x[gid] += p.dt * (1.7f * v[gid] - 0.7f * v[p.count + gid]);
+}
+"#
+}
