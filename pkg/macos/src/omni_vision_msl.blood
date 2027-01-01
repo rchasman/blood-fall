@@ -88,87 +88,187 @@ static inline float omni_vision_erf(float x) {
     return copysign(fma(-precise::exp(-u), fma(r, t, 0.2962874769f), 1.0f), x);
 }
 
+// Keep fixed matrix arrays in registers rather than dynamically indexing them.
+#define omni_vision_unroll _Pragma("clang loop unroll(full)")
+
+// Eight SIMD groups in a 4x2 layout cover 64x64 with 16x32 per group.
 kernel void omni_vision_linear(device const float *input [[buffer(0)]],
     device const half *weights [[buffer(1)]], device const float *bias [[buffer(2)]],
     device const float *residual [[buffer(3)]], device float *output [[buffer(4)]],
     constant uint *p [[buffer(5)]], uint2 tg [[threadgroup_position_in_grid]],
-    uint2 t [[thread_position_in_threadgroup]]) {
+    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
     uint tokens = p[0], inner = p[1], cols = p[2], mode = p[3];
-    uint row = tg.y * 16 + t.y, col = tg.x * 16 + t.x, wrow = tg.x * 16 + t.y;
-    threadgroup float a[16][16];
-    threadgroup float b[16][17];
-    float acc = 0.0f;
-    for (uint base = 0; base < inner; base += 16) {
-        uint k = base + t.x;
-        a[t.y][t.x] = row < tokens && k < inner ? input[row * inner + k] : 0.0f;
-        b[t.y][t.x] = wrow < cols && k < inner ? float(weights[wrow * inner + k]) : 0.0f;
+    uint row0 = tg.y * 64, col0 = tg.x * 64, y = (sg / 2) * 16, x = (sg % 2) * 32;
+    threadgroup float4 a4[512];
+    threadgroup half4 b4[512];
+    threadgroup float *a = (threadgroup float *)a4;
+    threadgroup half *b = (threadgroup half *)b4;
+    simdgroup_float8x8 acc[2][4];
+    omni_vision_unroll for (uint i = 0; i < 2; ++i)
+        omni_vision_unroll for (uint j = 0; j < 4; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float,8,8>(0.0f);
+    for (uint base = 0; base < inner; base += 32) {
+        uint k = base + (tid % 8) * 4;
+        omni_vision_unroll for (uint u = 0; u < 2; ++u) {
+            uint t = tid + 256*u;
+            uint row = row0 + t / 8, col = col0 + t / 8;
+            float4 av = 0.0f;
+            half4 bv = half4(0);
+            if (k < inner) {
+                // A complete GGUF row uses packed vectors even at offset 4.
+                if (k + 4 <= inner) {
+                    if (row < tokens) av = *(device const packed_float4 *)(input + row * inner + k);
+                    if (col < cols) bv = *(device const packed_half4 *)(weights + col * inner + k);
+                } else {
+                    omni_vision_unroll for (uint j = 0; j < 3; ++j) {
+                        if (row < tokens && k+j < inner) av[j] = input[row * inner + k+j];
+                        if (col < cols && k+j < inner) bv[j] = weights[col * inner + k+j];
+                    }
+                }
+            }
+            a4[t] = av;
+            b4[t] = bv;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        #pragma clang loop unroll(full)
-        for (uint j = 0; j < 16; ++j) acc = fma(a[t.y][j], b[t.x][j], acc);
+        omni_vision_unroll for (uint h = 0; h < 32; h += 8) {
+            simdgroup_half8x8 w[4];
+            omni_vision_unroll for (uint j = 0; j < 4; ++j)
+                simdgroup_load(w[j], b + (x + 8*j)*32 + h, 32, ulong2(0), true);
+            omni_vision_unroll for (uint i = 0; i < 2; ++i) {
+                simdgroup_float8x8 v;
+                simdgroup_load(v, a + (y + 8*i)*32 + h, 32);
+                omni_vision_unroll for (uint j = 0; j < 4; ++j)
+                    simdgroup_multiply_accumulate(acc[i][j], v, w[j], acc[i][j]);
+            }
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (row >= tokens || col >= cols) return;
-    uint index = row * cols + col;
-    float x = acc + bias[col];
-    if (mode == 1) x = 0.5f * x * (1.0f + tanh(0.7978845608f * x * (1.0f + 0.044715f * x * x)));
-    if (mode == 2) x += output[index];
-    if (mode == 3) x += residual[index];
-    if (mode == 4) x = 0.5f * x * (1.0f + omni_vision_erf(x * 0.7071067811865475f));
-    output[index] = x;
+    // Each SIMD group now owns a disjoint 8x32 slice of the activation tile.
+    threadgroup float *tile = a + sg * 256;
+    uint col = col0 + x + lane;
+    omni_vision_unroll for (uint part = 0; part < 2; ++part) {
+        omni_vision_unroll for (uint j = 0; j < 4; ++j)
+            simdgroup_store(acc[part][j], tile + 8*j, 32);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        omni_vision_unroll for (uint r = 0; r < 8; ++r) {
+            uint row = row0 + y + part * 8 + r;
+            if (row >= tokens || col >= cols) continue;
+            uint index = row * cols + col;
+            float z = tile[r*32 + lane] + bias[col];
+            if (mode == 1) z = 0.5f * z * (1.0f + tanh(0.7978845608f * z * (1.0f + 0.044715f * z * z)));
+            if (mode == 2) z += output[index];
+            if (mode == 3) z += residual[index];
+            if (mode == 4) z = 0.5f * z * (1.0f + omni_vision_erf(z * 0.7071067811865475f));
+            output[index] = z;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
 }
 
-// Grid (ceil(tokens/4), heads, 1), 128 threads. Each SIMD group owns a query.
-// Lanes hold up to three channels each and one probability per 32-key tile.
+// A lane's two matrix elements need not have a hard-coded row layout. Read
+// their rows from a ramp once, then shuffle the matching softmax factors.
+static inline float2 omni_vision_elements(simdgroup_float8x8 m) {
+    return reinterpret_cast<thread float2 &>(m.thread_elements());
+}
+
+static inline void omni_vision_scale(thread simdgroup_float8x8 &m, float2 factor) {
+    reinterpret_cast<thread float2 &>(m.thread_elements()) *= factor;
+}
+
+// Four SIMD groups each own 16 queries. K and V double as padded Q and
+// output staging at the two ends of the loop. Total shared memory: 26 KiB.
 kernel void omni_vision_attention(device const float *q [[buffer(0)]],
     device const float *k [[buffer(1)]], device const float *v [[buffer(2)]],
     device float *output [[buffer(3)]], constant uint *p [[buffer(4)]],
     uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
     uint tokens = p[0], dim = p[2], stride = p[1] * dim;
-    uint row = 4 * tg.x + sg, head = tg.y * dim;
-    uint offset = row * stride + head;
-    threadgroup float keys[32][96], values[32][96];
-    float3 query = 0.0f, acc = 0.0f;
-    for (uint i = 0; i < 3; ++i) {
-        uint c = lane + 32 * i;
-        if (row < tokens && c < dim) query[i] = q[offset + c];
+    uint row0 = 64 * tg.x, head = tg.y * dim;
+    threadgroup float kv[64 * 72], scores[64 * 32];
+    threadgroup float *tile = scores + sg * 16 * 32;
+    if (tid < 64) scores[tid] = float(tid / 8);
+    for (uint i = tid; i < 64 * 72; i += 128) {
+        uint row = row0 + i / 72, c = i % 72;
+        kv[i] = row < tokens && c < dim ? q[row * stride + head + c] : 0.0f;
     }
-    float scale = rsqrt(float(dim)), peak = -INFINITY, mass = 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_float8x8 ramp, query[2][9], acc[2][9];
+    simdgroup_load(ramp, scores, 8);
+    uint2 rows = uint2(omni_vision_elements(ramp));
+    omni_vision_unroll for (uint i = 0; i < 2; ++i) {
+        omni_vision_unroll for (uint c = 0; c < 9; ++c) {
+            simdgroup_load(query[i][c], kv + (16*sg + 8*i)*72 + 8*c, 72);
+            acc[i][c] = make_filled_simdgroup_matrix<float,8,8>(0.0f);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Lanes 0..15 retain one running maximum and mass per query.
+    float peak = -INFINITY, mass = 0.0f, scale = rsqrt(float(dim));
     for (uint base = 0; base < tokens; base += 32) {
-        uint count = min(32u, tokens - base);
-        for (uint i = tid; i < count * 96; i += 128) {
-            uint j = i / 96, c = i % 96, idx = (base + j) * stride + head + c;
-            keys[j][c] = c < dim ? k[idx] : 0.0f;
-            values[j][c] = c < dim ? v[idx] : 0.0f;
+        for (uint i = tid; i < 32 * 72; i += 128) {
+            uint row = base + i / 72, c = i % 72, idx = row * stride + head + c;
+            bool valid = row < tokens && c < dim;
+            kv[i] = valid ? k[idx] : 0.0f;
+            kv[32*72 + i] = valid ? v[idx] : 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (row < tokens) {
-            float score = -INFINITY;
-            for (uint j = 0; j < count; ++j) {
-                float3 key(keys[j][lane], keys[j][lane + 32], keys[j][lane + 64]);
-                float s = simd_sum(dot(query, key)) * scale;
-                if (j == lane) score = s;
+        omni_vision_unroll for (uint j = 0; j < 4; ++j) {
+            simdgroup_float8x8 dots[2];
+            omni_vision_unroll for (uint i = 0; i < 2; ++i) dots[i] = make_filled_simdgroup_matrix<float,8,8>(0.0f);
+            omni_vision_unroll for (uint c = 0; c < 9; ++c) {
+                simdgroup_float8x8 key;
+                simdgroup_load(key, kv + 8*j*72 + 8*c, 72, ulong2(0), true);
+                omni_vision_unroll for (uint i = 0; i < 2; ++i)
+                    simdgroup_multiply_accumulate(dots[i], query[i][c], key, dots[i]);
             }
-            float next = max(peak, simd_max(score));
-            float factor = exp(peak - next);
-            float prob = lane < count ? exp(score - next) : 0.0f;
-            acc *= factor;
-            mass = mass * factor + simd_sum(prob);
-            peak = next;
-            for (uint j = 0; j < count; ++j) {
-                float3 val(values[j][lane], values[j][lane + 32], values[j][lane + 64]);
-                acc += simd_broadcast(prob, j) * val;
+            omni_vision_unroll for (uint i = 0; i < 2; ++i) simdgroup_store(dots[i], tile + 8*i*32 + 8*j, 32);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        float factor = 0.0f;
+        omni_vision_unroll for (uint r = 0; r < 16; ++r) {
+            float score = base + lane < tokens ? tile[r*32 + lane] * scale : -INFINITY;
+            float old = simd_broadcast(peak, r), next = max(old, simd_max(score));
+            float prob = exp(score - next), sum = simd_sum(prob);
+            tile[r*32 + lane] = prob;
+            if (lane == r) {
+                factor = exp(old - next);
+                mass = mass * factor + sum;
+                peak = next;
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_float8x8 probs[2][4];
+        omni_vision_unroll for (uint i = 0; i < 2; ++i) {
+            float2 f(simd_shuffle(factor, rows.x + 8*i), simd_shuffle(factor, rows.y + 8*i));
+            omni_vision_unroll for (uint c = 0; c < 9; ++c) omni_vision_scale(acc[i][c], f);
+            omni_vision_unroll for (uint j = 0; j < 4; ++j) simdgroup_load(probs[i][j], tile + 8*i*32 + 8*j, 32);
+        }
+        omni_vision_unroll for (uint j = 0; j < 4; ++j) {
+            omni_vision_unroll for (uint c = 0; c < 9; ++c) {
+                simdgroup_float8x8 val;
+                simdgroup_load(val, kv + (32 + 8*j)*72 + 8*c, 72);
+                omni_vision_unroll for (uint i = 0; i < 2; ++i)
+                    simdgroup_multiply_accumulate(acc[i][c], probs[i][j], val, acc[i][c]);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (row < tokens) {
-        for (uint i = 0; i < 3; ++i) {
-            uint c = lane + 32 * i;
-            if (c < dim) output[offset + c] = acc[i] / mass;
+    omni_vision_unroll for (uint i = 0; i < 2; ++i) {
+        float2 inv = 1.0f / float2(simd_shuffle(mass, rows.x + 8*i), simd_shuffle(mass, rows.y + 8*i));
+        omni_vision_unroll for (uint c = 0; c < 9; ++c) {
+            omni_vision_scale(acc[i][c], inv);
+            simdgroup_store(acc[i][c], kv + (16*sg + 8*i)*72 + 8*c, 72);
         }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < 64 * 72; i += 128) {
+        uint row = row0 + i / 72, c = i % 72;
+        if (row < tokens && c < dim) output[row * stride + head + c] = kv[i];
     }
 }
+
+#undef omni_vision_unroll
 
 // Top left, top right, bottom left, bottom right in the original raster.
 static inline uint4 omni_vision_window_tokens(uint window, uint width) {
