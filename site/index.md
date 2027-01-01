@@ -26,7 +26,7 @@ Run `blood-fall connect all --dry-run` to preview client changes. Run `blood-fal
 
 ## Verified Benchmarks
 
-Bloodfall ranked #1 on Realtime-Bench 1.5 with 66.7% Pass@1 (30/45 across three runs), 100% Work, 93.3% Web and 53.3% Pass^3. On an Apple M5 Max, local measurements included 36 ms screen capture, 41.6 ms warm Qwen3-ASR transcription, a 33.8 ns reflex match and an 88 µs Metal HUD update.
+Bloodfall ranked #1 on Realtime-Bench 1.5 with 66.7% Pass@1 (30/45 across three runs), 100% Work, 93.3% Web and 53.3% Pass^3. On an Apple M5 Max, local Pure Blood Metal measurements include 132.5 tok/s on a 35B MoE backbone (12/12 interleaved wins vs. `llama-bench` with zero external server), 19.7 ms Metal 4 27-layer vision (35.9 TFLOPS), 211 ms offline `--local` multimodal turns, 6.1x real-time 24 kHz neural speech, 36 ms screen capture, 41.6 ms warm Qwen3-ASR transcription, a 33.8 ns reflex match, an 88 µs Metal HUD update, and 2,515 native tests.
 
 ## Supported Languages (30)
 
