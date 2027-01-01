@@ -1,0 +1,385 @@
+namespace fall.macos
+
+test "hybrid_moe_gate_real_35b" {
+    provide { std.sys.Host } {
+        let path = std.sys.Env.var("BLOODFALL_MINICPM_GGUF") ?? ""
+        if path.is_empty() {
+            let message = "SKIPPED hybrid_moe_gate_real_35b (set BLOODFALL_MINICPM_GGUF=/path/to/MiniCPM-o-5_5-Q4_K_M.gguf)"
+            std.sys.Stdio.eprintln(message)
+            std.r#test.skip(message)
+            return
+        }
+        let (header, length) = hybrid_moe_gate_manifest("")
+        let .Ok(expected) = fall.core.gguf_parse_prefix_kquant_stream(header, length) else { assert false; return }
+        provide { std.Unsafe } { provide { MetalSystem } { hybrid_moe_gate_real(path, expected)? } }
+    }
+}
+
+test "hybrid_moe_gate_synthetic_forced_and_decode" {
+    provide { std.Unsafe } { provide { std.sys.Host, MetalSystem } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("forced.gguf")?
+        hybrid_moe_write_synthetic_gguf(path)?
+        let gpu = MetalGpu.open("kernel void noop() {}")?
+        defer gpu.close()
+        let model = HybridMoeModel.open(gpu, path, 1048576)?
+        defer model.release()
+        let HybridMoeBackbone { state: metal } = hybrid_moe_backbone_from_model(gpu, model, 10)?
+        defer metal.release()
+        assert hybrid_moe_gate_forced(model, mut metal, [3, 17])? >= 0.9999
+        assert metal.kv_len(3) == 2
+        assert hybrid_moe_gate_decode(mut metal)? > 0.0 && metal.kv_len(3) == 10
+    } }
+}
+
+test "hybrid_moe_gate_733_header_only" {
+    let (header, length) = hybrid_moe_gate_manifest("")
+    assert header.len() < 65536 && length - header.len() == 21155338368
+    let .Ok(file) = fall.core.gguf_parse_prefix_kquant_stream(header, length) else { assert false; return }
+    assert file.tensor_count() == 733
+    // The plan accepts several K-quant layouts. G0 must also catch a
+    // structurally valid checkpoint with the wrong quantization recipe.
+    let (variant, variant_length) = hybrid_moe_gate_manifest("", true)
+    let .Ok(other) = fall.core.gguf_parse_prefix_kquant_stream(variant, variant_length) else { assert false; return }
+    assert fall.core.HybridMoeModelPlan.build(other, variant_length, variant_length) is .Ok(_)
+    assert hybrid_moe_gate_descriptors(other, file) is .Err(_)
+    let .Ok(c) = fall.core.HybridMoeConfig.parse(file) else { assert false; return }
+    assert c.block_count == 40 && c.full_attention_interval == 4 && c.context_length == 262144
+    assert c.embedding_length == 2048 && c.expert_count == 256 && c.expert_used_count == 8
+    assert c.rope_dimension_sections == (11, 11, 10) && c.rope_dimension_count == 64
+    let .Ok(plan) = fall.core.HybridMoeModelPlan.build(file, length, length) else { assert false; return }
+    assert plan.refs.len() == 733 && plan.layers.len() == 40
+    let full = 0u64
+    for i in 0u64..40 {
+        assert plan.layers[i].full == (i % 4 == 3)
+        if plan.layers[i].full { full += 1 }
+    }
+    assert full == 10 && plan.layers.len() - full == 30
+    let fp = 0u64
+    let q4 = 0u64
+    let q6 = 0u64
+    let end = header.len()
+    for ref in plan.refs {
+        assert ref.file_offset == end && ref.offset == end && ref.segment == 0
+        end += ref.byte_len
+        if ref.dtype == fall.core.GGUF_TYPE_F32 { fp += 1 }
+        if ref.dtype == fall.core.GGUF_TYPE_Q4_K { q4 += 1 }
+        if ref.dtype == fall.core.GGUF_TYPE_Q6_K { q6 += 1 }
+    }
+    assert end == length && fp == 301 && q4 == 371 && q6 == 61
+    // A disjoint split through a tensor must fail. Overlap must bind the
+    // *whole* tensor in one window, with the correct segment-local offset.
+    let window = 1073741824u64
+    let bases: Vec<u64> = []
+    let base = 0u64
+    while base < length { bases.push(base); base += window }
+    assert fall.core.HybridMoeModelPlan.build_mapped(file, length, window, bases) is .Err(_)
+    bases.truncate(0)
+    base = 0
+    while base < length { bases.push(base); base += window / 2 }
+    let .Ok(split) = fall.core.HybridMoeModelPlan.build_mapped(file, length, window, bases) else { assert false; return }
+    assert split.refs.len() == 733
+    for i in 0..split.refs.len() {
+        let ref = split.refs[i]
+        assert ref.offset + ref.byte_len <= window && ref.byte_len == plan.refs[i].byte_len
+        assert bases[ref.segment] + ref.offset == plan.refs[i].file_offset
+    }
+    assert fall.core.HybridMoeModelPlan.build(file, length - 1, length) is .Err(_)
+}
+
+test "hybrid_moe_gate_nextn_allowlist" {
+    for extra in ["blk.0.nextn.enorm.weight", "blk.0.other.nextn.enorm.weight"] {
+        let (header, length) = hybrid_moe_gate_manifest(extra)
+        let .Ok(file) = fall.core.gguf_parse_prefix_kquant_stream(header, length) else { assert false; return }
+        assert file.tensor_count() == 734
+        let result = fall.core.HybridMoeModelPlan.build(file, length, length)
+        if extra == "blk.0.nextn.enorm.weight" {
+            let .Ok(plan) = result else { assert false; return }
+            assert plan.refs.len() == 733
+        } else { assert result is .Err(_) }
+    }
+}
+
+// MiniCPM-o-5_5-Q4_K_M: encode the model metadata and descriptors only.
+// Deliberately omit the tokenizer tables and dense feed_forward_length.
+priv fn hybrid_moe_gate_manifest(extra: str, wrong_output: bool = false) -> (Vec<u8>, u64) {
+    let header: Vec<u8> = [71, 71, 85, 70, 3, 0, 0, 0]
+    header.push_u64_le(if extra.is_empty() { 733u64 } else { 734u64 })
+    header.push_u64_le(24)
+    hybrid_moe_cfg_text(mut header, "general.architecture")
+    header.push_u32_le(8)
+    hybrid_moe_cfg_text(mut header, "qwen35moe")
+    for (key, value) in [("general.quantization_version", 2u32), ("general.file_type", 15u32)] {
+        hybrid_moe_cfg_text(mut header, key)
+        header.push_u32_le(4)
+        header.push_u32_le(value)
+    }
+    for (key, value) in [("block_count", 40u32), ("context_length", 262144u32), ("embedding_length", 2048u32),
+        ("expert_count", 256u32), ("expert_used_count", 8u32), ("expert_feed_forward_length", 512u32),
+        ("expert_shared_feed_forward_length", 512u32), ("full_attention_interval", 4u32),
+        ("attention.head_count", 16u32), ("attention.head_count_kv", 2u32),
+        ("attention.key_length", 256u32), ("attention.value_length", 256u32), ("rope.dimension_count", 64u32),
+        ("ssm.conv_kernel", 4u32), ("ssm.inner_size", 4096u32), ("ssm.state_size", 128u32),
+        ("ssm.time_step_rank", 32u32), ("ssm.group_count", 16u32)] {
+        hybrid_moe_cfg_word(mut header, key, value)
+    }
+    for (key, value) in [("attention.layer_norm_rms_epsilon", 1e-6f32), ("rope.freq_base", 10000000.0f32)] {
+        hybrid_moe_cfg_text(mut header, "qwen35moe.$key")
+        header.push_u32_le(6)
+        header.push_u32_le(value.to_bits())
+    }
+    hybrid_moe_cfg_text(mut header, "qwen35moe.rope.dimension_sections")
+    header.push_u32_le(9)
+    header.push_u32_le(fall.core.GGUF_TYPE_INT32)
+    header.push_u64_le(4)
+    for section in [11u32, 11u32, 10u32, 0u32] { header.push_u32_le(section) }
+    let f = HybridMoeGateHeader { header: move header, offset: 0 }
+    let fp = fall.core.GGUF_TYPE_F32
+    let q4 = fall.core.GGUF_TYPE_Q4_K
+    let q6 = fall.core.GGUF_TYPE_Q6_K
+    f.tensor("output.weight", if wrong_output { q4 } else { q6 }, [2048, 248168])
+    f.tensor("output_norm.weight", fp, [2048])
+    f.tensor("token_embd.weight", q4, [2048, 248168])
+    for i in 0u64..40 {
+        let b = "blk.$i"
+        // Q4_K_M promotes V (packed QKV on recurrent blocks) and both
+        // down projections in the outer eighths and every third middle block.
+        let mixed = if i < 5 || i >= 35 || i % 3 == 1 { q6 } else { q4 }
+        f.tensor("$b.attn_norm.weight", fp, [2048])
+        f.tensor("$b.post_attention_norm.weight", fp, [2048])
+        f.tensor("$b.ffn_gate_inp.weight", fp, [2048, 256])
+        f.tensor("$b.ffn_gate_exps.weight", q4, [2048, 512, 256])
+        f.tensor("$b.ffn_up_exps.weight", q4, [2048, 512, 256])
+        f.tensor("$b.ffn_down_exps.weight", mixed, [512, 2048, 256])
+        f.tensor("$b.ffn_gate_inp_shexp.weight", fp, [2048])
+        f.tensor("$b.ffn_gate_shexp.weight", q4, [2048, 512])
+        f.tensor("$b.ffn_up_shexp.weight", q4, [2048, 512])
+        f.tensor("$b.ffn_down_shexp.weight", mixed, [512, 2048])
+        if i % 4 == 3 {
+            f.tensor("$b.attn_q.weight", q4, [2048, 8192])
+            f.tensor("$b.attn_k.weight", q4, [2048, 512])
+            f.tensor("$b.attn_v.weight", mixed, [2048, 512])
+            f.tensor("$b.attn_output.weight", q4, [4096, 2048])
+            f.tensor("$b.attn_q_norm.weight", fp, [256])
+            f.tensor("$b.attn_k_norm.weight", fp, [256])
+        } else {
+            f.tensor("$b.attn_qkv.weight", mixed, [2048, 8192])
+            f.tensor("$b.attn_gate.weight", q4, [2048, 4096])
+            f.tensor("$b.ssm_conv1d.weight", fp, [4, 8192])
+            f.tensor("$b.ssm_dt.bias", fp, [32])
+            f.tensor("$b.ssm_a", fp, [32])
+            f.tensor("$b.ssm_alpha.weight", q4, [2048, 32])
+            f.tensor("$b.ssm_beta.weight", q4, [2048, 32])
+            f.tensor("$b.ssm_norm.weight", fp, [128])
+            f.tensor("$b.ssm_out.weight", q4, [4096, 2048])
+        }
+    }
+    if !extra.is_empty() { f.tensor(extra, fp, [2048]) }
+    while f.header.len() % 32 != 0 { f.header.push(0) }
+    let length = f.header.len() + f.offset
+    (move f.header, length)
+}
+
+priv struct HybridMoeGateHeader {
+    header: Vec<u8>
+    offset: u64
+}
+
+priv fn HybridMoeGateHeader.tensor(mut f: HybridMoeGateHeader, name: str, dtype: u32, dims: [u64]) {
+    hybrid_moe_cfg_text(mut f.header, name)
+    f.header.push_u32_le(dims.len().to_u32())
+    let n = 1u64
+    for d in dims { f.header.push_u64_le(d); n *= d }
+    f.header.push_u32_le(dtype)
+    f.header.push_u64_le(f.offset)
+    let bytes = fall.core.gguf_tensor_bytes_kquant(dtype, n) ?? 0u64
+    assert bytes > 0 && bytes % 32 == 0
+    f.offset += bytes
+}
+
+// A fixed worker transcript, not another implementation of duplex_slot_step.
+// The controller is optional only because fall.core currently seals construction.
+priv struct HybridMoeGateTrace {
+    controller: Vec<fall.core.DuplexSlot>
+    wire: u64 = 0
+    epoch: u64 = 1
+}
+
+priv fn HybridMoeGateTrace.expect(mut t: HybridMoeGateTrace, event: fall.core.DuplexSlotEvent, expected: fall.core.DuplexSlotEffect) {
+    if !t.controller.is_empty() { assert fall.core.duplex_slot_step(mut t.controller[0], event) == expected }
+}
+
+priv fn HybridMoeGateTrace.complete(mut t: HybridMoeGateTrace, metal: HybridMoeBackboneState, expected: fall.core.DuplexSlotEffect) {
+    assert metal.pos == metal.kv_len(3) && metal.privacy_epoch == t.epoch
+    let event = fall.core.DuplexSlotEvent.Completed { slot_generation: t.epoch, seq: t.wire, context_tokens: metal.pos, taint: .Clean }
+    t.expect(event, expected)
+}
+
+priv fn HybridMoeGateTrace.capture(mut t: HybridMoeGateTrace, mut metal: HybridMoeBackboneState, turn: u64) needs { MetalSystem } fails { MetalError } {
+    let saved = metal.checkpoint(turn, t.epoch)?
+    assert saved == turn
+    let event = fall.core.DuplexSlotEvent.Checkpoint { slot_generation: t.epoch, after_seq: t.wire,
+        privacy_epoch: t.epoch, checkpoint_id: saved, heard_ms_mark: turn * 100,
+        retained_suffix_start: metal.pos - std.num.min(2u64, metal.pos) }
+    // First epoch pins 1. Restoring 11 retires 12/13; replay retires 14..16.
+    // Later epochs have no clean prefix and use four ordinary FIFO slots.
+    let drop = if (turn >= 5 && turn <= 13) || (turn >= 20 && turn <= 25) { turn - 3 }
+        else if turn == 16 { 11u64 }
+        else if (turn >= 30 && turn <= 40) || turn >= 45 { turn - 4 }
+        else { 0u64 }
+    if drop == 0 { t.expect(event, .Accepted) }
+    else {
+        t.expect(event, .DropCheckpoint { checkpoint_id: drop })
+        assert metal.checkpoint_label(drop) == .Some(drop)
+        assert metal.drop_checkpoint(drop) && !metal.restore(drop, t.epoch)?
+    }
+    let live = 0u64
+    for snapshot in metal.ring {
+        if snapshot.id == 0 { continue }
+        if !t.controller.is_empty() {
+            let cp = fall.core.duplex_slot_checkpoint(t.controller[0], snapshot.id) ?? fail MetalError { message: "Orphaned Metal checkpoint" }
+            assert cp.token_pos == snapshot.pos && cp.revision == snapshot.label_rev && cp.privacy_epoch == snapshot.privacy_epoch
+        }
+        live += 1
+    }
+    assert live <= 4 && metal.checkpoint_label(turn) == .Some(turn)
+    if !t.controller.is_empty() { assert live == fall.core.duplex_slot_count(t.controller[0]) }
+}
+
+priv fn HybridMoeGateTrace.purge(mut t: HybridMoeGateTrace, mut metal: HybridMoeBackboneState, mut history: Vec<u32>, prior: u64) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let generation = t.epoch
+    let seq = t.wire
+    let epoch = generation + 1
+    assert metal.checkpoint_label(prior) == .Some(prior) && history.len() == metal.pos
+    t.expect(.PrivacyAdvanced { privacy_epoch: epoch, deadline_ms: 1000 }, .PurgeWorker { privacy_epoch: epoch })
+    t.wire += 1
+    t.epoch = epoch
+    for slot in t.controller {
+        assert slot.slot_generation == epoch && slot.seq == 0 && slot.last_seq == seq + 1
+        assert fall.core.duplex_slot_count(slot) == 0 && slot.context_tokens == 0 && slot.revision == 0
+    }
+    t.expect(.PurgeAcked { privacy_epoch: epoch - 1 }, .Ignored)
+    t.expect(.Completed { slot_generation: generation, seq, context_tokens: 99, taint: .PrivateBlocked }, .Ignored)
+    // Seed both the live CPU sampler and the GPU allocations before the
+    // worker fence. Audit the actual saved CPU metadata, not just lookup.
+    metal.rng_state = 0xa5a5a5a5a5a5a5a5u64
+    // Scratch, one attention K/V pair and three recurrent layers with
+    // two live state/window pairs and five saved pairs apiece.
+    assert metal.writable_buffers().len() == 24 + 2 + 3 * 14
+    for buf in metal.writable_buffers() {
+        let poison = Vec.filled(buf.length, 0xa5u8)
+        buf.write(0, poison)?
+        assert hybrid_moe_read(buf)? == poison
+    }
+    metal.purge_privacy(epoch)?
+    for i in 0..history.len() { history[i] = 0 }
+    assert history == Vec.filled(history.len(), 0u32)
+    history.truncate(0)
+    assert metal.privacy_epoch == epoch && hybrid_moe_parity_zero(metal)?
+    for snapshot in metal.ring {
+        assert snapshot.id == 0 && snapshot.label_rev == 0 && snapshot.privacy_epoch == 0
+        assert snapshot.pos == 0 && snapshot.committed_len == 0 && snapshot.rng_state == 0
+    }
+    assert !metal.restore(prior, epoch - 1)? && !metal.restore(prior, epoch)?
+    t.expect(.PurgeAcked { privacy_epoch: epoch }, .Accepted)
+    for slot in t.controller { assert slot.phase == .Idle && slot.taint == .UntrustedAudio && slot.last_seq == seq + 1 }
+}
+
+test "hybrid_moe_gate_50_turn_metal_soak" {
+    provide { std.Unsafe } { provide { std.sys.Host, MetalSystem } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("soak.gguf")?
+        hybrid_moe_write_synthetic_gguf(path)?
+        let gpu = MetalGpu.open("kernel void noop() {}")?
+        defer gpu.close()
+        let model = HybridMoeModel.open(gpu, path, 1048576)?
+        defer model.release()
+        let HybridMoeBackbone { state: metal } = hybrid_moe_backbone_from_model(gpu, model, 25)?
+        defer metal.release()
+        std.sys.Stdio.eprintln("SKIPPED hybrid_moe_gate_live_duplex_slot (fall.core.DuplexSlot has no public constructor)")
+        hybrid_moe_gate_soak(gpu, model, mut metal, .None)?
+    } }
+}
+
+priv fn HybridMoeGateTrace.barge(mut t: HybridMoeGateTrace, mut metal: HybridMoeBackboneState, mut history: Vec<u32>) needs { MetalSystem } fails { MetalError } {
+    t.wire += 1
+    t.expect(.BargeIn { heard_ms: 1199 }, .RestoreCheckpoint { slot_generation: 1, seq: t.wire, checkpoint_id: 11 })
+    t.expect(.Completed { slot_generation: 1, seq: t.wire - 1, context_tokens: 23, taint: .PrivateBlocked }, .Ignored)
+    assert metal.restore(11, 1)? && metal.pos == 21
+    history.truncate(21)
+    for old in [12u64, 13u64] {
+        assert !metal.restore(old, 1)?
+        for slot in t.controller { assert fall.core.duplex_slot_checkpoint(slot, old) == .None }
+    }
+    t.complete(metal, .Accepted)
+    for slot in t.controller { assert slot.revision == 11 && slot.context_tokens == 21 && slot.taint == .UntrustedAudio }
+}
+
+priv fn HybridMoeGateTrace.rollover(mut t: HybridMoeGateTrace, gpu: MetalGpu, model: HybridMoeModel, mut metal: HybridMoeBackboneState, mut history: Vec<u32>) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    t.complete(metal, .ReplayRetainedSuffix { slot_generation: 1, seq: t.wire + 1, checkpoint_id: 1, retained_suffix_start: 22 })
+    t.wire += 1
+    assert metal.pos == 25 && metal.restore(1, 1)?
+    assert metal.pos == 11 && metal.kv_len(3) == 11
+    let replay = metal.prefill_tokens(history[22..25])?
+    // Independent cold decode excludes both the abandoned branch and the evicted middle.
+    let HybridMoeBackbone { state: cold } = hybrid_moe_backbone_from_model(gpu, model, 25)?
+    defer cold.release()
+    let expected = cold.prefill_tokens([51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 15, 16, 17])?
+    assert hybrid_moe_parity_exact(replay, expected)
+    for i in 0u64..3 { history[11 + i] = history[22 + i] }
+    history.truncate(14)
+    for old in 14u64..17 { assert !metal.restore(old, 1)? }
+}
+
+// Pass a fresh core-owned slot to check every effect against this same trace.
+pub fn hybrid_moe_gate_soak(gpu: MetalGpu, model: HybridMoeModel, mut metal: HybridMoeBackboneState, move controller: Option<fall.core.DuplexSlot>) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let t = HybridMoeGateTrace { controller: [] }
+    if controller is .Some(slot) {
+        slot.rollover_threshold = 25
+        t.controller.push(move slot)
+    }
+    let history: Vec<u32> = []
+    for turn in 1u64..51 {
+        let taint = if turn == 1 { fall.core.DuplexTaint.Clean } else { fall.core.DuplexTaint.UntrustedAudio }
+        t.wire += 1
+        let generation = t.epoch
+        t.expect(.Submit { revision: turn, taint }, .Run { phase: .Ingest, slot_generation: generation, seq: t.wire })
+        if turn == 26 || turn == 41 {
+            t.expect(.Completed { slot_generation: generation - 1, seq: t.wire, context_tokens: 99, taint: .PrivateBlocked }, .Ignored)
+            assert metal.pos == 0
+        }
+        let token = turn.to_u32()
+        if turn == 1 {
+            for id in 51u32..62u32 { history.push(id) }
+            let _ = metal.prefill_tokens(history)?
+        } else {
+            history.push(token)
+            let logits = metal.step_token(token)?
+            assert logits.len() == model.plan.token_embd.d1
+            for value in logits { assert value.is_finite() }
+        }
+        assert metal.pos == history.len()
+        if turn == 17 { t.rollover(gpu, model, mut metal, mut history)? }
+        for phase in [fall.core.DuplexSlotPhase.Decide, fall.core.DuplexSlotPhase.Speak, fall.core.DuplexSlotPhase.Commit] {
+            t.complete(metal, .Run { phase, slot_generation: generation, seq: t.wire + 1 })
+            t.wire += 1
+            if phase == .Decide && turn == 17 {
+                t.expect(.ToolProposal { slot_generation: generation, seq: t.wire, call_id: turn }, .ProposeTool { call_id: turn, tainted: true })
+                for slot in t.controller { assert slot.taint == .UntrustedAudio && fall.core.duplex_slot_count(slot) == 1 }
+            }
+        }
+        t.complete(metal, .Accepted)
+        for slot in t.controller {
+            assert slot.phase == .Idle && slot.seq == 0 && slot.last_seq == t.wire
+            assert slot.context_tokens == history.len() && slot.revision == turn && slot.taint == taint
+        }
+        t.capture(mut metal, turn)?
+        if turn <= 25 { assert metal.checkpoint_label(1) == .Some(1) }
+        if turn == 13 { t.barge(mut metal, mut history)? }
+        if turn == 25 || turn == 40 { t.purge(mut metal, mut history, turn)? }
+    }
+    assert t.wire == 204 && t.epoch == 3
+    assert metal.pos == 10 && metal.kv_len(3) == 10 && metal.checkpoint_label(50) == .Some(50)
+}
