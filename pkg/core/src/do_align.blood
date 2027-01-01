@@ -47,21 +47,30 @@ priv struct AlignPose {
     priv captured_ms: u64 = 0
 }
 
+@derive(Copy, Eq)
+priv enum AlignMode { Unknown, Discrete, Continuous }
+
 priv struct DoAlign {
     priv epoch: u64
     priv me_seen: u64
+    priv me_id: u64 = 0
+    priv me_proto: VisualObject = VisualObject {}
     priv last_capture: Option<u64> = .None
     priv aligned_frames: u64 = 0
     priv target_id: u64 = 0
     priv pending: Option<AlignPose> = .None
     priv sent_ms: u64 = 0
+    priv sent_hold_ms: u64 = 0
     priv delivery_ms: u64 = 0
     priv latency_ms: u64 = 0
     priv misses: u64 = 0
     priv direction_misses: u64 = 0
     priv probe_start: Option<AlignPose> = .None
     priv probe_steps: u64 = 0
-    // Signed displacement of one POS pulse, in grid units or radians.
+    priv probe_hold_ms: u64 = 0
+    priv mode: AlignMode = .Unknown
+    priv rate: f64 = 0.0
+    // Signed tap displacement, or the minimum hold step for polling games.
     priv gain: f64 = 0.0
     priv pivot: Option<Point> = .None
     priv centre_pivot: bool = false
@@ -80,7 +89,7 @@ priv struct DoAlign {
     priv unavailable_since: Option<u64> = .None
 }
 
-priv enum AlignDecision { Idle, Pulse { positive: bool, pose: AlignPose }, Aligned, Stop(str) }
+priv enum AlignDecision { Idle, Pulse { positive: bool, hold_ms: u64, pose: AlignPose }, Aligned, Stop(str) }
 
 // Stay inside the component containing the track's actual mask anchor.
 // A second same-color sprite inside the bbox must not skew the axis.
@@ -138,8 +147,8 @@ priv fn align_pose(t: ObjectTracker, me: VisualObject, axis: AlignAxis) -> Optio
     .Some(AlignPose { center: Point { x: me.x, y: me.y }, value, velocity, captured_ms: t.prev_ms })
 }
 
-priv fn align_merged(me: VisualObject, shown: ObjectSnapshot, angular: bool) -> bool needs {} {
-    let .Some(old) = do_shown(shown, me.id) else { return true }
+priv fn align_merged(me: VisualObject, shown: ObjectSnapshot, angular: bool, proto: Option<VisualObject> = .None) -> bool needs {} {
+    let old = proto ?? do_shown(shown, me.id) ?? return true
     // Rotation changes the axis-aligned box area, not the length of the bar.
     let span = if angular { obj_distance(me.w, me.h).sqrt() } else { me.w * me.h }
     let base = if angular { obj_distance(old.w, old.h).sqrt() } else { old.w * old.h }
@@ -167,11 +176,11 @@ priv fn align_pivot(a: AlignPose, b: AlignPose, t: ObjectTracker) -> Option<Poin
 
 priv fn align_bind(spec: DoAlignSpec, t: ObjectTracker, shown: ObjectSnapshot, mapper: CoordinateMapper, now: u64) -> Result<DoAlign, str> needs {} {
     if t.epoch != shown.epoch || t.cut_recovering || t.view != shown.view { return .Err("scene_cut") }
-    if do_shown(shown, spec.me).is_none() { return .Err("me_lost") }
-    let me = do_current(t, spec.me, now) ?? return .Err("me_lost")
-    if align_merged(me, shown, spec.axis == .Angle) { return .Err("me_merged") }
-    let target = do_live_target(spec.target, t, shown, mapper, now, spec.me)?
-    .Ok(DoAlign { epoch: t.epoch, me_seen: now, target_id: target.id })
+    let me = do_bind_actor(t, shown, spec.me, now)?
+    let proto = do_shown(shown, spec.me) ?? return .Err("me_lost:no_shown")
+    if align_merged(me, shown, spec.axis == .Angle, .Some(proto.clone())) { return .Err("me_merged") }
+    let target = do_live_target(spec.target, t, shown, mapper, now, me.id)?
+    .Ok(DoAlign { epoch: t.epoch, me_seen: now, me_id: me.id, me_proto: move proto, target_id: target.id })
 }
 
 priv fn align_error(s: DoAlign, axis: AlignAxis, pose: AlignPose, target: VisualObject, t: ObjectTracker) -> Option<f64> needs {} {
@@ -194,18 +203,23 @@ priv fn align_error(s: DoAlign, axis: AlignAxis, pose: AlignPose, target: Visual
     .Some(align_delta(angle - directed))
 }
 
-priv fn align_sent(mut s: DoAlign, pose: AlignPose, positive: bool, delivered_ms: u64, duration_ms: u64) needs {} {
+priv fn align_sent(mut s: DoAlign, pose: AlignPose, positive: bool, delivered_ms: u64, duration_ms: u64, hold_ms: u64 = 0) needs {} {
     if s.sent_pos != positive { s.direction_misses = 0 }
     s.sent_pos = positive
     s.pending = .Some(pose)
     s.sent_ms = delivered_ms
-    s.delivery_ms = duration_ms
+    s.sent_hold_ms = hold_ms
+    s.delivery_ms = duration_ms - std.num.min(duration_ms, hold_ms)
+    if pose.half_length > 0.0 && s.pivot.is_none() { s.probe_hold_ms += hold_ms }
     s.aligned_frames = 0
 }
 
 priv fn align_reset_probe(mut s: DoAlign) needs {} {
     s.probe_start = .None
     s.probe_steps = 0
+    s.probe_hold_ms = 0
+    s.mode = .Unknown
+    s.rate = 0.0
     s.gain = 0.0
     s.gain_samples = 0
     s.contradictions = 0
@@ -240,29 +254,40 @@ priv fn align_calibrate(mut s: DoAlign, prior: AlignPose, pose: AlignPose, angul
         return .None
     }
     s.contradictions = 0
+    if s.sent_hold_ms > 0 {
+        if s.mode == .Unknown {
+            s.mode = if sample.abs() <= 1.25 * s.gain.abs() { .Discrete } else { .Continuous }
+        }
+        if s.mode == .Continuous {
+            s.rate = sample.abs() / s.sent_hold_ms.to_f64()
+            if s.gain_samples == 0 { s.gain = sample * 30.0 / s.sent_hold_ms.to_f64() }
+        }
+    } else {
+        s.gain_samples += 1
+        if s.gain_samples == 1 { s.gain = sample }
+        else { s.gain += (sample - s.gain) / s.gain_samples.to_f64() }
+    }
     if angular && s.pivot.is_none() {
         let base = s.probe_start ?? prior
         s.probe_start = .Some(base)
         s.probe_steps += 1
         let rotation = align_axis_delta(pose.value - base.value)
         if rotation.abs() < 0.2 {
-            if s.probe_steps >= 8 { return .Some("pivot_unstable") }
+            if s.probe_steps >= 12 || s.probe_hold_ms >= 600 || (s.probe_hold_ms == 0 && s.probe_steps >= 8) { return .Some("pivot_unstable") }
             return .None
         }
         let .Some(pivot) = align_pivot(base, pose, t) else { return .Some("pivot_unstable") }
         s.pivot = .Some(pivot)
         s.centre_pivot = obj_distance(pose.center.x - pivot.x, pose.center.y - pivot.y).sqrt() < 0.25 * pose.half_length
-        s.gain = (if s.sent_pos { rotation } else { -rotation }) / s.probe_steps.to_f64()
-        s.gain_samples = s.probe_steps
-    } else {
-        s.gain_samples += 1
-        s.gain += (sample - s.gain) / s.gain_samples.to_f64()
     }
     .None
 }
 
 priv fn align_ack(mut s: DoAlign, pose: AlignPose, angular: bool, t: ObjectTracker) -> Option<AlignDecision> needs {} {
     let minimum = if angular { 0.002 } else { 0.25 }
+    let release = s.sent_ms + s.sent_hold_ms
+    if s.pending.is_some() && t.prev_ms <= release { return .Some(.Idle) }
+    let settled = s.settling.is_some()
     if s.settling is .Some(last) {
         if align_change(last, pose, angular).abs() < minimum { s.quiet_frames += 1 } else { s.quiet_frames = 0 }
         if s.quiet_frames < 2 { s.settling = .Some(pose); return .Some(.Idle) }
@@ -270,7 +295,7 @@ priv fn align_ack(mut s: DoAlign, pose: AlignPose, angular: bool, t: ObjectTrack
         s.late_misses = 0
     }
     let .Some(prior) = s.pending else { return .None }
-    let elapsed = t.prev_ms - s.sent_ms
+    let elapsed = t.prev_ms - release
     let change = align_change(prior, pose, angular)
     if change.abs() < minimum {
         if elapsed < 150 { return .Some(.Idle) }
@@ -279,44 +304,53 @@ priv fn align_ack(mut s: DoAlign, pose: AlignPose, angular: bool, t: ObjectTrack
         s.misses += 1
         s.direction_misses += 1
         if s.misses >= 4 { return .Some(.Stop("probe_no_effect")) }
-        if s.gain == 0.0 && s.misses == 1 {
-            s.probe_pos = !s.probe_pos
-            align_reset_probe(mut s)
+        if angular && s.pivot.is_none() { s.probe_steps += 1 }
+        if s.gain != 0.0 && s.sent_hold_ms > 0 && s.mode == .Unknown { s.mode = .Discrete }
+        if s.gain == 0.0 {
+            s.probe_pos = s.misses % 2 == 0
         } else if angular && s.centre_pivot && !s.reversed && s.direction_misses >= 2 {
             s.detour = .Some(!s.sent_pos)
             s.reversed = true
         }
         return .None
     }
+    if !settled {
+        let late = elapsed > 150 || s.delivery_ms > 150 - elapsed
+        s.latency_ms = std.num.min(100u64, s.delivery_ms + elapsed)
+        if late || s.late_misses > 0 || s.sent_hold_ms > 0 {
+            // Retain the pre-hold pose through both quiet frames. A late tap,
+            // unlike a bounded hold, may include a previous missed pulse.
+            if late || s.sent_hold_ms == 0 {
+                s.pending = .None
+                s.misses = 0
+                s.direction_misses = 0
+                if s.gain == 0.0 { align_reset_probe(mut s) }
+            }
+            s.settling = .Some(pose)
+            s.quiet_frames = 0
+            s.prev_err = .None
+            s.settle_limit = 0.0
+            return .Some(.Idle)
+        }
+    }
     s.pending = .None
     s.misses = 0
     s.direction_misses = 0
-    // A late response may include two presses. Neither its gain nor its
-    // apparent arrival at the target is evidence until motion settles.
-    if s.late_misses > 0 || elapsed > 150 || s.delivery_ms > 150 - elapsed {
-        s.settling = .Some(pose)
-        s.quiet_frames = 0
-        s.prev_err = .None
-        s.settle_limit = 0.0
-        if s.gain == 0.0 { align_reset_probe(mut s) }
-        return .Some(.Idle)
-    }
-    s.latency_ms = std.num.min(100u64, s.delivery_ms + elapsed)
     if align_calibrate(mut s, prior, pose, angular, change, t) is .Some(reason) { return .Some(.Stop(reason.clone())) }
     .None
 }
 
 priv fn align_tick(mut s: DoAlign, spec: DoAlignSpec, t: ObjectTracker, shown: ObjectSnapshot, mapper: CoordinateMapper, now: u64) -> AlignDecision needs {} {
     if t.epoch != s.epoch || t.cut_recovering { return .Stop("scene_cut") }
-    let .Some(me) = do_current(t, spec.me, now) else {
+    let .Some(me) = do_current(t, s.me_id, now) else {
         s.aligned_frames = 0
         if now - s.me_seen > 300 { return .Stop("me_lost") }
         return .Idle
     }
     s.me_seen = now
     let angular = spec.axis == .Angle
-    if align_merged(me, shown, angular) { return .Stop("me_merged") }
-    let target = match move do_live_target(spec.target, t, shown, mapper, now, spec.me, s.target_id) {
+    if align_merged(me, shown, angular, .Some(s.me_proto.clone())) { return .Stop("me_merged") }
+    let target = match move do_live_target(spec.target, t, shown, mapper, now, s.me_id, s.target_id) {
         .Ok(o) => o,
         .Err(reason) => {
             if reason == "target_oob" { return .Stop(move reason) }
@@ -329,7 +363,7 @@ priv fn align_tick(mut s: DoAlign, spec: DoAlignSpec, t: ObjectTracker, shown: O
         s.prev_err = .None
         s.settle_limit = 0.0
     }
-    if s.last_capture == .Some(t.prev_ms) || (s.pending.is_some() && t.prev_ms <= s.sent_ms) {
+    if s.last_capture == .Some(t.prev_ms) || (s.pending.is_some() && t.prev_ms <= s.sent_ms + s.sent_hold_ms) {
         if s.unavailable_since is .Some(since) && now - since > 300 { return .Stop("no_axis") }
         return .Idle
     }
@@ -341,7 +375,14 @@ priv fn align_tick(mut s: DoAlign, spec: DoAlignSpec, t: ObjectTracker, shown: O
     if s.sent_ms == 0 { s.drift = pose.velocity }
     pose.velocity = s.drift
     if align_ack(mut s, pose, angular, t) is .Some(decision) { return move decision }
-    if angular && s.gain == 0.0 { return .Pulse { positive: s.probe_pos, pose } }
+    let hold_ms = if s.gain == 0.0 && s.misses >= 2 { 80u64 } else { 0u64 }
+    if angular && s.pivot.is_none() {
+        if s.mode == .Continuous || (s.mode == .Unknown && s.gain != 0.0 && s.gain.abs() < 0.025) {
+            hold_ms = if s.probe_hold_ms == 0 { 80 } else if s.probe_hold_ms == 80 { 120 } else { 160 }
+        }
+        if s.probe_steps >= 12 || s.probe_hold_ms + hold_ms > 600 { return .Stop("pivot_unstable") }
+        return .Pulse { positive: s.probe_pos, hold_ms, pose }
+    }
     let .Some(error) = align_error(s, spec.axis, pose, target, t) else { return .Stop("target_lost") }
     let half_step = s.gain.abs() * 0.5
     if angular && half_step > 0.05 && error.abs() > 0.05 { return .Stop("too_coarse") }
@@ -365,5 +406,12 @@ priv fn align_tick(mut s: DoAlign, spec: DoAlignSpec, t: ObjectTracker, shown: O
         if positive == direction { s.detour = .None }
         positive = direction
     }
-    .Pulse { positive, pose }
+    if s.mode == .Unknown && s.gain != 0.0 && error.abs() > 6.0 * s.gain.abs() {
+        hold_ms = 80
+    } else if s.mode == .Continuous && s.rate > 0.0 {
+        if error.abs() > 2.5 * s.gain.abs() {
+            hold_ms = std.num.clamp((0.8 * error.abs() / s.rate).to_u64(), 30, 160)
+        } else if s.gain_samples == 0 || s.misses >= 2 { hold_ms = 30 }
+    }
+    .Pulse { positive, hold_ms, pose }
 }
