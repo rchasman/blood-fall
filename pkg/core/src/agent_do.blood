@@ -1,0 +1,288 @@
+namespace fall.core
+
+@derive(Copy)
+priv struct DoTiming {
+    priv started: u64
+    priv prior_exec_ms: f64
+}
+
+priv fn agent_do_end(mut run: RunState, mut step: Step, timing: DoTiming, move samples: Vec<u64>, reason: str,
+    pitch: f64, completed: u64, move outcome: StepOutcome) -> StepOutcome needs { Clock, Trace } {
+    samples.sort_by(|a, b| if a < b { .Less } else if a > b { .Greater } else { .Equal })
+    let p95 = if samples.is_empty() { 0u64 } else { samples[(samples.len() * 95 - 1) / 100] }
+    step.trace.controller_ticks = samples.len()
+    step.trace.tick_p95_ms = p95
+    step.trace.stop = if reason.starts_with("reached ") { "goal_done" } else { reason.clone() }
+    let detail = if step.trace.controller == "route" { " pitch=$pitch completed=$completed" } else { "" }
+    let receipt = "do stop reason=$reason ticks=${samples.len()} p95_ms=$p95$detail inputs=${step.trace.inputs}"
+    let elapsed = Clock.now_ms() - timing.started
+    step.event.exec_ms = std.num.max(step.event.exec_ms, timing.prior_exec_ms + elapsed.to_f64())
+    run.rollup.control_ms += elapsed
+    if step.trace.stop != "goal_done" && step.trace.stop != "aligned" && step.trace.stop != "when_triggered" { step.trace.cause = step.trace.stop.clone() }
+    Trace.line(receipt)
+    step.actions.push(.Note(receipt.clone()))
+    run.transcript.receipt_ax = .None
+    run.transcript.receipt = receipt
+    if reason == "cancelled" { return .Interrupted }
+    outcome
+}
+
+priv enum DoActive { Watch, Route(DoRoute), Align(DoAlign) }
+priv enum DoFeedback { Turn(u64), Pulse { pose: AlignPose, positive: bool }, Finish(str) }
+priv enum DoOrder {
+    Idle
+    Stop(str)
+    Emit { action: Action, anchor: u64, feedback: DoFeedback }
+}
+
+priv fn do_condition_id(cond: DoCondition) -> u64 needs {} {
+    match cond { .Gone(id) | .Threshold { id, .. } => id, .Near { a, .. } => a }
+}
+
+priv fn do_condition(cond: DoCondition, t: ObjectTracker, mapper: CoordinateMapper, now: u64) -> bool needs {} {
+    let id = do_condition_id(cond)
+    let .Some(o) = do_current(t, id, now) else { return cond is .Gone(_) }
+    let .Some(a) = screen_to_picture(mapper, obj_screen(t.view, t.cols, t.rows, o.x, o.y)) else { return false }
+    match cond {
+        .Gone(_) => false,
+        .Near { b, pixels, .. } => {
+            let .Some(other) = do_current(t, b, now) else { return false }
+            let .Some(p) = screen_to_picture(mapper, obj_screen(t.view, t.cols, t.rows, other.x, other.y)) else { return false }
+            obj_distance(a.x - p.x, a.y - p.y) <= pixels * pixels
+        },
+        .Threshold { horizontal, greater, value, .. } => {
+            let position = if horizontal { a.x } else { a.y }
+            if greater { position > value } else { position < value }
+        },
+    }
+}
+
+@derive(Copy)
+priv struct DoGuardState {
+    priv last_ms: Option<u64> = .None
+    priv since_ms: u64 = 0
+    priv count: u64 = 0
+}
+
+priv fn do_held(mut state: DoGuardState, cond: DoCondition, matched: bool, captured: u64) -> bool needs {} {
+    if state.last_ms == .Some(captured) { return false }
+    state.last_ms = .Some(captured)
+    if !matched { state.count = 0; return false }
+    if state.count == 0 { state.since_ms = captured }
+    state.count += 1
+    if cond is .Gone(_) { return state.count >= 3 && captured - state.since_ms >= 100 }
+    state.count >= 2
+}
+
+priv fn do_watch(mut states: Vec<DoGuardState>, guards: Vec<DoGuard>, t: ObjectTracker, shown: ObjectSnapshot, mapper: CoordinateMapper, now: u64, latency: u64) -> DoOrder needs {} {
+    for i in 0..guards.len() {
+        let guard = guards[i]
+        let matched = do_condition(guard.condition, t, mapper, now)
+        if !do_held(mut states[i], guard.condition, matched, t.prev_ms) { continue }
+        let anchor = 0u64
+        let action: Action = match guard.effect {
+            .Stop => return .Stop("when_triggered"),
+            .Press(key) => .Key(key.clone()),
+            .Click(target) => {
+                if target is .Picture(pic) { .Click(.Point(pic)) } else {
+                    let .Ok(o) = do_live_target(target, t, shown, mapper, now, 0) else { return .Stop("target_lost") }
+                    let .Ok(pt) = objects_resolve_target(t, o.id, shown.epoch, now, latency) else { return .Stop("target_lost") }
+                    let .Some(pic) = screen_to_picture(mapper, pt) else { return .Stop("target_oob") }
+                    anchor = o.id
+                    .Click(.Point(pic))
+                }
+            },
+        }
+        return .Emit { action, anchor, feedback: .Finish("when_triggered") }
+    }
+    .Idle
+}
+
+priv fn do_start(program: DoProgram, t: ObjectTracker, shown: ObjectSnapshot, mapper: CoordinateMapper, now: u64) -> Result<DoActive, str> needs {} {
+    if t.epoch != shown.epoch || t.cut_recovering || t.view != shown.view { return .Err("scene_cut") }
+    for guard in program.guards {
+        let id = do_condition_id(guard.condition)
+        if do_shown(shown, id).is_none() || do_current(t, id, now).is_none() { return .Err("guard_lost") }
+        if guard.condition is .Near { b, .. } && (do_shown(shown, b).is_none() || do_current(t, b, now).is_none()) { return .Err("guard_lost") }
+        if do_condition(guard.condition, t, mapper, now) { return .Err("guard_already_true") }
+        if guard.effect is .Click(target) { let _ = do_live_target(target, t, shown, mapper, now, 0)? }
+    }
+    match program.driver {
+        .Watch => .Ok(.Watch),
+        .Route(spec) => .Ok(.Route(do_bind(spec, t, shown, mapper, now)?)),
+        .Align(spec) => .Ok(.Align(align_bind(spec, t, shown, mapper, now)?)),
+    }
+}
+
+// Guards take precedence over a steering pulse on the same observation. All
+// three program forms share the same admission, delivery and cancellation path.
+priv fn do_order(mut active: DoActive, mut states: Vec<DoGuardState>, program: DoProgram, t: ObjectTracker, shown: ObjectSnapshot, mapper: CoordinateMapper, now: u64, latency: u64) -> DoOrder needs {} {
+    if t.epoch != shown.epoch || t.cut_recovering || t.view != shown.view { return .Stop("scene_cut") }
+    if now < t.observed_ms || now - t.observed_ms > 150 { return .Stop("stale") }
+    let watch = do_watch(mut states, program.guards, t, shown, mapper, now, latency)
+    if !(watch is .Idle) { return move watch }
+    match move std.mem.replace(mut active, .Watch) {
+        .Watch => .Idle,
+        .Route(state) => {
+            let .Route(spec) = program.driver else { return .Stop("invalid_driver") }
+            let decision = do_tick(mut state, spec, t, now)
+            active = .Route(move state)
+            match move decision {
+                .Done(reason) | .Stop(reason) => .Stop(move reason),
+                .Idle => .Idle,
+                .Turn(d) => .Emit { action: .Key(spec.keys[d].clone()), anchor: spec.me, feedback: .Turn(d) },
+            }
+        },
+        .Align(state) => {
+            let .Align(spec) = program.driver else { return .Stop("invalid_driver") }
+            let decision = align_tick(mut state, spec, t, shown, mapper, now)
+            active = .Align(move state)
+            match move decision {
+                .Stop(reason) => .Stop(move reason),
+                .Idle => .Idle,
+                .Aligned => if spec.fire is .Some(key) {
+                    .Emit { action: .Key(key.clone()), anchor: spec.me, feedback: .Finish("aligned") }
+                } else { .Stop("aligned") },
+                .Pulse { positive, pose } => {
+                    let key = if positive { spec.pos.clone() } else { spec.neg.clone() }
+                    .Emit { action: .Key(move key), anchor: spec.me, feedback: .Pulse { pose, positive } }
+                },
+            }
+        },
+    }
+}
+
+priv fn do_delivered(mut active: DoActive, feedback: DoFeedback, out: ExecOutcome) needs {} {
+    match move std.mem.replace(mut active, .Watch) {
+        .Route(state) => {
+            if feedback is .Turn(dir) {
+                let keydown_ms = if out.duration_ms > 40.0 { out.duration_ms - 40.0 } else { 8.0 }
+                let delivery = if out.prompted { state.delivery_ms.to_f64() } else { keydown_ms }
+                do_sent(mut state, dir, out.delivered_ms, delivery)
+            }
+            active = .Route(move state)
+        },
+        .Align(state) => {
+            if feedback is .Pulse { pose, positive } { align_sent(mut state, pose, positive, out.delivered_ms, out.duration_ms.to_u64()) }
+            active = .Align(move state)
+        },
+        .Watch => {},
+    }
+}
+
+priv fn do_fence(run: RunState, timing: DoTiming, ttl: u64) -> Option<str> needs { AgentExecutor, Ui, Clock, Desktop } {
+    if agent_cancelled(run.auth.epochs) { return .Some("cancelled") }
+    let .Some(live) = Desktop.focused_context() else { return .Some("focus_lost") }
+    if prompt_focus_key(live) != run.object_focus { return .Some("focus_lost") }
+    if Clock.now_ms() - timing.started >= ttl || agent_expired(run) { return .Some("ttl") }
+    if agent_cancelled(run.auth.epochs) { return .Some("cancelled") }
+    .None
+}
+
+priv fn agent_run_do(mut run: RunState, mut step: Step, src: str) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
+    let timing = DoTiming { started: Clock.now_ms(), prior_exec_ms: step.event.exec_ms }
+    step.trace.controller = "do"
+    let .Ok(program) = do_parse(src) else { return agent_do_end(mut run, mut step, timing, [], "parse", 0.0, 0, .Look) }
+    step.trace.controller = match program.driver { .Watch => "when", .Route(_) => "route", .Align(_) => "align" }
+    let .Some(shown) = step.objects_snap else { return agent_do_end(mut run, mut step, timing, [], "no_handles", 0.0, 0, .Look) }
+    let .Some(frame) = step.frame else { return agent_do_end(mut run, mut step, timing, [], "no_frame", 0.0, 0, .Look) }
+    if !run.policy.unattended || !run.live_canvas_sensor || run.object_focus != prompt_focus_key(step.snap) ||
+        !scene_is_live_canvas(run, step.snap) || !frame.privacy_complete || frame.redacted_count != 0 || frame.width == 0 || frame.height == 0 {
+        return agent_do_end(mut run, mut step, timing, [], "not_ready", 0.0, 0, .Look)
+    }
+    let ready = policy_ready(mut run, mut step)
+    if !(ready is .Continue) {
+        let why = do_fence(run, timing, program.ttl_ms) ?? "not_ready"
+        return agent_do_end(mut run, mut step, timing, [], why, 0.0, 0, move ready)
+    }
+    let bound_tick = agent_canvas_tick(mut run, shown.view, timing.started)
+    if !bound_tick {
+        // Brief fail-closed grace when a preceding key in the same batch invalidated the stream frame.
+        let grace_end = timing.started + std.num.min(180, program.ttl_ms)
+        while !bound_tick && Clock.now_ms() < grace_end {
+            if do_fence(run, timing, program.ttl_ms) is .Some(why) {
+                return agent_do_end(mut run, mut step, timing, [], why, 0.0, 0, .Look)
+            }
+            Clock.sleep_ms(15)
+            bound_tick = agent_canvas_tick(mut run, shown.view, Clock.now_ms())
+        }
+    }
+    if !bound_tick { return agent_do_end(mut run, mut step, timing, [], "sensor_unavailable", 0.0, 0, .Look) }
+    let mapper = frame.mapper()
+    let active = match move do_start(program, run.objects, shown, mapper, Clock.now_ms()) {
+        .Ok(bound) => bound,
+        .Err(reason) => return agent_do_end(mut run, mut step, timing, [], reason, 0.0, 0, .Look),
+    }
+    if run.mode == .DryRun || run.mode == .Guide { return agent_do_end(mut run, mut step, timing, [], "dry_run", 0.0, 0, .Look) }
+    run.turn.acted_or_waited = true
+    let states = [DoGuardState {} for _ in program.guards]
+    let durations: Vec<u64> = []
+    let retry_after: Option<u64> = .None
+    let sensor_gap: Option<u64> = .None
+    let outcome: StepOutcome = .Look
+    let reason = loop {
+        let start = if durations.is_empty() { timing.started } else { Clock.now_ms() }
+        if start - timing.started >= program.ttl_ms || agent_expired(run) { break "ttl" }
+        if !durations.is_empty() {
+            let checked = policy_ready(mut run, mut step)
+            if !(checked is .Continue) { outcome = move checked; break do_fence(run, timing, program.ttl_ms) ?? "not_ready" }
+            if !agent_canvas_tick(mut run, shown.view, start) {
+                if retry_after.is_some() { break "stale" }
+                if do_fence(run, timing, program.ttl_ms) is .Some(why) { break why }
+                let gap_start = sensor_gap ?? start
+                sensor_gap = .Some(gap_start)
+                if start - gap_start >= 250 { break "sensor_unavailable" }
+                Clock.sleep_ms(15)
+                continue
+            }
+            sensor_gap = .None
+        }
+        if retry_after.is_some() && (run.objects.epoch != shown.epoch || run.objects.cut_recovering) { break "scene_cut" }
+        if retry_after is .Some(capture) && run.objects.prev_ms <= capture { policy_pace(run, start); continue }
+        retry_after = .None
+        let order_ms = Clock.now_ms()
+        let order = do_order(mut active, mut states, program, run.objects, shown, mapper, order_ms, run.object_latency_ms)
+        durations.push(Clock.now_ms() - start)
+        if order is .Stop(reason) { break reason.clone() }
+        let .Emit { action, anchor, feedback } = move order else { policy_pace(run, start); continue }
+        if !(turn_admit(run, step, action) is .Allow) { break "not_admitted" }
+        let checked = policy_ready(mut run, mut step)
+        if !(checked is .Continue) { outcome = move checked; break do_fence(run, timing, program.ttl_ms) ?? "not_ready" }
+        if do_fence(run, timing, program.ttl_ms) is .Some(why) { break why }
+        let now = Clock.now_ms()
+        let deadline = std.num.min(std.num.min(timing.started + program.ttl_ms, order_ms + 101), now + agent_remaining(run, 101))
+        if now >= deadline {
+            if now - timing.started >= program.ttl_ms { break "ttl" }
+            retry_after = .Some(run.objects.prev_ms)
+            continue
+        }
+        // Every order has a deadline; only a live input target owns an ID.
+        step.object_bound = if anchor == 0 { .None } else { .Some((anchor, order_ms)) }
+        step.order_deadline_ms = deadline
+        let out = agent_execute_timed(mut run, mut step, action, .Agent)
+        step.object_bound = .None
+        step.order_deadline_ms = 0
+        let status = agent_log_action(mut run, action, out)
+        if status == .Private || status == .MonitorLost {
+            outcome = turn_fatal(mut run, if status == .Private { .Private } else { .MonitorLost })
+            break if status == .Private { "private" } else { "monitor_lost" }
+        }
+        if out.delivery is .Partial { .. } || out.delivery == .Uncertain { break "delivery_unknown" }
+        if out.delivery == .NotSent {
+            if do_fence(run, timing, program.ttl_ms) is .Some(why) { break why }
+            if out.object_expired { retry_after = .Some(run.objects.prev_ms); continue }
+        }
+        if !out.ok {
+            outcome = agent_fault(run, out, status)
+            break if out.delivery == .NotSent { "not_sent" } else { "fault" }
+        }
+        if out.delivery != .Confirmed { break "not_sent" }
+        agent_applied(mut run, action)
+        regime_note_ui_action(mut run.scene.regime)
+        if feedback is .Finish(done) { break done.clone() }
+        do_delivered(mut active, feedback, out)
+        policy_pace(run, start)
+    }
+    let (pitch, completed) = if active is .Route(s) { (s.pitch, s.completed) } else { (0.0f64, 0u64) }
+    agent_do_end(mut run, mut step, timing, move durations, reason, pitch, completed, move outcome)
+}

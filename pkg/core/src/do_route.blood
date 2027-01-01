@@ -1,0 +1,486 @@
+namespace fall.core
+
+// Direction indices are the four keys in the program. Opposites differ by
+// one low bit. Four denotes no heading or no safe move.
+priv const DO_IDLE: u64 = 4
+
+priv struct DoRoute {
+    priv epoch: u64
+    priv background: u32
+    priv actor_rgb: u32
+    priv pitch: f64 = 0.0
+    priv steps: Vec<f64> = []
+    priv tip: Point
+    priv heading: u64 = DO_IDLE
+    priv last_capture: Option<u64> = .None
+    priv last_step_capture_ms: u64 = 0
+    priv armed: bool = false
+    priv head_capture: Option<u64> = .None
+    priv last_sent_ms: u64 = 0
+    priv pending_steps: u64 = 0
+    priv pending: u64 = DO_IDLE
+    priv ineffective: u64 = 0
+    priv me_seen: u64
+    priv goal_progress_ms: u64
+    priv best: f64 = 1.0e30
+    priv prototype: Option<VisualObject> = .None
+    priv goal_id: u64 = 0
+    priv goal: Point
+    priv missing_since: Option<u64> = .None
+    priv completed: u64 = 0
+    priv step_ms: f64 = 67.0
+    priv delivery_ms: u64 = 10
+}
+
+priv enum DoDecision { Idle, Turn(u64), Done(str), Stop(str) }
+
+priv fn do_current(t: ObjectTracker, id: u64, now: u64) -> Option<VisualObject> needs {} {
+    for track in t.tracks {
+        let o = track.obj
+        if o.id == id && o.last_seen_ms == t.prev_ms && now >= o.verified_ms && now - o.verified_ms <= 150 { return .Some(o.clone()) }
+    }
+    .None
+}
+
+priv fn do_shown(s: ObjectSnapshot, id: u64) -> Option<VisualObject> needs {} {
+    for o in s.objects { if o.id == id { return .Some(o.clone()) } }
+    .None
+}
+
+priv fn do_dir(dx: f64, dy: f64) -> u64 needs {} {
+    if dx.abs() > dy.abs() { return if dx < 0.0 { 2 } else { 3 } }
+    if dy != 0.0 { return if dy < 0.0 { 0 } else { 1 } }
+    DO_IDLE
+}
+
+priv fn do_ring(t: ObjectTracker, o: VisualObject) -> Option<u32> needs {} {
+    let left = o.min_x.to_u64()
+    let top = o.min_y.to_u64()
+    let right = o.max_x.to_u64()
+    let bottom = o.max_y.to_u64()
+    let counts = Vec.filled(4096, 0u64)
+    let mode = 0u64
+    let color: Option<u32> = .None
+    for y in top - std.num.min(top, 1u64)..std.num.min(bottom + 2, t.rows.to_u64()) {
+        for x in left - std.num.min(left, 1u64)..std.num.min(right + 2, t.cols.to_u64()) {
+            if x >= left && x <= right && y >= top && y <= bottom { continue }
+            let i = y * t.cols.to_u64() + x
+            if !t.surfaces[i] { continue }
+            let bin = obj_bin(t.last_rgb[i])
+            counts[bin] += 1
+            if counts[bin] > mode { mode = counts[bin]; color = .Some(t.last_rgb[i]) }
+        }
+    }
+    color
+}
+
+priv fn do_similar(o: VisualObject, proto: VisualObject) -> bool needs {} {
+    obj_delta(o.rgb, proto.rgb) <= 45 && o.area.to_f64() >= proto.area.to_f64() * 0.33 && o.area.to_f64() <= proto.area.to_f64() * 3.0
+}
+
+// Label the floor component only when a respawn needs a new identity.
+// Grow through the head locally to seed adjacent floor, never through a
+// wall, another sprite, or a similarly colored but disconnected HUD panel.
+priv fn do_floor_component(t: ObjectTracker, s: DoRoute) -> Vec<bool> needs {} {
+    let cols = t.cols.to_u64()
+    let n = t.last_rgb.len()
+    let seen = Vec.filled(n, false)
+    let start = obj_round(s.tip.y).to_u64() * cols + obj_round(s.tip.x).to_u64()
+    let radius = std.num.max(2.0, s.pitch * 0.75)
+    let q: Vec<u64> = [start]
+    seen[start] = true
+    let k = 0u64
+    while k < q.len() {
+        let i = q[k]
+        k += 1
+        for d in 0..4u64 {
+            if (d == 0 && i < cols) || (d == 1 && i + cols >= n) ||
+                (d == 2 && i % cols == 0) || (d == 3 && i % cols + 1 == cols) { continue }
+            let j = if d == 0 { i - cols } else if d == 1 { i + cols } else if d == 2 { i - 1 } else { i + 1 }
+            if seen[j] { continue }
+            let c = t.last_rgb[j]
+            if obj_delta(c, s.background) > 24 && (obj_delta(c, s.actor_rgb) > 24 ||
+                obj_distance((j % cols).to_f64() - s.tip.x, (j / cols).to_f64() - s.tip.y) > radius * radius) { continue }
+            seen[j] = true
+            q.push(j)
+        }
+    }
+    seen
+}
+
+priv fn do_adjacent(t: ObjectTracker, floor: Vec<bool>, o: VisualObject, bg: u32) -> bool needs {} {
+    let cols = t.cols.to_u64()
+    for y in o.min_y.to_u64()..o.max_y.to_u64() + 1 {
+        for x in o.min_x.to_u64()..o.max_x.to_u64() + 1 {
+            let i = y * cols + x
+            if obj_delta(t.last_rgb[i], o.rgb) > 24 { continue }
+            // Border objects have already been excluded by do_reacquire.
+            for j in [i - 1, i + 1, i - cols, i + cols] {
+                if floor[j] && obj_delta(t.last_rgb[j], bg) <= 24 { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn do_reacquire(t: ObjectTracker, mut s: DoRoute, me: u64) -> bool needs {} {
+    let .Some(proto) = s.prototype else { return false }
+    let best = 1.0e30
+    let candidate = 0u64
+    let floor: Vec<bool> = []
+    let goal = s.goal
+    for tr in t.tracks {
+        let o = tr.obj
+        if o.id == me || o.last_seen_ms != t.prev_ms || !do_similar(o, proto) { continue }
+        if o.min_x == 0 || o.min_y == 0 || o.max_x + 1 == t.cols || o.max_y + 1 == t.rows { continue }
+        let d = obj_distance(o.x - s.tip.x, o.y - s.tip.y)
+        if d >= best { continue }
+        if floor.is_empty() { floor = do_floor_component(t, s) }
+        if !do_adjacent(t, floor, o, s.background) { continue }
+        best = d
+        candidate = o.id
+        goal = Point { x: o.x, y: o.y }
+    }
+    if candidate == 0 { return false }
+    s.goal = goal
+    s.goal_id = candidate
+    s.missing_since = .None
+    s.best = 1.0e30
+    true
+}
+
+priv fn do_bind(spec: DoRouteSpec, t: ObjectTracker, shown: ObjectSnapshot, mapper: CoordinateMapper, now: u64) -> Result<DoRoute, str> needs {} {
+    if t.epoch != shown.epoch || t.cut_recovering || t.view != shown.view { return .Err("scene_cut") }
+    if do_shown(shown, spec.me).is_none() { return .Err("me_lost") }
+    let me = do_current(t, spec.me, now) ?? return .Err("me_lost")
+    let background = do_ring(t, me) ?? return .Err("no_surface")
+    let tip = if me.has_head { Point { x: me.head_x, y: me.head_y } } else { Point { x: me.x, y: me.y } }
+    // The binding capture may combine many moves from model inference. It
+    // establishes identity only, never heading, cell size, or a turn.
+    let s = DoRoute { epoch: t.epoch, background, actor_rgb: me.rgb, tip, goal: tip, me_seen: now,
+        goal_progress_ms: now, last_capture: .Some(t.prev_ms) }
+    match spec.target {
+        .Picture(p) => s.goal = do_grid_point(t, mapper, p)?,
+        .Object(id) | .Like(id) => {
+            let proto = do_shown(shown, id) ?? return .Err("target_lost")
+            s.prototype = .Some(proto.clone())
+            if do_current(t, id, now) is .Some(goal) && do_similar(goal, proto) {
+                s.goal_id = id
+                s.goal = Point { x: goal.x, y: goal.y }
+            } else if !(spec.target is .Like(_)) || !do_reacquire(t, mut s, spec.me) { return .Err("target_lost") }
+        },
+    }
+    .Ok(move s)
+}
+
+// Center plus four quarter-pitch probes. All five must match background so a
+// 1-px wall stroke cutting through a cell can never be treated as open floor.
+priv fn do_open(t: ObjectTracker, p: Point, pitch: f64, bg: u32) -> bool needs {} {
+    let r = pitch * 0.25
+    for d in 0..5u64 {
+        let x = p.x + (if d == 1 { -r } else if d == 2 { r } else { 0.0 })
+        let y = p.y + (if d == 3 { -r } else if d == 4 { r } else { 0.0 })
+        if x < -0.5 || y < -0.5 || x + 0.5 >= t.cols.to_f64() || y + 0.5 >= t.rows.to_f64() { return false }
+        let i = (y + 0.5).to_u64() * t.cols.to_u64() + (x + 0.5).to_u64()
+        if obj_delta(t.last_rgb[i], bg) > 24 { return false }
+    }
+    true
+}
+
+priv struct DoBoard {
+    priv origin: Point
+    priv pitch: f64
+    priv bg: u32
+    priv me_rgb: u32
+    priv goal_rgb: u32
+    priv cols: u64
+    priv start: u64
+    priv goal: u64
+    priv mask: Vec<u8>
+}
+
+priv fn do_axis(p: f64, extent: u32, cells: u64, goal: i64, pitch: f64) -> u64 needs {} {
+    let before = std.num.min(cells - 1, ((p + 0.5) / pitch).to_u64())
+    let after = std.num.min(cells - 1, ((extent.to_f64() - p - 0.5) / pitch).to_u64())
+    let low = std.num.min(before, cells - 1 - after)
+    std.num.clamp((cells.to_i64() - goal) / 2, low.to_i64(), before.to_i64()).to_u64()
+}
+
+priv fn do_board(t: ObjectTracker, s: DoRoute, origin: Point) -> DoBoard needs {} {
+    let gx = obj_round((s.goal.x - origin.x) / s.pitch)
+    let gy = obj_round((s.goal.y - origin.y) / s.pitch)
+    let cols = std.num.min(128u64, (t.cols.to_f64() / s.pitch).to_u64() + 2)
+    let rows = std.num.min(96u64, (t.rows.to_f64() / s.pitch).to_u64() + 2)
+    // Bias a bounded search window toward the goal without changing phase.
+    let left = do_axis(origin.x, t.cols, cols, gx, s.pitch)
+    let top = do_axis(origin.y, t.rows, rows, gy, s.pitch)
+    let x = left.to_i64() + gx
+    let y = top.to_i64() + gy
+    let goal = if x >= 0 && x < cols.to_i64() && y >= 0 && y < rows.to_i64() { y.to_u64() * cols + x.to_u64() } else { cols * rows }
+    let start = top * cols + left
+    let mask = Vec.filled(cols * rows, 0u8)
+    mask[start] = 1
+    let goal_rgb = if s.prototype is .Some(p) { p.rgb } else { 0u32 }
+    DoBoard { origin, pitch: s.pitch, bg: s.background, me_rgb: s.actor_rgb, goal_rgb, cols, start, goal, mask }
+}
+
+priv fn do_center(b: DoBoard, i: u64) -> Point needs {} {
+    Point { x: b.origin.x + ((i % b.cols).to_f64() - (b.start % b.cols).to_f64()) * b.pitch,
+        y: b.origin.y + ((i / b.cols).to_f64() - (b.start / b.cols).to_f64()) * b.pitch }
+}
+
+priv fn do_pixel(t: ObjectTracker, p: Point) -> Option<u32> needs {} {
+    if p.x < -0.5 || p.y < -0.5 || p.x + 0.5 >= t.cols.to_f64() || p.y + 0.5 >= t.rows.to_f64() { return .None }
+    .Some(t.last_rgb[(p.y + 0.5).to_u64() * t.cols.to_u64() + (p.x + 0.5).to_u64()])
+}
+
+priv fn do_edge(t: ObjectTracker, a: Point, dest: Point, bg: u32, me_rgb: u32, goal_rgb: u32, start: bool, goal: bool) -> bool needs {} {
+    // Walk every pixel along the segment between cell centers so a 1-px wall
+    // outline can never be stepped over, while still allowing the mover's own
+    // antialiased head border (near start) or target border (near goal).
+    let span = std.num.max((dest.x - a.x).abs(), (dest.y - a.y).abs())
+    let steps = std.num.max(3u64, (span + 0.99).to_u64())
+    for k in 1..steps {
+        let frac = k.to_f64() / steps.to_f64()
+        let pt = Point { x: a.x + (dest.x - a.x) * frac, y: a.y + (dest.y - a.y) * frac }
+        let .Some(color) = do_pixel(t, pt) else { return false }
+        if obj_delta(color, bg) <= 24 { continue }
+        if start && frac <= 0.55 && (do_pixel(t, a) == .Some(color) || obj_connected(color, me_rgb)) { continue }
+        if goal && frac >= 0.45 && (do_pixel(t, dest) == .Some(color) || (goal_rgb != 0 && obj_connected(color, goal_rgb))) { continue }
+        return false
+    }
+    true
+}
+
+priv fn do_neighbor(t: ObjectTracker, mut b: DoBoard, i: u64, d: u64) -> Option<u64> needs {} {
+    if (d == 0 && i < b.cols) || (d == 1 && i + b.cols >= b.mask.len()) ||
+        (d == 2 && i % b.cols == 0) || (d == 3 && i % b.cols + 1 == b.cols) { return .None }
+    let j = if d == 0 { i - b.cols } else if d == 1 { i + b.cols } else if d == 2 { i - 1 } else { i + 1 }
+    if b.mask[j] == 1 { return .None }
+    let dest = do_center(b, j)
+    if b.mask[j] == 0 {
+        b.mask[j] = if j == b.goal || do_open(t, dest, b.pitch, b.bg) { 2 } else { 1 }
+    }
+    // Midpoint belongs to an edge, not a cell. Cache cell occupancy only.
+    if b.mask[j] == 1 || !do_edge(t, do_center(b, i), dest, b.bg, b.me_rgb, b.goal_rgb, i == b.start, j == b.goal) { return .None }
+    .Some(j)
+}
+
+// The occupied origin is excluded from every flood. Thus escape space cannot
+// be manufactured by walking straight back through the moving object.
+priv fn do_space(t: ObjectTracker, mut b: DoBoard, first: u64, limit: u64) -> u64 needs {} {
+    let q: Vec<u64> = [first]
+    let seen = Vec.filled(b.mask.len(), false)
+    seen[first] = true
+    let k = 0u64
+    while k < q.len() && q.len() < limit {
+        let i = q[k]
+        k += 1
+        for d in 0..4u64 {
+            let .Some(j) = do_neighbor(t, mut b, i, d) else { continue }
+            if !seen[j] { seen[j] = true; q.push(j) }
+        }
+    }
+    q.len()
+}
+
+priv fn do_plan(t: ObjectTracker, s: DoRoute, origin: Point) -> u64 needs {} {
+    if origin.x < -0.5 || origin.y < -0.5 || origin.x + 0.5 >= t.cols.to_f64() || origin.y + 0.5 >= t.rows.to_f64() { return DO_IDLE }
+    let b = do_board(t, s, origin)
+    if s.missing_since.is_some() { b.goal = b.mask.len() }
+    if b.goal == b.start { return DO_IDLE }
+    let q: Vec<u64> = []
+    let first = Vec.filled(b.mask.len(), DO_IDLE)
+    let options: Vec<(u64, u64)> = []
+    let start = b.start
+    if s.heading != DO_IDLE && do_neighbor(t, mut b, start, s.heading ^ 1) is .Some(back) { b.mask[back] = 1 }
+    for k in 0..4u64 {
+        let d = (s.heading + k) % 4
+        let .Some(j) = do_neighbor(t, mut b, start, d) else { continue }
+        if j == b.goal { return d }
+        options.push((j, d))
+        if s.missing_since.is_some() || do_space(t, mut b, j, 6) < 6 { continue }
+        first[j] = d
+        q.push(j)
+    }
+    let k = 0u64
+    while k < q.len() && k < 8192 {
+        let i = q[k]
+        k += 1
+        for d in 0..4u64 {
+            let .Some(j) = do_neighbor(t, mut b, i, d) else { continue }
+            if j == b.goal { return first[i] }
+            if first[j] != DO_IDLE { continue }
+            first[j] = first[i]
+            q.push(j)
+        }
+    }
+    let best = 0u64
+    let dir = DO_IDLE
+    for (j, d) in options {
+        let area = do_space(t, mut b, j, 2048)
+        if area > best { best = area; dir = d }
+    }
+    dir
+}
+
+priv fn do_observe_step(mut s: DoRoute, tip: Point, capture_ms: u64) needs {} {
+    let dx = tip.x - s.tip.x
+    let dy = tip.y - s.tip.y
+    let distance = obj_distance(dx, dy).sqrt()
+    if distance < 1.5 || capture_ms <= s.last_step_capture_ms || capture_ms <= s.last_sent_ms { return }
+    if distance >= 0.7 * s.pitch && distance <= 1.3 * s.pitch {
+        if s.steps.len() == 9 { s.steps = s.steps.slice(1, 9) }
+        s.steps.push(distance)
+        // Average a short window of quantized center-to-center spacings.
+        // A median alone would round fractional pitches to an integer.
+        let sum = 0.0
+        for d in s.steps { sum += d }
+        let pitch = std.num.clamp(sum / s.steps.len().to_f64(), 2.0, 48.0)
+        s.pitch = if s.steps.len() <= 3 { pitch } else { s.pitch * 0.75 + pitch * 0.25 }
+    }
+    let elapsed = (capture_ms - s.last_step_capture_ms).to_f64()
+    let periods = std.num.max(1.0, (distance / s.pitch + 0.5).to_u64().to_f64())
+    if elapsed <= 250.0 { s.step_ms = s.step_ms * 0.75 + elapsed / periods * 0.25 }
+    let prev_heading = s.heading
+    s.heading = do_dir(dx, dy)
+    s.tip = tip
+    s.last_step_capture_ms = capture_ms
+    if s.heading != prev_heading && prev_heading != DO_IDLE { s.ineffective = 0 }
+    if s.pending != DO_IDLE {
+        if s.heading == s.pending {
+            s.ineffective = 0
+            s.pending = DO_IDLE
+            s.pending_steps = 0
+        } else {
+            s.pending_steps += 1
+            if s.pending_steps >= 2 {
+                s.ineffective += 1
+                s.pending = DO_IDLE
+                s.pending_steps = 0
+            }
+        }
+    }
+}
+
+priv fn do_near_segment(a: Point, b: Point, goal: Point, pitch: f64) -> bool needs {} {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let norm = obj_distance(dx, dy)
+    let u = if norm == 0.0 { 0.0 } else { std.num.clamp(((goal.x - a.x) * dx + (goal.y - a.y) * dy) / norm, 0.0, 1.0) }
+    obj_distance(a.x + dx * u - goal.x, a.y + dy * u - goal.y) <= 2.56 * pitch * pitch
+}
+
+priv fn do_target(t: ObjectTracker, spec: DoRouteSpec, mut s: DoRoute, previous: Point, now: u64) needs {} {
+    let near = s.armed && do_near_segment(previous, s.tip, s.goal, s.pitch)
+    if spec.target is .Picture(_) {
+        if near && s.missing_since.is_none() { s.completed += 1; s.missing_since = .Some(now) }
+        if !near { s.missing_since = .None }
+        return
+    }
+    let .Some(proto) = s.prototype else { return }
+    if s.goal_id != 0 {
+        let current = do_current(t, s.goal_id, now)
+        let same = current is .Some(o) && do_similar(o, proto) && obj_distance(o.x - s.goal.x, o.y - s.goal.y) <= 2.56 * s.pitch * s.pitch
+        if near && !same {
+            s.completed += 1
+            s.goal_progress_ms = now
+            s.goal_id = 0
+            if s.completed == spec.times { return }
+        } else if current is .Some(o) && do_similar(o, proto) {
+            s.goal = Point { x: o.x, y: o.y }
+            s.missing_since = .None
+            return
+        }
+    }
+    if spec.target is .Like(_) && do_reacquire(t, mut s, spec.me) { return }
+    if spec.target is .Object(id) && s.goal_id == 0 && do_current(t, id, now) is .Some(o) && do_similar(o, proto) {
+        s.goal_id = id
+        s.goal = Point { x: o.x, y: o.y }
+        s.missing_since = .None
+        return
+    }
+    if s.missing_since.is_none() { s.missing_since = .Some(now) }
+}
+
+// Project only whole observed steps. Fractional lead would shift every
+// lattice probe toward a wall. Never project beyond the first blocked cell.
+priv fn do_lead(t: ObjectTracker, s: DoRoute, now: u64) -> Point needs {} {
+    let age = now - std.num.min(now, s.last_step_capture_ms)
+    let n = std.num.min(2.0, (age.to_f64() + s.delivery_ms.to_f64()) / s.step_ms).to_u64()
+    let dx = if s.heading == 2 { -s.pitch } else if s.heading == 3 { s.pitch } else { 0.0 }
+    let dy = if s.heading == 0 { -s.pitch } else if s.heading == 1 { s.pitch } else { 0.0 }
+    let origin = s.tip
+    for _ in 0..n {
+        let next = Point { x: origin.x + dx, y: origin.y + dy }
+        if !do_open(t, next, s.pitch, s.background) || !do_edge(t, origin, next, s.background, s.actor_rgb, 0, origin == s.tip, false) { break }
+        origin = next
+    }
+    origin
+}
+
+priv fn do_tick(mut s: DoRoute, spec: DoRouteSpec, t: ObjectTracker, now: u64) -> DoDecision needs {} {
+    if t.epoch != s.epoch || t.cut_recovering { return .Stop("scene_cut") }
+    if now - s.goal_progress_ms > 5000 { return .Stop("no_progress") }
+    if s.missing_since is .Some(since) && now - since > 400 { return .Stop("target_lost") }
+    let .Some(me) = do_current(t, spec.me, now) else {
+        if now - s.me_seen > 300 { return .Stop("me_lost") }
+        return .Idle
+    }
+    s.me_seen = now
+    if s.last_capture == .Some(t.prev_ms) { return .Idle }
+    s.last_capture = .Some(t.prev_ms)
+    // A repeated position or a pre-delivery capture is not evidence of a turn.
+    if t.prev_ms <= s.last_sent_ms { return .Idle }
+    let previous = s.tip
+    if me.moved_ms == t.prev_ms && me.has_head {
+        let head = Point { x: me.head_x, y: me.head_y }
+        if !s.armed {
+            if s.head_capture is .Some(prev) && t.prev_ms > prev && t.prev_ms - prev <= 250 {
+                let dx = head.x - s.tip.x
+                let dy = head.y - s.tip.y
+                let distance = obj_distance(dx, dy).sqrt()
+                if distance >= 1.5 {
+                    s.armed = true
+                    s.pitch = distance
+                    s.heading = do_dir(dx, dy)
+                    s.steps.clear()
+                    s.steps.push(distance)
+                    s.step_ms = (t.prev_ms - prev).to_f64()
+                    s.last_step_capture_ms = t.prev_ms
+                }
+            }
+            s.tip = head
+            s.head_capture = .Some(t.prev_ms)
+        } else { do_observe_step(mut s, head, t.prev_ms) }
+    }
+    do_target(t, spec, mut s, previous, now)
+    if !s.armed { return .Idle }
+    if s.ineffective >= 4 { return .Stop("keys_no_effect") }
+    if s.completed >= spec.times { return .Done("reached ${s.completed}/${spec.times}") }
+    let distance = obj_distance(s.goal.x - s.tip.x, s.goal.y - s.tip.y)
+    if s.missing_since.is_none() && distance < s.best { s.best = distance; s.goal_progress_ms = now }
+    if s.pending != DO_IDLE || now < s.last_step_capture_ms || now - s.last_step_capture_ms > 500 { return .Idle }
+    let origin = do_lead(t, s, now)
+    let dir = do_plan(t, s, origin)
+    if dir == DO_IDLE || dir == s.heading { return .Idle }
+    // Never turn early into a wall beside the current cell while moving straight
+    // into the opening is still open (guards narrow maze corners against early keyDown).
+    if origin != s.tip {
+        let step_dx = if dir == 2 { -s.pitch } else if dir == 3 { s.pitch } else { 0.0 }
+        let step_dy = if dir == 0 { -s.pitch } else if dir == 1 { s.pitch } else { 0.0 }
+        let turn_now = Point { x: s.tip.x + step_dx, y: s.tip.y + step_dy }
+        let goal_rgb = if s.prototype is .Some(p) { p.rgb } else { 0u32 }
+        let turn_open = do_open(t, turn_now, s.pitch, s.background) &&
+            do_edge(t, s.tip, turn_now, s.background, s.actor_rgb, goal_rgb, true, false)
+        if !turn_open { return .Idle }
+    }
+    .Turn(dir)
+}
+
+priv fn do_sent(mut s: DoRoute, dir: u64, delivered: u64, duration: f64) needs {} {
+    s.pending = dir
+    s.pending_steps = 0
+    s.last_sent_ms = delivered
+    s.delivery_ms = std.num.min(100u64, duration.to_u64())
+}
