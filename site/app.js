@@ -685,6 +685,215 @@ function initPage() {
     missionFrame = requestAnimationFrame(frame);
     return true;
   }
+  // Interactive 50-step workflow + portable on-Mac memory simulator
+  {
+    const brainEl = byId('wf-brain');
+    const memEl = byId('wf-mem');
+    const stepEl = byId('wf-step');
+    const outEl = byId('wf-out');
+    const runBtn = byId('wf-run');
+    const resumeBtn = byId('wf-resume');
+    const switchBtn = byId('wf-switch');
+    const hijackBtn = byId('wf-hijack');
+    const rows = [...document.querySelectorAll('#wf-tree li')];
+    if (brainEl && rows.length) {
+      const brains = [
+        'All-Local · Qwen4-35B (oMLX)',
+        'Hybrid · Qwen4 + Gemini',
+        'Cloud · Claude Opus',
+        'Cloud · GPT-6.3',
+        'All-Local · Ollama / LM Studio',
+      ];
+      const stepCounts = [11, 27, 36, 44, 50];
+      const notes = [
+        'g1: trailer uploaded · on judge verified HTTP 200 & thumbnail',
+        'g2: 8 reward tiers filled · FormTracker read back every field',
+        'g3: paused at await human for Stripe 2FA · click approve 2FA & resume',
+        'g4: NewsLog caught missing shipping country · fixed automatically',
+        'g5: Kickstarter draft saved · verified post-click receipt (50/50 steps)',
+      ];
+      let bIdx = 0;
+      let cur = -1;
+      let paused = false;
+      let timer;
+
+      const setRow = (i, cls, label) => {
+        rows[i].className = cls;
+        rows[i].querySelector('.wf-st').textContent = label;
+      };
+      const resetTree = () => {
+        clearTimeout(timer);
+        paused = false;
+        resumeBtn.hidden = true;
+        rows.forEach((_, i) => setRow(i, '', 'queued'));
+      };
+      const advance = (idx) => {
+        cur = idx;
+        if (idx > 0) setRow(idx - 1, 'done', 'done');
+        if (idx >= rows.length) {
+          stepEl.textContent = 'STEP 50 / 50';
+          outEl.classList.remove('alarm');
+          outEl.textContent = notes[4];
+          return;
+        }
+        stepEl.textContent = `STEP ${stepCounts[idx]} / 50`;
+        if (idx === 2) {
+          paused = true;
+          setRow(idx, 'wait', '2FA wait');
+          resumeBtn.hidden = false;
+          outEl.classList.remove('alarm');
+          outEl.textContent = notes[idx];
+          return;
+        }
+        setRow(idx, 'active', 'running');
+        outEl.classList.remove('alarm');
+        outEl.textContent = notes[idx];
+        timer = setTimeout(() => advance(idx + 1), motion.matches ? 250 : 1050);
+      };
+
+      runBtn.onclick = () => {
+        resetTree();
+        advance(0);
+      };
+      resumeBtn.onclick = () => {
+        if (!paused) return;
+        paused = false;
+        resumeBtn.hidden = true;
+        setRow(2, 'done', 'done');
+        advance(3);
+      };
+      switchBtn.onclick = () => {
+        bIdx = (bIdx + 1) % brains.length;
+        brainEl.textContent = brains[bIdx];
+        brainEl.classList.add('flash');
+        memEl.classList.add('flash');
+        setTimeout(() => { brainEl.classList.remove('flash'); memEl.classList.remove('flash'); }, 700);
+        outEl.classList.remove('alarm');
+        outEl.textContent = `switched to ${brains[bIdx]} · preferences.json & session.json stayed on your Mac (0 lost context)`;
+      };
+      hijackBtn.onclick = () => {
+        clearTimeout(timer);
+        const idx = cur >= 0 && cur < rows.length ? cur : 1;
+        setRow(idx, 'blocked', 'killed');
+        outEl.classList.add('alarm');
+        outEl.textContent = 'popup stole focus · linear Approval token shredded (PID mismatch) · stale turn cancelled & replanned';
+        timer = setTimeout(() => {
+          outEl.classList.remove('alarm');
+          if (!paused) advance(idx);
+        }, motion.matches ? 400 : 1500);
+      };
+    }
+  }
+
+  // Inline interactive Bayer-dithered Bloodshot component explorer
+  {
+    const GH = 'https://github.com/rchasman/blood-fall/blob/main/';
+    const parts = [
+      {
+        pillar: '01 · PERCEIVE // VISION',
+        stat: '36 ms capture · 98 µs Metal diff · 11 ms warm reuse',
+        title: 'Vision capture',
+        desc: 'A persistent ScreenCaptureKit stream records 10 fps into a RAM-only ring buffer. Metal 256-tile diffing detects real visual changes in 98 µs and attaches a close-up around your pointer.',
+        files: ['pkg/macos/src/capture_sys.blood', 'pkg/macos/src/capture_metal.blood'],
+      },
+      {
+        pillar: '01 · PERCEIVE // VOICE',
+        stat: '9.1 µs VAD · 19.1 ms voiceprint · 41.6 ms Qwen3-ASR (10.3 ms TinyASR)',
+        title: 'Pure Blood voice',
+        desc: 'Entire voice pipeline runs in-process on Apple Accelerate and Metal with 0 vendored dylibs. WeSpeaker checks your voiceprint before anything enters the loop, ignoring calls and videos.',
+        files: ['pkg/core/src/voice_pipeline.blood', 'pkg/macos/src/qwen_decoder_metal.blood', 'pkg/core/src/voiceprint.blood', 'pkg/core/src/tinyasr_core.blood'],
+      },
+      {
+        pillar: '01 · PERCEIVE // UI TREE & DIFFS',
+        stat: '59 ms AX p50 · 99x incremental leaf patch',
+        title: 'AX tree + NewsLog',
+        desc: 'Handle-first macOS Accessibility inspects controls with capped duty cycle. NewsLog filters out clock-tick churn and streams Appeared, Gone, and Changed UI diffs during inference to wake waits early.',
+        files: ['pkg/macos/src/ax_sys.blood', 'pkg/core/src/news.blood', 'pkg/core/src/delta.blood'],
+      },
+      {
+        pillar: '02 · EXECUTION MODE // ROUTING',
+        stat: '33.8 ns reflex · ~300 ms Jev · DoRoute / DoAlign',
+        title: 'Fast router & live servo',
+        desc: 'Matches the execution tier to the budget: Jev System-One classifies .Work, .Live, and .Reflex regimes, SurfaceMode tracks app vs live canvas, and the closed-loop do controller steers real-time canvases.',
+        files: ['pkg/core/src/reflex.blood', 'pkg/core/src/regime.blood', 'pkg/core/src/agent_do.blood', 'pkg/core/src/do_route.blood'],
+      },
+      {
+        pillar: '02 · FAST PATH BYPASS',
+        stat: '33.8 ns deterministic match · 0 LLM round-trips',
+        title: 'Reflex & policy VM bypass',
+        desc: 'Deterministic reflexes and the policy VM handle routine commands and watchers directly without spending a model turn, firing straight into the Approval gate.',
+        files: ['pkg/core/src/policy_vm.blood', 'pkg/core/src/reflex.blood'],
+      },
+      {
+        pillar: '03 · GOALS & PORTABLE MEMORY',
+        stat: '~/.config/blood-fall/ (mode 0600) · survives provider swaps',
+        title: 'GoalList & on-Mac memory',
+        desc: 'Long 50-step tasks live in a parent/child GoalList tree with Blocker tracking and evidence per step. Spoken-word verified preferences.json and session.json stay on your Mac so switching Claude, Gemini, GPT, or local Qwen loses zero memory.',
+        files: ['pkg/core/src/goals.blood', 'pkg/core/src/blocker.blood', 'pkg/core/src/prefs.blood', 'pkg/core/src/session.blood', 'pkg/core/src/journal.blood', 'pkg/core/src/undo.blood'],
+      },
+      {
+        pillar: '03 · JUDGEMENT & ADAPTATION',
+        stat: '273 tok/s local oMLX (Qwen4-35B) · or Hybrid / BYOB',
+        title: 'Planner & watchers',
+        desc: 'Runs 100% offline on local oMLX/Ollama/LM Studio or escalates hard multi-step work to Claude, Gemini, or GPT. Three-zone on judge watchers wait for real completion, FormTracker verifies fields before submit, and desktop shifts cancel stale turns.',
+        files: ['pkg/core/src/agent_turn.blood', 'pkg/core/src/decider.blood', 'pkg/core/src/trigger.blood'],
+      },
+      {
+        pillar: '04 · SAFETY GATE // INPUT LOCK',
+        stat: 'single-use linear Blood token · caps: [] in pkg/core',
+        title: 'Linear Approval gate',
+        desc: 'Every click, drag, and keystroke spends a single-use linear token checked live against (bundle, PID, window_id, modal_id). If a popup steals focus mid-click, input is killed. Capture and input stop on Lock, Sleep, Secure Input password fields, and blocked apps.',
+        files: ['pkg/core/src/approval.blood', 'pkg/core/src/gate.blood', 'pkg/core/src/policy.blood'],
+      },
+      {
+        pillar: '04 · OUTPUTS // WHAT IT CAN DO',
+        stat: '88 µs Metal HUD · 0-net CodeMode · MCP over stdio',
+        title: 'Actions & tools',
+        desc: 'Sends private CGEventSource input (including background --window pinning and WindowArranger), runs sandboxed zero-network JXA/shell CodeMode scripts, draws persistent Desktop Ink diagrams, builds air-gapped Mini-Apps, dispatches visual walkthroughs to fx/Claude/Codex, and exposes MCP over stdio.',
+        files: ['pkg/macos/src/input_sys.blood', 'pkg/macos/src/bg_input_sys.blood', 'pkg/core/src/windows.blood', 'pkg/core/src/script_policy.blood', 'pkg/core/src/diagram_layout.blood', 'pkg/core/src/hud.blood', 'pkg/core/src/walkthrough.blood', 'pkg/core/src/mcp.blood'],
+      },
+      {
+        pillar: 'CLOSED-LOOP VERIFICATION',
+        stat: 'action_receipt < observation_start',
+        title: 'Verify after every action',
+        desc: 'Never marks a GoalList step done on faith. Enforces causal clock order after the action receipt, requires an observed desktop transition, invalidates on AX errors or modal changes, and feeds live NewsLog deltas back into Vision and AX.',
+        files: ['pkg/core/src/agent_verify.blood', 'pkg/core/src/news.blood'],
+      },
+    ];
+
+    const buttons = [...document.querySelectorAll('#architecture [data-part]')];
+    const pEl = byId('ap-pillar');
+    const sEl = byId('ap-stat');
+    const tEl = byId('ap-title');
+    const dEl = byId('ap-desc');
+    const lEl = byId('ap-links');
+    if (buttons.length && tEl) {
+      const show = (idx) => {
+        const p = parts[idx] || parts[0];
+        pEl.textContent = p.pillar;
+        sEl.textContent = p.stat;
+        tEl.textContent = p.title;
+        dEl.textContent = p.desc;
+        lEl.innerHTML = '';
+        for (const f of p.files) {
+          const a = document.createElement('a');
+          a.href = `${GH}${f}`;
+          a.target = '_blank';
+          a.rel = 'noopener noreferrer';
+          a.textContent = `${f.split('/').pop()} ↗`;
+          lEl.append(a);
+        }
+        for (const b of buttons) {
+          b.setAttribute('aria-pressed', String(Number(b.dataset.part) === idx));
+        }
+      };
+      for (const b of buttons) {
+        b.onclick = () => show(Number(b.dataset.part));
+      }
+      show(5); // Default to 6: GoalList & on-Mac memory (answers Sasha's #1 question immediately!)
+    }
+  }
+
   if (new URLSearchParams(location.search).has('qa')) window.__bfVoiceQa = { run: runVoiceCommand };
 }
 
