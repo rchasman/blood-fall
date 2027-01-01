@@ -704,13 +704,13 @@ function initPage() {
         'CLOUD · GPT-6.3',
         'LOCAL · Ollama / LM Studio',
       ];
-      const stepCounts = [11, 27, 36, 44, 50];
+      const stepCounts = [11, 27, 36, 48, 54];
       const notes = [
         'g1: trailer uploaded · on judge watcher verified thumbnail & HTTP 200',
         'g2: 8 reward tiers filled · FormTracker read back every field',
         'g3: paused at await human for Stripe 2FA · click approve 2FA & resume',
         'g4: NewsLog caught missing shipping country · fixed automatically',
-        'g5: Kickstarter draft saved · post-click receipt verified (50/50)',
+        'g5: Kickstarter draft saved · post-click receipt verified (54 steps done)',
       ];
       let wfMode = 'idle';
       const opt = { step: -1, swapAt: -1e9, brainIdx: 0 };
@@ -727,12 +727,12 @@ function initPage() {
         opt.step = idx;
         if (idx >= 5) {
           wfMode = 'done';
-          stepEl.textContent = 'KICKSTARTER · STEP 50 / 50';
+          stepEl.textContent = 'KICKSTARTER · 54 STEPS DONE';
           report(outEl, notes[4]);
           wfSim(700);
           return;
         }
-        stepEl.textContent = `KICKSTARTER · STEP ${stepCounts[idx]} / 50`;
+        stepEl.textContent = `KICKSTARTER · STEP ${stepCounts[idx]} / 50+`;
         if (idx === 2) {
           paused = true;
           wfMode = 'wait2fa';
@@ -835,7 +835,7 @@ function initPage() {
         pillar: 'II · INTELLIGENCE // GOALS & MEMORY',
         stat: '~/.config/blood-fall/ (mode 0600) · survives provider swaps',
         title: 'GoalList & on-Mac memory',
-        desc: 'Long 50-step tasks live in a parent/child GoalList tree with Blocker tracking and evidence per step. Spoken-word verified preferences.json and session.json stay on your Mac so switching Claude, Gemini, GPT, or local Qwen loses zero memory.',
+        desc: 'Long 50+ step tasks live in a parent/child GoalList tree with Blocker tracking and evidence per step. Spoken-word verified preferences.json and session.json stay on your Mac so switching Claude, Gemini, GPT, or local Qwen loses zero memory.',
         files: ['pkg/core/src/goals.blood', 'pkg/core/src/blocker.blood', 'pkg/core/src/prefs.blood', 'pkg/core/src/session.blood', 'pkg/core/src/journal.blood', 'pkg/core/src/undo.blood'],
       },
       {
