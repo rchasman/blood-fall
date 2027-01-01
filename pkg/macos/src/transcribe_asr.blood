@@ -70,6 +70,28 @@ pub fn transcribe_asr_preempt() needs { AsrAccess } {
     with_asr() { mut r => if r.q.preempt() { transcribe_set_abort(r.abort_id, true) } }
 }
 
+// No resident engine before warm-up or after a failed open. During load the
+// worker must finish opening and handle the barrier before its first decode.
+priv fn AsrRuntime.ack_without_engine(mut r: AsrRuntime) {
+    if r.q.take_purge_request() is .Some(epoch) { r.q.ack_privacy_purge(epoch) }
+}
+
+pub fn asr_request_privacy_purge(new_epoch: u64) needs { AsrAccess } {
+    with_asr() { mut r =>
+        if new_epoch <= r.q.privacy_epoch { return }
+        r.q.request_privacy_purge(new_epoch)
+        if r.state == .Ready { transcribe_set_abort(r.abort_id, true) }
+        if r.state != .Ready && r.state != .Loading && r.abort_id == 0 { r.ack_without_engine() }
+        r.signal()
+    }
+}
+
+pub fn asr_privacy_purge_acked() -> u64 needs { AsrAccess } {
+    let epoch = 0u64
+    with_asr() { mut r => epoch = r.q.purge_acked_epoch }
+    epoch
+}
+
 pub fn transcribe_asr_submit_partial(stamp: u64, pcm: Vec<f32>, deadline_ms: u64) -> Option<u64> needs { AsrAccess } {
     let job = fall.core.AsrJob { pcm: pcm.clone(), deadline_ms }
     let ticket: Option<u64> = .None
@@ -208,6 +230,26 @@ priv fn local_asr_run(mut engine: LocalAsrEngine, pcm: Vec<f32>, prompt: str) ->
     }
 }
 
+priv fn local_asr_purge(mut engine: LocalAsrEngine) -> bool needs { MetalSystem } {
+    match move engine {
+        .Qwen3(qwen) => {
+            let ok = (try qwen.purge_privacy()).is_ok()
+            engine = .Qwen3(move qwen)
+            ok
+        },
+        .WhisperLite(whisper) => {
+            let ok = (try whisper.purge_privacy()).is_ok()
+            engine = .WhisperLite(move whisper)
+            ok
+        },
+        .TinyAsr(tiny) => {
+            let ok = (try tiny.purge_privacy()).is_ok()
+            engine = .TinyAsr(move tiny)
+            ok
+        },
+    }
+}
+
 priv fn asr_decode(mut engine: LocalAsrEngine, mut job: fall.core.AsrJob) -> fall.core.AsrResult needs { LocalAsrSystem, std.Unsafe, std.sys.Clock } {
     if std.sys.Clock.now() / 1_000_000 > job.deadline_ms { return fall.core.AsrResult { status: TRANSCRIBE_ERR_ABORTED, aborted: true } }
     if job.pcm.len() >= 1000 { let _ = fall.core.declick(mut job.pcm, 16_000, .Gentle) }
@@ -230,7 +272,10 @@ priv fn asr_loop(wake: std.sync.Channel<bool>) needs { LocalAsrSystem, std.Unsaf
     let engine = match move opened {
         .Ok(opened) => move opened,
         .Err(state) => {
-            with_asr() { mut r => if !r.q.closed { r.state = state } }
+            with_asr() { mut r =>
+                if !r.q.closed { r.state = state }
+                r.ack_without_engine()
+            }
             return
         },
     }
@@ -240,16 +285,36 @@ priv fn asr_loop(wake: std.sync.Channel<bool>) needs { LocalAsrSystem, std.Unsaf
     }
     loop {
         let next: Option<fall.core.AsrJob> = .None
+        let purge: Option<u64> = .None
         let closed = true
         with_asr() { mut r =>
+            purge = r.q.take_purge_request()
+            if purge.is_some() { return }
             closed = r.q.closed
             if closed { r.abort_id = 0; return }
             next = r.q.pop_next()
             if next.is_some() { transcribe_set_abort(r.abort_id, false) }
         }
+        if purge is .Some(epoch) {
+            // Drain outside the queue lock. The claimed epoch still blocks dispatch.
+            let ok = rt.with_pool() { local_asr_purge(mut engine) }
+            with_asr() { mut r =>
+                if !ok {
+                    let _ = r.q.close()
+                    r.state = .Failed
+                    r.abort_id = 0
+                    return
+                }
+                r.q.ack_privacy_purge(epoch)
+                if !r.q.closed && r.q.privacy_epoch == epoch { transcribe_set_abort(r.abort_id, false) }
+            }
+            if !ok { break }
+            continue
+        }
         if closed { break }
         if move next is .Some(job) {
             let result = rt.with_pool() { asr_decode(mut engine, mut job) }
+            result.privacy_epoch = job.privacy_epoch
             with_asr() { mut r => r.q.finish(job.ticket, result) }
         } else {
             let _ = wake.recv() ?? {

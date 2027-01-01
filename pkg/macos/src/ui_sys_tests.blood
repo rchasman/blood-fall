@@ -550,7 +550,7 @@ test "voice decoder drains partial and commit jobs and clears speaking when reco
         let done = std.sync.Channel.new<bool>(1)
         defer std.sync.Channel.release(move done)
         assert start_decoder(VoiceDecoder { mail: id, jobs, done: done.sink() })
-        let sent = send.send((input_stop_epoch(), VoiceDecode.Partial(1, move recent, transcribe_asr_stamp())))
+        let sent = send.send((input_stop_epoch(), VoiceDecode.Partial(1, move recent, transcribe_asr_stamp(), VoiceOnset {})))
         let s = test_hud()
         s.voice = id
         assert s.user_speaking()
@@ -564,6 +564,80 @@ test "voice decoder drains partial and commit jobs and clears speaking when reco
         let _ = done.recv() ?? false
         assert !s.user_speaking()
         voice_mailbox(id) { mut m => assert !m.partial_pending && m.commands.is_empty() }
+    } }
+}
+
+test "ui_sys privacy effect invalidates capture, speech and ASR before a new epoch" {
+    provide { std.Unsafe } { provide { UiSystem } {
+        let ctx = audio_allocate(true)
+        assert ctx != 0
+        defer audio_free(ctx)
+        let capture_id = audio_test_capture(ctx, true)
+        defer audio_test_retire(capture_id)
+        let pcm = Vec.filled(160, 0.5f32)
+        assert audio_playback_enqueue(capture_id, 1, pcm.view_of())
+        audio_publish(ctx, 48)
+        let id = std.hot.box_new_shared(VoiceMailbox { capture_id, commands: std.VecDeque.new(), partial_pending: true, speaking_gen: 2 })
+        defer { let _ = std.hot.try_box_into_inner<VoiceMailbox>(id) }
+        voice_mailbox(id) { mut m => m.commands.push_back((input_stop_epoch(), "Click Export", false)) }
+        let hud = fall.core.HudState { panel_visible: true, capture: .On }
+        let speech = SpeechLive { stage: SpeechStage { enabled: true } }
+        assert speech.stage.commit_final("Old reply", 0, SpeechPrivacyGate {}, 100).is_some()
+        let queue = fall.core.AsrQueue {}
+        for _ in 0..2 {
+            let fx = hud.step(.PrivacyChanged { locked: false, asleep: false, secure_input: true, blocked_app: false })
+            hud_purge_privacy(fx, id, hud.privacy_epoch, |epoch| {
+                assert speech.stage.phase != .Idle && speech.privacy_flush(epoch, 110)
+            }) { epoch => queue.request_privacy_purge(epoch) }
+        }
+        assert speech.stage.phase == .Idle && speech.stage.privacy_epoch == 2
+        assert queue.take_purge_request() == .Some(2) && hud.capture == .Off
+        let out: Vec<f32> = []
+        assert audio_capture_drain_16k(capture_id, mut out) == 0
+        assert audio_playback_queued_ms(capture_id) == .Some(0)
+        voice_mailbox(id) { mut m =>
+            assert m.stop && m.privacy_epoch == 2 && m.commands.is_empty() && !m.partial_pending && m.speaking_gen == 0
+        }
+    } }
+}
+
+test "ui_sys late speech cannot cross a privacy boundary even with a self-aborted stop epoch" {
+    provide { std.Unsafe } { provide { UiSystem } {
+        let id = std.hot.box_new_shared(VoiceMailbox { commands: std.VecDeque.new(), privacy_epoch: 2 })
+        defer { let _ = std.hot.try_box_into_inner<VoiceMailbox>(id) }
+        let _ = input_abort_all()
+        let live = input_stop_epoch()
+        let v = VoiceSession { mail: id, self_aborted_epoch: live, ptt: true, onset: VoiceOnset { privacy_epoch: 1 } }
+        v.begin_generation(live - 1)
+        v.route_text("Click Export", voice_cloud_slice(), false)
+        assert test_voice_command(id).is_empty()
+        v.onset.privacy_epoch = 2
+        v.begin_generation(live)
+        v.route_text("Click Export", voice_cloud_slice(), false)
+        assert test_voice_command(id) == "Click Export"
+    } }
+}
+
+priv layer PrivacySttTest(mail: u64): SttJobs {
+    fn submit(_cfg: CloudSttConfig, _samples: Vec<f32>, _vocab: Vec<str>, _deadline: u64) -> u64 { 1 }
+    fn poll(_id: u64) -> CloudSttState {
+        // Simulate a result arriving just as privacy changes, without a stop
+        // epoch change to mask a missing privacy check.
+        voice_mailbox(mail) { mut m => m.privacy_epoch += 1 }
+        .Ready("Click Export")
+    }
+    fn cancel(_id: u64) { assert false }
+}
+
+test "ui_sys rejects an ASR result that completes across a privacy epoch" {
+    provide { std.Unsafe } { provide { UiSystem, std.sys.Host } {
+        let id = std.hot.box_new_shared(voice_test_mail())
+        defer { let _ = std.hot.try_box_into_inner<VoiceMailbox>(id) }
+        let v = VoiceSession { mail: id, epoch: input_stop_epoch(), ptt: true }
+        provide { PrivacySttTest(id) } { v.decode(voice_cloud_slice(), .None) }
+        let epoch = 0u64
+        voice_mailbox(id) { mut m => epoch = m.privacy_epoch }
+        assert epoch == 2 && test_voice_command(id).is_empty()
     } }
 }
 
@@ -700,7 +774,7 @@ test "resolved confirmation does not swallow stop or dont and ended task drops s
         let id = std.hot.box_new_shared(move mail)
         defer { let _ = std.hot.try_box_into_inner<VoiceMailbox>(id) }
         // Confirmation 99 is no longer waiting: unaccepted "don't" steers and "stop" aborts.
-        let v = VoiceSession { mail: id, epoch: input_stop_epoch(), onset, confirm_token: .Some(99) }
+        let v = VoiceSession { mail: id, epoch: input_stop_epoch(), onset: onset.clone(), confirm_token: .Some(99) }
         v.route_text("don't", slice, false)
         assert test_voice_command(id) == "don't"
         let before = input_stop_epoch()
@@ -1124,6 +1198,20 @@ test "live input reopens for a new device ID or UID and ignores missing route da
     assert !route_changed(2, "AirPods", 0, "AirPods")
 }
 
+test "ui_sys duplex notice follows live health and does not repeat every tick" {
+    let m = VoiceMailbox { commands: std.VecDeque.new() }
+    m.observe_duplex(AudioHealth { vpio: true })
+    assert m.flash.is_empty()
+    m.observe_duplex(AudioHealth { vpio: true, callbacks: 1, duplex_status: .FullDuplexVpio })
+    assert m.flash.is_empty()
+    let raw = AudioHealth { callbacks: 3, duplex_status: .RawNoAec(.VpioOpenFailed) }
+    m.observe_duplex(raw)
+    assert m.flash.contains("Half-duplex") && m.flash.contains("PTT")
+    m.flash = ""
+    m.observe_duplex(raw)
+    assert m.flash.is_empty()
+}
+
 test "forced mic mode survives recovery and suppressed Silero positives stay out of the floor" {
     provide { std.Unsafe } { provide { std.sys.SystemEnv } { provide { VoiceCloudEnv(.None, .None) } {
         let r = VoiceRecovery { last_frame: 0, use_aec: false }
@@ -1338,14 +1426,17 @@ test "native HUD menu has nine actions and three separators and shows voiceprint
     } }
 }
 
-test "HUD completion status stays concise and never mirrors reply prose or Done: Done" {
-    assert hud_task_end_status(true, "", "") == "Done"
-    assert hud_task_end_status(true, "", "Done") == "Done"
-    assert hud_task_end_status(true, "", "The theoretical maximum is a 131,072 tile. We already hit 2,048.") == "Done"
-    assert hud_task_end_status(false, "", "") == "Blocked"
-    assert hud_task_end_status(false, "", "Blocked") == "Blocked"
-    assert hud_task_end_status(false, "", "Blocked: Permission denied") == "Blocked: Permission denied"
-    assert hud_task_end_status(false, "Secure input active", "Done") == "Blocked: Secure input active"
+test "ui_sys HUD completion status stays concise and never mirrors reply prose or Done: Done" {
+    assert hud_task_end_status_verified(true, true, "", "") == "Done"
+    assert hud_task_end_status_verified(true, true, "", "Done") == "Done"
+    assert hud_task_end_status_verified(true, true, "", "The theoretical maximum is a 131,072 tile. We already hit 2,048.") == "Done"
+    assert hud_task_end_status_verified(true, false, "", "Done") == "Completed (unverified)"
+    assert hud_task_end_status_verified(true, false, "", "") == "Completed (unverified)"
+    assert hud_task_end_status_verified(true, true, "Secure input active", "Done") == "Blocked: Secure input active"
+    assert hud_task_end_status_verified(false, false, "", "") == "Blocked"
+    assert hud_task_end_status_verified(false, true, "", "Blocked") == "Blocked"
+    assert hud_task_end_status_verified(false, false, "", "Blocked: Permission denied") == "Blocked: Permission denied"
+    assert hud_task_end_status_verified(false, true, "Secure input active", "Done") == "Blocked: Secure input active"
 }
 
 test "HUD walkthrough menu and tagged buttons share FIFO and obstacles" {

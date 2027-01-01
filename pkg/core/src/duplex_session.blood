@@ -1,0 +1,407 @@
+namespace fall.core
+
+pub struct DuplexSessionState {
+    pub director: DuplexDirector = .{}
+    pub hud: HudState = .{}
+    pub started_task_ids: Vec<u64> = []
+    pub ended_task_ids: Vec<u64> = []
+    pub active_challenge: Option<(u64, CallBinding)> = .None
+}
+
+pub enum DuplexSessionEvent {
+    VoiceUtterance { text: str, onset_ms: u64, at_ms: u64, physical_input: bool, speech_echo: bool, task_id: Option<u64>, expected_revision: Option<u64> }
+    PrivacyUpdated { locked: bool, asleep: bool, secure_input: bool, blocked_app: bool, at_ms: u64 }
+    AskConfirmation { challenge_id: u64, binding: CallBinding, prompt_id: u64, required_key_chunks: u64, text: str, duration_ms: u64, at_ms: u64 }
+    PlaybackProgress { utterance_id: u64, played_ms: u64, heard_ms: u64, finished: bool, at_ms: u64 }
+    ExecutorDispatch { binding: CallBinding, label: str, at_ms: u64 }
+    ExecutorReceipt { binding: CallBinding, delivery: ActionDeliveryState, receipt_ms: u64, held_inputs: bool }
+    ExecutorObservation { binding: CallBinding, obs: DuplexObservation }
+    ExecutorReobserve { task_id: u64, revision: u64, obs_start_ms: u64, conflicting_human_input: bool }
+    ExecutorFinished { task_id: u64, revision: u64, ok: bool, summary: str, at_ms: u64 }
+    ExecutorLost { task_id: u64, revision: u64, binding: Option<CallBinding>, at_ms: u64 }
+    EmergencyStop { at_ms: u64 }
+}
+
+@derive(Eq)
+pub enum DuplexSessionEffect {
+    LaunchMission { task_id: u64, revision: u64, goal: str }
+    SteerMission { task_id: u64, revision: u64, kind: GoalRevisionKind, text: str }
+    CancelMission { task_id: u64, reason: str }
+    PauseMission { task_id: u64, reason: str }
+    ResumeMission { task_id: u64, revision: u64 }
+    SpeakImmediate { utterance_id: u64, text: str, verdict: DuplexVerdict }
+    FlushAudio { utterance_id: u64 }
+    PurgePrivacy { privacy_epoch: u64 }
+    InvalidateApprovals { new_epoch: u64 }
+    DispatchAllowed { binding: CallBinding }
+    DispatchRejected { binding: CallBinding, reason: str }
+    TaskBegin { task_id: u64, goal: str }
+    TaskEnd { task_id: u64, verdict: DuplexVerdict, status_label: str, summary: str }
+}
+
+// TaskBegin covers admission (including the queue). Only launch changes the HUD floor.
+priv fn duplex_session_launch(mut s: DuplexSessionState, mut out: Vec<DuplexSessionEffect>) needs {} {
+    let task_id = s.director.bus.active_task_id
+    if task_id == 0 { return }
+    let _ = s.hud.step(.TaskBegin(task_id))
+    out.push(.LaunchMission { task_id, revision: s.director.bus.revision, goal: s.director.bus.active_goal.clone() })
+}
+
+priv fn duplex_session_end(mut s: DuplexSessionState, task_id: u64, verdict: DuplexVerdict, status_label: str,
+    summary: str, cancel: bool, mut out: Vec<DuplexSessionEffect>) needs {} {
+    if !s.started_task_ids.contains(task_id) || s.ended_task_ids.contains(task_id) { return }
+    s.ended_task_ids.push(task_id)
+    let _ = s.hud.step(.TaskEnd(task_id))
+    if cancel { out.push(.CancelMission { task_id, reason: status_label.clone() }) }
+    out.push(.TaskEnd { task_id, verdict, status_label: status_label.clone(), summary: summary.clone() })
+}
+
+priv fn duplex_session_finish(mut s: DuplexSessionState, task_id: u64, revision: u64, ok: bool, summary: str,
+    at_ms: u64, mut out: Vec<DuplexSessionEffect>) needs {} {
+    let status = duplex_ledger_honest_status(s.director.ledger, task_id)
+    if !s.director.finish_task(task_id, revision, at_ms) { return }
+    let label = if !ok { "Failed" } else { match status.verdict {
+        .Verified => "Done",
+        .PassedUnverified => "Completed (unverified)",
+        .Disproved => "Not completed",
+        .Unknown => "Unknown",
+        .NotApplicable => "Answered",
+    } }
+    duplex_session_end(mut s, task_id, status.verdict, label, summary, false, mut out)
+    out.push(.InvalidateApprovals { new_epoch: s.director.bus.revision })
+    duplex_session_launch(mut s, mut out)
+}
+
+// A prompt reserves a call but does not let it reach the executor. Retire only
+// that reservation on revocation; real in-flight work still owes a receipt.
+priv fn duplex_session_drain_prompt(mut s: DuplexSessionState, at_ms: u64) -> Option<CallBinding> needs {} {
+    let .Some((_, binding)) = s.active_challenge else { return .None }
+    s.active_challenge = .None
+    s.director.pending_challenge = .None
+    voice_disarm(mut s.director.voice.playback)
+    let _ = s.director.complete_call(binding, .None, at_ms, false)
+    .Some(binding)
+}
+
+priv fn duplex_session_reject(mut s: DuplexSessionState, binding: CallBinding, at_ms: u64, reason: str,
+    mut out: Vec<DuplexSessionEffect>) needs {} {
+    if s.active_challenge is .Some((_, active)) {
+        if active == binding || s.hud.privacy_blocked() || !s.director.binding_authorized(active) || s.director.pending_challenge is .None {
+            let _ = duplex_session_drain_prompt(mut s, at_ms)
+        }
+    }
+    out.push(.DispatchRejected { binding, reason: reason.clone() })
+}
+
+priv fn duplex_session_revoke(mut s: DuplexSessionState, at_ms: u64, reason: str, mut out: Vec<DuplexSessionEffect>) needs {} {
+    if duplex_session_drain_prompt(mut s, at_ms) is .Some(binding) {
+        out.push(.DispatchRejected { binding, reason: reason.clone() })
+    }
+}
+
+priv fn duplex_session_flush(mut d: DuplexDirector, at_ms: u64, mut out: Vec<DuplexSessionEffect>) needs {} {
+    let utterance_id = d.voice.playback.active_utterance_id
+    let _ = voice_turn_step(mut d.voice, .BargeIn { at_ms, physical_input: true })
+    out.push(.FlushAudio { utterance_id })
+}
+
+priv fn duplex_session_lost(mut s: DuplexSessionState, task_id: u64, revision: u64, binding: Option<CallBinding>,
+    at_ms: u64, mut out: Vec<DuplexSessionEffect>) needs {} {
+    if task_id == 0 { return }
+    if binding is .Some(call) {
+        if call.task_id != task_id || call.revision != revision { return }
+        if s.director.bus.pending != binding {
+            // Loss can arrive after the receipt. Keep that evidence and reject
+            // unrelated callbacks rather than overwriting it with uncertainty.
+            if s.director.bus.pending is .Some(_) { return }
+            let .Some(receipt) = s.director.bus.cached_receipt(call) else { return }
+            if receipt.binding != call { return }
+        }
+    }
+    // A revoked executor can still own the desktop slot, but never its successor's task.
+    if s.director.bus.pending is .Some(pending) && pending.task_id == task_id && pending.revision == revision {
+        let _ = s.director.complete_call(pending, .Uncertain, at_ms, false)
+    }
+    if s.director.bus.active_task_id != task_id || s.director.bus.revision != revision { return }
+    if s.active_challenge is .Some(_) {
+        duplex_session_flush(mut s.director, at_ms, mut out)
+        duplex_session_revoke(mut s, at_ms, "Executor lost", mut out)
+    }
+    let _ = s.director.bus.cancel_task(task_id, at_ms)
+    duplex_session_end(mut s, task_id, .Unknown, "Executor lost", "I couldn't verify the result.", true, mut out)
+    let _ = s.director.bus.promote_next_queued(at_ms)
+    s.director.bus.needs_reobserve = true
+    duplex_sync_task(mut s.director)
+    out.push(.InvalidateApprovals { new_epoch: s.director.bus.revision })
+    duplex_session_launch(mut s, mut out)
+}
+
+priv fn duplex_session_speech(mut d: DuplexDirector, utterance_id: u64, text: str, duration_ms: u64,
+    verdict: DuplexVerdict, mut out: Vec<DuplexSessionEffect>) needs {} {
+    // Conversational evidence must not turn an unfinished mission into a pure Q&A.
+    let _ = d.ledger.record(.ReplyProposed { task_id: 0, utterance_id, text: text.clone() })
+    let _ = d.ledger.record(.PlaybackStarted { utterance_id, duration_ms })
+    out.push(.SpeakImmediate { utterance_id, text: text.clone(), verdict })
+}
+
+priv fn duplex_session_say(mut s: DuplexSessionState, text: str, verdict: DuplexVerdict, at_ms: u64,
+    mut out: Vec<DuplexSessionEffect>) needs {} {
+    // A conversational turn can supersede another aside, never a key prompt.
+    if s.active_challenge is .None && s.director.voice.playback.active_utterance_id != 0 {
+        duplex_session_flush(mut s.director, at_ms, mut out)
+    }
+    let available = VOICE_PLAYBACK_LOOKAHEAD_CAP_MS - s.director.voice.playback.queued_ahead_ms
+    let duration_ms = std.num.min(available, 100u64)
+    let effects = voice_turn_step(mut s.director.voice, .QueueAck { text: text.clone(), duration_ms, at_ms })
+    for effect in effects {
+        if effect is .SpeakAck { utterance_id, .. } {
+            duplex_session_speech(mut s.director, utterance_id, text, duration_ms, verdict, mut out)
+        }
+    }
+}
+
+priv fn duplex_session_ask(mut s: DuplexSessionState, challenge_id: u64, binding: CallBinding, prompt_id: u64,
+    required_key_chunks: u64, text: str, duration_ms: u64, at_ms: u64, mut out: Vec<DuplexSessionEffect>) needs {} {
+    let continuing = s.active_challenge is .Some(_)
+    if challenge_id == 0 || prompt_id == 0 || required_key_chunks == 0 || text.trim().is_empty() || text.len() > 4096
+        || duration_ms == 0 || duration_ms > VOICE_PLAYBACK_LOOKAHEAD_CAP_MS || s.hud.privacy_blocked() {
+        duplex_session_reject(mut s, binding, at_ms, "Invalid or blocked prompt", mut out)
+        return
+    }
+    if continuing {
+        if s.active_challenge != .Some((challenge_id, binding)) || !s.director.binding_authorized(binding)
+            || s.director.voice.playback.prompt_id != prompt_id || s.director.voice.playback.required_key_chunks != required_key_chunks
+            || s.director.voice.playback.queued_key_chunks >= required_key_chunks {
+            duplex_session_reject(mut s, binding, at_ms, "Challenge mismatch", mut out)
+            return
+        }
+    } else {
+        if prompt_id <= s.director.voice.playback.prompt_id || s.director.begin_dispatch(binding) != .Started {
+            duplex_session_reject(mut s, binding, at_ms, "Stale or blocked challenge", mut out)
+            return
+        }
+        if s.director.voice.playback.active_utterance_id != 0 { duplex_session_flush(mut s.director, at_ms, mut out) }
+        s.active_challenge = .Some((challenge_id, binding))
+    }
+    let effects = voice_turn_step(mut s.director.voice, .QueueApprovalPrompt { prompt_id, required_key_chunks,
+        text: text.clone(), duration_ms, has_key_details: true, at_ms })
+    for effect in effects {
+        if effect is .SpeakPrompt { utterance_id, .. } && (continuing || s.director.bind_challenge(prompt_id, challenge_id)) {
+            duplex_session_speech(mut s.director, utterance_id, text, duration_ms, .NotApplicable, mut out)
+            return
+        }
+    }
+    duplex_session_revoke(mut s, at_ms, "Prompt unavailable", mut out)
+}
+
+priv fn duplex_session_progress(mut s: DuplexSessionState, utterance_id: u64, played_ms: u64, heard_ms: u64,
+    finished: bool, at_ms: u64, mut out: Vec<DuplexSessionEffect>) needs {} {
+    if utterance_id == 0 || s.director.voice.playback.active_utterance_id != utterance_id { return }
+    let segment = s.director.voice.playback.segments[s.director.voice.playback.head]
+    if at_ms < segment.start_ms || heard_ms > played_ms || !s.director.ledger.record(.PlayedThrough { utterance_id,
+        played_ms: std.num.min(played_ms, segment.duration_ms), heard_ms: std.num.min(heard_ms, segment.duration_ms),
+        interrupted: finished && heard_ms < segment.duration_ms }) { return }
+    // Only heard time counts towards confirmation, even if the renderer drained the buffer.
+    let _ = voice_turn_step(mut s.director.voice, .PlaybackProgress { utterance_id, played_ms: heard_ms, finished, at_ms })
+    if segment.has_key_details && s.director.voice.playback.required_key_chunks == 0 {
+        duplex_session_revoke(mut s, at_ms, "Prompt not heard", mut out)
+    }
+}
+
+priv fn duplex_session_reply(mut s: DuplexSessionState, decision: DuplexDecision, at_ms: u64,
+    mut out: Vec<DuplexSessionEffect>) needs {} {
+    let .Some((id, binding)) = s.active_challenge else { return }
+    if decision.intent == .BoundConfirmation && decision.challenge_id == id && s.director.binding_authorized(binding)
+        && decision.effects.contains(.AcceptApproval { revision_epoch: binding.revision }) {
+        s.active_challenge = .None
+        out.push(.DispatchAllowed { binding })
+    } else if s.director.pending_challenge is .None {
+        if s.director.voice.playback.active_utterance_id != 0 { duplex_session_flush(mut s.director, at_ms, mut out) }
+        duplex_session_revoke(mut s, at_ms, "Confirmation denied or expired", mut out)
+    }
+    // Early or echo-like replies are not a terminal decision for this call.
+}
+
+// The director normally appends. Restore the spoken goal only on the task it admitted.
+priv fn duplex_session_queued_goal(mut bus: DuplexTaskBus, task_id: u64, goal: str) -> bool needs {} {
+    let i = bus.queued.len()
+    while i > 0 {
+        i -= 1
+        if bus.queued[i].task_id == task_id {
+            if bus.queued[i].goal != goal { bus.queued[i].goal = goal.clone() }
+            return true
+        }
+    }
+    false
+}
+
+priv fn duplex_session_begin(mut s: DuplexSessionState, task_id: u64, goal: str, at_ms: u64,
+    mut out: Vec<DuplexSessionEffect>) needs {} {
+    if task_id != s.director.bus.active_task_id && !duplex_session_queued_goal(mut s.director.bus, task_id, goal) { return }
+    s.started_task_ids.push(task_id)
+    out.push(.TaskBegin { task_id, goal: goal.clone() })
+    if task_id == s.director.bus.active_task_id {
+        duplex_session_launch(mut s, mut out)
+    } else {
+        duplex_session_say(mut s, "Queued next", .NotApplicable, at_ms, mut out)
+    }
+}
+
+priv fn duplex_session_cancel_all(mut s: DuplexSessionState, at_ms: u64, reason: str,
+    mut out: Vec<DuplexSessionEffect>) needs {} {
+    // Snapshot before the destructive bus transition. Hardware stop and privacy
+    // must not depend on a synthetic utterance passing a speech classifier.
+    let ids: Vec<u64> = []
+    if s.director.bus.active_task_id != 0 { ids.push(s.director.bus.active_task_id) }
+    for queued in s.director.bus.queued { ids.push(queued.task_id) }
+    duplex_session_revoke(mut s, at_ms, reason, mut out)
+    s.director.bus.emergency_stop_all(at_ms)
+    duplex_sync_task(mut s.director)
+    let effects: Vec<VoiceTurnEffect> = []
+    duplex_apply_voice_revision(mut s.director.voice, .Cancel, "cancel", at_ms, s.director.bus.revision, mut effects)
+    for effect in effects {
+        if effect is .FlushAudio { utterance_id } { out.push(.FlushAudio { utterance_id }) }
+    }
+    out.push(.InvalidateApprovals { new_epoch: s.director.bus.revision })
+    for id in ids { duplex_session_end(mut s, id, .Unknown, reason, reason, true, mut out) }
+}
+
+priv fn duplex_session_privacy(mut s: DuplexSessionState, privacy: VoicePrivacyState, at_ms: u64,
+    mut out: Vec<DuplexSessionEffect>) needs {} {
+    let epoch = s.hud.privacy_epoch
+    let _ = s.hud.step(.PrivacyChanged { locked: privacy.locked, asleep: privacy.asleep,
+        secure_input: privacy.secure_input, blocked_app: privacy.blocked_app })
+    if epoch == s.hud.privacy_epoch {
+        // Falling edges within a block must not independently advance the ledger epoch.
+        if !privacy.is_blocked() && s.director.voice.privacy.is_blocked() {
+            let _ = s.director.change_privacy(privacy, at_ms)
+        } else { s.director.voice.privacy = privacy }
+        return
+    }
+    let utterance_id = s.director.voice.playback.active_utterance_id
+    let _ = s.director.change_privacy(privacy, at_ms)
+    out.push(.PurgePrivacy { privacy_epoch: s.hud.privacy_epoch })
+    out.push(.FlushAudio { utterance_id })
+    duplex_session_cancel_all(mut s, at_ms, "Privacy blocked", mut out)
+}
+
+priv fn duplex_session_utterance(mut s: DuplexSessionState, input: DuplexUtterance, mut out: Vec<DuplexSessionEffect>) needs {} {
+    let u = input.clone()
+    let words = normalize_voice_words(u.text)
+    if duplex_stop(words) == .Some(.EmergencyStop) {
+        if u.physical_input || !u.speech_echo { duplex_session_cancel_all(mut s, u.at_ms, "Emergency stop", mut out) }
+        return
+    }
+    // At the session boundary explicit sequencing means a separate mission,
+    // not a goal amendment. Still use the director's echo, privacy and CAS gates.
+    let goal = u.text.clone()
+    let explicit_task = words.starts_with("build ") || words.starts_with("after that ")
+    if explicit_task { u.text = "queue ${goal}" }
+    if s.director.pending_challenge is .Some(pending) { u.prompt_id = pending.prompt_id }
+    let at_ms = u.at_ms
+    let barrier = s.director.bus.needs_reobserve
+    let decision = duplex_director_step(mut s.director, u)
+    if decision.ignored || decision.conflict { return }
+    let task_id = decision.task_id
+    let revision = s.director.bus.revision
+    for effect in decision.effects {
+        if effect is .FlushAudio { utterance_id } { out.push(.FlushAudio { utterance_id }) }
+        if effect is .AskClarification { utterance_id, prompt } {
+            duplex_session_speech(mut s.director, utterance_id, prompt, VOICE_PLAYBACK_LOOKAHEAD_CAP_MS, .NotApplicable, mut out)
+        }
+    }
+    match decision.intent {
+        .StartTask | .QueueTask => {
+            if decision.intent == .StartTask {
+                if explicit_task { s.director.bus.active_goal = goal.clone() }
+                s.director.bus.needs_reobserve = barrier
+                if explicit_task || barrier { duplex_sync_task(mut s.director) }
+            }
+            duplex_session_begin(mut s, task_id, goal, at_ms, mut out)
+        },
+        .StatusQuery => {
+            let status = duplex_ledger_honest_status(s.director.ledger, task_id)
+            duplex_session_say(mut s, status.text, status.verdict, at_ms, mut out)
+        },
+        .SideConversation => duplex_session_say(mut s, "I don't have an answer to that yet.", .NotApplicable, at_ms, mut out),
+        .BoundConfirmation | .DenyConfirmation => duplex_session_reply(mut s, decision, at_ms, mut out),
+        .StopSpeaking => {
+            // FlushAudio alone tells the shell to discard the interrupted prompt.
+            let _ = duplex_session_drain_prompt(mut s, at_ms)
+            if out.is_empty() { out.push(.FlushAudio { utterance_id: 0 }) }
+        },
+        .StopWorking => {
+            if task_id == 0 { return }
+            duplex_session_revoke(mut s, at_ms, "Cancelled", mut out)
+            duplex_session_end(mut s, task_id, .Unknown, "Cancelled", "Cancelled", true, mut out)
+            let _ = s.director.promote_next_queued(at_ms)
+            out.push(.InvalidateApprovals { new_epoch: s.director.bus.revision })
+            duplex_session_launch(mut s, mut out)
+        },
+        .Correction => {
+            duplex_session_revoke(mut s, at_ms, "Goal revised", mut out)
+            let kind = voice_classify_revision(goal)
+            if kind == .Replace {
+                // A replacement has a new lifecycle, ahead of the existing FIFO.
+                let _ = s.director.bus.cancel_task(task_id, at_ms)
+                duplex_session_end(mut s, task_id, .Unknown, "Replaced", "Replaced", true, mut out)
+                // Revision and prompt revocation can raise a barrier that activation resets.
+                let replacement_barrier = barrier || s.director.bus.needs_reobserve
+                let next = s.director.bus.start_task(goal, at_ms)
+                s.director.bus.needs_reobserve = replacement_barrier
+                duplex_sync_task(mut s.director)
+                out.push(.InvalidateApprovals { new_epoch: s.director.bus.revision })
+                duplex_session_begin(mut s, next, goal, at_ms, mut out)
+            } else {
+                out.push(.InvalidateApprovals { new_epoch: revision })
+                out.push(.SteerMission { task_id, revision, kind, text: goal.clone() })
+            }
+        },
+        .Ambiguous => {
+            duplex_session_revoke(mut s, at_ms, "Clarification needed", mut out)
+            if task_id != 0 { out.push(.PauseMission { task_id, reason: "Unclear task revision" }) }
+        },
+        .Resume => out.push(.ResumeMission { task_id, revision }),
+        .EmergencyStop | .Backchannel => {},
+    }
+}
+
+// DispatchAllowed is a request to the live, linear approval gate, never a permit.
+pub fn duplex_session_step(mut s: DuplexSessionState, event: DuplexSessionEvent) -> Vec<DuplexSessionEffect> needs {} {
+    let out: Vec<DuplexSessionEffect> = []
+    match event {
+        .VoiceUtterance { text, onset_ms, at_ms, physical_input, speech_echo, task_id, expected_revision } => {
+            duplex_session_utterance(mut s, .{ text: text.clone(), onset_ms, at_ms, physical_input, speech_echo,
+                task_id: task_id ?? 0, expected_revision: expected_revision ?? 0 }, mut out)
+        },
+        .PrivacyUpdated { locked, asleep, secure_input, blocked_app, at_ms } => {
+            duplex_session_privacy(mut s, .{ locked, asleep, secure_input, blocked_app }, at_ms, mut out)
+        },
+        .AskConfirmation { challenge_id, binding, prompt_id, required_key_chunks, text, duration_ms, at_ms } => {
+            duplex_session_ask(mut s, challenge_id, binding, prompt_id, required_key_chunks, text, duration_ms, at_ms, mut out)
+        },
+        .PlaybackProgress { utterance_id, played_ms, heard_ms, finished, at_ms } => {
+            duplex_session_progress(mut s, utterance_id, played_ms, heard_ms, finished, at_ms, mut out)
+        },
+        .ExecutorDispatch { binding, label, at_ms } => {
+            if !s.hud.privacy_blocked() && s.director.begin_dispatch(binding) == .Started {
+                out.push(.DispatchAllowed { binding })
+            } else { duplex_session_reject(mut s, binding, at_ms, "Blocked, stale or duplicate dispatch", mut out) }
+        },
+        .ExecutorReceipt { binding, delivery, receipt_ms, held_inputs } => {
+            if s.active_challenge is .None { let _ = s.director.complete_call(binding, delivery, receipt_ms, held_inputs) }
+        },
+        .ExecutorObservation { binding, obs } => { let _ = s.director.observe(binding, obs) },
+        .ExecutorReobserve { task_id, revision, obs_start_ms, conflicting_human_input } => {
+            let _ = s.director.reobserve(task_id, revision, obs_start_ms, conflicting_human_input)
+        },
+        .ExecutorFinished { task_id, revision, ok, summary, at_ms } => {
+            duplex_session_finish(mut s, task_id, revision, ok, summary, at_ms, mut out)
+        },
+        .ExecutorLost { task_id, revision, binding, at_ms } => {
+            duplex_session_lost(mut s, task_id, revision, binding, at_ms, mut out)
+        },
+        .EmergencyStop { at_ms } => duplex_session_cancel_all(mut s, at_ms, "Emergency stop", mut out),
+    }
+    out
+}

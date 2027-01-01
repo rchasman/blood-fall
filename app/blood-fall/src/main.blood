@@ -98,8 +98,21 @@ priv fn readonly(text: str, mode: fall.core.Mode, cfg: fall.core.AgentConfig, ds
     Outcome { ok: result.completed, text: result.summary.clone(), result: .Some(move result) }
 }
 
-priv bundle TaskPower = { fall.macos.LibDl, fall.macos.ObjcApi, fall.macos.PowerApi }
-priv bundle RunHost = { fall.macos.HostBridge, TaskPower }
+priv service HudAudio {
+    fn flush(now: u64)
+    fn echo_active(now: u64) -> bool
+    fn matches(text: str, now: u64) -> bool
+}
+
+priv layer HudAudio.Live: HudAudio needs { std.Unsafe, fall.macos.LibDl, fall.macos.ObjcApi, fall.macos.UiAudio } {
+    fn flush(now: u64) { fall.macos.speech_flush_live(now) }
+    fn echo_active(now: u64) -> bool { fall.macos.speech_echo_active(now) }
+    fn matches(text: str, now: u64) -> bool { fall.macos.speech_matches_recent_tts(text, now) }
+}
+
+priv bundle TaskPower = { fall.macos.LibDl, fall.macos.ObjcApi, fall.macos.PowerApi, fall.macos.UiAudio, HudAudio.Live }
+priv bundle RunHost = { fall.macos.HostBridge, fall.macos.LibDl, fall.macos.ObjcApi, fall.macos.PowerApi }
+priv bundle HudEffects = { fall.core.Ui, fall.core.Clock, fall.core.Input, fall.macos.HostBridge, HudAudio }
 priv bundle PinnedHost = { fall.macos.WindowAccess, fall.macos.InputSystem, std.Unsafe }
 
 priv fn execute(text: str, mode: fall.core.Mode, cfg: fall.core.AgentConfig, dsl: bool, origin: fall.core.Origin) -> Outcome needs { fall.core.Desktop, fall.core.Model, fall.core.Clock, fall.core.Ui, fall.core.Trace, fall.core.Input, fall.core.Confirm, RunHost } {
@@ -153,12 +166,13 @@ priv layer Trace.LiveFile: fall.core.Trace needs { std.Log } {
     fn line(text: str) { std.Log.info(text) }
 }
 
-priv fn hud_run(p: fall.macos.HudPrompt, cfg: fall.core.AgentConfig, thread: fall.core.AgentThread) -> fall.core.RunResult needs { fall.core.Desktop, fall.core.Model, fall.core.Clock, fall.core.Ui, fall.core.Trace, fall.core.Input, fall.core.Confirm, RunHost } {
+priv fn hud_run(p: fall.macos.HudPrompt, cfg: fall.core.AgentConfig, thread: fall.core.AgentThread, admitted_epoch: u64) -> Option<fall.core.RunResult> needs { fall.core.Desktop, fall.core.Model, fall.core.Clock, fall.core.Ui, fall.core.Trace, fall.core.Input, fall.core.Confirm, RunHost } {
     let awake = fall.macos.power_hold_awake("BloodFall active task")
     defer awake.release()
     fall.macos.HostBridge.set_drive_active(p.mode == .Drive)
     defer fall.macos.HostBridge.set_drive_active(false)
-    fall.core.run_live(p.text, p.mode, cfg, thread)
+    if fall.core.Ui.cancel_epoch() != admitted_epoch { return .None }
+    .Some(fall.core.run_live(p.text, p.mode, cfg, thread))
 }
 
 @derive(Copy)
@@ -179,6 +193,8 @@ priv struct HudSession {
     priv last_activity_ms: u64
     priv compact: Option<CompactJob>
     priv task_id: u64
+    priv duplex: DuplexHost = DuplexHost.new()
+    priv routes: HudRoutes = .{}
     priv pending: Option<fall.macos.HudPrompt>
     priv next_tap_check: u64 = 0
     priv pending_ms: u64 = 0
@@ -286,32 +302,184 @@ priv fn capture_hud_trace(path: str, prompt: str, before: Option<fall.core.Snaps
     })
 }
 
-priv fn hud_task(mut s: HudSession, p: fall.macos.HudPrompt, cfg: fall.core.AgentConfig, walk: WalkHost) needs { fall.macos.AgentJobs, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Stdio, fall.core.Desktop, fall.core.Model, fall.core.Clock, fall.core.Ui, fall.core.Trace, fall.core.Input, fall.core.Confirm, RunHost } {
-    s.task_id += 1
-    let task_id = s.task_id
+// Admission can precede execution. Keep the original mode until the reducer
+// launches that task; beginning a queued task on AppKit would steal the floor.
+priv struct HudRoutes {
+    priv modes: Vec<(u64, fall.core.Mode)> = []
+    priv epoch: Option<u64> = .None
+    priv playback_id: u64 = 0
+}
+
+priv fn hud_mode(routes: HudRoutes, task_id: u64) -> fall.core.Mode {
+    for entry in routes.modes { if entry.0 == task_id { return entry.1 } }
+    .Guide
+}
+
+// A live abort increments the shared stop clock exactly once. Leave the old
+// baseline intact on any other transition so hud_revoked purges the successor.
+priv fn hud_abort(mut routes: HudRoutes) needs { fall.core.Ui, fall.core.Input } {
+    let before = fall.core.Ui.cancel_epoch()
+    fall.core.Input.abort_all()
+    let after = fall.core.Ui.cancel_epoch()
+    if routes.epoch == .Some(before) && after > before && after - before == 1 { routes.epoch = .Some(after) }
+}
+
+priv fn hud_effects(mut routes: HudRoutes, effects: Vec<fall.core.DuplexSessionEffect>, mode: fall.core.Mode,
+    completed: Option<u64>, running: u64 = 0) needs { HudEffects } {
+    for effect in effects {
+        match effect {
+            .TaskBegin { task_id, .. } => routes.modes.push((task_id, mode)),
+            .TaskEnd { task_id, verdict, summary, .. } => {
+                routes.modes = [entry for entry in routes.modes if entry.0 != task_id]
+                fall.macos.HostBridge.task_end(task_id, completed == .Some(task_id) && verdict != .Disproved, summary)
+            },
+            .CancelMission { task_id, .. } | .PauseMission { task_id, .. } => if task_id == running { hud_abort(mut routes) },
+            .ResumeMission { .. } => fall.core.Ui.status("Resuming task"),
+            .SpeakImmediate { utterance_id, text, .. } => {
+                routes.playback_id = utterance_id
+                fall.core.Ui.say(text)
+            },
+            .FlushAudio { .. } => {
+                routes.playback_id = 0
+                if fall.core.Ui.visuals() { HudAudio.flush(fall.core.Clock.now_ms()) }
+            },
+            .PurgePrivacy { .. } => { routes.modes = []; fall.core.Ui.clear_annotations() },
+            _ => {},
+        }
+    }
+}
+
+// Native speech exposes activity, not a per-utterance receipt. Retire a quiet
+// channel without crediting unobserved audio or arming a confirmation.
+priv fn hud_playback(mut host: DuplexHost, mut routes: HudRoutes, now: u64) needs { HudEffects } {
+    let utterance_id = routes.playback_id
+    if utterance_id == 0 || (fall.core.Ui.visuals() && HudAudio.echo_active(now)) { return }
+    routes.playback_id = 0
+    let effects = host.step(.PlaybackProgress { utterance_id, played_ms: 0, heard_ms: 0, finished: true, at_ms: now })
+    hud_effects(mut routes, effects, .Drive, .None)
+}
+
+// The native HUD invalidates its stop epoch on every privacy edge and clears
+// its own ASR, input and speech queues. Treat any such revocation as private:
+// never retain an old prompt or reply until the next approved HUD intake.
+priv fn hud_revoked(mut s: HudSession, polled: Option<u64> = .None) -> bool needs { HudEffects } {
+    let epoch = fall.core.Ui.cancel_epoch()
+    let previous = std.mem.replace(mut s.routes.epoch, .Some(epoch))
+    if (previous.is_none() || previous == .Some(epoch)) && (polled.is_none() || polled == .Some(epoch)) { return false }
+    s.pending = .None
+    let now = fall.core.Clock.now_ms()
+    let effects = s.duplex.step(.PrivacyUpdated { locked: false, asleep: false, secure_input: false, blocked_app: true, at_ms: now })
+    hud_effects(mut s.routes, effects, .Drive, .None)
+    true
+}
+
+priv struct HudRunFloor {
+    priv duplex: DuplexHost
+    priv routes: HudRoutes
+    priv task_id: u64
+    priv revision: u64
+    priv mode: fall.core.Mode
+}
+
+// Only typed/PTT intake is physical. Stop commands need an explicit echo
+// flag because a non-echo stop normally cuts through conversational playback.
+priv fn hud_submit(mut host: DuplexHost, text: str, spoken_onset: Option<u64>, now: u64) -> Vec<fall.core.DuplexSessionEffect> needs { fall.core.Ui, HudAudio } {
+    let .Some(onset_ms) = spoken_onset else { return host.submit_prompt(text, now, true) }
+    let native_echo = fall.core.Ui.visuals() && (HudAudio.echo_active(now) || HudAudio.matches(text, now))
+    let echo = fall.core.voice_is_probable_echo(host.session.director.voice, onset_ms, native_echo)
+    host.submit_utterance(text, onset_ms, now, false, echo)
+}
+
+// run_live already yields to Ui at its observation, wait and streaming
+// boundaries. Consume conversational input there, on the calling HUD thread.
+layer Ui.WithDuplex(floor: std.sync.Shared<std.sync.Mutex<HudRunFloor>>): fall.core.Ui
+    needs { fall.core.Ui, fall.core.Clock, fall.core.Input, fall.macos.HostBridge, HudAudio } {
+    fn poll_barge_in() -> Option<str> {
+        let onset_ms = fall.core.Clock.now_ms()
+        let spoken = fall.core.Ui.poll_barge_in()
+        let typed: Option<fall.macos.HudPrompt> = if spoken.is_none() && fall.core.Ui.visuals() { fall.macos.HostBridge.poll_hud_prompt(0) } else { .None }
+        std.sync.Shared.with_mutex(floor) { mut f =>
+            if f.routes.epoch != .Some(fall.core.Ui.cancel_epoch()) { return .None }
+            let now = fall.core.Clock.now_ms()
+            hud_playback(mut f.duplex, mut f.routes, now)
+            if spoken.is_none() && typed.is_none() { return .None }
+            let spoken_onset: Option<u64> = if spoken.is_some() { .Some(onset_ms) } else { .None }
+            let prompt = typed ?? fall.macos.HudPrompt { text: spoken ?? "", mode: f.mode }
+            let effects = hud_submit(mut f.duplex, prompt.text, spoken_onset, now)
+            hud_effects(mut f.routes, effects, prompt.mode, .None, f.task_id)
+            for effect in effects {
+                if effect is .SteerMission { task_id, revision, text, .. } && task_id == f.task_id {
+                    f.revision = revision
+                    return .Some(text.clone())
+                }
+            }
+            .None
+        }
+    }
+    ..
+}
+
+priv fn hud_finish(mut s: HudSession, task_id: u64, revision: u64, ok: bool, summary: str) needs { HudEffects } {
+    let now = fall.core.Clock.now_ms()
+    // run_live reports completion, not a causally verified observation.
+    let effects = s.duplex.finish_active(task_id, revision, ok, .None, summary, now)
+    hud_effects(mut s.routes, effects, .Drive, if ok { .Some(task_id) } else { .None })
+    if s.duplex.session.director.bus.active_task_id == task_id {
+        let lost = s.duplex.step(.ExecutorLost { task_id, revision, binding: .None, at_ms: now })
+        hud_effects(mut s.routes, lost, .Drive, .None)
+    }
+}
+
+priv fn hud_task(mut s: HudSession, launch: DuplexPendingLaunch, cfg: fall.core.AgentConfig, walk: WalkHost) needs { fall.macos.AgentJobs, HudRuntime } {
+    if hud_revoked(mut s) { return }
+    let .Some(admitted_epoch) = s.routes.epoch else { return }
+    let task_id = launch.task_id
+    let mode = hud_mode(s.routes, task_id)
+    let p = fall.macos.HudPrompt { text: launch.goal.clone(), mode }
+    s.task_id = task_id
     let prior = s.thread.current_mission()
     let mission = if !prior.is_empty() && fall.core.is_mission_continuation(p.text) { prior } else { p.text.clone() }
     fall.macos.HostBridge.task_begin(task_id, mission)
+    if hud_revoked(mut s) { return }
     if s.thread.begin_turn(p.text, wall_now_ms()) is .Reply(msg) {
         fall.core.Ui.say(msg)
         s.save()
-        fall.macos.HostBridge.task_end(task_id, true, msg)
+        hud_finish(mut s, task_id, launch.revision, true, msg)
         return
     }
     let capture_path = fall.macos.config_env("BLOODFALL_EVAL_CAPTURE")
     let before: Option<fall.core.Snapshot> = if capture_path.is_some() { fall.core.Desktop.focused_context() } else { .None }
-    let res = provide { Model.WithWalk(walk, .Some(cfg.clone())) } {
-        hud_run(p, cfg, s.thread)
+    if hud_revoked(mut s) { return }
+    let floor = std.sync.Shared.new_mutex(HudRunFloor { task_id, revision: launch.revision, mode,
+        duplex: std.mem.replace(mut s.duplex, DuplexHost.new()), routes: std.mem.replace(mut s.routes, HudRoutes {}) })
+    defer std.sync.Shared.release_mutex(move floor)
+    let result: Option<fall.core.RunResult> = provide { Model.WithWalk(walk, .Some(cfg.clone())), Ui.WithDuplex(floor) } {
+        if fall.core.Ui.cancel_epoch() == admitted_epoch { hud_run(p, cfg, s.thread, admitted_epoch) } else { .None }
     }
-    let after: Option<fall.core.Snapshot> = if capture_path.is_some() { fall.core.Desktop.focused_context() } else { .None }
-    trace_turns(res)
-    if !res.ignored {
+    let revision = std.sync.Shared.with_mutex(floor) { mut f =>
+        s.duplex = std.mem.replace(mut f.duplex, DuplexHost.new())
+        s.routes = std.mem.replace(mut f.routes, HudRoutes {})
+        f.revision
+    }
+    if hud_revoked(mut s) { return }
+    let .Some(res) = move result else { return }
+    // A non-private interruption can follow delivered actions. Preserve those
+    // actions before handing the floor to the replacement or pausing this task.
+    if !res.ignored || !res.executed.is_empty() {
         let heard = if res.heard.is_empty() { p.text } else { res.heard }
         s.thread.record(heard, res, wall_now_ms())
         s.thread.timeline.reset_candidate()
         s.save()
     }
-    fall.macos.HostBridge.task_end(task_id, res.completed, res.summary)
+    if s.duplex.session.director.bus.active_task_id != task_id { return }
+    if s.duplex.session.director.bus.paused {
+        s.duplex.hold_paused_launch()
+        hud_playback(mut s.duplex, mut s.routes, fall.core.Clock.now_ms())
+        return
+    }
+    let after: Option<fall.core.Snapshot> = if capture_path.is_some() { fall.core.Desktop.focused_context() } else { .None }
+    trace_turns(res)
+    hud_finish(mut s, task_id, revision, res.completed && !res.ignored, res.summary)
     if capture_path is .Some(cap) { capture_hud_trace(cap, p.text, before, after, res, s.blocked) }
     let .Some(path) = fall.macos.config_env("BLOODFALL_TRACE") else { return }
     append_line(path, fall.core.format_trace_run_jsonl(task_id, p.mode, res.completed, res.total_ms, res.turns)) catch {
@@ -460,7 +628,7 @@ priv fn poll_brain_test(mut active: Option<BrainTestState>) needs { fall.macos.P
     fall.macos.HostBridge.brain_test_result(job.serial, true, "${job.draft.provider_label} (${job.draft.config.fast_model}) OK · $ms ms")
 }
 
-priv bundle HudRuntime = { fall.macos.PrefsSystem, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Stdio, fall.core.Desktop, fall.core.Model, fall.core.Clock, fall.core.Ui, fall.core.Trace, fall.core.Input, fall.core.Confirm, RunHost }
+priv bundle HudRuntime = { fall.macos.PrefsSystem, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Stdio, fall.core.Desktop, fall.core.Model, fall.core.Trace, fall.core.Input, fall.core.Confirm, HudEffects, RunHost }
 
 priv fn poll_hud_tap(mut ready: bool, mut next_check: u64, now: u64, asked: bool, operational: () -> bool, restart: () -> bool) {
     if !asked && now < next_check { return }
@@ -485,14 +653,55 @@ test "idle tap detects loss and backs off recovery without a Drive prompt" {
     assert !ready && attempts == 3
 }
 
-priv fn HudSession.update_pending(mut s: HudSession, move arrived: Option<fall.macos.HudPrompt>) needs { fall.core.Model, fall.core.Clock, fall.core.Ui } {
-    if arrived.is_some() {
-        s.cancel_compaction()
-        s.pending = move arrived
-        s.pending_epoch = fall.core.Ui.cancel_epoch()
-        s.pending_ms = fall.core.Clock.now_ms()
-    } else if s.pending.is_some() && (fall.core.Ui.cancel_epoch() != s.pending_epoch || fall.core.Clock.now_ms() - s.pending_ms >= 60_000) {
-        s.pending = .None
+priv fn hud_stop(mut s: HudSession) needs { HudEffects } {
+    s.pending = .None
+    let effects = s.duplex.on_emergency_stop(fall.core.Clock.now_ms())
+    hud_effects(mut s.routes, effects, .Drive, .None)
+}
+
+priv fn update_pending(mut s: HudSession, move arrived: Option<fall.macos.HudPrompt>, polled_epoch: u64) needs { fall.core.Model, HudEffects } {
+    if hud_revoked(mut s, .Some(polled_epoch)) { return }
+    let now = fall.core.Clock.now_ms()
+    hud_playback(mut s.duplex, mut s.routes, now)
+    if s.pending.is_some() && (polled_epoch != s.pending_epoch || now - s.pending_ms >= 60_000) { hud_stop(mut s) }
+    // AppKit keeps the paused task on the floor, so a spoken resume still
+    // arrives on the barge-in queue even though run_live has unwound.
+    let spoken_onset: Option<u64> = .None
+    let p = match move arrived {
+        .Some(prompt) => move prompt,
+        .None => {
+            if !s.duplex.session.director.bus.paused { return }
+            let .Some(text) = fall.core.Ui.poll_barge_in() else { return }
+            spoken_onset = .Some(now)
+            fall.macos.HudPrompt { text, mode: hud_mode(s.routes, s.duplex.session.director.bus.active_task_id) }
+        },
+    }
+    s.cancel_compaction()
+    if hud_revoked(mut s) { return }
+    if s.duplex.session.hud.privacy_blocked() {
+        // Only the native privacy-gated queue can deliver a fresh prompt.
+        let _ = s.duplex.step(.PrivacyUpdated { locked: false, asleep: false, secure_input: false, blocked_app: false, at_ms: now })
+    }
+    let text = p.text.clone()
+    if s.duplex.session.director.bus.active_task_id == 0 {
+        // Explicit desktop inspection and thread commands are missions even
+        // when their first word would otherwise introduce a conversational aside.
+        let words = fall.core.normalize_voice_words(text)
+        let probe = fall.core.AgentThread.new()
+        if probe.begin_turn(text, 0) is .Reply(_) || fall.core.is_mission_continuation(text)
+            || words.starts_with("describe this window") || words.starts_with("describe my screen") {
+            text = "new task $text"
+        }
+    }
+    let effects = hud_submit(mut s.duplex, text, spoken_onset, fall.core.Clock.now_ms())
+    hud_effects(mut s.routes, effects, p.mode, .None)
+    for effect in effects {
+        if effect is .TaskEnd { .. } { s.pending = .None }
+        if effect is .LaunchMission { goal, .. } {
+            s.pending = .Some(fall.macos.HudPrompt { text: if goal == text { p.text.clone() } else { goal.clone() }, mode: p.mode })
+            s.pending_epoch = polled_epoch
+            s.pending_ms = now
+        }
     }
 }
 
@@ -504,37 +713,46 @@ priv fn cancel_hud_brain_tests(mut testing: Option<BrainTestState>) needs { fall
 }
 
 priv fn hud_tick_until(mut s: HudSession, mut cfg: Option<fall.core.AgentConfig>, mut watcher: BrainWatcher, mut testing: Option<BrainTestState>, mut tap_ready: bool, walk: WalkHost, confirming: () -> bool, interrupted: () -> bool) needs { fall.macos.AgentJobs, HudRuntime } {
-    let arrived = fall.macos.HostBridge.poll_hud_prompt(50)
-    if interrupted() || fall.macos.HostBridge.hud_should_quit() { return }
+    let queued = !s.duplex.pending_launches.is_empty()
+    let ready = queued && tap_ready && !s.duplex.session.director.bus.paused && !walk_is_recording_or_closing(walk)
+    let arrived = fall.macos.HostBridge.poll_hud_prompt(if ready { 0 } else { 50 })
+    let polled_epoch = fall.core.Ui.cancel_epoch()
+    if interrupted() || fall.macos.HostBridge.hud_should_quit() { hud_stop(mut s); return }
     let now = fall.core.Clock.now_ms()
-    let fg_busy = if arrived.is_some() || s.pending.is_some() || confirming() { HudForeground.Busy } else { HudForeground.Idle }
-    let blocked = arrived.is_some() && walk_is_recording_or_closing(walk)
+    let fg_busy = if arrived.is_some() || queued || s.pending.is_some() || confirming() { HudForeground.Busy } else { HudForeground.Idle }
+    let blocked = (arrived.is_some() || queued) && walk_is_recording_or_closing(walk)
     walk_pump(walk, cfg, now, fg_busy)
     if blocked {
         fall.core.Ui.status("Finish or discard walkthrough first")
         return
     }
     let asked = arrived.is_some()
-    s.update_pending(move arrived)
+    update_pending(mut s, move arrived, polled_epoch)
     poll_hud_tap(mut tap_ready, mut s.next_tap_check, fall.core.Clock.now_ms(), asked, || fall.core.Input.is_tap_operational()) {
         (asked || fall.core.Desktop.permissions().accessibility) && fall.macos.HostBridge.start_tap()
     }
-    if !tap_ready && asked { fall.macos.HostBridge.show_permissions() }
-    let starting = tap_ready && s.pending.is_some()
+    if !tap_ready && asked && !s.duplex.pending_launches.is_empty() { fall.macos.HostBridge.show_permissions() }
+    let starting = tap_ready && !s.duplex.pending_launches.is_empty() && !s.duplex.session.director.bus.paused
     refresh_brain(mut watcher, mut s, mut cfg, starting)
-    if starting && std.mem.take(mut s.pending) is .Some(p) {
+    if hud_revoked(mut s) { return }
+    if starting && s.duplex.take_next_launch() is .Some(launch) {
         cancel_hud_brain_tests(mut testing)
-        if !watcher.error.is_empty() { fall.macos.HostBridge.show_brain(watcher.error); return }
+        if std.mem.take(mut s.pending) is .Some(p) && launch.goal == "new task ${p.text}" { launch.goal = p.text.clone() }
+        if !watcher.error.is_empty() || cfg.is_none() {
+            hud_finish(mut s, launch.task_id, launch.revision, false, watcher.error)
+            fall.macos.HostBridge.show_brain(watcher.error)
+            return
+        }
         if cfg is .Some(current) {
             fall.macos.HostBridge.set_brain_task_active(true)
-            hud_task(mut s, p, current, walk)
+            hud_task(mut s, launch, current, walk)
             fall.macos.HostBridge.set_brain_task_active(false)
             s.last_activity_ms = fall.core.Clock.now_ms()
         }
         return
     }
     poll_brain_test(mut testing)
-    if s.pending.is_none() && watcher.error.is_empty() && cfg is .Some(current) { hud_idle(mut s, current) }
+    if s.duplex.pending_launches.is_empty() && watcher.error.is_empty() && cfg is .Some(current) { hud_idle(mut s, current) }
 }
 
 priv fn hud(blocked: Vec<str>, epoch: u64) needs { fall.macos.AgentJobs, std.Unsafe, fall.macos.UiSystem, fall.macos.Lifecycle, std.sys.Threads, std.sys.Process, HudRuntime } {
@@ -569,6 +787,7 @@ priv fn hud(blocked: Vec<str>, epoch: u64) needs { fall.macos.AgentJobs, std.Uns
     while fall.macos.lifecycle_cancel_epoch() == epoch && !fall.macos.HostBridge.hud_should_quit() {
         hud_tick_until(mut session, mut cfg, mut watcher, mut testing, mut tap_ready, walk, || fall.macos.input_confirm_is_waiting()) { => fall.macos.lifecycle_cancel_epoch() != epoch }
     }
+    if session.duplex.session.director.bus.active_task_id != 0 { hud_stop(mut session) }
     if !fall.macos.HostBridge.hud_should_quit() { fall.macos.ui_finish_hud() }
     cancel_brain_test(mut testing)
     session.cancel_compaction()
@@ -833,7 +1052,7 @@ priv fn cli_task(opts: CliOptions, dsl: bool) -> u8 needs { PinnedHost, std.sys.
     if outcome.ok { 0 } else { 1 }
 }
 
-priv fn task(args: Vec<str>, blocked: Vec<str>, opts: CliOptions) -> u8 needs { fall.macos.AgentJobs, PinnedHost, std.Unsafe, fall.macos.UiSystem, fall.macos.LifecycleAbort, fall.macos.Lifecycle, fall.macos.PrefsSystem, std.sys.Threads, std.sys.Process, fall.core.Trace, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, fall.core.Desktop, fall.core.Model, fall.core.Clock, fall.core.Ui, fall.core.Input, fall.core.Confirm, RunHost } {
+priv fn task(args: Vec<str>, blocked: Vec<str>, opts: CliOptions) -> u8 needs { HudAudio, fall.macos.AgentJobs, PinnedHost, std.Unsafe, fall.macos.UiSystem, fall.macos.LifecycleAbort, fall.macos.Lifecycle, fall.macos.PrefsSystem, std.sys.Threads, std.sys.Process, fall.core.Trace, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, fall.core.Desktop, fall.core.Model, fall.core.Clock, fall.core.Ui, fall.core.Input, fall.core.Confirm, RunHost } {
     if args.is_empty() {
         let epoch = fall.macos.lifecycle_cancel_epoch()
         let .Some(worker) = fall.macos.lifecycle_start(0) else {
@@ -861,7 +1080,7 @@ priv fn task(args: Vec<str>, blocked: Vec<str>, opts: CliOptions) -> u8 needs { 
     provide { Ui.Cli(false, opts.runs_dir.clone()) } { cli_task(opts, args[0] == "dsl") }
 }
 
-priv fn logged_task(args: Vec<str>, blocked: Vec<str>, opts: CliOptions) -> u8 needs { fall.macos.AgentJobs, PinnedHost, std.Unsafe, fall.macos.UiSystem, fall.macos.LifecycleAbort, fall.macos.Lifecycle, fall.macos.PrefsSystem, std.sys.Threads, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, fall.core.Desktop, fall.core.Model, fall.core.Clock, fall.core.Ui, fall.core.Input, fall.core.Confirm, RunHost } {
+priv fn logged_task(args: Vec<str>, blocked: Vec<str>, opts: CliOptions) -> u8 needs { HudAudio, fall.macos.AgentJobs, PinnedHost, std.Unsafe, fall.macos.UiSystem, fall.macos.LifecycleAbort, fall.macos.Lifecycle, fall.macos.PrefsSystem, std.sys.Threads, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, fall.core.Desktop, fall.core.Model, fall.core.Clock, fall.core.Ui, fall.core.Input, fall.core.Confirm, RunHost } {
     if fall.macos.data_dir_path("live.log") is .Some(live_log_path) {
         if private_log_ready(live_log_path) {
             provide { std.Log.Null } {
@@ -893,7 +1112,7 @@ priv fn replay(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.St
     0
 }
 
-priv fn dispatch(args: Vec<str>, blocked: Vec<str>, opts: CliOptions) -> u8 needs { fall.macos.AgentJobs, PinnedHost, std.Unsafe, fall.macos.UiSystem, fall.macos.LifecycleAbort, fall.macos.Lifecycle, fall.macos.PrefsSystem, std.sys.Threads, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, fall.core.Desktop, fall.core.Model, fall.core.Clock, fall.core.Ui, fall.core.Input, fall.core.Confirm, RunHost } fails { std.sys.IoError } {
+priv fn dispatch(args: Vec<str>, blocked: Vec<str>, opts: CliOptions) -> u8 needs { HudAudio, fall.macos.AgentJobs, PinnedHost, std.Unsafe, fall.macos.UiSystem, fall.macos.LifecycleAbort, fall.macos.Lifecycle, fall.macos.PrefsSystem, std.sys.Threads, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, fall.core.Desktop, fall.core.Model, fall.core.Clock, fall.core.Ui, fall.core.Input, fall.core.Confirm, RunHost } fails { std.sys.IoError } {
     if !args.is_empty() && args[0] == "replay" { return replay(args)? }
     if !args.is_empty() && (args[0] == "--help" || args[0] == "-h") {
         print_line(usage())?
@@ -985,7 +1204,7 @@ pub fn main() -> u8 {
                 defer {
                     fall.macos.transcribe_asr_shutdown()
                 }
-                code = provide { fall.macos.AgentJobs.Live } { dispatch(args, blocked, opts)? } catch {
+                code = provide { HudAudio.Live, fall.macos.AgentJobs.Live } { dispatch(args, blocked, opts)? } catch {
                     std.sys.IoError { .. } => {
                         std.sys.Stdio.eprintln("[error] Standard input or output failed")
                         1

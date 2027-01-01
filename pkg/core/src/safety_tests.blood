@@ -17,6 +17,104 @@ priv fn test_gate_with_grants(move action: Action, snapshot: Snapshot, frame: Op
     gate_checked(move action, snapshot, frame, mode, origin, nonce, epochs, mut grants, run_id, expected, .None, mut journal, .None)
 }
 
+// The director remains live while the physical confirmation sheet is open.
+priv service ApprovalTestSession {
+    fn director() -> std.sync.Shared<std.sync.Mutex<DuplexDirector>>
+}
+
+priv fn release_test_director(move state: std.sync.Shared<std.sync.Mutex<DuplexDirector>>) {
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv layer ApprovalTestSession.Local: ApprovalTestSession {
+    let state: std.sync.Shared<std.sync.Mutex<DuplexDirector>> = std.sync.Shared.new_mutex(DuplexDirector {})
+    defer release_test_director(move state)
+    fn director() -> std.sync.Shared<std.sync.Mutex<DuplexDirector>> { state.share() }
+}
+
+priv layer Confirm.ReviseDuplex(words: str): Confirm needs { ApprovalTestSession, Clock } {
+    fn ask(req: ConfirmationRequest, expected_epoch: u64) -> Receipt {
+        let director = ApprovalTestSession.director()
+        defer release_test_director(move director)
+        std.sync.Shared.with_mutex(director) { mut d =>
+            let _ = duplex_director_step(mut d, .{ text: words.clone(), onset_ms: 1100, at_ms: 1200 })
+        }
+        fake_receipt(req, expected_epoch, true, 600)
+    }
+}
+
+priv fn approval_test_call(director: std.sync.Shared<std.sync.Mutex<DuplexDirector>>, action: Action) -> CallBinding {
+    std.sync.Shared.with_mutex(director) { mut d =>
+        let first = duplex_director_step(mut d, .{ text: "Open Mail", onset_ms: 900, at_ms: 950 })
+        CallBinding { task_id: first.task_id, revision: d.bus.revision, call_id: 7, args_hash: action.digest_u64() }
+    }
+}
+
+test "safety duplex approval rechecks the director after confirmation without input epoch changes" {
+    for words in ["Instead open Calendar", "Maybe the other one", "What's the status?"] {
+        provide { Desktop.Fake, Input.Fake, Ui.Fake, Clock.Fake, ApprovalTestSession.Local, Confirm.ReviseDuplex(words.clone()) } {
+            let director = ApprovalTestSession.director()
+            defer release_test_director(move director)
+            let action = Action.Key("return")
+            let binding = approval_test_call(director, action)
+            let s = fake_window("Terminal")
+            Desktop.FakeControl.set_snapshot(s)
+            let epochs = RunEpochs { input_epoch: Input.current_epoch(), stop_epoch: Input.stop_epoch(), ui_epoch: Ui.cancel_epoch() }
+            let grants = GrantStore.new()
+            let result = agent_dispatch_duplex(director, binding, action.clone(), s, .None, .Drive, epochs, mut grants, 1)
+            assert result.dispatch == .Started
+            let .Some(out) = result.outcome else { fail NotFound {} }
+            assert Input.current_epoch() == epochs.input_epoch && Input.stop_epoch() == epochs.stop_epoch
+            let (revision, paused, drained) = std.sync.Shared.with_mutex(director) { mut d => (d.bus.revision, d.bus.paused, d.bus.pending.is_none()) }
+            assert drained && paused == (words == "Maybe the other one")
+            assert (revision != binding.revision) == (words == "Instead open Calendar")
+            if words == "What's the status?" {
+                assert out.ok && out.delivery == .Confirmed && Input.FakeControl.performed_actions() == [action.clone()]
+                let replay = agent_dispatch_duplex(director, binding, action.clone(), s, .None, .Drive, epochs, mut grants, 1)
+                assert replay.dispatch == .Cached && replay.outcome.is_none() && Input.FakeControl.performed_count() == 1
+            } else {
+                assert !out.ok && out.delivery == .NotSent && Input.FakeControl.performed_count() == 0
+            }
+        }
+    }
+}
+
+// Revoke after the last gate check but before the backend consumes the token.
+priv layer Input.LockBeforePost: Input needs { Input } {
+    fn perform_bound(move approval: Approval, fingerprint: str, x: f64, y: f64, x2: f64, y2: f64, handle: u64, background: bool,
+        duplex: DuplexApproval) -> bool fails { ApprovalError, InputError } {
+        std.sync.Shared.with_mutex(duplex.director) { mut d => let _ = d.change_privacy(.{ locked: true }, 1100) }
+        Input.perform_bound(move approval, fingerprint, x, y, x2, y2, handle, background, duplex)?
+    }
+    fn run_script_bound(move approval: Approval, fingerprint: str, stop: u64, duplex: DuplexApproval) -> ScriptReport fails { ApprovalError } {
+        std.sync.Shared.with_mutex(duplex.director) { mut d => let _ = d.change_privacy(.{ locked: true }, 1100) }
+        Input.run_script_bound(move approval, fingerprint, stop, duplex)?
+    }
+    ..
+}
+
+test "safety auto approval is revoked at the input boundary even at the same revision" {
+    let actions: Vec<Action> = [.Key("left"), .Script { kind: .Sh, text: "echo hello" }]
+    for action in actions {
+        provide { Desktop.Fake, Input.Fake, Ui.Fake, Clock.Fake, ApprovalTestSession.Local, Confirm.Deny, Input.LockBeforePost } {
+            let director = ApprovalTestSession.director()
+            defer release_test_director(move director)
+            let binding = approval_test_call(director, action)
+            let s = fake_window("Notes")
+            Desktop.FakeControl.set_snapshot(s)
+            let epochs = RunEpochs { input_epoch: Input.current_epoch(), stop_epoch: Input.stop_epoch(), ui_epoch: Ui.cancel_epoch() }
+            let grants = GrantStore.new()
+            let mismatch = agent_dispatch_duplex(director, binding, .Key("right"), s, .None, .Drive, epochs, mut grants, 1)
+            assert mismatch.dispatch == .RejectedHashConflict && mismatch.outcome.is_none()
+            let result = agent_dispatch_duplex(director, binding, action.clone(), s, .None, .Drive, epochs, mut grants, 1)
+            let .Some(out) = result.outcome else { fail NotFound {} }
+            assert !out.ok && out.delivery == .NotSent && out.script.is_none() && Input.FakeControl.performed_count() == 0
+            let locked = std.sync.Shared.with_mutex(director) { d => d.voice.privacy.locked && d.bus.revision == binding.revision && d.bus.pending.is_none() }
+            assert locked
+        }
+    }
+}
+
 priv fn ane_button(id: u64, title: str) -> Element { fake_button(id, title) }
 
 priv fn fake_button(id: u64, title: str) -> Element {
@@ -567,6 +665,26 @@ priv fn stroke_frame() -> Frame {
 
 priv fn canvas_stroke() -> Action {
     .Stroke { points: [Point { x: 60.0, y: 10.0 }, Point { x: 80.25, y: 90.0 }, Point { x: 150.0, y: 120.0 }], pace_ms: 31 }
+}
+
+test "duplex approval commits mapped stroke coordinates and preserves live click markers" {
+    provide { Desktop.Fake, Input.Fake, Ui.Fake, Clock.Fake, Confirm.Deny, ApprovalTestSession.Local } {
+        let director = ApprovalTestSession.director()
+        defer release_test_director(move director)
+        let snap = stroke_scene()
+        let mapped = Action.Stroke { points: [Point { x: 20.0, y: 30.0 }, Point { x: 60.5, y: 190.0 }, Point { x: 200.0, y: 250.0 }], pace_ms: 31 }
+        let binding = approval_test_call(director, mapped)
+        let epochs = RunEpochs { input_epoch: Input.current_epoch(), stop_epoch: Input.stop_epoch(), ui_epoch: Ui.cancel_epoch() }
+        let grants = GrantStore.new()
+        let result = agent_dispatch_duplex(director, binding, canvas_stroke(), snap, .Some(stroke_frame()), .Drive, epochs, mut grants, 1)
+        assert result.outcome is .Some(out) && out.ok && Input.FakeControl.performed_actions() == [mapped.clone()]
+        let click = Action.Click(.Element(1))
+        binding.call_id += 1
+        binding.args_hash = click.digest_u64()
+        let second = agent_dispatch_duplex(director, binding, move click, snap, .None, .Drive, epochs, mut grants, 1)
+        assert second.outcome is .Some(done) && done.ok
+        assert Desktop.FakeControl.last_marker() == .Some(Point { x: 50.0, y: 35.0 })
+    }
 }
 
 test "stroke approval contains all screen points and checks both endpoint controls" {
