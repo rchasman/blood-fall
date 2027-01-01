@@ -1,5 +1,7 @@
 namespace fall.macos
 
+pub const DUPLEX_PHASE_RAW_DSL: u8 = 1
+
 // The backbone owns its command queue but borrows weight buffers. Release it
 // before releasing the mapping and its GPU.
 pub struct DuplexWorkerModelSession {
@@ -8,6 +10,8 @@ pub struct DuplexWorkerModelSession {
     priv gpu: MetalGpu
     priv model: HybridMoeModel
     priv tok: Option<fall.core.HybridMoeTok>
+    priv raw_controls: Vec<bool> = []
+    priv raw_open: bool = false
     priv backbone: HybridMoeBackbone
     priv audio: Option<OmniAudioMetal> = .None
     priv vision: Option<OmniVisionMetal> = .None
@@ -45,6 +49,17 @@ priv fn duplex_worker_model_warm(model: HybridMoeModel, page: u64) -> str needs 
     "qwen35moe:$length:$hash"
 }
 
+// The tokenizer exposes its control classification by spelling. Index it once
+// while the GGUF vocabulary is available, including GGML-typed special IDs.
+priv fn duplex_worker_raw_controls(tok: fall.core.HybridMoeTok, pieces: fall.core.GgufStrArena) -> Vec<bool> fails { MetalError } {
+    let controls: Vec<bool> = []
+    for i in 0..pieces.len() {
+        let piece = std.text.from_utf8_slice(pieces.slice(i)) ?? fail MetalError { message: "Invalid tokenizer piece" }
+        controls.push(tok.encode_control(piece).is_some())
+    }
+    move controls
+}
+
 pub fn DuplexWorkerModelSession.open(model_path: str, privacy_epoch: u64, kv_capacity: u32, seed: u64) -> DuplexWorkerModelSession needs { MetalSystem, std.Unsafe } fails { MetalError } {
     if privacy_epoch == 0 { fail MetalError { message: "Invalid privacy epoch" } }
     let gpu = MetalGpu.open("kernel void noop() {}")?
@@ -55,6 +70,7 @@ pub fn DuplexWorkerModelSession.open(model_path: str, privacy_epoch: u64, kv_cap
     let first = model.mapped.buffers()[0]
     let header = hybrid_moe_cfg_header(gpu, -1, model.mapped.len(), first.length, .Some(first))?
     let tok: Option<fall.core.HybridMoeTok> = .None
+    let raw_controls: Vec<bool> = []
     if header.has_kv("tokenizer.ggml.model") || header.has_kv("tokenizer.ggml.tokens") {
         tok = match fall.core.HybridMoeTok.from_gguf(header) {
             .Ok(value) => {
@@ -62,6 +78,7 @@ pub fn DuplexWorkerModelSession.open(model_path: str, privacy_epoch: u64, kv_cap
                 if pieces.len() != model.plan.token_embd.d1 {
                     fail MetalError { message: "Tokenizer vocabulary does not match Metal embeddings" }
                 }
+                raw_controls = duplex_worker_raw_controls(value, pieces)?
                 .Some(move value)
             },
             .Err(message) => fail MetalError { message: move message },
@@ -74,7 +91,7 @@ pub fn DuplexWorkerModelSession.open(model_path: str, privacy_epoch: u64, kv_cap
     backbone.state.privacy_epoch = privacy_epoch
     backbone.state.rng_state = seed
     DuplexWorkerModelSession { model_fingerprint, privacy_epoch, gpu: move gpu, model: move model, tok: move tok,
-        backbone: move backbone, stream: fall.core.HybridMoeUtf8Stream.new(), seed }
+        raw_controls: move raw_controls, backbone: move backbone, stream: fall.core.HybridMoeUtf8Stream.new(), seed }
 }
 
 // Both tower loaders build all pipelines before the child sends ModelLoaded.
@@ -91,6 +108,7 @@ pub fn DuplexWorkerModelSession.open_media(path: str, privacy_epoch: u64, kv_cap
 }
 
 priv fn DuplexWorkerModelSession.scrub_cpu(mut s: DuplexWorkerModelSession) {
+    s.raw_open = false
     std.mem.volatile_zero_slice(mut s.last_logits)
     std.mem.volatile_zero_slice(mut s.last_tokens)
     std.mem.volatile_zero_slice(mut s.last_text_bytes)
@@ -199,6 +217,63 @@ priv fn DuplexWorkerModelSession.generate(mut s: DuplexWorkerModelSession, promp
         tool_args_json: parsed.tool_args_json, tainted: true, context_tokens: s.backbone.state.pos, finish_reason: reason })
 }
 
+priv fn duplex_worker_raw_argmax(logits: [f32]) -> u32 fails { MetalError } {
+    if logits.is_empty() { fail MetalError { message: "Missing raw DSL logits" } }
+    let best = 0u64
+    for i in 0..logits.len() {
+        if !logits[i].is_finite() { fail MetalError { message: "Non-finite raw DSL logit" } }
+        // Strict comparison retains the lower token ID on ties.
+        if logits[i] > logits[best] { best = i }
+    }
+    best.to_u32()
+}
+
+priv fn DuplexWorkerModelSession.generate_raw(mut s: DuplexWorkerModelSession, prompt: [u32], budget: u32, seq: u64) -> fall.core.DuplexIpcResponseV2 needs { MetalSystem, std.Unsafe, CoreSysApi } fails { MetalError } {
+    let started_ms = sys_now_ms()
+    let limit = std.num.max(1u64, std.num.min(budget.to_u64(), 64u64))
+    if prompt.len() > 512 { fail MetalError { message: "Raw DSL prompt exceeds 512-token watchdog cap" } }
+    if prompt.len() + limit > s.backbone.state.spec.capacity.to_u64() - s.backbone.state.pos {
+        fail MetalError { message: "Insufficient raw DSL context capacity" }
+    }
+    if !prompt.is_empty() { s.scrub_cpu() }
+    let .Some(tok) = s.tok else { fail MetalError { message: "Raw DSL requires a tokenizer" } }
+    if prompt.is_empty() {
+        // Only per-slice diagnostics expire. Keep both the next distribution
+        // and any incomplete UTF-8 scalar from the preceding slice.
+        std.mem.volatile_zero_slice(mut s.last_tokens)
+        std.mem.volatile_zero_slice(mut s.last_text_bytes)
+    } else {
+        s.last_logits = if prompt.len() == 1 { s.backbone.state.step_token(prompt[0])? }
+            else { s.backbone.state.prefill_tokens_batched(prompt)? }
+    }
+    s.last_tokens.clear()
+    let end = tok.encode_control("<|im_end|>")
+    let text = ""
+    let reason: fall.core.DuplexFinishReason = .MaxTokens
+    for i in 0u64..limit {
+        if i != 0 && sys_now_ms() - started_ms >= s.step_budget_ms { break }
+        let next = duplex_worker_raw_argmax(s.last_logits)?
+        if next == tok.eos_id || end == .Some(next) {
+            reason = .Eos
+            break
+        }
+        if next.to_u64() >= s.raw_controls.len() || s.raw_controls[next.to_u64()] {
+            reason = .Aborted
+            break
+        }
+        std.mem.volatile_zero_slice(mut s.last_logits)
+        s.last_logits = s.backbone.state.step_token(next)?
+        s.last_tokens.push(next)
+        text.push(s.stream.push_token(tok, next))
+        if text.len() > 4000000 { fail MetalError { message: "Oversize raw DSL proposal" } }
+    }
+    s.raw_open = reason == .MaxTokens
+    if !s.raw_open { text.push(s.stream.flush_lossy()) }
+    s.last_text_bytes = std.bytes.of_str(text)
+    .Base(.SlotProposal { slot_generation: s.generation, seq, text: move text, tool_name: .None, tool_args_json: "",
+        tainted: true, context_tokens: s.backbone.state.pos, finish_reason: reason })
+}
+
 priv fn DuplexWorkerModelSession.inject(mut s: DuplexWorkerModelSession, embeddings: [f32], count: u64) needs { MetalSystem, std.Unsafe } fails { MetalError } {
     let pos = s.backbone.state.pos
     s.scrub_cpu()
@@ -281,6 +356,10 @@ priv fn DuplexWorkerModelSession.ingest_vision(mut s: DuplexWorkerModelSession, 
 
 pub fn DuplexWorkerModelSession.handle(mut s: DuplexWorkerModelSession, move request: fall.core.DuplexIpcRequest) -> fall.core.DuplexIpcResponseV2 needs { MetalSystem, std.Unsafe, CoreSysApi } fails { MetalError } {
     defer duplex_worker_model_clear_request(move request)
+    // Consume the continuation on every request. Only a successful raw
+    // slice ending at a budget boundary can grant the next one.
+    let resume_raw = s.raw_open
+    s.raw_open = false
     let active = duplex_worker_seq(request)
     if active <= s.last_seq { fail MetalError { message: "Stale duplex sequence" } }
     s.last_seq = active
@@ -307,9 +386,14 @@ pub fn DuplexWorkerModelSession.handle(mut s: DuplexWorkerModelSession, move req
             let injected_tokens = s.ingest_vision(width, height, channels, display_id.to_u64(), window_id, rgb_bytes)?
             .MediaIngested { slot_generation, privacy_epoch, seq, injected_tokens, skipped_unchanged: injected_tokens == 0, context_tokens: s.backbone.state.pos.to_u32() }
         },
-        .StepSlot { slot_generation, privacy_epoch, seq, prompt_tokens, max_new_tokens, .. } => {
+        .StepSlot { slot_generation, privacy_epoch, seq, prompt_tokens, phase, max_new_tokens } => {
             s.require_live(slot_generation, privacy_epoch)?
-            s.generate(prompt_tokens, max_new_tokens, seq)?
+            if phase == DUPLEX_PHASE_RAW_DSL {
+                if prompt_tokens.is_empty() && !resume_raw { fail MetalError { message: "No open raw DSL slice" } }
+                s.generate_raw(prompt_tokens, max_new_tokens, seq)?
+            } else {
+                s.generate(prompt_tokens, max_new_tokens, seq)?
+            }
         },
         .CreateCheckpoint { slot_generation, privacy_epoch, seq, checkpoint_id } => {
             s.require_live(slot_generation, privacy_epoch)?

@@ -1,8 +1,27 @@
 namespace fall.macos
 
-// Put printable ASCII first so every ID in the synthetic model's 64-token
-// vocabulary emits one visible byte, independent of the sampled logits.
-priv fn duplex_worker_model_test_tokenizer() -> fall.core.HybridMoeTok fails { MetalError } {
+test "select_endpoint rejects local-omni before local and cloud HTTP routing" {
+    let cfg = example_config("openai")
+    cfg.local_base_url = "http://localhost:8000/v1"
+    cfg.local_model = "local-fast"
+    cfg.fast_model = "local-omni"
+    assert select_endpoint(cfg, false) is .Err("local-omni must be served by Model.LocalOmni, not HTTP")
+    cfg.fast_model = "fast"
+    cfg.planner_model = "local-omni"
+    assert select_endpoint(cfg, true) is .Err("local-omni must be served by Model.LocalOmni, not HTTP")
+    cfg.api_key = ""
+    cfg.local_planner_model = "local-deep"
+    assert select_endpoint(cfg, true) is .Err("local-omni must be served by Model.LocalOmni, not HTTP")
+    assert select_endpoint(cfg, false) is .Ok(_)
+    cfg.planner_model = "planner"
+    cfg.local_planner_model = "local-omni"
+    cfg.local_model = "local-omni"
+    assert select_endpoint(cfg, true) is .Err("local-omni must be served by Model.LocalOmni, not HTTP")
+    assert select_endpoint(cfg, false) is .Err("local-omni must be served by Model.LocalOmni, not HTTP")
+}
+
+// Without extra pieces the synthetic model's 64 IDs all emit printable ASCII.
+priv fn duplex_worker_model_test_tokenizer(mut session: DuplexWorkerModelSession, extra: [str]) fails { MetalError } {
     let header: Vec<u8> = [71, 71, 85, 70, 3, 0, 0, 0]
     header.push_u64_le(0)
     header.push_u64_le(7)
@@ -15,24 +34,131 @@ priv fn duplex_worker_model_test_tokenizer() -> fall.core.HybridMoeTok fails { M
     for key in ["bos_token_id", "eos_token_id", "padding_token_id"] {
         hybrid_moe_cfg_text(mut header, "tokenizer.ggml.$key")
         header.push_u32_le(4)
-        header.push_u32_le(256)
+        header.push_u32_le(256 + extra.len().to_u32())
     }
     hybrid_moe_cfg_text(mut header, "tokenizer.ggml.tokens")
     header.push_u32_le(9)
     header.push_u32_le(8)
-    header.push_u64_le(257)
+    header.push_u64_le(257 + extra.len())
+    for piece in extra { hybrid_moe_cfg_text(mut header, piece) }
     for c in 33u32..324 {
         if (c >= 127 && c <= 160) || c == 173 { continue }
         hybrid_moe_cfg_text(mut header, std.text.from_scalar(c))
     }
-    hybrid_moe_cfg_text(mut header, "<|im_end|>")
+    hybrid_moe_cfg_text(mut header, "<|endoftext|>")
     hybrid_moe_cfg_text(mut header, "tokenizer.ggml.merges")
     header.push_u32_le(9)
     header.push_u32_le(8)
     header.push_u64_le(0)
     let .Ok(file) = fall.core.gguf_parse_prefix(header, header.len()) else { fail MetalError { message: "Invalid test GGUF" } }
     let .Ok(tok) = fall.core.HybridMoeTok.from_gguf(file) else { fail MetalError { message: "Invalid test tokenizer" } }
-    move tok
+    let pieces = file.kv_str_arena("tokenizer.ggml.tokens") ?? fail MetalError { message: "Missing test tokenizer pieces" }
+    session.raw_controls = duplex_worker_raw_controls(tok, pieces)?
+    session.tok = .Some(move tok)
+}
+
+// Make the synthetic transformer's residual path an identity, with one-hot
+// embeddings and output rows so token i always predicts i+1. This exercises
+// real Metal prefill and stepping without relying on random weight rankings.
+priv fn duplex_worker_raw_fixture(path: str) -> DuplexWorkerModelSession needs { std.sys.Fs, MetalSystem, std.Unsafe } fails { std.sys.IoError, MetalError } {
+    hybrid_moe_write_synthetic_gguf(path)?
+    let bytes = std.sys.Fs.read(path)?
+    let file = fall.core.gguf_parse_prefix_kquant(bytes) ?? fail MetalError { message: "Invalid raw fixture" }
+    let emb = file.find_tensor("token_embd.weight") ?? fail MetalError { message: "Missing embedding" }
+    let norm = file.find_tensor("output_norm.weight") ?? fail MetalError { message: "Missing norm" }
+    let head = file.find_tensor("output.weight") ?? fail MetalError { message: "Missing output" }
+    duplex_worker_model_zero(mut bytes[emb.offset..norm.offset])
+    duplex_worker_model_zero(mut bytes[head.offset..bytes.len()])
+    for i in 0u64..6 {
+        // One 256-element block per row. Q4_K scale 1, minimum 0; Q6_K
+        // signed values use a bias of 32 (high bits 10). F16 1.0 = 0x3c00.
+        let src = emb.offset + 144 * i
+        bytes[src + 1] = 60
+        bytes[src + 4] = 1
+        bytes[src + 16 + i] = 1
+        let dst = head.offset + 210 * (i + 1)
+        for j in 128u64..192 { bytes[dst + j] = 170 }
+        bytes[dst + i] = 1
+        bytes[dst + 192] = 1
+        bytes[dst + 209] = 60
+    }
+    std.sys.Fs.write(path, bytes)?
+    let s = DuplexWorkerModelSession.open(path, 7, 128, 73)?
+    errdefer { let _ = try s.release() }
+    // GPT-2 byte scalars: Ġ = space, Ċ = newline, Ã and © = C3 A9 (é).
+    duplex_worker_model_test_tokenizer(mut s, ["<|im_start|>", "clickĠ#5ĊtypeĠ\"hello\"Ċ", "typeĠ\"Ã", "©\"Ċ", "<|im_end|>", "<think>"])?
+    move s
+}
+
+priv fn duplex_worker_raw_step(seq: u64, move prompt: Vec<u32>, limit: u32, generation: u64 = 2, epoch: u64 = 7) -> fall.core.DuplexIpcRequest {
+    .StepSlot { slot_generation: generation, privacy_epoch: epoch, seq, prompt_tokens: move prompt, phase: DUPLEX_PHASE_RAW_DSL, max_new_tokens: limit }
+}
+
+test "duplex_worker raw DSL joins two-token UTF-8 slices verbatim and never commits stops" {
+    provide { std.Unsafe } { provide { std.sys.Host, MetalSystem, CoreSysApi } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move temp)?
+        let s = duplex_worker_raw_fixture(temp.join("raw.gguf")?)?
+        defer s.release()?
+        let whole = s.handle(duplex_worker_raw_step(1, [0], 64))?
+        let .Base(.SlotProposal { text, context_tokens: 4, finish_reason: .Eos, tool_name: .None, tainted: true, .. }) = whole else { fail NotFound {} }
+        assert text == "click #5\ntype \"hello\"\ntype \"é\"\n"
+        assert s.handle(.ResetSession { slot_generation: 2, privacy_epoch: 7, seq: 2 })? is .SessionReset { .. }
+        let first = s.handle(duplex_worker_raw_step(3, [0], 2))?
+        let .Base(.SlotProposal { text: a, context_tokens: 3, finish_reason: .MaxTokens, .. }) = first else { fail NotFound {} }
+        assert a == "click #5\ntype \"hello\"\ntype \""
+        let second = s.handle(duplex_worker_raw_step(4, [], 2))?
+        let .Base(.SlotProposal { text: b, context_tokens: 4, finish_reason: .Eos, .. }) = second else { fail NotFound {} }
+        assert b == "é\"\n" && "$a$b" == text && s.backbone.state.rng_state == 73
+        let closed = try s.handle(duplex_worker_raw_step(5, [], 1))
+        assert closed is .Err(_)
+        assert s.handle(duplex_worker_raw_step(6, [4], 1))? is .Base(.SlotProposal { text: "", context_tokens: 5, finish_reason: .Aborted, .. })
+        let aborted = try s.handle(duplex_worker_raw_step(7, [], 1))
+        assert aborted is .Err(_)
+        // A tie must favor the lower ID, even against a stop. A non-finite
+        // losing logit must fail closed before any further KV mutation.
+        let _ = s.handle(duplex_worker_raw_step(8, [0], 1))?
+        s.last_logits = Vec.filled(64, -1.0f32)
+        s.last_logits[1] = 0.0f32
+        s.last_logits[4] = 0.0f32
+        assert s.handle(duplex_worker_raw_step(9, [], 1))? is .Base(.SlotProposal { text: "click #5\ntype \"hello\"\n", context_tokens: 8, .. })
+        s.last_logits[63] = std.f32.from_bits(0x7fc00000)
+        let invalid = try s.handle(duplex_worker_raw_step(10, [], 1))
+        let retry = try s.handle(duplex_worker_raw_step(11, [], 1))
+        assert invalid is .Err(_) && retry is .Err(_) && s.backbone.state.pos == 8
+    } }
+}
+
+test "duplex_worker raw DSL resumes only across adjacent slices in the same live state" {
+    provide { std.Unsafe } { provide { std.sys.Host, MetalSystem, CoreSysApi } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move temp)?
+        let s = duplex_worker_raw_fixture(temp.join("invalidate.gguf")?)?
+        defer s.release()?
+        let cold = try s.handle(duplex_worker_raw_step(1, [], 2))
+        let oversized = try s.handle(duplex_worker_raw_step(2, Vec.filled(513, 0u32), 1))
+        assert cold is .Err(_) && oversized is .Err(_) && s.backbone.state.pos == 0
+        s.step_budget_ms = 0
+        assert s.handle(duplex_worker_raw_step(3, [1, 0], 64))? is .Base(.SlotProposal { text: "click #5\ntype \"hello\"\n", context_tokens: 3, finish_reason: .MaxTokens, .. })
+        assert s.handle(duplex_worker_raw_step(4, [], 0))? is .Base(.SlotProposal { text: "type \"", context_tokens: 4, finish_reason: .MaxTokens, .. })
+        assert s.handle(.CreateCheckpoint { seq: 5, slot_generation: 2, privacy_epoch: 7, checkpoint_id: 1 })? is .CheckpointCreated { .. }
+        let checkpointed = try s.handle(duplex_worker_raw_step(6, [], 1))
+        assert checkpointed is .Err(_)
+        assert s.handle(duplex_worker_raw_step(7, [0], 1))? is .Base(.SlotProposal { finish_reason: .MaxTokens, .. })
+        assert s.handle(.RestoreCheckpoint { seq: 8, slot_generation: 2, privacy_epoch: 7, checkpoint_id: 1 })? is .Base(.CheckpointRestored { .. })
+        let restored = try s.handle(duplex_worker_raw_step(9, [], 1))
+        assert restored is .Err(_)
+        assert s.handle(duplex_worker_raw_step(10, [0], 1))? is .Base(.SlotProposal { finish_reason: .MaxTokens, .. })
+        assert s.handle(.ResetSession { seq: 11, slot_generation: 2, privacy_epoch: 7 })? is .SessionReset { .. }
+        let reset = try s.handle(duplex_worker_raw_step(12, [], 1))
+        assert reset is .Err(_)
+        assert s.handle(duplex_worker_raw_step(13, [0], 1))? is .Base(.SlotProposal { finish_reason: .MaxTokens, .. })
+        assert s.handle(.PurgePrivacy { seq: 14, privacy_epoch: 8 })? is .Base(.PurgeAck { .. })
+        let purged = try s.handle(duplex_worker_raw_step(15, [], 1, 3, 8))
+        assert purged is .Err(_) && s.backbone.state.pos == 0
+        let full = try s.handle(duplex_worker_raw_step(16, Vec.filled(127, 0u32), 2, 3, 8))
+        assert full is .Err(_) && s.backbone.state.pos == 0 && !s.backbone.state.purge_pending
+    } }
 }
 
 // The standalone encoder fixtures project to 96 and 16 channels. Keep their
@@ -177,7 +303,7 @@ test "duplex_worker_model elapsed budget returns the committed partial proposal 
         hybrid_moe_write_synthetic_gguf(path)?
         let session = DuplexWorkerModelSession.open(path, 7, 128, 73)?
         defer session.release()?
-        session.tok = .Some(duplex_worker_model_test_tokenizer()?)
+        duplex_worker_model_test_tokenizer(mut session, [])?
         // Zero expires at the first inter-token boundary even on a fast GPU.
         session.step_budget_ms = 0
         let reply = session.handle(.StepSlot { slot_generation: 2, privacy_epoch: 7, seq: 1, prompt_tokens: [42], max_new_tokens: 4 })?
