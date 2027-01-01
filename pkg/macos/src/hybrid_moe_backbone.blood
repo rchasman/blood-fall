@@ -554,13 +554,19 @@ priv fn HybridMoeBackboneState.encode(s: HybridMoeBackboneState, e: MetalEnc, to
     }
 }
 
-priv fn HybridMoeBackboneState.advance(mut s: HybridMoeBackboneState, token: u32, forced: bool, readout: bool) -> Vec<f32> needs { MetalSystem, std.Unsafe } fails { MetalError } {
+priv fn HybridMoeBackboneState.require_purged(s: HybridMoeBackboneState) fails { MetalError } {
     if s.purge_pending { fail MetalError { message: "Hybrid slot needs a successful privacy purge" } }
+}
+
+priv fn HybridMoeBackboneState.advance(mut s: HybridMoeBackboneState, token: u32, forced: bool, readout: bool) -> Vec<f32> needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    s.require_purged()?
     if token >= s.spec.vocab || s.pos >= s.spec.capacity.to_u64() { fail MetalError { message: "Invalid token or full KV cache" } }
     for kv in s.arena.kv {
         if kv.kv_len != s.pos { fail MetalError { message: "Hybrid KV cursor out of sync" } }
     }
     let e = s.metal.gpu.begin_serial()?
+    // Validation, binding and dispatch each discard on their own errors.
+    // Ending the encoder here on propagation would release both handles twice.
     s.encode(e, token, forced, readout)?
     e.commit()
     let _ = e.wait()?
@@ -584,6 +590,8 @@ pub fn HybridMoeBackboneState.step_token(mut s: HybridMoeBackboneState, token_id
 
 /// Use the supplied top-k route verbatim in every FFN of this token only.
 pub fn HybridMoeBackboneState.step_token_forced(mut s: HybridMoeBackboneState, token_id: u32, forced_ids: [u32], forced_probs: [f32]) -> Vec<f32> needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    // Forced routes write scratch before advance checks the slot.
+    s.require_purged()?
     if forced_ids.len() != s.spec.top_k.to_u64() || forced_probs.len() != forced_ids.len() {
         fail MetalError { message: "Wrong number of forced routes" }
     }
@@ -676,19 +684,29 @@ pub fn HybridMoeBackboneState.restore(mut s: HybridMoeBackboneState, checkpoint_
 /// at the privacy boundary. A failed fence must not prevent physical erasure.
 pub fn HybridMoeBackboneState.purge_privacy(mut s: HybridMoeBackboneState, new_privacy_epoch: u64) needs { MetalSystem, std.Unsafe } fails { MetalError } {
     s.purge_pending = true
-    let fence_error = try {
+    let first_error: Option<str> = try {
         let fence = s.metal.gpu.begin_serial()?
         fence.commit()
         let _ = fence.wait()?
-        ""
-    } catch { MetalError { message } => message }
+        .None
+    } catch { MetalError { message } => .Some(move message) }
     s.privacy_epoch = new_privacy_epoch
     for i in 0..s.ring.len() { s.ring[i] = HybridMoeBackboneCheckpoint.default() }
     s.pos = 0
     s.rng_state = 0
     for i in 0..s.arena.kv.len() { s.arena.kv[i].kv_len = 0 }
-    for i in 0..s.arena.rec.len() { s.arena.rec[i].state.purge_privacy()? }
-    for b in s.arena.buffers { b.zero()? }
-    if !fence_error.is_empty() { fail MetalError { message: move fence_error } }
+    for i in 0..s.arena.rec.len() {
+        s.arena.rec[i].state.purge_privacy() catch {
+            MetalError { message } => {
+                if first_error is .None { first_error = .Some(move message) }
+                // These allocations are not in arena.buffers. Retry all three
+                // directly without trusting a partially completed state purge.
+                let state = s.arena.rec[i].state
+                for b in [state.state_a, state.state_b, state.snapshot] { b.zero_best_effort(mut first_error) }
+            }
+        }
+    }
+    for b in s.arena.buffers { b.zero_best_effort(mut first_error) }
+    if first_error is .Some(message) { fail MetalError { message } }
     s.purge_pending = false
 }
