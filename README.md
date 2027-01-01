@@ -145,19 +145,19 @@ On the M5 Max with `--release`, the Pure Blood Metal drop rasterizer (`ui_raster
 
 ## Benchmarks
 
-### Realtime-Bench 1.5 (Linked 3-Run Official Sweep — #1 Overall)
+### Realtime-Bench 1.5 (Linked 3-Run Official Sweep, #1 Overall)
 
 Evaluated on a real macOS desktop with live Google Chrome (AX-allowlisted `ScreenCaptureKit` `SCStream`, macOS AX, private `CGEventSource`; no headless MCP bridge) across three consecutive, linked, uninterrupted full-video + full-trajectory v3-launcher runs on frozen `Bloodfall` `v8.13-811198e` (Blood `0.0.28`, `0` uncounted calls across `1,574` calls, `0` exec failures). See the [full evaluation report and disclosure](docs/realtime-bench-1.5-report.md).
 
 | System | Pass@1 (3-run mean) | Per-Run Scores | Pass^3 | Work | Web | Time / Step | Track |
 | --- | ---: | --- | ---: | ---: | ---: | ---: | --- |
 | **Bloodfall (`v8.13-811198e`)** | **66.7% (30/45)** | **`[9, 9, 12]`** | **53.3% (8/15)** | **100.0%** | **93.3%** | **2.27 s** | **Real macOS desktop + Chrome** |
-| Personal Agent OS | 55.6% (25/45) | — | 40.0% (6/15) | 86.7% | 83.3% | — | Real desktop |
-| Skydive (OpenAI) | 46.7% (~21/45) | ~7.0 avg | 33.3% (5/15) | — | — | 2.16 s | Closed streaming |
+| Personal Agent OS | 55.6% (25/45) | n/a | 40.0% (6/15) | 86.7% | 83.3% | n/a | Real desktop |
+| Skydive (OpenAI) | 46.7% (~21/45) | ~7.0 avg | 33.3% (5/15) | n/a | n/a | 2.16 s | Closed streaming |
 | FlashCUA (CMU) | 46.7% (21/45) | `[8, 7, 6]` | 26.7% (4/15) | 46.7% | 63.3% | 0.94 s | Open streaming |
-| GPT-6.3-Astra (OpenAI) | 42.2% (19/45) | `[7, 7, 5]` | 13.3% (2/15) | — | — | 4.10 s | Turn-based MCP |
-| Claude Opus 5.5 (Anthropic) | 24.4% (11/45) | `[4, 5, 2]` | 13.3% (2/15) | — | — | 4.14–4.71 s | Turn-based MCP |
-| Freefall / Open Skydive | 11.1% (5/45) | `[1,2,2]` / `[1,3,1]` | 6.7% (1/15) | — | — | — | Real desktop peers |
+| GPT-6.3-Astra (OpenAI) | 42.2% (19/45) | `[7, 7, 5]` | 13.3% (2/15) | n/a | n/a | 4.10 s | Turn-based MCP |
+| Claude Opus 5.5 (Anthropic) | 24.4% (11/45) | `[4, 5, 2]` | 13.3% (2/15) | n/a | n/a | 4.14–4.71 s | Turn-based MCP |
+| Freefall / Open Skydive | 11.1% (5/45) | `[1,2,2]` / `[1,3,1]` | 6.7% (1/15) | n/a | n/a | n/a | Real desktop peers |
 
 Full-video & full-trajectory arena receipts: [Run 1 (9/15)](https://arena.realtimeagents.org/results/9067d1255d49a528) · [Run 2 (9/15)](https://arena.realtimeagents.org/results/407392a6d1f15285) · [Run 3 (12/15, 80.0% peak)](https://arena.realtimeagents.org/results/fa96529bad1bc504) (`36 ms` capture p50, `59 ms` obs p50, Jev System-One routing, `SurfaceMode` ADT, `NewsLog` diff-during-inference, three-zone `on judge` semantic watchers, label-identity `FormTracker`).
 
