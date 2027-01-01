@@ -434,7 +434,107 @@
       }
     }
 
-    const scene = { background, draws, voice, codemode }[id];
+    function multistep(time, ms, mode, opt) {
+      const state = opt || { step: -1, swapAt: -1e9, brainIdx: 0 };
+      const step = state.step;
+      const hijacked = mode === 'hijack';
+      const waiting = mode === 'wait2fa';
+      const doneAll = mode === 'done';
+
+      // Left column: Swappable Brain Core (top) + Permanent Local Mac Memory Vault (bottom)
+      const brainSwapDt = (time * 1000) - state.swapAt;
+      const swapping = brainSwapDt >= 0 && brainSwapDt < 550;
+      block(34, 42, 148, 56, 12, swapping ? red : grey, swapping ? .42 : .14, swapping ? red : bone);
+      for (let i = 0; i < 11; i++) {
+        const freq = 3.2 + (state.brainIdx % 4) * 1.1;
+        const h = 4 + 13 * Math.abs(Math.sin(time * freq + i * (0.7 + state.brainIdx * 0.25)));
+        line([48 + i * 11, 70 - h], [48 + i * 11, 70 + h], i % 3 === 0 ? red : bone, 2.5);
+      }
+      if (swapping) burst(108, 70, brainSwapDt);
+
+      // Permanent On-Mac Memory Vault (preferences.json + session.json)
+      block(34, 152, 148, 62, 12, red, .22, bone);
+      for (let i = 0; i < 4; i++) {
+        const y = 166 + i * 11;
+        line([48, y], [56, y], red, 3);
+        line([64, y], [142 + (i % 2) * 24, y], bone, 2.5);
+      }
+
+      // Vertical crimson data link between On-Mac Memory Vault and active Brain Core
+      for (const x of [92, 124]) {
+        line([x, 98], [x, 152], grey, 1.5);
+        const py = 150 - ((time * 58 + x) % 50);
+        circle(x, py, 3.2, red, 1, bone);
+      }
+
+      // Signal bus from Brain + Memory -> Kickstarter 50-Step Window
+      const busY = [70, 126, 182];
+      for (let b = 0; b < 3; b++) {
+        const y = busY[b];
+        line([182, y], [252, y], b === 1 ? red : grey, b === 1 ? 2 : 1.2);
+        const px = 186 + ((time * 95 + b * 24) % 64);
+        circle(px, y, hijacked && b === 1 ? 4.5 : 3, hijacked ? bone : red, 1, null);
+      }
+
+      // Right: Isometric Kickstarter 50-Step Workflow Window
+      panel(252, 26, 354, 198, hijacked ? grey : red);
+
+      // 5 GoalList 3D phase bars (g1..g5)
+      for (let i = 0; i < 5; i++) {
+        const y = 62 + i * 31;
+        const isDone = doneAll || (step > i);
+        const isCur = !doneAll && step === i;
+        const isWait = waiting && i === 2;
+        const isKilled = hijacked && (i === Math.max(0, Math.min(4, step)));
+        const ink = isKilled ? red : (isCur || isWait ? red : (isDone ? grey : grid));
+        const tone = isKilled ? .68 : (isCur || isWait ? .32 : (isDone ? .22 : .04));
+        const edge = isCur || isWait || isKilled ? red : (isDone ? bone : grey);
+        block(268, y, 318, 23, 5, ink, tone, edge);
+
+        if (isDone) {
+          path([[276, y + 12], [280, y + 16], [288, y + 7]], bone, 2.2);
+        } else if (isCur && !isWait && !isKilled) {
+          const r = 4.5 + 1.5 * Math.sin(time * 9);
+          circle(282, y + 11.5, r, red, 1, bone);
+        } else if (isWait) {
+          circle(282, y + 11.5, 5, red, .9, bone);
+        } else {
+          circle(282, y + 11.5, 3, grey, .5, null);
+        }
+
+        const fillW = isDone ? 236 : (isCur ? 30 + 206 * ((time * 0.75) % 1) : 48 + (i * 29) % 70);
+        line([296, y + 19], [296 + fillW, y + 19], isDone ? bone : (isCur ? red : grey), isCur ? 3 : 2);
+        if (isCur && !isWait && !isKilled) {
+          const sx = 296 + fillW;
+          line([sx, y + 14], [sx, y + 21], bone, 2);
+        }
+        for (let t = 0; t < 3; t++) {
+          line([542 + t * 12, y + 9], [542 + t * 12, y + 14], isDone ? bone : (isCur ? red : grey), 2);
+        }
+      }
+
+      if (waiting) {
+        const lx = 430, ly = 132 + 2 * Math.sin(time * 6);
+        path(range(17, i => polar(lx, ly - 10, 11, Math.PI + i * Math.PI / 16)), bone, 3);
+        block(lx - 18, ly - 10, 36, 26, 6, red, .88, bone);
+        circle(lx, ly + 1, 3.2, bone, 1, null);
+        line([lx, ly + 1], [lx, ly + 10], bone, 2.2);
+      }
+
+      if (hijacked) {
+        const slam = ease(ms / 180);
+        const py = 58 + (1 - slam) * 26;
+        panel(312, py, 240, 120, red);
+        line([392, py + 44], [472, py + 100], red, 5);
+        line([472, py + 44], [392, py + 100], red, 5);
+        circle(432, py + 72, 26, red, .25, bone);
+        burst(432, py + 72, ms - 120);
+      }
+
+      if (doneAll) burst(555, 198, ms);
+    }
+
+    const scene = { multistep, background, draws, voice, codemode }[id];
     return (clock, elapsed, [mode, option], pixelRatio) => {
       cursor = 0;
       register();
@@ -451,6 +551,7 @@
     const path = d => `<path d="${d}"/>`;
     const repeat = (n, draw) => Array.from({ length: n }, (_, i) => draw(i)).join('');
     const drawings = {
+      multistep: () => '<rect x="34" y="42" width="148" height="56"/><rect x="34" y="152" width="148" height="62"/><rect x="252" y="26" width="354" height="198"/>',
       background: () => '<rect x="319" y="25" width="277" height="159"/><rect x="30" y="49" width="295" height="160"/>' + path('M190 125l4 30 8-10 14-2Z'),
       draws: () => '<rect x="27" y="46" width="266" height="165"/><circle cx="154" cy="132" r="20" fill="#ff2a3d"/><circle cx="474" cy="132" r="68"/>',
       voice: () => repeat(8, i => path(`M0 125 Q70 ${40+i*24} 120 125 T240 125 T352 125`)) +
@@ -476,7 +577,7 @@
         state = update(elapsed);
       }
       render?.(clock, elapsed, state, pixelRatio);
-      if (animate && (elapsed < duration || ['voice', 'background', 'draws'].includes(id))) {
+      if (animate && (elapsed < duration || ['multistep', 'voice', 'background', 'draws'].includes(id))) {
         frame = requestAnimationFrame(draw);
       }
     }
