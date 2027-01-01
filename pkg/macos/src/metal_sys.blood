@@ -220,50 +220,97 @@ pub fn MetalGpu.map_file(g: MetalGpu, path: str) -> (MetalBuf, u64) needs { Meta
     (g.map_segment(fd, 0, length, page)?, length)
 }
 
+// Keep file extents parallel to the contiguous buffer handles borrowed by callers.
+@derive(Copy)
+priv struct MetalMappedSegment {
+    file_base: u64
+    file_end: u64
+}
+
 pub struct MetalMappedFile {
     priv length: u64
-    priv segments: Vec<MetalBuf>
-    priv segment_bytes: u64
+    priv segments: Vec<MetalMappedSegment>
+    priv handles: Vec<MetalBuf>
 }
 
 pub fn MetalMappedFile.len(m: MetalMappedFile) -> u64 { m.length }
 
 /// Borrow the handles for binding or residency. Release the whole file, not individual buffers.
 pub fn MetalMappedFile.buffers(m: MetalMappedFile) -> [MetalBuf] from { m } {
-    m.segments[0..m.segments.len()]
+    m.handles[0..m.handles.len()]
+}
+
+/// Absolute file offsets in the same order as buffers().
+pub fn MetalMappedFile.file_bases(m: MetalMappedFile) -> Vec<u64> {
+    let bases = Vec.with_capacity<u64>(m.segments.len())
+    for segment in m.segments { bases.push(segment.file_base) }
+    bases
 }
 
 /// Round the smaller of the caller and device limits down to a whole number of pages.
 /// As with map_file, keep the file intact and bind the buffers only for GPU reads.
 pub fn MetalGpu.map_file_segmented(g: MetalGpu, path: str, max_segment_bytes: u64) -> MetalMappedFile needs { MetalSystem } fails { MetalError } {
-    let page = g.info(5)
-    let segment_bytes = std.num.min(max_segment_bytes, g.info(0)) / page * page
-    if segment_bytes == 0 { fail MetalError { message: "Metal segment limit below page size" } }
+    g.map_file_overlapping(path, max_segment_bytes, 0)?
+}
+
+/// Guarantee that every span up to max_tensor_bytes fits in at least one buffer.
+/// Zero requests disjoint buffers, suitable for reading a file sequentially.
+pub fn MetalGpu.map_file_overlapping(g: MetalGpu, path: str, max_segment_bytes: u64, max_tensor_bytes: u64) -> MetalMappedFile needs { MetalSystem } fails { MetalError } {
     let (fd, length) = metal_open_file(path)?
     defer { let _ = MetalPosix.close(sys_sym("close"), fd) }
-    let mapped = MetalMappedFile { length, segments: [], segment_bytes }
+    metal_map_segments(g, fd, length, max_segment_bytes, max_tensor_bytes)?
+}
+
+// Borrow the descriptor so a metadata probe and all buffers refer to the same file.
+priv fn metal_map_segments(g: MetalGpu, fd: i32, length: u64, max_segment_bytes: u64, max_tensor_bytes: u64) -> MetalMappedFile needs { MetalSystem } fails { MetalError } {
+    let page = g.info(5)
+    // A single mapping needs no aligned split point. Only the device limit
+    // constrains its page padding; the caller's limit bounds readable bytes.
+    let limit = std.num.min(max_segment_bytes, g.info(0) / page * page)
+    let segment_bytes = if length <= limit { length } else { limit / page * page }
+    if segment_bytes == 0 { fail MetalError { message: "Metal segment limit below page size" } }
+    let stride = segment_bytes
+    if length > segment_bytes && max_tensor_bytes > 1 {
+        // A span starting one byte before the next base must fit in the current
+        // buffer. Take the largest page-aligned stride that still covers it.
+        if max_tensor_bytes > segment_bytes { fail MetalError { message: "Tensor exceeds Metal segment limit" } }
+        stride = (segment_bytes - (max_tensor_bytes - 1)) / page * page
+        if stride == 0 { fail MetalError { message: "No page-aligned Metal overlap can cover tensor" } }
+        // Near-limit tensors can otherwise pin thousands of nearly identical windows.
+        if (length - segment_bytes - 1) / stride >= 4095 {
+            fail MetalError { message: "Metal overlap requires more than 4096 buffers" }
+        }
+    }
+    let mapped = MetalMappedFile { length, segments: [], handles: [] }
     errdefer mapped.release()
     let offset = 0u64
     while offset < length {
         let len = std.num.min(segment_bytes, length - offset)
         let buf = g.map_segment(fd, offset, len, page)?
-        mapped.segments.push(buf)
-        offset += len
+        mapped.handles.push(buf)
+        mapped.segments.push(MetalMappedSegment { file_base: offset, file_end: offset + len })
+        if offset + len == length { break }
+        offset += stride
     }
     mapped
 }
 
-/// Resolve a nonempty span to one buffer and a byte offset. Never expose final page padding.
+/// Find the first buffer containing the entire nonempty span, excluding page padding.
 pub fn MetalMappedFile.resolve_range(m: MetalMappedFile, offset: u64, len: u64) -> Option<(u64, u64)> {
-    if offset >= m.length || len == 0 { return .None }
-    let index = offset / m.segment_bytes
-    let local = offset % m.segment_bytes
-    if len > m.segments[index].length - local { return .None }
-    .Some((index, local))
+    if offset >= m.length || len == 0 || len > m.length - offset { return .None }
+    let lo = 0u64
+    let hi = m.segments.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if m.segments[mid].file_end < offset + len { lo = mid + 1 } else { hi = mid }
+    }
+    let base = m.segments[lo].file_base
+    if base > offset { return .None }
+    .Some((lo, offset - base))
 }
 
 pub fn MetalMappedFile.release(m: MetalMappedFile) needs { MetalSystem } {
-    for buf in m.segments { buf.release() }
+    for buf in m.handles { buf.release() }
 }
 
 priv fn MetalGpu.map_segment(g: MetalGpu, fd: i32, offset: u64, length: u64, page: u64) -> MetalBuf needs { MetalSystem } fails { MetalError } {

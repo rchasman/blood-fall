@@ -1,0 +1,120 @@
+namespace fall.macos
+
+// Put printable ASCII first so every ID in the synthetic model's 64-token
+// vocabulary emits one visible byte, independent of the sampled logits.
+priv fn duplex_worker_model_test_tokenizer() -> fall.core.HybridMoeTok fails { MetalError } {
+    let header: Vec<u8> = [71, 71, 85, 70, 3, 0, 0, 0]
+    header.push_u64_le(0)
+    header.push_u64_le(7)
+    hybrid_moe_cfg_text(mut header, "tokenizer.ggml.model")
+    header.push_u32_le(8)
+    hybrid_moe_cfg_text(mut header, "gpt2")
+    hybrid_moe_cfg_text(mut header, "tokenizer.ggml.pre")
+    header.push_u32_le(8)
+    hybrid_moe_cfg_text(mut header, "qwen35")
+    for key in ["bos_token_id", "eos_token_id", "padding_token_id"] {
+        hybrid_moe_cfg_text(mut header, "tokenizer.ggml.$key")
+        header.push_u32_le(4)
+        header.push_u32_le(256)
+    }
+    hybrid_moe_cfg_text(mut header, "tokenizer.ggml.tokens")
+    header.push_u32_le(9)
+    header.push_u32_le(8)
+    header.push_u64_le(257)
+    for c in 33u32..324 {
+        if (c >= 127 && c <= 160) || c == 173 { continue }
+        hybrid_moe_cfg_text(mut header, std.text.from_scalar(c))
+    }
+    hybrid_moe_cfg_text(mut header, "<|im_end|>")
+    hybrid_moe_cfg_text(mut header, "tokenizer.ggml.merges")
+    header.push_u32_le(9)
+    header.push_u32_le(8)
+    header.push_u64_le(0)
+    let .Ok(file) = fall.core.gguf_parse_prefix(header, header.len()) else { fail MetalError { message: "Invalid test GGUF" } }
+    let .Ok(tok) = fall.core.HybridMoeTok.from_gguf(file) else { fail MetalError { message: "Invalid test tokenizer" } }
+    move tok
+}
+
+test "duplex_worker_model elapsed budget returns the committed partial proposal and leaves the slot live" {
+    provide { std.Unsafe } { provide { std.sys.Host, MetalSystem, CoreSysApi } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("budget.gguf")?
+        hybrid_moe_write_synthetic_gguf(path)?
+        let session = DuplexWorkerModelSession.open(path, 7, 128, 73)?
+        defer session.release()?
+        session.tok = .Some(duplex_worker_model_test_tokenizer()?)
+        // Zero expires at the first inter-token boundary even on a fast GPU.
+        session.step_budget_ms = 0
+        let reply = session.handle(.StepSlot { slot_generation: 2, privacy_epoch: 7, seq: 1, prompt_tokens: [42], max_new_tokens: 4 })?
+        let .Base(.SlotProposal { slot_generation: 2, seq: 1, text, context_tokens: 2, finish_reason: .MaxTokens, tainted: true, tool_name: .None, .. }) = reply else { fail NotFound {} }
+        assert session.last_tokens.len() == 1 && text == std.text.from_scalar(33 + session.last_tokens[0])
+        assert session.handle(.ReplaySuffix { slot_generation: 2, privacy_epoch: 7, seq: 2, suffix_tokens: [5] })? == .SuffixReplayed { context_tokens: 3, seq: 2 }
+    } }
+}
+
+test "duplex_worker_model rejects oversized prompts before committing a prefix" {
+    provide { std.Unsafe } { provide { std.sys.Host, MetalSystem, CoreSysApi } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("prompt.gguf")?
+        hybrid_moe_write_synthetic_gguf(path)?
+        let session = DuplexWorkerModelSession.open(path, 7, 128, 73)?
+        defer session.release()?
+        let oversized = try session.handle(.StepSlot { slot_generation: 2, privacy_epoch: 7, seq: 1, prompt_tokens: Vec.filled(513, 3u32), max_new_tokens: 1 })
+        assert oversized is .Err(_) && session.backbone.state.pos == 0 && session.backbone.state.rng_state == 73
+        assert session.handle(.StepSlot { slot_generation: 2, privacy_epoch: 7, seq: 2, prompt_tokens: [3], max_new_tokens: 1 })? is .Base(.SlotProposal { context_tokens: 2, .. })
+    } }
+}
+
+test "duplex_worker_model restores a pinned prefix, replays exact logits and scrubs all resident buffers" {
+    provide { std.Unsafe } { provide { std.sys.Host, MetalSystem, CoreSysApi } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("worker.gguf")?
+        hybrid_moe_write_synthetic_gguf(path)?
+        let session = DuplexWorkerModelSession.open(path, 7, 16384, 73)?
+        defer session.release()?
+        assert !session.model_fingerprint.is_empty() && session.tok is .None
+        assert session.backbone.state.spec.capacity == 128
+        assert session.handle(.ReplaySuffix { slot_generation: 2, privacy_epoch: 7, seq: 1, suffix_tokens: [3, 17] })? == .SuffixReplayed { context_tokens: 2, seq: 1 }
+        assert session.handle(.CreateCheckpoint { slot_generation: 2, privacy_epoch: 7, seq: 2, checkpoint_id: 91 })? == .CheckpointCreated { checkpoint_id: 91, seq: 2 }
+        let first = session.handle(.StepSlot { slot_generation: 2, privacy_epoch: 7, seq: 3, prompt_tokens: [42], max_new_tokens: 4 })?
+        assert first is .Base(.SlotProposal { slot_generation: 2, seq: 3, context_tokens: 7, finish_reason: .MaxTokens, tainted: true, .. })
+        assert session.last_tokens.len() == 4 && session.last_logits.len() == 64
+        let uninterrupted = session.last_logits.clone()
+        let suffix: Vec<u32> = [42]
+        for id in session.last_tokens { suffix.push(id) }
+        assert session.handle(.RestoreCheckpoint { slot_generation: 2, privacy_epoch: 7, seq: 4, checkpoint_id: 91 })? == .Base(.CheckpointRestored { seq: 4 })
+        assert session.backbone.state.pos == 2 && session.backbone.state.rng_state == 73
+        assert session.handle(.ReplaySuffix { slot_generation: 2, privacy_epoch: 7, seq: 5, suffix_tokens: move suffix })? == .SuffixReplayed { context_tokens: 7, seq: 5 }
+        assert session.last_logits == uninterrupted
+        assert session.handle(.DropCheckpoint { slot_generation: 2, privacy_epoch: 7, seq: 6, checkpoint_id: 91 })? == .CheckpointDropped { checkpoint_id: 91, seq: 6 }
+        assert session.backbone.state.checkpoint_label(1) is .None
+        // Include inactive KV, recurrent scratch, and released checkpoint slots.
+        let canary: Vec<u8> = [213, 42, 91, 197]
+        for b in session.backbone.state.writable_buffers() { b.write(0, canary)? }
+        session.last_logits[0] = 42.5f32
+        session.last_tokens.push(91)
+        session.last_text_bytes = move canary
+        assert session.handle(.PurgePrivacy { privacy_epoch: 8, seq: 7 })? == .Base(.PurgeAck { privacy_epoch: 8, seq: 7 })
+        assert hybrid_moe_parity_zero(session.backbone.state)? && session.privacy_epoch == 8
+        assert session.last_logits.len() == 64 && !session.last_tokens.is_empty() && session.last_text_bytes.len() == 4
+        for value in session.last_logits { assert value.to_bits() == 0 }
+        for id in session.last_tokens { assert id == 0 }
+        for byte in session.last_text_bytes { assert byte == 0 }
+        let resumed = session.handle(.StepSlot { slot_generation: 3, privacy_epoch: 8, seq: 8, prompt_tokens: [5], max_new_tokens: 2 })?
+        assert resumed is .Base(.SlotProposal { slot_generation: 3, seq: 8, context_tokens: 3, finish_reason: .MaxTokens, tainted: true, .. })
+        // The fifth slot is staging space for create-before-drop. Never let
+        // a missing drop silently evict the host's oldest pinned prefix.
+        for id in 1u64..6 {
+            let made = session.handle(.CreateCheckpoint { slot_generation: 3, privacy_epoch: 8, seq: 8 + id, checkpoint_id: id })?
+            assert made == .CheckpointCreated { checkpoint_id: id, seq: 8 + id }
+        }
+        let full = try session.handle(.CreateCheckpoint { slot_generation: 3, privacy_epoch: 8, seq: 14, checkpoint_id: 6 })
+        assert full is .Err(_)
+        assert session.handle(.RestoreCheckpoint { slot_generation: 3, privacy_epoch: 8, seq: 15, checkpoint_id: 1 })? == .Base(.CheckpointRestored { seq: 15 })
+        let stale = try session.handle(.StepSlot { slot_generation: 2, privacy_epoch: 8, seq: 16, prompt_tokens: [5], max_new_tokens: 1 })
+        assert stale is .Err(_) && session.backbone.state.pos == 3
+    } }
+}

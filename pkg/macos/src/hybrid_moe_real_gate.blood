@@ -1,0 +1,127 @@
+namespace fall.macos
+
+// Check by name: metadata size and descriptor order need not match. The
+// production plan separately checks the absolute spans in the real mapping.
+priv fn hybrid_moe_gate_descriptors(file: fall.core.GgufFile, expected: fall.core.GgufFile) -> Result<(), str> {
+    if file.tensor_count() != 733 || expected.tensor_count() != 733 { return .Err("G0: expected exactly 733 descriptors") }
+    for name in expected.tensor_names_in_order() {
+        let a = expected.find_tensor(name) ?? return .Err("G0: missing reference tensor $name")
+        let b = file.find_tensor(name) ?? return .Err("G0: missing checkpoint tensor $name")
+        if a.dtype != b.dtype || a.n_dims != b.n_dims || a.d0 != b.d0 || a.d1 != b.d1 || a.d2 != b.d2 || a.byte_len != b.byte_len {
+            return .Err("G0: descriptor mismatch for $name (expected dtype ${a.dtype}, got ${b.dtype})")
+        }
+    }
+    .Ok(())
+}
+
+// Model.open owns the mapping but not the parsed strings. Re-read the prefix
+// from that same mapping, never from a second open of a replaceable path.
+priv fn hybrid_moe_gate_tokenizer(gpu: MetalGpu, model: HybridMoeModel, expected: fall.core.GgufFile) -> fall.core.HybridMoeTok needs { MetalSystem } fails { MetalError } {
+    let first = model.mapped.buffers()[0]
+    // The flat header reader never uses an fd or maps another segment.
+    let file = hybrid_moe_cfg_header(gpu, -1, model.mapped.len(), first.length, .Some(first))?
+    if hybrid_moe_gate_descriptors(file, expected) is .Err(message) { fail MetalError { message: move message } }
+    let tokens = file.kv_str_arena("tokenizer.ggml.tokens") ?? fail MetalError { message: "G0: missing vocabulary" }
+    if tokens.len() != model.plan.token_embd.d1 { fail MetalError { message: "G0: tokenizer and embedding sizes differ" } }
+    match fall.core.HybridMoeTok.from_gguf(file) {
+        .Ok(tok) => move tok,
+        .Err(message) => fail MetalError { message: move message },
+    }
+}
+
+// Capture all layer-major Metal selections. The scalar oracle uses exactly
+// those IDs but computes its own router probabilities and expert outputs.
+priv fn hybrid_moe_gate_forced(model: HybridMoeModel, mut metal: HybridMoeBackboneState, tokens: [u32]) -> f64 needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    if tokens.len() != 2 || metal.pos != 0 { fail MetalError { message: "G2a requires two tokens from an empty slot" } }
+    let scalar = HybridMoeScalarRunner.new(model, 73)
+    let worst = 1.0f64
+    for token in tokens {
+        let (routes, logits) = hybrid_moe_parity_routes(mut metal, token)?
+        if routes.len() != model.plan.config.block_count * model.plan.config.expert_used_count {
+            fail MetalError { message: "G2a: incomplete Metal route trace" }
+        }
+        let oracle = scalar.step_forced(model, token, routes)?
+        if scalar.last_routes.len() != routes.len() || logits.len() != model.plan.token_embd.d1 || oracle.len() != logits.len() {
+            fail MetalError { message: "G2a: incomplete scalar routes or logits" }
+        }
+        for i in 0..routes.len() {
+            if scalar.last_routes[i] != routes[i].to_u64() { fail MetalError { message: "G2a: forced route mismatch" } }
+        }
+        let dot = 0.0f64
+        let xx = 0.0f64
+        let yy = 0.0f64
+        for i in 0..oracle.len() {
+            let x = oracle[i].to_f64()
+            let y = logits[i].to_f64()
+            dot += x * y
+            xx += x * x
+            yy += y * y
+        }
+        let norm = (xx * yy).sqrt()
+        let cosine = if norm > 0.0 { dot / norm } else { 0.0f64 }
+        if !cosine.is_finite() || cosine < 0.9999 {
+            fail MetalError { message: "G2a: forced route mismatch or low cosine $cosine at position ${metal.pos}" }
+        }
+        worst = worst.min(cosine)
+    }
+    worst
+}
+
+// Time only ordinary, synchronous decode including logit readback. Neither
+// the routing probes nor the scalar steps contribute to this measurement.
+priv fn hybrid_moe_gate_decode(mut metal: HybridMoeBackboneState) -> f64 needs { MetalSystem, std.Unsafe, std.sys.Clock } fails { MetalError } {
+    let start_pos = metal.pos
+    let count = 8u32
+    let elapsed = 0u64
+    for token in 1u32..(count + 1) {
+        let start = std.sys.Clock.now()
+        let logits = metal.step_token(token)?
+        elapsed += std.sys.Clock.now() - start
+        if logits.len() != metal.spec.vocab.to_u64() { fail MetalError { message: "G6: incomplete logits" } }
+        for x in logits { if !x.is_finite() { fail MetalError { message: "G6: nonfinite logits" } } }
+    }
+    if elapsed == 0 || metal.pos != start_pos + count.to_u64() { fail MetalError { message: "G6: invalid decode measurement" } }
+    elapsed.to_f64() / (count.to_f64() * 1000000.0)
+}
+
+// Complete the active controller operation with the worker's actual KV position.
+priv fn hybrid_moe_gate_complete(mut slot: fall.core.DuplexSlot, metal: HybridMoeBackboneState, wire: u64) -> fall.core.DuplexSlotEffect {
+    assert metal.pos == metal.kv_len(3) && metal.privacy_epoch == slot.privacy_epoch
+    assert slot.seq == wire && slot.last_seq == wire
+    let event = fall.core.DuplexSlotEvent.Completed { slot_generation: slot.slot_generation, seq: slot.seq, context_tokens: metal.pos, taint: .Clean }
+    fall.core.duplex_slot_step(mut slot, event)
+}
+
+priv fn hybrid_moe_gate_real(path: str, expected: fall.core.GgufFile) needs { MetalSystem, std.Unsafe, std.sys.Clock, std.sys.Stdio } fails { MetalError } {
+    let gpu = MetalGpu.open("kernel void noop() {}")?
+    defer gpu.close()
+    let model = HybridMoeModel.open(gpu, path, gpu.info(0))?
+    defer model.release()
+    let c = model.plan.config
+    if model.plan.refs.len() != 733 || model.plan.layers.len() != 40 || c.full_attention_interval != 4 ||
+        c.embedding_length != 2048 || c.expert_count != 256 || c.expert_used_count != 8 ||
+        c.rope_dimension_sections != (11, 11, 10) || model.plan.token_embd.d1 != 248168 {
+        fail MetalError { message: "G0: unexpected MiniCPM-o-5_5 architecture" }
+    }
+    for ref in model.plan.refs {
+        if model.mapped.resolve_range(ref.file_offset, ref.byte_len) != .Some((ref.segment, ref.offset)) {
+            fail MetalError { message: "G0: tensor straddles mapped segments" }
+        }
+    }
+    let tok = hybrid_moe_gate_tokenizer(gpu, model, expected)?
+    let prompt = tok.encode_untrusted("The capital of France is")
+    if prompt.len() < 2 { fail MetalError { message: "G0: tokenizer produced fewer than two tokens" } }
+    std.sys.Stdio.eprintln("G0: 733 mapped tensors, 40 layers, tokenizer loaded")
+    let HybridMoeBackbone { state: metal } = hybrid_moe_backbone_from_model(gpu, model, 0)?
+    defer metal.release()
+    defer metal.purge_privacy(2)?
+    if metal.spec.capacity != 16384 || metal.spec.layers.len() != 40 { fail MetalError { message: "G6: unexpected Metal layout" } }
+    let cosine = hybrid_moe_gate_forced(model, mut metal, prompt[0..2])?
+    std.sys.Stdio.eprintln("G2a: 2 tokens, forced-routing min cosine=$cosine")
+    let start = metal.pos
+    let ms = hybrid_moe_gate_decode(mut metal)?
+    for i in 0u64..40 {
+        if model.plan.layers[i].full && metal.kv_len(i) != metal.pos { fail MetalError { message: "G6: incomplete KV advance" } }
+    }
+    std.sys.Stdio.eprintln("G6: 40 layers, KV capacity=${metal.spec.capacity}, ${metal.pos - start} tokens, ${1000.0 / ms} tok/s, $ms ms/token")
+}

@@ -6,18 +6,25 @@ pub struct HybridMoeModel {
     pub plan: fall.core.HybridMoeModelPlan
 }
 
-priv fn hybrid_moe_cfg_header(mapped: MetalMappedFile) -> (fall.core.GgufFile, u64) needs { MetalSystem } fails { MetalError } {
-    let size = std.num.min(mapped.len(), 65536u64)
+priv fn hybrid_moe_cfg_header(gpu: MetalGpu, fd: i32, length: u64, limit: u64, flat: Option<MetalBuf>) -> fall.core.GgufFile needs { MetalSystem } fails { MetalError } {
+    let size = std.num.min(length, 65536u64)
     while size <= 128 * 1024 * 1024 {
-        let prefix = Vec.with_capacity<u8>(size)
-        for buf in mapped.buffers() {
-            let chunk = Vec.filled(std.num.min(buf.length, size - prefix.len()), 0u8)
-            buf.read(0, mut chunk)?
-            prefix.append_move(move chunk)
-            if prefix.len() == size { break }
+        let prefix = Vec.filled(size, 0u8)
+        if flat is .Some(buf) {
+            buf.read(0, mut prefix)?
+        } else {
+            // Disjoint buffers for the prefix only. Respect even a segment
+            // limit smaller than the descriptor table, then release before bind.
+            let probe = metal_map_segments(gpu, fd, size, limit, 0)?
+            defer probe.release()
+            let start = 0u64
+            for buf in probe.buffers() {
+                buf.read(0, mut prefix[start..(start + buf.length)])?
+                start += buf.length
+            }
         }
-        match fall.core.gguf_parse_prefix_kquant_stream(prefix, mapped.len()) {
-            .Ok(file) => return (move file, std.bytes.load_u64_le(prefix, 8)),
+        match fall.core.gguf_parse_prefix_kquant_stream(prefix, length) {
+            .Ok(file) => return move file,
             .Err(message) => fail MetalError { message: move message },
             .NeedMore(next) => { size = next },
         }
@@ -25,21 +32,49 @@ priv fn hybrid_moe_cfg_header(mapped: MetalMappedFile) -> (fall.core.GgufFile, u
     fail MetalError { message: "Oversize qwen35moe GGUF metadata" }
 }
 
-pub fn HybridMoeModel.open(gpu: MetalGpu, path: str, max_segment_bytes: u64) -> HybridMoeModel needs { MetalSystem } fails { MetalError } {
-    let mapped = gpu.map_file_segmented(path, max_segment_bytes)?
-    errdefer mapped.release()
-    let (header, tensor_count) = hybrid_moe_cfg_header(mapped)?
-    let stride = mapped.buffers()[0].length
-    let plan = match fall.core.HybridMoeModelPlan.build(header, mapped.len(), stride) {
-        .Ok(value) => move value,
-        .Err(message) => fail MetalError { message: move message },
+// Keep one descriptor open so replacing the path cannot swap the validated
+// file. Only split files need a separate metadata probe to size the overlap.
+priv fn hybrid_moe_cfg_mapping(gpu: MetalGpu, path: str, max_segment_bytes: u64) -> (fall.core.GgufFile, MetalMappedFile) needs { MetalSystem } fails { MetalError } {
+    let (fd, length) = metal_open_file(path)?
+    defer { let _ = MetalPosix.close(sys_sym("close"), fd) }
+    let page = gpu.info(5)
+    let limit = std.num.min(max_segment_bytes, gpu.info(0) / page * page)
+    if length <= limit {
+        let mapped = metal_map_segments(gpu, fd, length, limit, 0)?
+        errdefer mapped.release()
+        let file = hybrid_moe_cfg_header(gpu, fd, length, limit, .Some(mapped.buffers()[0]))?
+        return (move file, move mapped)
     }
-    if plan.refs.len() != tensor_count { fail MetalError { message: "Unexpected qwen35moe tensor descriptors" } }
-    for t in plan.refs {
-        let actual = mapped.resolve_range(t.segment * stride + t.offset, t.byte_len)
+    let file = hybrid_moe_cfg_header(gpu, fd, length, limit, .None)?
+    let mapped = metal_map_segments(gpu, fd, length, limit, fall.core.hybrid_moe_max_tensor_bytes(file))?
+    (move file, move mapped)
+}
+
+pub fn HybridMoeModel.open(gpu: MetalGpu, path: str, max_segment_bytes: u64) -> HybridMoeModel needs { MetalSystem } fails { MetalError } {
+    let (header, mapped) = hybrid_moe_cfg_mapping(gpu, path, max_segment_bytes)?
+    let length = mapped.len()
+    let bases = mapped.file_bases()
+    let plan = match fall.core.HybridMoeModelPlan.build_mapped(header, length, mapped.buffers()[0].length, bases) {
+        .Ok(value) => move value,
+        .Err(message) => {
+            mapped.release()
+            fail MetalError { message: move message }
+        },
+    }
+    let model = HybridMoeModel { mapped: move mapped, plan: move plan }
+    errdefer model.release()
+    for t in model.plan.refs {
+        let actual = model.mapped.resolve_range(t.file_offset, t.byte_len)
         if actual != .Some((t.segment, t.offset)) { fail MetalError { message: "Invalid mapped qwen35moe tensor span" } }
     }
-    HybridMoeModel { mapped: move mapped, plan: move plan }
+    for layer in model.plan.layers {
+        if layer.full { continue }
+        let rates = hybrid_moe_scalar_vector(model, layer.ssm_a, 0, 1)?
+        for a in rates {
+            if !a.is_finite() || a > 0.0 { fail MetalError { message: "Invalid qwen35moe ssm_a" } }
+        }
+    }
+    model
 }
 
 pub fn HybridMoeModel.release(model: HybridMoeModel) needs { MetalSystem } { model.mapped.release() }
@@ -56,12 +91,12 @@ priv fn hybrid_moe_scalar_signed(b: u8) -> f64 {
 
 /// Decode one logical weight in a validated GGUF row. The caller must pass
 /// complete blocks of a supported dtype and an in-bounds element index.
-pub fn hybrid_moe_scalar_weight(raw: [u8], dtype: u32, i: u64) -> f64 {
-    if dtype == fall.core.GGUF_TYPE_F32 { return std.f32.from_bits(std.bytes.load_u32_le(raw, 4 * i)).to_f64() }
-    if dtype == fall.core.GGUF_TYPE_F16 { return hybrid_moe_scalar_half(raw, 2 * i) }
+pub fn hybrid_moe_scalar_weight(raw: [u8], dtype: u32, i: u64) -> Result<f64, str> {
+    if dtype == fall.core.GGUF_TYPE_F32 { return .Ok(std.f32.from_bits(std.bytes.load_u32_le(raw, 4 * i)).to_f64()) }
+    if dtype == fall.core.GGUF_TYPE_F16 { return .Ok(hybrid_moe_scalar_half(raw, 2 * i)) }
     if dtype == fall.core.GGUF_TYPE_Q8_0 {
         let start = i / 32 * 34
-        return hybrid_moe_scalar_half(raw, start) * hybrid_moe_scalar_signed(raw[start + 2 + i % 32])
+        return .Ok(hybrid_moe_scalar_half(raw, start) * hybrid_moe_scalar_signed(raw[start + 2 + i % 32]))
     }
     let j = i % 256
     if dtype == fall.core.GGUF_TYPE_Q4_K {
@@ -72,8 +107,9 @@ pub fn hybrid_moe_scalar_weight(raw: [u8], dtype: u32, i: u64) -> f64 {
         let minimum = if group < 4 { raw[s + 4] % 64 } else { raw[s + 8] / 16 + raw[s + 4] / 64 * 16 }
         let packed = raw[start + 16 + j / 64 * 32 + j % 32]
         let q = if group % 2 == 0 { packed % 16 } else { packed / 16 }
-        return hybrid_moe_scalar_half(raw, start) * scale.to_f64() * q.to_f64() - hybrid_moe_scalar_half(raw, start + 2) * minimum.to_f64()
+        return .Ok(hybrid_moe_scalar_half(raw, start) * scale.to_f64() * q.to_f64() - hybrid_moe_scalar_half(raw, start + 2) * minimum.to_f64())
     }
+    if dtype != fall.core.GGUF_TYPE_Q6_K { return .Err("unsupported tensor dtype") }
     // Q6_K: each half-block has four 32-element planes of two high bits.
     let start = i / 256 * 210
     let lo = raw[start + j / 128 * 64 + j % 64]
@@ -81,7 +117,14 @@ pub fn hybrid_moe_scalar_weight(raw: [u8], dtype: u32, i: u64) -> f64 {
     let shifts = [1u64, 4u64, 16u64, 64u64]
     let q = if j % 128 < 64 { lo % 16 } else { lo / 16 }
     let code = q.to_f64() + 16.0 * (hi.to_u64() / shifts[j / 32 % 4] % 4).to_f64() - 32.0
-    hybrid_moe_scalar_half(raw, start + 208) * hybrid_moe_scalar_signed(raw[start + 192 + j / 16]) * code
+    .Ok(hybrid_moe_scalar_half(raw, start + 208) * hybrid_moe_scalar_signed(raw[start + 192 + j / 16]) * code)
+}
+
+priv fn hybrid_moe_scalar_decode(raw: [u8], dtype: u32, i: u64) -> f64 fails { MetalError } {
+    match hybrid_moe_scalar_weight(raw, dtype, i) {
+        .Ok(w) => w,
+        .Err(message) => fail MetalError { message: move message },
+    }
 }
 
 priv fn hybrid_moe_scalar_read(m: HybridMoeModel, t: fall.core.HybridMoeTensorRef, index: u64, count: u64) -> Vec<u8> needs { MetalSystem } fails { MetalError } {
@@ -95,7 +138,7 @@ priv fn hybrid_moe_scalar_read(m: HybridMoeModel, t: fall.core.HybridMoeTensorRe
 priv fn hybrid_moe_scalar_vector(m: HybridMoeModel, t: fall.core.HybridMoeTensorRef, row: u64, count: u64) -> Vec<f64> needs { MetalSystem } fails { MetalError } {
     let raw = hybrid_moe_scalar_read(m, t, row, count)?
     let out = Vec.filled(t.d0 * t.d1 / count, 0.0f64)
-    for i in 0..out.len() { out[i] = hybrid_moe_scalar_weight(raw, t.dtype, i) }
+    for i in 0..out.len() { out[i] = hybrid_moe_scalar_decode(raw, t.dtype, i)? }
     out
 }
 
@@ -104,7 +147,7 @@ priv fn hybrid_moe_scalar_mv(m: HybridMoeModel, t: fall.core.HybridMoeTensorRef,
     let y = Vec.filled(t.d1, 0.0f64)
     for row in 0..t.d1 {
         let dot = 0.0f64
-        for col in 0..t.d0 { dot += x[col] * hybrid_moe_scalar_weight(raw, t.dtype, row * t.d0 + col) }
+        for col in 0..t.d0 { dot += x[col] * hybrid_moe_scalar_decode(raw, t.dtype, row * t.d0 + col)? }
         y[row] = dot
     }
     y
@@ -218,11 +261,11 @@ priv fn hybrid_moe_scalar_convolve(mut history: Vec<f64>, mut qkv: Vec<f64>, ker
 }
 
 /// One row-major [value, key] state matrix. The caller supplies L2-normalized
-/// Q/K with the query scale already applied, log-rate ssm_a, biased alpha
+/// Q/K with the query scale already applied, stored ssm_a = -exp(A_log), biased alpha
 /// (alpha + dt), and the unactivated beta logit.
 pub fn hybrid_moe_scalar_delta_head(mut state: [f64], q: [f64], k: [f64], v: [f64], a: f64, bias: f64, beta: f64) -> Vec<f64> needs {} {
     let softplus = bias.max(0.0) + (1.0 + (-bias.abs()).exp()).ln()
-    let decay = (-a.exp() * softplus).exp()
+    let decay = (a * softplus).exp()
     let rate = hybrid_moe_scalar_sigmoid(beta)
     let y = Vec.filled(v.len(), 0.0f64)
     for row in 0..v.len() {
@@ -477,8 +520,8 @@ pub fn HybridMoeScalarRunner.sample(mut r: HybridMoeScalarRunner, logits: [f32],
     ids[n - 1].to_u32()
 }
 
-// Synthetic GGUF v3. Offsets are patched after the header size is known so
-// no quantized block (or tensor) crosses a 1 MiB file mapping boundary.
+// Synthetic GGUF v3. Use normal 32-byte tensor alignment, independent of
+// the mapping limit, so parity exercises real segment crossings.
 priv fn hybrid_moe_cfg_text(mut bytes: Vec<u8>, text: str) {
     bytes.push_u64_le(text.len())
     for i in 0u64..text.len() { bytes.push(text.byte(i)) }
@@ -492,7 +535,7 @@ priv fn hybrid_moe_cfg_word(mut bytes: Vec<u8>, key: str, n: u32) {
 
 priv struct HybridMoeModelFixture {
     header: Vec<u8>
-    tensors: Vec<(u64, u32, u64, bool)>
+    tensors: Vec<(u64, u32, u64, bool, bool)>
 }
 
 priv fn HybridMoeModelFixture.tensor(mut f: HybridMoeModelFixture, name: str, dtype: u32, shape: [u64]) {
@@ -504,19 +547,21 @@ priv fn HybridMoeModelFixture.tensor(mut f: HybridMoeModelFixture, name: str, dt
         f.header.push_u64_le(d)
     }
     f.header.push_u32_le(dtype)
-    f.tensors.push((f.header.len(), dtype, n, name.ends_with("norm.weight")))
+    f.tensors.push((f.header.len(), dtype, n, name.ends_with("norm.weight"), name.ends_with(".ssm_a")))
     f.header.push_u64_le(0)
 }
 
-priv fn hybrid_moe_cfg_payload(mut out: Vec<u8>, mut seed: u64, dtype: u32, n: u64, norm: bool) {
+priv fn hybrid_moe_cfg_payload(mut out: Vec<u8>, mut seed: u64, dtype: u32, n: u64, norm: bool, rate: bool) -> Result<(), str> {
     if dtype == fall.core.GGUF_TYPE_F32 {
-        for _ in 0u64..n {
+        let rates = [-0.5f32, -1.2f32, -2.0f32, -0.75f32]
+        for i in 0u64..n {
             let x = (hybrid_moe_scalar_random(mut seed) % 129).to_f32() - 64.0f32
-            let w = if norm { 1.0f32 + x / 1024.0f32 } else { x / 1024.0f32 }
+            let w = if rate { rates[i] } else if norm { 1.0f32 + x / 1024.0f32 } else { x / 1024.0f32 }
             out.push_u32_le(w.to_bits())
         }
-        return
+        return .Ok(())
     }
+    if dtype != fall.core.GGUF_TYPE_Q4_K && dtype != fall.core.GGUF_TYPE_Q6_K { return .Err("unsupported tensor dtype") }
     for _ in 0u64..(n / 256) {
         if dtype == fall.core.GGUF_TYPE_Q4_K {
             // Each of the eight sub-blocks has scale and minimum index 1.
@@ -525,31 +570,31 @@ priv fn hybrid_moe_cfg_payload(mut out: Vec<u8>, mut seed: u64, dtype: u32, n: u
             for _ in 0u64..8 { out.push(1) }
             for _ in 0u64..4 { out.push(17) }
             for _ in 0u64..16 { out.push_u64_le(hybrid_moe_scalar_random(mut seed)) }
-        } else {
+        } else if dtype == fall.core.GGUF_TYPE_Q6_K {
             // 128 low bytes, 64 high bytes, sixteen signed sub-scales, d.
             for _ in 0u64..24 { out.push_u64_le(hybrid_moe_scalar_random(mut seed)) }
             for i in 0u64..16 { out.push(if i % 2 == 0 { 1u8 } else { 255u8 }) }
             out.push_u16_le((1.0f32 / 1024.0f32).to_f16().to_bits())
         }
     }
+    .Ok(())
 }
 
-pub fn hybrid_moe_write_synthetic_gguf(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn hybrid_moe_write_synthetic_gguf(path: str) needs { std.sys.Fs } fails { std.sys.IoError, MetalError } {
     let header: Vec<u8> = [71, 71, 85, 70, 3, 0, 0, 0]
-    header.push_u64_le(76)
-    header.push_u64_le(25)
+    header.push_u64_le(78)
+    header.push_u64_le(24)
     hybrid_moe_cfg_text(mut header, "general.quantization_version")
     header.push_u32_le(4)
     header.push_u32_le(2)
     hybrid_moe_cfg_text(mut header, "general.alignment")
     header.push_u32_le(4)
-    header.push_u32_le(16384)
+    header.push_u32_le(32)
     hybrid_moe_cfg_text(mut header, "general.architecture")
     header.push_u32_le(8)
     hybrid_moe_cfg_text(mut header, "qwen35moe")
     hybrid_moe_cfg_word(mut header, "block_count", 4)
     hybrid_moe_cfg_word(mut header, "embedding_length", 256)
-    hybrid_moe_cfg_word(mut header, "feed_forward_length", 256)
     hybrid_moe_cfg_word(mut header, "context_length", 128)
     hybrid_moe_cfg_word(mut header, "attention.head_count", 4)
     hybrid_moe_cfg_word(mut header, "attention.head_count_kv", 2)
@@ -564,9 +609,9 @@ pub fn hybrid_moe_write_synthetic_gguf(path: str) needs { std.sys.Fs } fails { s
     header.push_u32_le(10000000.0f32.to_bits())
     hybrid_moe_cfg_text(mut header, "qwen35moe.rope.dimension_sections")
     header.push_u32_le(9)
-    header.push_u32_le(4)
-    header.push_u64_le(3)
-    for section in [6u32, 5u32, 5u32] { header.push_u32_le(section) }
+    header.push_u32_le(fall.core.GGUF_TYPE_INT32)
+    header.push_u64_le(4)
+    for section in [6u32, 5u32, 5u32, 0u32] { header.push_u32_le(section) }
     hybrid_moe_cfg_word(mut header, "expert_count", 4)
     hybrid_moe_cfg_word(mut header, "expert_used_count", 2)
     hybrid_moe_cfg_word(mut header, "expert_feed_forward_length", 256)
@@ -587,12 +632,13 @@ pub fn hybrid_moe_write_synthetic_gguf(path: str) needs { std.sys.Fs } fails { s
     for i in 0u64..4 {
         let b = "blk.$i"
         f.tensor("$b.attn_norm.weight", fp, [256])
-        f.tensor("$b.post_attention_norm.weight", fp, [256])
+        f.tensor(if i == 1 { "$b.ffn_norm.weight" } else { "$b.post_attention_norm.weight" }, fp, [256])
         f.tensor("$b.ffn_gate_inp.weight", fp, [256, 4])
         f.tensor("$b.ffn_gate_exps.weight", q4, [256, 256, 4])
         f.tensor("$b.ffn_up_exps.weight", q4, [256, 256, 4])
         f.tensor("$b.ffn_down_exps.weight", q6, [256, 256, 4])
-        f.tensor("$b.ffn_gate_inp_shexp.weight", fp, [256])
+        if i == 1 { f.tensor("$b.ffn_gate_inp_shexp.weight", fp, [256, 1]) }
+        else { f.tensor("$b.ffn_gate_inp_shexp.weight", fp, [256]) }
         f.tensor("$b.ffn_gate_shexp.weight", q4, [256, 256])
         f.tensor("$b.ffn_up_shexp.weight", q4, [256, 256])
         f.tensor("$b.ffn_down_shexp.weight", q6, [256, 256])
@@ -606,7 +652,8 @@ pub fn hybrid_moe_write_synthetic_gguf(path: str) needs { std.sys.Fs } fails { s
         } else {
             f.tensor("$b.attn_qkv.weight", q4, [256, 512])
             f.tensor("$b.attn_gate.weight", q4, [256, 256])
-            f.tensor("$b.ssm_conv1d.weight", fp, [4, 512])
+            if i == 1 { f.tensor("$b.ssm_conv1d.weight", fp, [4, 1, 512]) }
+            else { f.tensor("$b.ssm_conv1d.weight", fp, [4, 512]) }
             f.tensor("$b.ssm_a", fp, [4])
             f.tensor("$b.ssm_alpha.weight", fp, [256, 4])
             f.tensor("$b.ssm_beta.weight", fp, [256, 4])
@@ -615,20 +662,21 @@ pub fn hybrid_moe_write_synthetic_gguf(path: str) needs { std.sys.Fs } fails { s
             f.tensor("$b.ssm_out.weight", q6, [256, 256])
         }
     }
-    // With 16 KiB alignment the header and globals use four pages. Each
-    // recurrent layer uses 64 pages, ending with the four-page ssm_out.
-    // The final attention layer uses 60. Only GGUF alignment padding is needed.
-    while f.header.len() % 16384 != 0 { f.header.push(0) }
+    f.tensor("mtp.0.ffn_norm.weight", fp, [256])
+    f.tensor("blk.4.nextn.enorm.weight", fp, [256])
+    while f.header.len() % 32 != 0 { f.header.push(0) }
     let start = f.header.len()
     let seed = 987654321u64
-    for (slot, dtype, n, norm) in f.tensors {
+    for (slot, dtype, n, norm, rate) in f.tensors {
         let offset = f.header.len() - start
         for j in 0u64..8 {
             f.header[slot + j] = (offset % 256).to_u8()
             offset /= 256
         }
-        hybrid_moe_cfg_payload(mut f.header, mut seed, dtype, n, norm)
-        while f.header.len() % 16384 != 0 { f.header.push(0) }
+        if hybrid_moe_cfg_payload(mut f.header, mut seed, dtype, n, norm, rate) is .Err(message) {
+            fail MetalError { message: move message }
+        }
+        while f.header.len() % 32 != 0 { f.header.push(0) }
     }
     std.sys.Fs.write(path, f.header)?
 }

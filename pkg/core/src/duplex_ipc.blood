@@ -5,24 +5,46 @@ namespace fall.core
 // count of bytes and elements respectively. Presence and bool are 0 or 1.
 priv const duplex_ipc_limit: u64 = 4194304
 
+@derive(Copy, Eq)
+pub enum DuplexWorkerBackendKind { Echo, MetalBackbone }
+
+@derive(Copy, Eq)
+pub enum DuplexFinishReason { Eos, MaxTokens, ToolCall, Aborted }
+
 @derive(Eq)
 pub enum DuplexIpcRequest {
     Handshake { build_id: str }
-    LoadModel { model_path: str, seq: u64 }
-    StepSlot { slot_generation: u64, seq: u64, privacy_epoch: u64, prompt_tokens: Vec<u32> }
-    RestoreCheckpoint { checkpoint_id: u64, seq: u64 }
+    LoadModel { model_path: str, seq: u64, privacy_epoch: u64 = 1, kv_capacity: u32 = 16384, seed: u64 = 1 }
+    StepSlot { slot_generation: u64, seq: u64, privacy_epoch: u64, prompt_tokens: Vec<u32>, phase: u8 = 0, max_new_tokens: u32 = 64 }
+    RestoreCheckpoint { checkpoint_id: u64, seq: u64, slot_generation: u64 = 1, privacy_epoch: u64 = 1 }
     PurgePrivacy { privacy_epoch: u64, seq: u64 }
     Shutdown
+    CreateCheckpoint { slot_generation: u64, privacy_epoch: u64, checkpoint_id: u64, seq: u64 }
+    DropCheckpoint { slot_generation: u64, privacy_epoch: u64, checkpoint_id: u64, seq: u64 }
+    ResetSession { slot_generation: u64, privacy_epoch: u64, seq: u64 }
+    ReplaySuffix { slot_generation: u64, privacy_epoch: u64, suffix_tokens: Vec<u32>, seq: u64 }
 }
 
 @derive(Eq)
 pub enum DuplexIpcResponse {
     HandshakeOk { build_id: str }
-    ModelLoaded { seq: u64 }
-    SlotProposal { slot_generation: u64, seq: u64, text: str, tool_name: Option<str>, tool_args_json: str, tainted: bool }
+    ModelLoaded { seq: u64, backend: DuplexWorkerBackendKind = .Echo, model_fingerprint: str = "" }
+    SlotProposal { slot_generation: u64, seq: u64, text: str, tool_name: Option<str>, tool_args_json: str, tainted: bool,
+        context_tokens: u64 = 0, finish_reason: DuplexFinishReason = .Eos }
     CheckpointRestored { seq: u64 }
     PurgeAck { privacy_epoch: u64, seq: u64 }
     Error { seq: u64, message: str }
+}
+
+// The Wave 1 worker exhaustively matches DuplexIpcResponse. Keep the new
+// acknowledgements out of that match until it handles state operations.
+@derive(Eq)
+pub enum DuplexIpcResponseV2 {
+    Base(DuplexIpcResponse)
+    CheckpointCreated { checkpoint_id: u64, seq: u64 }
+    CheckpointDropped { checkpoint_id: u64, seq: u64 }
+    SessionReset { seq: u64 }
+    SuffixReplayed { context_tokens: u64, seq: u64 }
 }
 
 pub fn duplex_ipc_payload_length(header: [u8]) -> Option<u64> needs {} {
@@ -32,36 +54,69 @@ pub fn duplex_ipc_payload_length(header: [u8]) -> Option<u64> needs {} {
     .Some(size)
 }
 
-priv fn duplex_ipc_tag(frame: [u8]) -> Option<u8> {
+priv fn duplex_ipc_tag(frame: [u8]) -> Option<u8> needs {} {
     if frame.len() < 5 { return .None }
     let size = duplex_ipc_payload_length(frame[0..4]) ?? return .None
     if size != frame.len() - 4 { return .None }
     .Some(frame[4])
 }
 
-priv fn duplex_ipc_number(frame: [u8], mut pos: u64) -> Option<u64> {
+priv fn duplex_ipc_number(frame: [u8], mut pos: u64) -> Option<u64> needs {} {
     if frame.len() - pos < 8 { return .None }
     pos += 8
     .Some(std.bytes.load_u64_le(frame, pos - 8))
 }
 
-priv fn duplex_ipc_count(frame: [u8], mut pos: u64) -> Option<u64> {
+priv fn duplex_ipc_word(frame: [u8], mut pos: u64) -> Option<u32> needs {} {
     if frame.len() - pos < 4 { return .None }
     pos += 4
-    .Some(std.bytes.load_u32_le(frame, pos - 4).to_u64())
+    .Some(std.bytes.load_u32_le(frame, pos - 4))
 }
 
-priv fn duplex_ipc_text(frame: [u8], mut pos: u64) -> Option<str> {
-    let n = duplex_ipc_count(frame, mut pos) ?? return .None
+priv fn duplex_ipc_text(frame: [u8], mut pos: u64) -> Option<str> needs {} {
+    let count = duplex_ipc_word(frame, mut pos) ?? return .None
+    let n = count.to_u64()
     if n > frame.len() - pos { return .None }
     pos += n
     .Some(std.text.from_utf8_slice(frame[(pos - n)..pos]) ?? return .None)
 }
 
-priv fn duplex_ipc_flag(frame: [u8], mut pos: u64) -> Option<bool> {
-    if pos == frame.len() || frame[pos] > 1 { return .None }
+priv fn duplex_ipc_byte(frame: [u8], mut pos: u64) -> Option<u8> needs {} {
+    if pos == frame.len() { return .None }
     pos += 1
-    .Some(frame[pos - 1] == 1)
+    .Some(frame[pos - 1])
+}
+
+priv fn duplex_ipc_flag(frame: [u8], mut pos: u64) -> Option<bool> needs {} {
+    let value = duplex_ipc_byte(frame, mut pos) ?? return .None
+    if value > 1 { return .None }
+    .Some(value == 1)
+}
+
+// Check the entire remaining layout before allocating from an untrusted count.
+priv fn duplex_ipc_tokens(frame: [u8], mut pos: u64, trailing: u64) -> Option<Vec<u32>> needs {} {
+    let count = duplex_ipc_word(frame, mut pos) ?? return .None
+    let n = count.to_u64()
+    if n * 4 + trailing != frame.len() - pos { return .None }
+    let tokens = Vec.with_capacity<u32>(n)
+    for _ in 0u64..n {
+        tokens.push(std.bytes.load_u32_le(frame, pos))
+        pos += 4
+    }
+    .Some(move tokens)
+}
+
+priv fn duplex_ipc_checkpoint(frame: [u8], mut pos: u64, tag: u8) -> Option<DuplexIpcRequest> needs {} {
+    let slot_generation = duplex_ipc_number(frame, mut pos) ?? return .None
+    let privacy_epoch = duplex_ipc_number(frame, mut pos) ?? return .None
+    let checkpoint_id = duplex_ipc_number(frame, mut pos) ?? return .None
+    let seq = duplex_ipc_number(frame, mut pos) ?? return .None
+    match tag {
+        7 => .Some(.CreateCheckpoint { slot_generation, privacy_epoch, checkpoint_id, seq }),
+        8 => .Some(.DropCheckpoint { slot_generation, privacy_epoch, checkpoint_id, seq }),
+        13 => .Some(.RestoreCheckpoint { slot_generation, privacy_epoch, checkpoint_id, seq }),
+        _ => .None,
+    }
 }
 
 pub fn duplex_ipc_decode_request(frame: [u8]) -> Option<DuplexIpcRequest> needs {} {
@@ -78,13 +133,7 @@ pub fn duplex_ipc_decode_request(frame: [u8]) -> Option<DuplexIpcRequest> needs 
             let slot_generation = duplex_ipc_number(frame, mut pos) ?? return .None
             let seq = duplex_ipc_number(frame, mut pos) ?? return .None
             let privacy_epoch = duplex_ipc_number(frame, mut pos) ?? return .None
-            let n = duplex_ipc_count(frame, mut pos) ?? return .None
-            if n * 4 != frame.len() - pos { return .None }
-            let prompt_tokens = Vec.with_capacity<u32>(n)
-            for _ in 0u64..n {
-                prompt_tokens.push(std.bytes.load_u32_le(frame, pos))
-                pos += 4
-            }
+            let prompt_tokens = duplex_ipc_tokens(frame, mut pos, 0) ?? return .None
             .StepSlot { slot_generation, seq, privacy_epoch, prompt_tokens }
         },
         4 => {
@@ -98,28 +147,72 @@ pub fn duplex_ipc_decode_request(frame: [u8]) -> Option<DuplexIpcRequest> needs 
             .PurgePrivacy { privacy_epoch, seq }
         },
         6 => .Shutdown,
-        _ => return .None,
+        9 => {
+            let slot_generation = duplex_ipc_number(frame, mut pos) ?? return .None
+            let privacy_epoch = duplex_ipc_number(frame, mut pos) ?? return .None
+            let seq = duplex_ipc_number(frame, mut pos) ?? return .None
+            .ResetSession { slot_generation, privacy_epoch, seq }
+        },
+        10 => {
+            let slot_generation = duplex_ipc_number(frame, mut pos) ?? return .None
+            let privacy_epoch = duplex_ipc_number(frame, mut pos) ?? return .None
+            let suffix_tokens = duplex_ipc_tokens(frame, mut pos, 8) ?? return .None
+            let seq = duplex_ipc_number(frame, mut pos) ?? return .None
+            .ReplaySuffix { slot_generation, privacy_epoch, suffix_tokens, seq }
+        },
+        11 => {
+            let model_path = duplex_ipc_text(frame, mut pos) ?? return .None
+            let seq = duplex_ipc_number(frame, mut pos) ?? return .None
+            let privacy_epoch = duplex_ipc_number(frame, mut pos) ?? return .None
+            let kv_capacity = duplex_ipc_word(frame, mut pos) ?? return .None
+            let seed = duplex_ipc_number(frame, mut pos) ?? return .None
+            .LoadModel { model_path, seq, privacy_epoch, kv_capacity, seed }
+        },
+        12 => {
+            let slot_generation = duplex_ipc_number(frame, mut pos) ?? return .None
+            let seq = duplex_ipc_number(frame, mut pos) ?? return .None
+            let privacy_epoch = duplex_ipc_number(frame, mut pos) ?? return .None
+            let prompt_tokens = duplex_ipc_tokens(frame, mut pos, 5) ?? return .None
+            let phase = duplex_ipc_byte(frame, mut pos) ?? return .None
+            let max_new_tokens = duplex_ipc_word(frame, mut pos) ?? return .None
+            .StepSlot { slot_generation, seq, privacy_epoch, prompt_tokens, phase, max_new_tokens }
+        },
+        // The remaining known tags share the fenced checkpoint layout.
+        _ => duplex_ipc_checkpoint(frame, mut pos, tag) ?? return .None,
     }
     if pos != frame.len() { return .None }
     .Some(move request)
 }
 
+priv fn duplex_ipc_proposal(frame: [u8], mut pos: u64, extended: bool) -> Option<DuplexIpcResponse> needs {} {
+    let slot_generation = duplex_ipc_number(frame, mut pos) ?? return .None
+    let seq = duplex_ipc_number(frame, mut pos) ?? return .None
+    let text = duplex_ipc_text(frame, mut pos) ?? return .None
+    let present = duplex_ipc_flag(frame, mut pos) ?? return .None
+    let tool_name: Option<str> = if present { .Some(duplex_ipc_text(frame, mut pos) ?? return .None) } else { .None }
+    let tool_args_json = duplex_ipc_text(frame, mut pos) ?? return .None
+    let tainted = duplex_ipc_flag(frame, mut pos) ?? return .None
+    if !extended { return .Some(.SlotProposal { slot_generation, seq, text, tool_name, tool_args_json, tainted }) }
+    let context_tokens = duplex_ipc_number(frame, mut pos) ?? return .None
+    let code = duplex_ipc_byte(frame, mut pos) ?? return .None
+    let finish_reason: DuplexFinishReason = match code {
+        0 => .Eos, 1 => .MaxTokens, 2 => .ToolCall, 3 => .Aborted,
+        _ => return .None,
+    }
+    .Some(.SlotProposal { slot_generation, seq, text, tool_name, tool_args_json, tainted, context_tokens, finish_reason })
+}
+
 pub fn duplex_ipc_decode_response(frame: [u8]) -> Option<DuplexIpcResponse> needs {} {
     let tag = duplex_ipc_tag(frame) ?? return .None
+    duplex_ipc_base_response(frame, tag)
+}
+
+priv fn duplex_ipc_base_response(frame: [u8], tag: u8) -> Option<DuplexIpcResponse> needs {} {
     let pos = 5u64
     let response: DuplexIpcResponse = match tag {
         129 => .HandshakeOk { build_id: duplex_ipc_text(frame, mut pos) ?? return .None },
         130 => .ModelLoaded { seq: duplex_ipc_number(frame, mut pos) ?? return .None },
-        131 => {
-            let slot_generation = duplex_ipc_number(frame, mut pos) ?? return .None
-            let seq = duplex_ipc_number(frame, mut pos) ?? return .None
-            let text = duplex_ipc_text(frame, mut pos) ?? return .None
-            let present = duplex_ipc_flag(frame, mut pos) ?? return .None
-            let tool_name: Option<str> = if present { .Some(duplex_ipc_text(frame, mut pos) ?? return .None) } else { .None }
-            let tool_args_json = duplex_ipc_text(frame, mut pos) ?? return .None
-            let tainted = duplex_ipc_flag(frame, mut pos) ?? return .None
-            .SlotProposal { slot_generation, seq, text, tool_name, tool_args_json, tainted }
-        },
+        131 => duplex_ipc_proposal(frame, mut pos, false) ?? return .None,
         132 => .CheckpointRestored { seq: duplex_ipc_number(frame, mut pos) ?? return .None },
         133 => {
             let privacy_epoch = duplex_ipc_number(frame, mut pos) ?? return .None
@@ -131,13 +224,47 @@ pub fn duplex_ipc_decode_response(frame: [u8]) -> Option<DuplexIpcResponse> need
             let message = duplex_ipc_text(frame, mut pos) ?? return .None
             .Error { seq, message }
         },
+        139 => {
+            let seq = duplex_ipc_number(frame, mut pos) ?? return .None
+            let code = duplex_ipc_byte(frame, mut pos) ?? return .None
+            let backend: DuplexWorkerBackendKind = match code {
+                0 => .Echo, 1 => .MetalBackbone,
+                _ => return .None,
+            }
+            let model_fingerprint = duplex_ipc_text(frame, mut pos) ?? return .None
+            .ModelLoaded { seq, backend, model_fingerprint }
+        },
+        140 => duplex_ipc_proposal(frame, mut pos, true) ?? return .None,
         _ => return .None,
     }
     if pos != frame.len() { return .None }
     .Some(move response)
 }
 
-priv fn duplex_ipc_start(tag: u8, size: u64) -> Option<std.bytes.Bytes> {
+pub fn duplex_ipc_decode_full_response(frame: [u8]) -> Option<DuplexIpcResponseV2> needs {} {
+    let tag = duplex_ipc_tag(frame) ?? return .None
+    let pos = 5u64
+    let response: DuplexIpcResponseV2 = match tag {
+        135 => {
+            let checkpoint_id = duplex_ipc_number(frame, mut pos) ?? return .None
+            .CheckpointCreated { checkpoint_id, seq: duplex_ipc_number(frame, mut pos) ?? return .None }
+        },
+        136 => {
+            let checkpoint_id = duplex_ipc_number(frame, mut pos) ?? return .None
+            .CheckpointDropped { checkpoint_id, seq: duplex_ipc_number(frame, mut pos) ?? return .None }
+        },
+        137 => .SessionReset { seq: duplex_ipc_number(frame, mut pos) ?? return .None },
+        138 => {
+            let context_tokens = duplex_ipc_number(frame, mut pos) ?? return .None
+            .SuffixReplayed { context_tokens, seq: duplex_ipc_number(frame, mut pos) ?? return .None }
+        },
+        _ => return .Some(.Base(duplex_ipc_base_response(frame, tag) ?? return .None)),
+    }
+    if pos != frame.len() { return .None }
+    .Some(move response)
+}
+
+priv fn duplex_ipc_start(tag: u8, size: u64) -> Option<std.bytes.Bytes> needs {} {
     if size > duplex_ipc_limit { return .None }
     let out = std.bytes.Bytes.with_capacity(size + 4)
     out.push_u32_le(size.to_u32())
@@ -145,11 +272,40 @@ priv fn duplex_ipc_start(tag: u8, size: u64) -> Option<std.bytes.Bytes> {
     .Some(move out)
 }
 
-priv fn duplex_ipc_put_text(mut out: std.bytes.Bytes, text: str) {
+priv fn duplex_ipc_put_text(mut out: std.bytes.Bytes, text: str) needs {} {
     out.push_u32_le(text.len().to_u32())
     out.push_str(text)
 }
 
+priv fn duplex_ipc_put_tokens(mut out: std.bytes.Bytes, tokens: [u32]) needs {} {
+    out.push_u32_le(tokens.len().to_u32())
+    for token in tokens { out.push_u32_le(token) }
+}
+
+priv fn duplex_ipc_seq_frame(tag: u8, seq: u64) -> Option<std.bytes.Bytes> needs {} {
+    let out = duplex_ipc_start(tag, 9) ?? return .None
+    out.push_u64_le(seq)
+    .Some(move out)
+}
+
+priv fn duplex_ipc_pair(tag: u8, value: u64, seq: u64) -> Option<std.bytes.Bytes> needs {} {
+    let out = duplex_ipc_start(tag, 17) ?? return .None
+    out.push_u64_le(value)
+    out.push_u64_le(seq)
+    .Some(move out)
+}
+
+priv fn duplex_ipc_put_checkpoint(tag: u8, generation: u64, epoch: u64, id: u64, seq: u64) -> Option<std.bytes.Bytes> needs {} {
+    let out = duplex_ipc_start(tag, 33) ?? return .None
+    out.push_u64_le(generation)
+    out.push_u64_le(epoch)
+    out.push_u64_le(id)
+    out.push_u64_le(seq)
+    .Some(move out)
+}
+
+// Default settings retain the original wire layout. Distinct extended tags
+// prevent a truncated v2 frame from being accepted with legacy defaults.
 pub fn duplex_ipc_encode_request(request: DuplexIpcRequest) -> Option<std.bytes.Bytes> needs {} {
     match request {
         .Handshake { build_id } => {
@@ -157,34 +313,58 @@ pub fn duplex_ipc_encode_request(request: DuplexIpcRequest) -> Option<std.bytes.
             duplex_ipc_put_text(mut out, build_id)
             .Some(move out)
         },
-        .LoadModel { model_path, seq } => {
-            let out = duplex_ipc_start(2, 13 + model_path.len()) ?? return .None
+        .LoadModel { model_path, seq, privacy_epoch, kv_capacity, seed } => {
+            let extended = privacy_epoch != 1 || kv_capacity != 16384 || seed != 1
+            let size = model_path.len() + if extended { 33u64 } else { 13u64 }
+            let out = duplex_ipc_start(if extended { 11u8 } else { 2u8 }, size) ?? return .None
             duplex_ipc_put_text(mut out, model_path)
             out.push_u64_le(seq)
+            if extended {
+                out.push_u64_le(privacy_epoch)
+                out.push_u32_le(kv_capacity)
+                out.push_u64_le(seed)
+            }
             .Some(move out)
         },
-        .StepSlot { slot_generation, seq, privacy_epoch, prompt_tokens } => {
-            let out = duplex_ipc_start(3, 29 + 4 * prompt_tokens.len()) ?? return .None
+        .StepSlot { slot_generation, seq, privacy_epoch, prompt_tokens, phase, max_new_tokens } => {
+            let extended = phase != 0 || max_new_tokens != 64
+            let size = 4 * prompt_tokens.len() + if extended { 34u64 } else { 29u64 }
+            let out = duplex_ipc_start(if extended { 12u8 } else { 3u8 }, size) ?? return .None
             out.push_u64_le(slot_generation)
             out.push_u64_le(seq)
             out.push_u64_le(privacy_epoch)
-            out.push_u32_le(prompt_tokens.len().to_u32())
-            for token in prompt_tokens { out.push_u32_le(token) }
+            duplex_ipc_put_tokens(mut out, prompt_tokens)
+            if extended {
+                out.push_byte(phase)
+                out.push_u32_le(max_new_tokens)
+            }
             .Some(move out)
         },
-        .RestoreCheckpoint { checkpoint_id, seq } => {
-            let out = duplex_ipc_start(4, 17) ?? return .None
-            out.push_u64_le(checkpoint_id)
-            out.push_u64_le(seq)
-            .Some(move out)
+        .RestoreCheckpoint { checkpoint_id, seq, slot_generation, privacy_epoch } => {
+            if slot_generation == 1 && privacy_epoch == 1 { return duplex_ipc_pair(4, checkpoint_id, seq) }
+            duplex_ipc_put_checkpoint(13, slot_generation, privacy_epoch, checkpoint_id, seq)
         },
-        .PurgePrivacy { privacy_epoch, seq } => {
-            let out = duplex_ipc_start(5, 17) ?? return .None
+        .PurgePrivacy { privacy_epoch, seq } => duplex_ipc_pair(5, privacy_epoch, seq),
+        .Shutdown => duplex_ipc_start(6, 1),
+        .CreateCheckpoint { slot_generation, privacy_epoch, checkpoint_id, seq } =>
+            duplex_ipc_put_checkpoint(7, slot_generation, privacy_epoch, checkpoint_id, seq),
+        .DropCheckpoint { slot_generation, privacy_epoch, checkpoint_id, seq } =>
+            duplex_ipc_put_checkpoint(8, slot_generation, privacy_epoch, checkpoint_id, seq),
+        .ResetSession { slot_generation, privacy_epoch, seq } => {
+            let out = duplex_ipc_start(9, 25) ?? return .None
+            out.push_u64_le(slot_generation)
             out.push_u64_le(privacy_epoch)
             out.push_u64_le(seq)
             .Some(move out)
         },
-        .Shutdown => duplex_ipc_start(6, 1),
+        .ReplaySuffix { slot_generation, privacy_epoch, suffix_tokens, seq } => {
+            let out = duplex_ipc_start(10, 29 + 4 * suffix_tokens.len()) ?? return .None
+            out.push_u64_le(slot_generation)
+            out.push_u64_le(privacy_epoch)
+            duplex_ipc_put_tokens(mut out, suffix_tokens)
+            out.push_u64_le(seq)
+            .Some(move out)
+        },
     }
 }
 
@@ -195,14 +375,22 @@ pub fn duplex_ipc_encode_response(response: DuplexIpcResponse) -> Option<std.byt
             duplex_ipc_put_text(mut out, build_id)
             .Some(move out)
         },
-        .ModelLoaded { seq } => {
-            let out = duplex_ipc_start(130, 9) ?? return .None
+        .ModelLoaded { seq, backend, model_fingerprint } => {
+            let extended = backend != .Echo || !model_fingerprint.is_empty()
+            let size = if extended { 14 + model_fingerprint.len() } else { 9u64 }
+            let out = duplex_ipc_start(if extended { 139u8 } else { 130u8 }, size) ?? return .None
             out.push_u64_le(seq)
+            if extended {
+                out.push_byte(match backend { .Echo => 0u8, .MetalBackbone => 1u8 })
+                duplex_ipc_put_text(mut out, model_fingerprint)
+            }
             .Some(move out)
         },
-        .SlotProposal { slot_generation, seq, text, tool_name, tool_args_json, tainted } => {
+        .SlotProposal { slot_generation, seq, text, tool_name, tool_args_json, tainted, context_tokens, finish_reason } => {
             let extra = match tool_name { .Some(name) => 4 + name.len(), .None => 0u64 }
-            let out = duplex_ipc_start(131, 27 + text.len() + extra + tool_args_json.len()) ?? return .None
+            let extended = context_tokens != 0 || finish_reason != .Eos
+            let size = text.len() + extra + tool_args_json.len() + if extended { 36u64 } else { 27u64 }
+            let out = duplex_ipc_start(if extended { 140u8 } else { 131u8 }, size) ?? return .None
             out.push_u64_le(slot_generation)
             out.push_u64_le(seq)
             duplex_ipc_put_text(mut out, text)
@@ -214,24 +402,31 @@ pub fn duplex_ipc_encode_response(response: DuplexIpcResponse) -> Option<std.byt
             }
             duplex_ipc_put_text(mut out, tool_args_json)
             out.push_byte(if tainted { 1u8 } else { 0u8 })
+            if extended {
+                out.push_u64_le(context_tokens)
+                out.push_byte(match finish_reason {
+                    .Eos => 0u8, .MaxTokens => 1u8, .ToolCall => 2u8, .Aborted => 3u8,
+                })
+            }
             .Some(move out)
         },
-        .CheckpointRestored { seq } => {
-            let out = duplex_ipc_start(132, 9) ?? return .None
-            out.push_u64_le(seq)
-            .Some(move out)
-        },
-        .PurgeAck { privacy_epoch, seq } => {
-            let out = duplex_ipc_start(133, 17) ?? return .None
-            out.push_u64_le(privacy_epoch)
-            out.push_u64_le(seq)
-            .Some(move out)
-        },
+        .CheckpointRestored { seq } => duplex_ipc_seq_frame(132, seq),
+        .PurgeAck { privacy_epoch, seq } => duplex_ipc_pair(133, privacy_epoch, seq),
         .Error { seq, message } => {
             let out = duplex_ipc_start(134, 13 + message.len()) ?? return .None
             out.push_u64_le(seq)
             duplex_ipc_put_text(mut out, message)
             .Some(move out)
         },
+    }
+}
+
+pub fn duplex_ipc_encode_full_response(response: DuplexIpcResponseV2) -> Option<std.bytes.Bytes> needs {} {
+    match response {
+        .Base(reply) => duplex_ipc_encode_response(reply),
+        .CheckpointCreated { checkpoint_id, seq } => duplex_ipc_pair(135, checkpoint_id, seq),
+        .CheckpointDropped { checkpoint_id, seq } => duplex_ipc_pair(136, checkpoint_id, seq),
+        .SessionReset { seq } => duplex_ipc_seq_frame(137, seq),
+        .SuffixReplayed { context_tokens, seq } => duplex_ipc_pair(138, context_tokens, seq),
     }
 }

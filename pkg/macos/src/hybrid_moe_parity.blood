@@ -36,8 +36,10 @@ priv fn hybrid_moe_parity_layer(m: HybridMoeModel, l: fall.core.HybridMoeLayerPl
 
 /// The caller owns the GPU and model. Release the slot before releasing the
 /// mapping. The slot needs its own command table because release closes it.
-pub fn hybrid_moe_backbone_from_model(gpu: MetalGpu, model: HybridMoeModel, max_seq: u32) -> HybridMoeBackbone needs { MetalSystem, std.Unsafe } fails { MetalError } {
+/// Zero selects the model context capped at 16K; larger allocations are opt-in.
+pub fn hybrid_moe_backbone_from_model(gpu: MetalGpu, model: HybridMoeModel, kv_capacity: u32) -> HybridMoeBackbone needs { MetalSystem, std.Unsafe } fails { MetalError } {
     let c = model.plan.config
+    let max_seq = if kv_capacity == 0 { std.num.min(c.context_length, 16384u64).to_u32() } else { kv_capacity }
     if c.ssm_conv_kernel != 4 || max_seq == 0 || max_seq.to_u64() > c.context_length {
         fail MetalError { message: "Invalid qwen35moe convolution or context capacity" }
     }
@@ -85,7 +87,11 @@ priv fn hybrid_moe_parity_routes(mut s: HybridMoeBackboneState, token: u32) -> (
             for k in start..ids.len() { if ids[k] == expert { fail MetalError { message: "Duplicate Metal parity route" } } }
             ids.push(expert)
         }
-        let layer = tail.pop() ?? return (move ids, move logits)
+        if tail.is_empty() {
+            if !s.drop_checkpoint(id) { fail MetalError { message: "Cannot drop routing checkpoint" } }
+            return (move ids, move logits)
+        }
+        let layer = tail.pop() ?? fail MetalError { message: "Missing parity layer" }
         s.spec.layers.push(move layer)
         if !s.restore(id, s.privacy_epoch)? { fail MetalError { message: "Lost routing checkpoint" } }
     }
@@ -144,7 +150,7 @@ priv fn hybrid_moe_parity_exact(a: [f32], b: [f32]) -> bool {
 
 priv fn hybrid_moe_parity_zero(s: HybridMoeBackboneState) -> bool needs { MetalSystem, std.Unsafe } fails { MetalError } {
     let buffers = s.writable_buffers()
-    if buffers.is_empty() || s.pos != 0 || s.rng_state != 0 { return false }
+    if buffers.is_empty() || s.pos != 0 || s.committed_len != 0 || s.rng_state != 0x9e3779b97f4a7c15u64 { return false }
     for b in buffers {
         let bytes = Vec.filled(b.length, 255u8)
         b.read(0, mut bytes)?
@@ -183,11 +189,13 @@ pub fn hybrid_moe_parity_compare(gpu: MetalGpu, model_path: str, tokens: [u32], 
     let (routes, b) = hybrid_moe_parity_routes(mut metal, token)?
     let a = scalar.step(model, token)?
     stats.add(a, b, vocab, scalar.last_routes, routes)?
+    let scalar_routes = scalar.last_routes.clone()
     scalar.restore(saved)
     if !metal.restore(id, 1)? { fail MetalError { message: "Lost parity checkpoint" } }
     let replay_a = scalar.step(model, token)?
-    let replay_b = metal.step_token(token)?
-    let exact = hybrid_moe_parity_exact(a, replay_a) && hybrid_moe_parity_exact(b, replay_b)
+    let (replay_routes, replay_b) = hybrid_moe_parity_routes(mut metal, token)?
+    let exact = hybrid_moe_parity_exact(a, replay_a) && hybrid_moe_parity_exact(b, replay_b) &&
+        scalar.last_routes == scalar_routes && replay_routes == routes
     metal.purge_privacy(2)?
     HybridMoeParityReport {
         tokens_tested: tokens.len(), max_abs_diff: stats.peak.to_f32(),

@@ -39,17 +39,22 @@ priv fn hybrid_moe_cfg_float(file: GgufFile, key: str) -> Result<f32, str> {
 
 pub fn HybridMoeConfig.parse(file: GgufFile) -> Result<HybridMoeConfig, str> needs {} {
     if file.kv_str("general.architecture") != .Some("qwen35moe") { return .Err("expected qwen35moe architecture") }
-    let sections = file.kv_u32_array("qwen35moe.rope.dimension_sections") ?? return .Err("missing rotary sections")
-    if sections.len() != 3 { return .Err("expected three rotary sections") }
+    let sections = file.kv_int_array("qwen35moe.rope.dimension_sections") ?? return .Err("missing rotary sections")
+    if sections.len() != 3 && (sections.len() != 4 || sections[3] != 0) { return .Err("expected three rotary sections with optional zero padding") }
+    for i in 0u64..3 { if sections[i] <= 0 { return .Err("invalid rotary section") } }
+    let expert_length = hybrid_moe_cfg_dim(file, "expert_feed_forward_length")?
+    let dense_length = if file.has_kv("qwen35moe.feed_forward_length") {
+        hybrid_moe_cfg_dim(file, "feed_forward_length")?
+    } else { expert_length }
     let c = HybridMoeConfig {
-        feed_forward_length: hybrid_moe_cfg_dim(file, "feed_forward_length")?,
+        feed_forward_length: dense_length,
         rope_dimension_sections: (sections[0].to_u64(), sections[1].to_u64(), sections[2].to_u64()),
         block_count: hybrid_moe_cfg_dim(file, "block_count")?,
         context_length: hybrid_moe_cfg_dim(file, "context_length")?,
         embedding_length: hybrid_moe_cfg_dim(file, "embedding_length")?,
         expert_count: hybrid_moe_cfg_dim(file, "expert_count")?,
         expert_used_count: hybrid_moe_cfg_dim(file, "expert_used_count")?,
-        expert_feed_forward_length: hybrid_moe_cfg_dim(file, "expert_feed_forward_length")?,
+        expert_feed_forward_length: expert_length,
         expert_shared_feed_forward_length: hybrid_moe_cfg_dim(file, "expert_shared_feed_forward_length")?,
         full_attention_interval: hybrid_moe_cfg_dim(file, "full_attention_interval")?,
         head_count: hybrid_moe_cfg_dim(file, "attention.head_count")?,
@@ -69,11 +74,7 @@ pub fn HybridMoeConfig.parse(file: GgufFile) -> Result<HybridMoeConfig, str> nee
     if c.head_count % c.head_count_kv != 0 || c.key_length != c.value_length { return .Err("invalid grouped attention dimensions") }
     if c.rope_dimension_count > c.key_length || c.rope_dimension_count % 2 != 0 { return .Err("invalid rotary dimensions") }
     if c.full_attention_interval > c.block_count { return .Err("attention interval exceeds block count") }
-    let pairs = 0u64
-    for section in sections {
-        if section == 0 { return .Err("zero rotary section") }
-        pairs += section.to_u64()
-    }
+    let pairs = (sections[0] + sections[1] + sections[2]).to_u64()
     if pairs * 2 != c.rope_dimension_count { return .Err("invalid rotary section sum") }
     if c.ssm_time_step_rank % c.ssm_group_count != 0 || c.ssm_inner_size != c.ssm_state_size * c.ssm_time_step_rank {
         return .Err("invalid SSM grouping")
@@ -97,6 +98,7 @@ pub struct HybridMoeTensorRef {
     pub d1: u64 = 0
     pub d2: u64 = 0
     pub segment: u64 = 0
+    pub file_offset: u64 = 0
     // Byte offset within the chosen segment, not the GGUF file.
     pub offset: u64 = 0
     pub byte_len: u64 = 0
@@ -143,25 +145,41 @@ pub struct HybridMoeModelPlan {
 priv struct HybridMoeModelTable {
     file_len: u64
     segment_bytes: u64
+    bases: Vec<u64>
     refs: Vec<HybridMoeTensorRef>
+}
+
+priv fn HybridMoeModelTable.resolve(table: HybridMoeModelTable, t: GgufTensor) -> Option<(u64, u64)> {
+    if t.byte_len > table.segment_bytes { return .None }
+    let last_start = table.segment_bytes - t.byte_len
+    for i in 0u64..table.bases.len() {
+        let base = table.bases[i]
+        if base <= t.offset && t.offset - base <= last_start { return .Some((i, t.offset - base)) }
+    }
+    .None
 }
 
 priv fn HybridMoeModelTable.bind(mut table: HybridMoeModelTable, file: GgufFile, name: str, dims: [u64]) -> Result<HybridMoeTensorRef, str> {
     let t = file.find_tensor(name) ?? return .Err("missing tensor $name")
     let column_gate = name.ends_with(".ffn_gate_inp_shexp.weight") && t.n_dims == 2 && t.d1 == 1
+    // A depthwise kernel may retain the singleton input-channel axis.
+    if name.ends_with(".ssm_conv1d.weight") && t.n_dims == 3 && t.d1 == 1 {
+        t.d1 = t.d2
+        t.d2 = 1
+        t.n_dims = 2
+    }
     if t.n_dims.to_u64() != dims.len() && !column_gate { return .Err("invalid rank for $name") }
     if t.d0 != dims[0] || (dims.len() > 1 && t.d1 != dims[1]) || (dims.len() > 2 && t.d2 != dims[2]) {
         return .Err("invalid shape for $name")
     }
     // The GGUF reader already checked the encoded row sizes. Recheck against
     // the requested mapping, which can be shorter than the parsed file.
-    let local = t.offset % table.segment_bytes
     if t.offset >= table.file_len || t.byte_len == 0 || t.byte_len > table.file_len - t.offset {
         return .Err("tensor outside mapped file: $name")
     }
-    if t.byte_len > table.segment_bytes - local { return .Err("tensor crosses segment: $name") }
+    let .Some((segment, local)) = table.resolve(t) else { return .Err("tensor crosses segment: $name") }
     let r = HybridMoeTensorRef { dtype: t.dtype, d0: t.d0, d1: t.d1, d2: t.d2,
-        offset: local, byte_len: t.byte_len, segment: t.offset / table.segment_bytes }
+        file_offset: t.offset, offset: local, byte_len: t.byte_len, segment }
     table.refs.push(r)
     .Ok(r)
 }
@@ -171,10 +189,16 @@ priv fn HybridMoeModelTable.layer(mut table: HybridMoeModelTable, file: GgufFile
     let e = c.expert_count
     let f = c.expert_feed_forward_length
     let s = c.expert_shared_feed_forward_length
+    let post = "blk.$i.post_attention_norm.weight"
+    let ffn = "blk.$i.ffn_norm.weight"
+    let norm = if file.find_tensor(ffn) is .Some(_) {
+        if file.find_tensor(post) is .Some(_) { return .Err("ambiguous norm for block $i") }
+        move ffn
+    } else { move post }
     let layer = HybridMoeLayerPlan {
         full: (i + 1) % c.full_attention_interval == 0,
         attn_norm: table.bind(file, "blk.$i.attn_norm.weight", [h])?,
-        post_attention_norm: table.bind(file, "blk.$i.post_attention_norm.weight", [h])?,
+        post_attention_norm: table.bind(file, norm, [h])?,
         ffn_gate_inp: table.bind(file, "blk.$i.ffn_gate_inp.weight", [h, e])?,
         ffn_gate_exps: table.bind(file, "blk.$i.ffn_gate_exps.weight", [h, f, e])?,
         ffn_up_exps: table.bind(file, "blk.$i.ffn_up_exps.weight", [h, f, e])?,
@@ -210,10 +234,42 @@ priv fn HybridMoeModelTable.layer(mut table: HybridMoeModelTable, file: GgufFile
     .Ok(move layer)
 }
 
+/// Flat views have file-relative offsets. Split mappings must supply their bases.
 pub fn HybridMoeModelPlan.build(file: GgufFile, file_len: u64, segment_bytes: u64) -> Result<HybridMoeModelPlan, str> needs {} {
+    HybridMoeModelPlan.build_mapped(file, file_len, segment_bytes, [0])
+}
+
+priv fn hybrid_moe_unused_tensor(name: str) -> bool {
+    if name.ends_with(".") || name.contains("..") { return false }
+    if name.starts_with("mtp.") { return true }
+    if !name.starts_with("blk.") || !name.contains(".nextn.") { return false }
+    let parts = name.split(".")
+    if parts.len() < 4 || parts[2] != "nextn" { return false }
+    let _ = std.num.parse_u64(parts[1]) ?? return false
+    true
+}
+
+/// Unbound prediction heads must not force a larger overlap than the backbone needs.
+pub fn hybrid_moe_max_tensor_bytes(file: GgufFile) -> u64 needs {} {
+    let largest = 0u64
+    for name in file.tensor_names_in_order() {
+        if hybrid_moe_unused_tensor(name) { continue }
+        if file.find_tensor(name) is .Some(t) { largest = std.num.max(largest, t.byte_len) }
+    }
+    largest
+}
+
+/// Bases are absolute file offsets in buffer order. Overlapping windows use
+/// the first buffer containing the entire tensor, not just its first byte.
+pub fn HybridMoeModelPlan.build_mapped(file: GgufFile, file_len: u64, segment_bytes: u64, bases: [u64]) -> Result<HybridMoeModelPlan, str> needs {} {
+    if bases.len() == 0 { return .Err("missing mapped segments") }
     if segment_bytes == 0 { return .Err("zero segment size") }
     let config = HybridMoeConfig.parse(file)?
-    let table = HybridMoeModelTable { file_len, segment_bytes, refs: [] }
+    let table = HybridMoeModelTable { file_len, segment_bytes, bases: [], refs: [] }
+    for base in bases {
+        if base >= file_len { return .Err("segment outside mapped file") }
+        table.bases.push(base)
+    }
     let embd = file.find_tensor("token_embd.weight") ?? return .Err("missing token_embd.weight")
     if embd.d1 > 0xffffffff { return .Err("vocabulary exceeds u32 token range") }
     let h = config.embedding_length
@@ -222,14 +278,22 @@ pub fn HybridMoeModelPlan.build(file: GgufFile, file_len: u64, segment_bytes: u6
     let output = table.bind(file, "output.weight", [h, embd.d1])?
     let layers: Vec<HybridMoeLayerPlan> = []
     for i in 0u64..config.block_count { layers.push(table.layer(file, config, i)?) }
-    // Each span fits in one segment. In file order only adjacent spans can
-    // introduce an overlap, and their local ends cannot overflow.
-    table.refs.sort_by(|a, b| if a.segment < b.segment { .Less } else if a.segment > b.segment { .Greater }
-        else if a.offset < b.offset { .Less } else if a.offset > b.offset { .Greater } else { .Equal })
+    // The parser enforces unique names, and neither auxiliary namespace can
+    // match a required binding. Every remaining descriptor must be accounted for.
+    if file.tensor_count() != table.refs.len() {
+        let accounted = table.refs.len()
+        for name in file.tensor_names_in_order() {
+            if hybrid_moe_unused_tensor(name) { accounted += 1 }
+        }
+        if accounted != file.tensor_count() { return .Err("unexpected qwen35moe tensor descriptors") }
+    }
+    // Buffer windows can alias. Compare absolute file spans, whose ends were
+    // checked against file_len before binding, even across different buffers.
+    table.refs.sort_by(|a, b| if a.file_offset < b.file_offset { .Less } else if a.file_offset > b.file_offset { .Greater } else { .Equal })
     for i in 1u64..table.refs.len() {
         let prev = table.refs[i - 1]
         let next = table.refs[i]
-        if prev.segment == next.segment && prev.offset + prev.byte_len > next.offset {
+        if prev.file_offset + prev.byte_len > next.file_offset {
             return .Err("overlapping required GGUF tensors")
         }
     }

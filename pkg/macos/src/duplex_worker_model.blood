@@ -1,0 +1,215 @@
+namespace fall.macos
+
+// The backbone owns its command queue but borrows weight buffers. Release it
+// before releasing the mapping and its GPU.
+pub struct DuplexWorkerModelSession {
+    pub model_fingerprint: str
+    pub privacy_epoch: u64
+    priv gpu: MetalGpu
+    priv model: HybridMoeModel
+    priv tok: Option<fall.core.HybridMoeTok>
+    priv backbone: HybridMoeBackbone
+    priv stream: fall.core.HybridMoeUtf8Stream
+    priv last_logits: Vec<f32> = []
+    priv last_tokens: Vec<u32> = []
+    priv last_text_bytes: Vec<u8> = []
+    priv seed: u64
+    priv generation: u64 = 0
+    priv last_checkpoint: u64 = 0
+    // Leave room for the final token and IPC under the 2500 ms host watchdog.
+    priv step_budget_ms: u64 = 1500
+}
+
+// Touch each mapped page once, skipping segment overlap. The sampled hash is
+// a diagnostic identity, not an integrity check or a file authorization.
+priv fn duplex_worker_model_warm(model: HybridMoeModel, page: u64) -> str needs { MetalSystem } fails { MetalError } {
+    if page == 0 { fail MetalError { message: "Missing Metal page size" } }
+    let bases = model.mapped.file_bases()
+    let buffers = model.mapped.buffers()
+    let length = model.mapped.len()
+    let sample = Vec.filled(64, 0u8)
+    let hash = 14695981039346656037u64
+    for i in 0..buffers.len() {
+        let end = if i + 1 < bases.len() { bases[i + 1] } else { length }
+        let at = bases[i]
+        while at < end {
+            let n = std.num.min(end - at, sample.len())
+            buffers[i].read(at - bases[i], mut sample[0..n])?
+            hash = fall.core.fnv1a_bytes(hash, sample[0..n])
+            at += page
+        }
+    }
+    "qwen35moe:$length:$hash"
+}
+
+pub fn DuplexWorkerModelSession.open(model_path: str, privacy_epoch: u64, kv_capacity: u32, seed: u64) -> DuplexWorkerModelSession needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    if privacy_epoch == 0 { fail MetalError { message: "Invalid privacy epoch" } }
+    let gpu = MetalGpu.open("kernel void noop() {}")?
+    errdefer gpu.close()
+    let model = HybridMoeModel.open(gpu, model_path, gpu.info(0))?
+    errdefer model.release()
+    // Reuse the validated mapping, never reopen a potentially replaced path.
+    let first = model.mapped.buffers()[0]
+    let header = hybrid_moe_cfg_header(gpu, -1, model.mapped.len(), first.length, .Some(first))?
+    let tok: Option<fall.core.HybridMoeTok> = .None
+    if header.has_kv("tokenizer.ggml.model") || header.has_kv("tokenizer.ggml.tokens") {
+        tok = match fall.core.HybridMoeTok.from_gguf(header) {
+            .Ok(value) => {
+                let pieces = header.kv_str_arena("tokenizer.ggml.tokens") ?? fail MetalError { message: "Missing tokenizer vocabulary" }
+                if pieces.len() != model.plan.token_embd.d1 {
+                    fail MetalError { message: "Tokenizer vocabulary does not match Metal embeddings" }
+                }
+                .Some(move value)
+            },
+            .Err(message) => fail MetalError { message: move message },
+        }
+    }
+    let model_fingerprint = duplex_worker_model_warm(model, gpu.info(5))?
+    let cap = std.num.min(model.plan.config.context_length, 16384u64)
+    let capacity = if kv_capacity == 0 { cap } else { std.num.min(cap, kv_capacity.to_u64()) }
+    let backbone = hybrid_moe_backbone_from_model(gpu, model, capacity.to_u32())?
+    backbone.state.privacy_epoch = privacy_epoch
+    backbone.state.rng_state = seed
+    DuplexWorkerModelSession { model_fingerprint, privacy_epoch, gpu: move gpu, model: move model, tok: move tok,
+        backbone: move backbone, stream: fall.core.HybridMoeUtf8Stream.new(), seed }
+}
+
+priv fn DuplexWorkerModelSession.scrub_cpu(mut s: DuplexWorkerModelSession) {
+    for i in 0..s.last_logits.len() { s.last_logits[i] = 0.0f32 }
+    for i in 0..s.last_tokens.len() { s.last_tokens[i] = 0 }
+    for i in 0..s.last_text_bytes.len() { s.last_text_bytes[i] = 0 }
+    s.stream.clear()
+}
+
+pub fn DuplexWorkerModelSession.release(mut s: DuplexWorkerModelSession) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    defer s.gpu.close()
+    defer s.model.release()
+    defer s.backbone.state.release()
+    s.scrub_cpu()
+    s.backbone.state.purge_privacy(s.privacy_epoch)?
+}
+
+priv fn DuplexWorkerModelSession.require_live(mut s: DuplexWorkerModelSession, generation: u64, epoch: u64) fails { MetalError } {
+    if epoch != s.privacy_epoch || generation == 0 || (s.generation != 0 && generation != s.generation) || s.backbone.state.purge_pending {
+        fail MetalError { message: "Stale duplex slot" }
+    }
+    s.generation = generation
+}
+
+// The host supplies monotonic opaque labels, not the backbone's internal IDs.
+priv fn DuplexWorkerModelSession.lookup(s: DuplexWorkerModelSession, label: u64) -> u64 fails { MetalError } {
+    for cp in s.backbone.state.ring {
+        if cp.id != 0 && cp.label_rev == label && cp.privacy_epoch == s.privacy_epoch { return cp.id }
+    }
+    fail MetalError { message: "Unknown duplex checkpoint" }
+}
+
+priv fn DuplexWorkerModelSession.generate(mut s: DuplexWorkerModelSession, prompt: [u32], budget: u32, seq: u64) -> fall.core.DuplexIpcResponseV2 needs { MetalSystem, std.Unsafe, CoreSysApi } fails { MetalError } {
+    let started_ms = sys_now_ms()
+    let limit = std.num.min(budget.to_u64(), 64u64)
+    // Prefill is synchronous. Reject rather than truncate a chat turn or
+    // commit an unacknowledged prefix before reaching the decode guard.
+    if prompt.is_empty() || prompt.len() > 512 || prompt.len() + limit > s.backbone.state.spec.capacity.to_u64() - s.backbone.state.pos {
+        fail MetalError { message: "Invalid duplex prompt or generation budget" }
+    }
+    s.scrub_cpu()
+    s.last_tokens.clear()
+    s.last_logits = s.backbone.state.prefill_tokens(prompt)?
+    let raw = ""
+    let reason: fall.core.DuplexFinishReason = .MaxTokens
+    for i in 0u64..limit {
+        // Count prefill too, but let the first token commit so a short step
+        // can return speech. Never sample or advance RNG for a skipped token.
+        if i != 0 && sys_now_ms() - started_ms >= s.step_budget_ms { break }
+        let id = s.backbone.state.sample_top_k_top_p(s.last_logits, 20, 0.95f32, 0.7f32)
+        s.last_tokens.push(id)
+        for i in 0..s.last_logits.len() { s.last_logits[i] = 0.0f32 }
+        s.last_logits = s.backbone.state.step_token(id)?
+        if s.tok is .Some(tok) {
+            if id == tok.eos_id || tok.encode_control("<|im_end|>") == .Some(id) { reason = .Eos; break }
+            raw.push(s.stream.push_token(tok, id))
+            if raw.len() > 4000000 { fail MetalError { message: "Oversize duplex proposal" } }
+            if raw.ends_with("</tool_call>") && fall.core.duplex_proposal_parse(raw).tool_name.is_some() {
+                reason = .ToolCall
+                break
+            }
+        }
+    }
+    raw.push(s.stream.flush_lossy())
+    s.last_text_bytes = std.bytes.of_str(raw)
+    let parsed = fall.core.duplex_proposal_parse(raw)
+    .Base(.SlotProposal { slot_generation: s.generation, seq, text: parsed.spoken_text, tool_name: parsed.tool_name,
+        tool_args_json: parsed.tool_args_json, tainted: true, context_tokens: s.backbone.state.pos, finish_reason: reason })
+}
+
+pub fn DuplexWorkerModelSession.handle(mut s: DuplexWorkerModelSession, request: fall.core.DuplexIpcRequest) -> fall.core.DuplexIpcResponseV2 needs { MetalSystem, std.Unsafe, CoreSysApi } fails { MetalError } {
+    let generation = s.generation
+    let pos = s.backbone.state.pos
+    let rng = s.backbone.state.rng_state
+    errdefer {
+        s.generation = generation
+        // A prefill or decode can commit several tokens before a later command
+        // fails. Do not run a second request against an unacknowledged prefix.
+        if pos != s.backbone.state.pos || rng != s.backbone.state.rng_state {
+            s.backbone.state.purge_pending = true
+            s.scrub_cpu()
+        }
+    }
+    match request {
+        .StepSlot { slot_generation, privacy_epoch, seq, prompt_tokens, max_new_tokens, .. } => {
+            s.require_live(slot_generation, privacy_epoch)?
+            s.generate(prompt_tokens, max_new_tokens, seq)?
+        },
+        .CreateCheckpoint { slot_generation, privacy_epoch, seq, checkpoint_id } => {
+            s.require_live(slot_generation, privacy_epoch)?
+            if checkpoint_id <= s.last_checkpoint { fail MetalError { message: "Reused duplex checkpoint" } }
+            let available = for cp in s.backbone.state.ring { if cp.id == 0 { break true } } else { false }
+            if !available { fail MetalError { message: "Drop a checkpoint before reusing the ring" } }
+            let _ = s.backbone.state.checkpoint(checkpoint_id, privacy_epoch)?
+            s.last_checkpoint = checkpoint_id
+            .CheckpointCreated { checkpoint_id, seq }
+        },
+        .RestoreCheckpoint { slot_generation, privacy_epoch, seq, checkpoint_id } => {
+            s.require_live(slot_generation, privacy_epoch)?
+            let id = s.lookup(checkpoint_id)?
+            if !s.backbone.state.restore(id, privacy_epoch)? { fail MetalError { message: "Cannot restore duplex checkpoint" } }
+            // The backbone revokes longer descendants on commit. Only then
+            // retire newer labels that shared the restored position.
+            for i in 0..s.backbone.state.ring.len() {
+                let newer = s.backbone.state.ring[i].id
+                if newer > id && !s.backbone.state.drop_checkpoint(newer) { fail MetalError { message: "Cannot retire duplex checkpoint" } }
+            }
+            s.scrub_cpu()
+            .Base(.CheckpointRestored { seq })
+        },
+        .DropCheckpoint { slot_generation, privacy_epoch, seq, checkpoint_id } => {
+            s.require_live(slot_generation, privacy_epoch)?
+            let id = s.lookup(checkpoint_id)?
+            if !s.backbone.state.drop_checkpoint(id) { fail MetalError { message: "Cannot drop duplex checkpoint" } }
+            .CheckpointDropped { checkpoint_id, seq }
+        },
+        .ResetSession { slot_generation, privacy_epoch, seq } => {
+            s.require_live(slot_generation, privacy_epoch)?
+            s.scrub_cpu()
+            s.backbone.state.purge_privacy(privacy_epoch)?
+            s.backbone.state.rng_state = s.seed
+            .SessionReset { seq }
+        },
+        .ReplaySuffix { slot_generation, privacy_epoch, seq, suffix_tokens } => {
+            s.require_live(slot_generation, privacy_epoch)?
+            s.scrub_cpu()
+            if !suffix_tokens.is_empty() { s.last_logits = s.backbone.state.prefill_tokens(suffix_tokens)? }
+            .SuffixReplayed { context_tokens: s.backbone.state.pos, seq }
+        },
+        .PurgePrivacy { privacy_epoch, seq } => {
+            if privacy_epoch <= s.privacy_epoch || s.generation == std.u64.MAX { fail MetalError { message: "Stale duplex purge" } }
+            s.scrub_cpu()
+            s.backbone.state.purge_privacy(privacy_epoch)?
+            s.privacy_epoch = privacy_epoch
+            if s.generation != 0 { s.generation += 1 }
+            s.last_checkpoint = 0
+            .Base(.PurgeAck { privacy_epoch, seq })
+        },
+        _ => fail MetalError { message: "Invalid loaded duplex request" },
+    }
+}

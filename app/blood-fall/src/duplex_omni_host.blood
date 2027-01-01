@@ -1,0 +1,316 @@
+namespace fall.app
+
+priv const OMNI_STEP_MS: u64 = 2500
+priv const OMNI_KV_CAPACITY: u32 = 16384
+priv const OMNI_MAX_NEW_TOKENS: u32 = 32
+
+// Keep the linear child in the supervisor. This boundary only borrows it for
+// one synchronous exchange, never for a callback into the HUD.
+service DuplexOmniIpc {
+    fn prepare(mut tokenizer: Option<fall.core.HybridMoeTok>, path: str) -> Option<(str, u64)>
+    fn load(mut worker: fall.macos.DuplexWorker, build_id: str, path: str, seq: u64, epoch: u64) -> Option<fall.core.DuplexIpcResponse>
+    fn encode(tokenizer: Option<fall.core.HybridMoeTok>, question: str) -> Vec<u32>
+    fn decide(mut worker: fall.macos.DuplexWorker, generation: u64, seq: u64, epoch: u64, move tokens: Vec<u32>) -> Option<fall.core.DuplexIpcResponse>
+    fn purge(mut worker: fall.macos.DuplexWorker, epoch: u64, seq: u64) -> fall.macos.DuplexPurgeOutcome
+    fn rollback(mut worker: fall.macos.DuplexWorker, epoch: u64, effect: fall.core.DuplexSlotEffect) -> bool
+}
+
+// Match the worker's private agent_realpath contract. Resolve the configured
+// symlink once, then keep the final no-follow open and spawn on the same path.
+priv fn omni_model_path(path: str) -> Option<str> needs { fall.macos.ScriptApi, fall.macos.LibDl } {
+    if !path.starts_with("/") || path.contains("\0") { return .None }
+    let buf = std.bytes.Bytes.new()
+    buf.resize(1024, 0)
+    if fall.macos.ScriptApi.realpath(fall.macos.sys_sym("realpath"), fall.macos.nul_bytes(path).view_of(), mut buf.slice_mut(0, 1024)) == 0 { return .None }
+    let end = 0u64
+    while end < 1024 && buf.byte(end) != 0 { end += 1 }
+    if end == 0 || end == 1024 { return .None }
+    .Some(std.text.from_utf8_slice(buf.view_of()[0..end]) ?? return .None)
+}
+
+priv fn omni_next_prefix(size: u64, next: u64) -> Option<u64> needs {} {
+    if next <= size { return .None }
+    .Some(next)
+}
+
+// StepSlot accepts token IDs, not text. Read just the bounded GGUF metadata,
+// once per loaded model. Never fall back to sending raw bytes as token IDs.
+priv fn omni_tokenizer(path: str) -> Option<(fall.core.HybridMoeTok, u64)> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return .None
+    defer std.sys.Fs.close(move fd) ?? ()
+    let info = std.sys.Fs.stat_fd(fd) ?? return .None
+    if info.kind != .File || info.len == 0 { return .None }
+    let size = std.num.min(info.len, 65536u64)
+    while size <= 128 * 1024 * 1024 {
+        let prefix = std.sys.Fs.read_exact_at(fd, 0, size) ?? return .None
+        match fall.core.gguf_parse_prefix_kquant_stream(prefix.view_of(), info.len) {
+            .Ok(header) => {
+                let config = fall.core.HybridMoeConfig.parse(header).ok() ?? return .None
+                let tok = fall.core.HybridMoeTok.from_gguf(header).ok() ?? return .None
+                return .Some((move tok, std.num.min(config.context_length, OMNI_KV_CAPACITY.to_u64())))
+            },
+            .Err(_) => return .None,
+            .NeedMore(next) => { size = omni_next_prefix(size, next) ?? return .None },
+        }
+    }
+    .None
+}
+
+layer DuplexOmniIpc.Live: DuplexOmniIpc needs { fall.macos.DuplexWorkerSystem, std.sys.Fs } {
+    fn prepare(mut tokenizer: Option<fall.core.HybridMoeTok>, path: str) -> Option<(str, u64)> {
+        let canonical = omni_model_path(path) ?? return .None
+        let (tok, capacity) = omni_tokenizer(canonical) ?? return .None
+        tokenizer = .Some(move tok)
+        .Some((move canonical, capacity))
+    }
+    fn load(mut worker: fall.macos.DuplexWorker, build_id: str, path: str, seq: u64, epoch: u64) -> Option<fall.core.DuplexIpcResponse> {
+        // Spawn resolves this executable (never a caller-selected binary) and
+        // authenticates the build before sending the sandboxed model request.
+        if !fall.macos.duplex_worker_spawn(mut worker, build_id, path) { return .None }
+        fall.macos.duplex_worker_exchange(mut worker, .LoadModel {
+            model_path: path.clone(), seq, privacy_epoch: epoch, kv_capacity: OMNI_KV_CAPACITY, seed: 1 })
+    }
+    fn encode(tokenizer: Option<fall.core.HybridMoeTok>, question: str) -> Vec<u32> {
+        let .Some(tok) = tokenizer else { return [] }
+        tok.encode_chat_turn("Answer briefly in plain speech. Do not use tools or claim desktop actions.", question)
+    }
+    fn decide(mut worker: fall.macos.DuplexWorker, generation: u64, seq: u64, epoch: u64, move tokens: Vec<u32>) -> Option<fall.core.DuplexIpcResponse> {
+        worker.step_slot(generation, seq, epoch, 1, OMNI_MAX_NEW_TOKENS, move tokens)
+    }
+    fn purge(mut worker: fall.macos.DuplexWorker, epoch: u64, seq: u64) -> fall.macos.DuplexPurgeOutcome {
+        worker.purge_checked(epoch, seq)
+    }
+    fn rollback(mut worker: fall.macos.DuplexWorker, epoch: u64, effect: fall.core.DuplexSlotEffect) -> bool {
+        match effect {
+            .RestoreCheckpoint { slot_generation, checkpoint_id, seq } => worker.restore_checkpoint(slot_generation, epoch, checkpoint_id, seq),
+            .ResetSession { slot_generation, seq } => worker.reset_session(slot_generation, epoch, seq),
+            _ => false,
+        }
+    }
+}
+
+// Data only. A mission is an untrusted suggestion, not an executable call or
+// a physical prompt. Its only possible intake is the normal DuplexHost path.
+pub struct DuplexOmniAdmitted {
+    pub spoken_text: str
+    pub mission: Option<str> = .None
+}
+
+pub struct DuplexOmniHost {
+    pub slot: fall.core.DuplexSlot = fall.core.DuplexSlot.new()
+    pub worker: Option<fall.macos.DuplexWorker> = .None
+    pub model_path: Option<str> = .None
+    pub session_heard_ms: u64 = 0
+    pub privacy_epoch: u64 = 1
+    pub ready: bool = false
+    pub model_fingerprint: str = ""
+    priv tokenizer: Option<fall.core.HybridMoeTok> = .None
+    priv reap_failed: bool = false
+}
+
+pub fn DuplexOmniHost.from_env() -> DuplexOmniHost needs { std.sys.Env } {
+    let path = std.sys.Env.var("BLOODFALL_DUPLEX_MODEL") ?? ""
+    if path.is_empty() { return DuplexOmniHost {} }
+    DuplexOmniHost { model_path: .Some(move path) }
+}
+
+// Blood requires consuming even a vacant linear Option on replacement.
+priv fn DuplexOmniHost.put_worker(mut h: DuplexOmniHost, move worker: fall.macos.DuplexWorker) needs { fall.macos.DuplexWorkerSystem } {
+    if move std.mem.replace(mut h.worker, .Some(move worker)) is .Some(old) {
+        h.reap_failed = !fall.macos.duplex_worker_close(move old)
+    }
+}
+
+// Retire every snapshot without rewinding the wire sequence or trust label.
+priv fn DuplexOmniHost.clear_slot(mut h: DuplexOmniHost, generation: u64) needs {} {
+    let slot = fall.core.DuplexSlot.new()
+    slot.slot_generation = generation
+    slot.last_seq = h.slot.last_seq
+    slot.privacy_epoch = h.privacy_epoch
+    slot.taint = h.slot.taint
+    slot.rollover_threshold = h.slot.rollover_threshold
+    h.slot = move slot
+}
+
+pub fn DuplexOmniHost.shutdown(mut h: DuplexOmniHost) -> bool needs { fall.macos.DuplexWorkerSystem } {
+    if h.ready && h.slot.phase != .Dead {
+        // A later start must not revive a request from a reaped child.
+        let generation = h.slot.slot_generation + 1
+        h.clear_slot(generation)
+    }
+    h.ready = false
+    h.tokenizer = .None
+    h.session_heard_ms = 0
+    h.model_fingerprint = ""
+    if move std.mem.take(mut h.worker) is .Some(w) {
+        // close synchronously kills a live child and confirms its PID with waitpid.
+        h.reap_failed = !fall.macos.duplex_worker_close(move w)
+    }
+    !h.reap_failed
+}
+
+// Even an empty Option<DuplexWorker> is linear and must be consumed.
+pub fn DuplexOmniHost.release(move h: DuplexOmniHost) needs { fall.macos.DuplexWorkerSystem } {
+    let _ = h.shutdown()
+    let DuplexOmniHost { worker, .. } = move h
+    if move worker is .Some(w) { let _ = fall.macos.duplex_worker_close(move w) }
+}
+
+pub fn DuplexOmniHost.start(mut h: DuplexOmniHost, _exe_path: str, build_id: str) -> bool needs { fall.macos.DuplexWorkerSystem, DuplexOmniIpc } {
+    if h.ready { return true }
+    let path = h.model_path ?? return false
+    if path.is_empty() || h.reap_failed || h.worker.is_some() { return false }
+    let tokenizer: Option<fall.core.HybridMoeTok> = .None
+    let (canonical, capacity) = DuplexOmniIpc.prepare(mut tokenizer, path) ?? return false
+    let w = fall.macos.duplex_worker_new(30000, OMNI_STEP_MS)
+    h.slot.last_seq += 1
+    let reply = DuplexOmniIpc.load(mut w, build_id, canonical, h.slot.last_seq, h.privacy_epoch)
+    if reply is .Some(.ModelLoaded { backend: .MetalBackbone, seq, model_fingerprint }) && seq == h.slot.last_seq && !model_fingerprint.is_empty() {
+        h.put_worker(move w)
+        if h.slot.phase == .Dead {
+            let generation = h.slot.slot_generation
+            let _ = fall.core.duplex_slot_step(mut h.slot, .Restarted { slot_generation: generation })
+        }
+        h.model_fingerprint = model_fingerprint.clone()
+        h.tokenizer = move tokenizer
+        // Preflight each turn against the worker's effective KV limit, not
+        // the generic reducer's earlier checkpoint-replay threshold.
+        h.slot.rollover_threshold = capacity
+        h.ready = true
+        return true
+    }
+    h.reap_failed = !fall.macos.duplex_worker_close(move w)
+    false
+}
+
+pub fn DuplexOmniHost.on_privacy_purge(mut h: DuplexOmniHost, new_epoch: u64, now_ms: u64) -> fall.macos.DuplexPurgeOutcome needs { fall.macos.DuplexWorkerSystem, DuplexOmniIpc } {
+    let deadline_ms = now_ms + OMNI_STEP_MS
+    let effect = fall.core.duplex_slot_step(mut h.slot, .PrivacyAdvanced { privacy_epoch: new_epoch, deadline_ms })
+    if !(effect is .PurgeWorker { .. }) {
+        // The HUD stops routing callbacks on failure, so never leave a live
+        // child behind an unconfirmed privacy barrier.
+        let _ = h.shutdown()
+        return .Failed
+    }
+    h.privacy_epoch = new_epoch
+    h.session_heard_ms = 0
+    let outcome: fall.macos.DuplexPurgeOutcome = .Failed
+    if move std.mem.take(mut h.worker) is .Some(w) {
+        outcome = DuplexOmniIpc.purge(mut w, new_epoch, h.slot.last_seq)
+        h.put_worker(move w)
+    }
+    if outcome == .Acked {
+        let ack = fall.core.duplex_slot_step(mut h.slot, .PurgeAcked { privacy_epoch: new_epoch })
+        if ack == .Accepted { return .Acked }
+    }
+    // No acknowledgement can arrive after the synchronous exchange has failed.
+    let _ = fall.core.duplex_slot_step(mut h.slot, .Tick { now_ms: deadline_ms })
+    if !h.shutdown() || outcome != .Reaped { return .Failed }
+    .Reaped
+}
+
+priv fn DuplexOmniHost.fail_turn(mut h: DuplexOmniHost) needs { fall.macos.DuplexWorkerSystem } {
+    let failure = fall.core.DuplexSlotEvent.WorkerFailed { slot_generation: h.slot.slot_generation, seq: h.slot.seq }
+    let _ = fall.core.duplex_slot_step(mut h.slot, failure)
+    let _ = h.shutdown()
+}
+
+priv fn omni_complete_local(mut slot: fall.core.DuplexSlot) -> fall.core.DuplexSlotEffect needs {} {
+    let done = fall.core.DuplexSlotEvent.Completed { slot_generation: slot.slot_generation, seq: slot.seq,
+        context_tokens: slot.context_tokens, taint: .UntrustedAudio }
+    fall.core.duplex_slot_step(mut slot, done)
+}
+
+// Only a reducer-admitted conversational question reaches this path. Ingest
+// frames the prompt locally; Decide is the sole generation round trip.
+pub fn DuplexOmniHost.answer(mut h: DuplexOmniHost, question: str, privacy_epoch: u64) -> Option<DuplexOmniAdmitted> needs { fall.macos.DuplexWorkerSystem, DuplexOmniIpc } {
+    if !h.ready || privacy_epoch != h.privacy_epoch || privacy_epoch != h.slot.privacy_epoch ||
+        h.slot.phase != .Idle || h.slot.taint == .PrivateBlocked || question.is_empty() || question.len() > 4096 { return .None }
+    let tokens = DuplexOmniIpc.encode(h.tokenizer, question)
+    // Refuse oversized turns intact. Truncating IDs would cut off the chat
+    // delimiters and assistant role, or silently change the user's question.
+    if tokens.is_empty() || tokens.len() > 512 { return .None }
+    let reserve = tokens.len() + OMNI_MAX_NEW_TOKENS.to_u64()
+    let capacity = h.slot.rollover_threshold
+    if reserve >= capacity { return .None }
+    if h.slot.context_tokens >= capacity - reserve {
+        // With no retained checkpoints the reducer issues only ResetSession.
+        // Its synchronous acknowledgement must precede this turn's Submit.
+        let generation = h.slot.slot_generation
+        h.clear_slot(generation)
+        h.session_heard_ms = 0
+        let reset = fall.core.duplex_slot_step(mut h.slot, .BargeIn { heard_ms: 0 })
+        if !(reset is .ResetSession { .. }) { h.fail_turn(); return .None }
+        if !h.finish_rollback(reset, 0) { return .None }
+    }
+    let revision = h.slot.revision + 1
+    let submit = fall.core.duplex_slot_step(mut h.slot, .Submit { revision, taint: .UntrustedAudio })
+    if !(submit is .Run { phase: .Ingest, .. }) { return .None }
+    let .Run { phase: .Decide, slot_generation, seq } = omni_complete_local(mut h.slot) else { h.fail_turn(); return .None }
+    let .Some(w) = move std.mem.take(mut h.worker) else { h.fail_turn(); return .None }
+    let response = DuplexOmniIpc.decide(mut w, slot_generation, seq, privacy_epoch, move tokens)
+    h.put_worker(move w)
+    if response is .Some(reply) && h.on_proposal(reply) is .Some(admitted) {
+        // Commit the generated chunk, not a claim that audio was heard. Only
+        // PCM receipts contribute to the rollback clock.
+        if omni_complete_local(mut h.slot) is .Run { phase: .Commit, .. } && omni_complete_local(mut h.slot) == .Accepted {
+            return .Some(admitted.clone())
+        }
+    }
+    // No more replies can arrive for this synchronous request. Do not carry
+    // an unacknowledged worker context into another question.
+    h.fail_turn()
+    .None
+}
+
+// A SlotProposal echoes only generation and sequence. The outstanding slot
+// owns their request epoch: PrivacyAdvanced retires BOTH keys before IPC,
+// and last_seq never rewinds. Never stamp the reply with a new HUD epoch.
+fn DuplexOmniHost.on_proposal(mut h: DuplexOmniHost, proposal: fall.core.DuplexIpcResponse) -> Option<DuplexOmniAdmitted> needs {} {
+    let .SlotProposal { slot_generation, seq, text, tool_name, tool_args_json, finish_reason, context_tokens, .. } = proposal else { return .None }
+    if !h.ready || seq == 0 || seq != h.slot.seq || slot_generation != h.slot.slot_generation ||
+        h.privacy_epoch != h.slot.privacy_epoch || h.slot.taint == .PrivateBlocked || finish_reason == .Aborted { return .None }
+    if h.slot.phase != .Decide && h.slot.phase != .Speak { return .None }
+    let admitted = DuplexOmniAdmitted { spoken_text: text.clone() }
+    if tool_name is .Some(name) {
+        let effect = fall.core.duplex_slot_step(mut h.slot, .ToolProposal { slot_generation, seq, call_id: seq })
+        if !(effect is .ProposeTool { .. }) || name.trim().is_empty() { return .None }
+        admitted.mission = .Some("Proposed task: $name $tool_args_json")
+    } else if text.trim().is_empty() { return .None }
+    // Consume this key before releasing any text. Worker-provided trust bits
+    // cannot lower the label, even for a response without a tool.
+    let next = fall.core.duplex_slot_step(mut h.slot, .Completed { slot_generation, seq, context_tokens, taint: .UntrustedAudio })
+    if !(next is .Run { .. }) { return .None }
+    .Some(move admitted)
+}
+
+pub fn DuplexOmniHost.on_barge_in(mut h: DuplexOmniHost, utterance_heard_ms: u64) needs { fall.macos.DuplexWorkerSystem, DuplexOmniIpc } {
+    if !h.ready || h.slot.privacy_epoch != h.privacy_epoch { return }
+    h.session_heard_ms += utterance_heard_ms
+    let effect = fall.core.duplex_slot_step(mut h.slot, .BargeIn { heard_ms: h.session_heard_ms })
+    let tokens = match effect {
+        .RestoreCheckpoint { checkpoint_id, .. } => {
+            let .Some(cp) = fall.core.duplex_slot_checkpoint(h.slot, checkpoint_id) else { h.fail_turn(); return }
+            cp.token_pos
+        },
+        .ResetSession { .. } => 0u64,
+        _ => return,
+    }
+    let _ = h.finish_rollback(effect, tokens)
+}
+
+priv fn DuplexOmniHost.finish_rollback(mut h: DuplexOmniHost, effect: fall.core.DuplexSlotEffect, tokens: u64) -> bool needs { fall.macos.DuplexWorkerSystem, DuplexOmniIpc } {
+    let slot_generation = h.slot.slot_generation
+    let seq = h.slot.seq
+    let ok = false
+    if move std.mem.take(mut h.worker) is .Some(w) {
+        ok = DuplexOmniIpc.rollback(mut w, h.privacy_epoch, effect)
+        h.put_worker(move w)
+    }
+    if ok {
+        let result = fall.core.duplex_slot_step(mut h.slot, .Completed { slot_generation, seq, context_tokens: tokens, taint: .Clean })
+        if result == .Accepted { return true }
+    }
+    h.fail_turn()
+    false
+}
