@@ -181,8 +181,13 @@ pub layer Model.LocalOmni(handle: view LocalOmniHandle, strict_local: bool): fal
     fn start_stream(config: fall.core.AgentConfig, messages: Vec<fall.core.ModelMessage>, use_planner: bool) -> u64 fails { fall.core.ModelError } {
         let local = if use_planner { config.planner_model.trim() == LOCAL_OMNI_MODEL } else { config.fast_model.trim() == LOCAL_OMNI_MODEL }
         if strict_local || local {
-            let budget = if use_planner { 4000u64 } else if config.motion_max_tokens > 0 { config.motion_max_tokens }
-                else if strict_local { 700u64 } else { 256u64 }
+            let raw_budget = if use_planner { 4000u64 } else if config.motion_max_tokens > 0 { config.motion_max_tokens }
+                else { 700u64 }
+            let motion = !use_planner && messages.len() == 2 && messages[1].stable_len > 0
+            let budget = if motion {
+                let cap = if messages[0].text.contains("policy TTL_MS") { 256u64 } else { 96u64 }
+                std.num.min(raw_budget, cap)
+            } else { raw_budget }
             return local_omni_submit(handle, messages, budget, fall.core.Desktop.vision_epoch(), fall.core.Input.stop_epoch())?
         }
         let id = fall.core.Model.start_stream(config, messages, use_planner)?
@@ -270,7 +275,7 @@ priv fn local_omni_tokenizer(cfg: LocalOmniConfig) -> Option<LocalOmniSession> n
 }
 
 priv struct LocalOmniPrompt {
-    system: Vec<u32> = []
+    prefix: Vec<u32> = []
     tokens: Vec<u32> = []
     images: Vec<(u64, Vec<u8>)> = []
 }
@@ -290,14 +295,14 @@ priv fn local_omni_image(mut p: LocalOmniPrompt, s: LocalOmniSession, label: str
 priv fn local_omni_prompt(s: LocalOmniSession, messages: Vec<fall.core.ModelMessage>) -> Option<LocalOmniPrompt> {
     let p = LocalOmniPrompt {}
     let c = s.controls
-    p.system.push(c.start)
-    p.system.append_move(s.tok.encode_untrusted("system\n"))
+    p.prefix.push(c.start)
+    p.prefix.append_move(s.tok.encode_untrusted("system\n"))
     let has_system = !messages.is_empty() && messages[0].role == "system"
     if has_system {
         if !messages[0].jpeg.is_empty() || !messages[0].crop_jpeg.is_empty() || !messages[0].prior.is_empty() { return .None }
-        p.system.append_move(s.tok.encode_untrusted(messages[0].text))
+        p.prefix.append_move(s.tok.encode_untrusted(messages[0].text))
     }
-    p.system.push(c.end)
+    p.prefix.push(c.end)
     for i in 0..messages.len() {
         if i == 0 && has_system { continue }
         let m = messages[i]
@@ -305,12 +310,22 @@ priv fn local_omni_prompt(s: LocalOmniSession, messages: Vec<fall.core.ModelMess
         p.tokens.append_move(s.tok.encode_untrusted("\n"))
         p.tokens.push(c.start)
         p.tokens.append_move(s.tok.encode_untrusted("${m.role}\n"))
-        for j in 0..std.num.min(2u64, m.prior.len()) {
-            local_omni_image(mut p, s, m.prior[j].label, m.prior[j].jpeg, "EARLIER frame; context only, never use for coordinates")
+        let boundary = m.stable_len
+        if has_system && messages.len() == 2 && m.role == "user" && boundary > 0 && boundary <= m.text.len() && m.text.is_char_boundary(boundary) {
+            // Only the role framing and the static task belong in this checkpoint.
+            p.prefix.append_move(std.mem.take(mut p.tokens))
+            p.prefix.append_move(s.tok.encode_untrusted(m.text[0..boundary]))
+            p.tokens.append_move(s.tok.encode_untrusted("\n"))
+            local_omni_image(mut p, s, "", m.jpeg)
+            p.tokens.append_move(s.tok.encode_untrusted(m.text[boundary..m.text.len()]))
+        } else {
+            for j in 0..std.num.min(2u64, m.prior.len()) {
+                local_omni_image(mut p, s, m.prior[j].label, m.prior[j].jpeg, "EARLIER frame; context only, never use for coordinates")
+            }
+            local_omni_image(mut p, s, "", m.jpeg)
+            local_omni_image(mut p, s, m.crop_label, m.crop_jpeg, "Zoomed region crop")
+            p.tokens.append_move(s.tok.encode_untrusted(m.text))
         }
-        local_omni_image(mut p, s, "", m.jpeg)
-        local_omni_image(mut p, s, m.crop_label, m.crop_jpeg, "Zoomed region crop")
-        p.tokens.append_move(s.tok.encode_untrusted(m.text))
         p.tokens.push(c.end)
     }
     p.tokens.append_move(s.tok.encode_untrusted("\n"))
@@ -361,48 +376,68 @@ priv fn local_omni_replay(mut w: DuplexWorker, mut s: LocalOmniSession, h: Local
     true
 }
 
-priv fn local_omni_prefix(mut w: DuplexWorker, mut s: LocalOmniSession, h: LocalOmniHandle, id: u64, system: Vec<u32>) -> bool needs { DuplexWorkerSystem, InputSystem, std.Unsafe } {
-    if s.prefix == system {
-        s.seq += 1
-        if w.restore_checkpoint(s.generation, s.epoch, s.checkpoint, s.seq) { return true }
+priv fn local_omni_prefix(mut w: DuplexWorker, mut s: LocalOmniSession, h: LocalOmniHandle, id: u64, prefix: Vec<u32>, fits: bool) -> Option<u64> needs { DuplexWorkerSystem, InputSystem, std.Unsafe } {
+    // Purge even on a rejected oversized replacement task. A cancelled first
+    // prefill can also leave private KV without a completed checkpoint.
+    let hit = s.prefix == prefix
+    if s.dirty && !hit {
         local_omni_purge(mut w, mut s, h)
-        return false
+        if s.dirty { return .None }
     }
-    // An interrupted first prefill also dirties KV, even without a checkpoint.
-    if s.dirty {
+    if !fits { return .None }
+    if hit {
+        // The worker checks both live keys. Every epoch change clears s.prefix.
         s.seq += 1
-        std.mem.volatile_zero_slice(mut s.prefix)
-        s.prefix.clear()
-        if !w.reset_session(s.generation, s.epoch, s.seq) {
-            local_omni_purge(mut w, mut s, h)
-            return false
-        }
+        if w.restore_checkpoint(s.generation, s.epoch, s.checkpoint, s.seq) { return .Some(prefix.len()) }
+        local_omni_purge(mut w, mut s, h)
+        return .None
     }
     s.dirty = true
-    if !local_omni_replay(mut w, mut s, h, id, system) || !local_omni_live(h, id) { return false }
+    if !local_omni_replay(mut w, mut s, h, id, prefix) || !local_omni_live(h, id) { return .None }
     s.checkpoint += 1
     s.seq += 1
     if !w.create_checkpoint(s.generation, s.epoch, s.checkpoint, s.seq) {
         local_omni_purge(mut w, mut s, h)
-        return false
+        return .None
     }
-    s.prefix = system.clone()
-    true
+    s.prefix = prefix.clone()
+    .Some(0)
+}
+
+priv fn local_omni_elapsed(start: u64) -> u64 needs { LibDl, CoreSysApi } {
+    let end = sys_now_ms()
+    end - std.num.min(end, start)
 }
 
 priv fn local_omni_turn(mut w: DuplexWorker, mut s: LocalOmniSession, h: LocalOmniHandle, job: LocalOmniJob) -> fall.core.StreamPoll needs { DuplexWorkerSystem, CaptureSystem, std.Unsafe } {
     let started = sys_now_ms()
+    let timing = LocalOmniTiming {}
+    let decode = 0u64
+    defer {
+        let end = sys_now_ms()
+        timing.total_ms = end - std.num.min(end, started)
+        if decode != 0 { timing.decode_ms = end - std.num.min(end, decode) }
+        timing.prefill_ms = timing.total_ms - std.num.min(timing.total_ms, timing.decode_ms + timing.vision_ms)
+        // Cancellation may have removed the stream already. Keep only counters.
+        std.sync.Shared.with_mutex(h.box) { mut state => state.timing = timing }
+    }
     let p = local_omni_prompt(s, job.messages) ?? return .Failed("local-omni:fault: Invalid chat messages")
-    let timing = LocalOmniTiming { dynamic_tokens: p.tokens.len() + p.images.len() * 64, restored: p.system == s.prefix }
-    let total = p.system.len() + timing.dynamic_tokens
-    if total >= s.capacity { return .Failed("local-omni:fault: context capacity exceeded") }
+    defer std.mem.volatile_zero_slice(mut p.prefix)
+    timing.dynamic_tokens = p.tokens.len() + p.images.len() * 64
+    let total = p.prefix.len() + timing.dynamic_tokens
+    if !local_omni_live(h, job.id) { return .Failed("local-omni:cancelled") }
+    let .Some(cached) = local_omni_prefix(mut w, mut s, h, job.id, p.prefix, total < s.capacity) else {
+        if total >= s.capacity { return .Failed("local-omni:fault: context capacity exceeded") }
+        return .Failed("local-omni:fault: prefix checkpoint failed")
+    }
+    timing.restored = cached > 0
     let budget = std.num.min(job.budget, s.capacity - total)
-    if !local_omni_live(h, job.id) || !local_omni_prefix(mut w, mut s, h, job.id, p.system) { return .Failed("local-omni:fault: system checkpoint failed") }
     let at = 0u64
     for (offset, jpeg) in p.images {
         if !local_omni_replay(mut w, mut s, h, job.id, p.tokens[at..offset]) { return .Failed("local-omni:fault: image prefix failed") }
         if !local_omni_live(h, job.id) { return .Failed("local-omni:cancelled") }
         let before = sys_now_ms()
+        defer { timing.vision_ms += local_omni_elapsed(before) }
         let pixels = capture_jpeg_to_rgb_448(jpeg) ?? return .Failed("local-omni:fault: Invalid JPEG")
         if !local_omni_live(h, job.id) {
             std.mem.volatile_zero_slice(mut pixels)
@@ -416,15 +451,13 @@ priv fn local_omni_turn(mut w: DuplexWorker, mut s: LocalOmniSession, h: LocalOm
                 local_omni_purge(mut w, mut s, h)
                 return .Failed("local-omni:fault: vision ingestion failed")
             }
-        timing.vision_ms += sys_now_ms() - before
         at = offset
     }
     // Only continuation slices accept an empty prompt. Seed generation with
     // the last prefix token, without replaying it twice.
     let last = p.tokens.len() - 1
     if !local_omni_replay(mut w, mut s, h, job.id, p.tokens[at..last]) { return .Failed("local-omni:fault: prefill failed") }
-    let decode = sys_now_ms()
-    timing.prefill_ms = decode - started - timing.vision_ms
+    decode = sys_now_ms()
     let seed: Vec<u32> = [p.tokens[last]]
     let generated = 0u64
     let output = LocalOmniOutput {}
@@ -451,18 +484,14 @@ priv fn local_omni_turn(mut w: DuplexWorker, mut s: LocalOmniSession, h: LocalOm
         normal = finish_reason == .Eos
         let delta = local_omni_lines(mut output, text, normal)
         if !delta.is_empty() {
-            if output.ttft == 0 { output.ttft = sys_now_ms() - started }
+            if output.ttft == 0 { output.ttft = local_omni_elapsed(started) }
             local_omni_publish(h, job.id, .Delta(move delta))
         }
         if finish_reason != .MaxTokens { break }
     }
-    let end = sys_now_ms()
-    timing.decode_ms = end - decode
-    timing.total_ms = end - started
-    std.sync.Shared.with_mutex(h.box) { mut state => if state.streams.contains(job.id) { state.timing = timing } }
-    .Done(fall.core.ModelStreamResult { full_text: move output.full, ttft_ms: output.ttft.to_f64(), total_ms: timing.total_ms.to_f64(),
+    .Done(fall.core.ModelStreamResult { full_text: move output.full, ttft_ms: output.ttft.to_f64(), total_ms: local_omni_elapsed(started).to_f64(),
         normal_stop: normal, model: LOCAL_OMNI_MODEL, usage: fall.core.ModelUsage { input_tokens: total, output_tokens: generated,
-            cached_tokens: if timing.restored { p.system.len() } else { 0 }, served_model: LOCAL_OMNI_MODEL } })
+            cached_tokens: cached, served_model: LOCAL_OMNI_MODEL } })
 }
 
 pub struct LocalOmniHost {
