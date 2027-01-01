@@ -1,0 +1,301 @@
+namespace fall.macos
+
+pub struct HybridMoeBackbone { pub state: HybridMoeBackboneState }
+
+// Model.open has already checked every tensor against the actual file length
+// and segment boundaries. Offsets in the plan are local, not file offsets.
+priv fn hybrid_moe_parity_weight(m: HybridMoeModel, t: fall.core.HybridMoeTensorRef) -> HybridMoeBackboneWeight {
+    HybridMoeBackboneWeight { buf: m.mapped.buffers()[t.segment], offset: t.offset, dtype: t.dtype }
+}
+
+priv fn hybrid_moe_parity_layer(m: HybridMoeModel, l: fall.core.HybridMoeLayerPlan) -> HybridMoeLayerWeights {
+    let mixer: HybridMoeBackboneMixer = if l.full {
+        .Attention(HybridMoeBackboneAttention {
+            q: hybrid_moe_parity_weight(m, l.attn_q), k: hybrid_moe_parity_weight(m, l.attn_k),
+            v: hybrid_moe_parity_weight(m, l.attn_v), q_norm: hybrid_moe_parity_weight(m, l.attn_q_norm),
+            k_norm: hybrid_moe_parity_weight(m, l.attn_k_norm)
+        })
+    } else {
+        .Delta(HybridMoeBackboneDelta {
+            qkv: hybrid_moe_parity_weight(m, l.attn_qkv), z: hybrid_moe_parity_weight(m, l.attn_gate),
+            alpha: hybrid_moe_parity_weight(m, l.ssm_alpha), beta: hybrid_moe_parity_weight(m, l.ssm_beta),
+            conv: hybrid_moe_parity_weight(m, l.ssm_conv1d), a: hybrid_moe_parity_weight(m, l.ssm_a),
+            dt_bias: hybrid_moe_parity_weight(m, l.ssm_dt), norm: hybrid_moe_parity_weight(m, l.ssm_norm)
+        })
+    }
+    HybridMoeLayerWeights {
+        attn_norm: hybrid_moe_parity_weight(m, l.attn_norm), mixer: move mixer,
+        attn_output: hybrid_moe_parity_weight(m, if l.full { l.attn_output } else { l.ssm_out }),
+        ffn_norm: hybrid_moe_parity_weight(m, l.post_attention_norm),
+        router: hybrid_moe_parity_weight(m, l.ffn_gate_inp), gate: hybrid_moe_parity_weight(m, l.ffn_gate_exps),
+        up: hybrid_moe_parity_weight(m, l.ffn_up_exps), down: hybrid_moe_parity_weight(m, l.ffn_down_exps),
+        shared_router: hybrid_moe_parity_weight(m, l.ffn_gate_inp_shexp), shared_gate: hybrid_moe_parity_weight(m, l.ffn_gate_shexp),
+        shared_up: hybrid_moe_parity_weight(m, l.ffn_up_shexp), shared_down: hybrid_moe_parity_weight(m, l.ffn_down_shexp)
+    }
+}
+
+/// The caller owns the GPU and model. Release the slot before releasing the
+/// mapping. The slot needs its own command table because release closes it.
+pub fn hybrid_moe_backbone_from_model(gpu: MetalGpu, model: HybridMoeModel, max_seq: u32) -> HybridMoeBackbone needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let c = model.plan.config
+    if c.ssm_conv_kernel != 4 || max_seq == 0 || max_seq.to_u64() > c.context_length {
+        fail MetalError { message: "Invalid qwen35moe convolution or context capacity" }
+    }
+    let layers: Vec<HybridMoeLayerWeights> = []
+    for l in model.plan.layers { layers.push(hybrid_moe_parity_layer(model, l)) }
+    let spec = HybridMoeBackboneSpec {
+        width: c.embedding_length.to_u32(), vocab: model.plan.token_embd.d1.to_u32(), capacity: max_seq,
+        q_heads: c.head_count.to_u32(), kv_heads: c.head_count_kv.to_u32(), head_dim: c.key_length.to_u32(),
+        rope_dim: c.rope_dimension_count.to_u32(), theta: c.rope_freq_base, eps: c.layer_norm_rms_epsilon,
+        k_heads: c.ssm_group_count.to_u32(), v_heads: c.ssm_time_step_rank.to_u32(),
+        k_dim: c.ssm_state_size.to_u32(), v_dim: (c.ssm_inner_size / c.ssm_time_step_rank).to_u32(),
+        experts: c.expert_count.to_u32(), top_k: c.expert_used_count.to_u32(),
+        ffn_dim: c.expert_feed_forward_length.to_u32(), shared_dim: c.expert_shared_feed_forward_length.to_u32(),
+        embedding: hybrid_moe_parity_weight(model, model.plan.token_embd),
+        output_norm: hybrid_moe_parity_weight(model, model.plan.output_norm),
+        output: hybrid_moe_parity_weight(model, model.plan.output), layers: move layers
+    }
+    let metal = HybridMoeMetal.open()?
+    if metal.gpu.dev != gpu.dev {
+        metal.close()
+        fail MetalError { message: "Backbone and mapped weights require the same Metal device" }
+    }
+    HybridMoeBackbone { state: HybridMoeBackboneState.new(move metal, move spec, 73, 1)? }
+}
+
+// Lane F currently normalizes Q/K with max(length, eps) and omits the
+// query scale. The Qwen35MoE backbone uses sqrt(sum(x*x) + 1e-6) and
+// Q/sqrt(dk). Adapt only that convention on the independent f64 path;
+// never alter the mapped weights, the Metal program, or its logits.
+priv fn hybrid_moe_parity_delta(m: HybridMoeModel, l: fall.core.HybridMoeLayerPlan, mut cache: HybridMoeScalarLayer, x: [f64]) -> Vec<f64> needs { MetalSystem } fails { MetalError } {
+    let c = m.plan.config
+    let qkv = hybrid_moe_scalar_mv(m, l.attn_qkv, x, 0)?
+    let kernel = hybrid_moe_scalar_vector(m, l.ssm_conv1d, 0, 1)?
+    for i in 0..qkv.len() {
+        let sum = qkv[i] * kernel[4 * i + 3]
+        for j in 0u64..3 {
+            let slot = 3 * i + j
+            sum += cache.conv[slot] * kernel[4 * i + j]
+            cache.conv[slot] = if j == 2 { qkv[i] } else { cache.conv[slot + 1] }
+        }
+        qkv[i] = hybrid_moe_scalar_silu(sum)
+    }
+    let d = c.ssm_state_size
+    let width = d * c.ssm_group_count
+    for h in 0u64..(2 * c.ssm_group_count) {
+        let sum = 1e-6f64
+        for j in 0..d { sum += qkv[h * d + j] * qkv[h * d + j] }
+        let divisor = if h < c.ssm_group_count { (sum * d.to_f64()).sqrt() } else { sum.sqrt() }
+        for j in 0..d { qkv[h * d + j] /= divisor }
+    }
+    let a = hybrid_moe_scalar_vector(m, l.ssm_a, 0, 1)?
+    let dt = hybrid_moe_scalar_vector(m, l.ssm_dt, 0, 1)?
+    let alpha = hybrid_moe_scalar_mv(m, l.ssm_alpha, x, 0)?
+    let beta = hybrid_moe_scalar_mv(m, l.ssm_beta, x, 0)?
+    let y = Vec.with_capacity<f64>(c.ssm_inner_size)
+    for h in 0..c.ssm_time_step_rank {
+        let q = h % c.ssm_group_count * d
+        let k = width + q
+        let v = 2 * width + h * d
+        let base = h * d * d
+        let head = hybrid_moe_scalar_delta_head(mut cache.delta[base..(base + d * d)], qkv[q..(q + d)],
+            qkv[k..(k + d)], qkv[v..(v + d)], a[h], alpha[h] + dt[h], beta[h])
+        y.append_move(move head)
+    }
+    let gated = hybrid_moe_scalar_norm(m, l.ssm_norm, y)?
+    let gate = hybrid_moe_scalar_mv(m, l.attn_gate, x, 0)?
+    for i in 0..gated.len() { gated[i] *= hybrid_moe_scalar_silu(gate[i]) }
+    hybrid_moe_scalar_mv(m, l.ssm_out, gated, 0)?
+}
+
+// The slot reuses one router scratch buffer. Observe the last layer of
+// each prefix at the same checkpoint, then commit just the full decode.
+// This diagnostic work is deliberately absent from the timing probe.
+priv fn hybrid_moe_parity_routes(mut s: HybridMoeBackboneState, token: u32) -> (Vec<u32>, Vec<f32>) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let ids: Vec<u32> = []
+    let bytes = Vec.filled(s.scratch.ids.length, 0u8)
+    let id = s.checkpoint(s.pos, s.privacy_epoch)?
+    let tail: Vec<HybridMoeLayerWeights> = []
+    while s.spec.layers.len() > 1 {
+        let layer = s.spec.layers.pop() ?? fail MetalError { message: "Missing parity layer" }
+        tail.push(move layer)
+    }
+    loop {
+        let logits = s.step_token(token)?
+        s.scratch.ids.read(0, mut bytes)?
+        for j in 0..s.spec.top_k.to_u64() { ids.push(std.bytes.load_u32_le(bytes, j * 4)) }
+        let layer = tail.pop() ?? return (move ids, move logits)
+        s.spec.layers.push(move layer)
+        if !s.restore(id, s.privacy_epoch)? { fail MetalError { message: "Lost routing checkpoint" } }
+    }
+}
+
+@derive(Default, Copy)
+priv struct HybridMoeParityRouting { raw: u64, aligned: u64 }
+
+// Only near ties may use the Metal IDs on the scalar side. Independently
+// normalize the scalar scores; no Metal probabilities or activations cross.
+priv fn hybrid_moe_parity_route(mut audit: HybridMoeParityRouting, scores: [f64], ids: [u32]) -> Vec<u32> fails { MetalError } {
+    let raw = hybrid_moe_scalar_top(scores, ids.len())
+    let matches = 0u64
+    let tied = true
+    for j in 0..ids.len() {
+        let id = ids[j].to_u64()
+        if id >= scores.len() { fail MetalError { message: "Invalid Metal parity route" } }
+        for k in 0..j { if ids[k] == ids[j] { fail MetalError { message: "Duplicate Metal parity route" } } }
+        if raw[j] == id { matches += 1 }
+        if (scores[raw[j]] - scores[id]).abs() > 0.001 { tied = false }
+    }
+    audit.raw += matches
+    if tied && matches != ids.len() {
+        audit.aligned += ids.len()
+        return [id for id in ids]
+    }
+    audit.aligned += matches
+    []
+}
+
+priv fn hybrid_moe_parity_step(mut r: HybridMoeScalarRunner, m: HybridMoeModel, token: u32, routes: [u32], mut audit: HybridMoeParityRouting) -> Vec<f32> needs { MetalSystem } fails { MetalError } {
+    let hidden = hybrid_moe_scalar_vector(m, m.plan.token_embd, token.to_u64(), m.plan.token_embd.d1)?
+    let count = m.plan.config.expert_used_count
+    for i in 0..m.plan.layers.len() {
+        let l = m.plan.layers[i]
+        let x = hybrid_moe_scalar_norm(m, l.attn_norm, hidden)?
+        let projected = if l.full {
+            hybrid_moe_scalar_attention(m, l, mut r.state.layers[i], r.state.pos, x)?
+        } else {
+            hybrid_moe_parity_delta(m, l, mut r.state.layers[i], x)?
+        }
+        for j in 0..hidden.len() { hidden[j] += projected[j] }
+        let normalized = hybrid_moe_scalar_norm(m, l.post_attention_norm, hidden)?
+        let scores = hybrid_moe_scalar_mv(m, l.ffn_gate_inp, normalized, 0)?
+        let forced = hybrid_moe_parity_route(mut audit, scores, routes[(i * count)..((i + 1) * count)])?
+        let ff = hybrid_moe_scalar_ffn(m, l, normalized, forced, 0)?
+        for j in 0..hidden.len() { hidden[j] += ff[j] }
+    }
+    let input = hybrid_moe_scalar_norm(m, m.plan.output_norm, hidden)?
+    let logits = hybrid_moe_scalar_mv(m, m.plan.output, input, 0)?
+    r.state.pos += 1
+    [value.to_f32() for value in logits]
+}
+
+/// The main metrics use Lane F's scalar primitives with the backbone's Q/K
+/// convention. The stock_* fields measure HybridMoeScalarRunner.step directly,
+/// with no normalization adapter or routing overrides. Both use all logits.
+pub struct HybridMoeParityReport {
+    pub tokens_tested: u64
+    pub max_abs_diff: f32
+    pub mean_abs_diff: f32
+    pub cosine_sim: f64
+    pub top1_matches: u64
+    pub checkpoint_replay_exact: bool
+    pub purge_all_zero: bool
+    pub routes_tested: u64
+    pub raw_route_matches: u64
+    pub forced_route_matches: u64
+    // Retain the stock Lane F measurements separately. Do not attribute
+    // differences in DeltaNet equations to rounding or routing precision.
+    pub stock_cosine_sim: f64
+    pub stock_max_abs_diff: f32
+    pub stock_mean_abs_diff: f32
+    pub stock_top1_matches: u64
+}
+
+@derive(Default, Copy)
+priv struct HybridMoeParityStats {
+    peak: f64, total: f64, dot: f64, scalar_sq: f64, metal_sq: f64, matches: u64
+}
+
+priv fn HybridMoeParityStats.add(mut stats: HybridMoeParityStats, a: [f32], b: [f32], vocab: u64) fails { MetalError } {
+    if a.len() != vocab || b.len() != vocab { fail MetalError { message: "Incomplete parity logits" } }
+    let left = 0u64
+    let right = 0u64
+    for i in 0..vocab {
+        let x = a[i].to_f64()
+        let y = b[i].to_f64()
+        if !x.is_finite() || !y.is_finite() { fail MetalError { message: "Nonfinite parity logits" } }
+        let diff = (x - y).abs()
+        stats.peak = stats.peak.max(diff)
+        stats.total += diff
+        stats.dot += x * y
+        stats.scalar_sq += x * x
+        stats.metal_sq += y * y
+        if a[i] > a[left] { left = i }
+        if b[i] > b[right] { right = i }
+    }
+    if left == right { stats.matches += 1 }
+}
+
+priv fn hybrid_moe_parity_exact(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].to_bits() != b[i].to_bits() { return false } }
+    true
+}
+
+priv fn hybrid_moe_parity_zero(s: HybridMoeBackboneState) -> bool needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let buffers = s.writable_buffers()
+    if buffers.is_empty() || s.pos != 0 || s.rng_state != 0 { return false }
+    for b in buffers {
+        let bytes = Vec.filled(b.length, 255u8)
+        b.read(0, mut bytes)?
+        for byte in bytes { if byte != 0 { return false } }
+    }
+    true
+}
+
+priv fn HybridMoeParityStats.cosine(stats: HybridMoeParityStats) -> f64 {
+    let norm = (stats.scalar_sq * stats.metal_sq).sqrt()
+    if norm > 0.0 { stats.dot / norm } else { 0.0 }
+}
+
+/// Compare the stock runner and the Qwen-normalized scalar path independently
+/// against the same unmodified Metal decode. Checkpoint before the final token
+/// so replay includes the entire prefix and does not need an extra KV slot.
+pub fn hybrid_moe_parity_compare(gpu: MetalGpu, model_path: str, tokens: [u32], max_segment_bytes: u64) -> HybridMoeParityReport needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    if tokens.is_empty() || tokens.len() > 0xffffffff { fail MetalError { message: "Invalid parity sequence length" } }
+    let model = HybridMoeModel.open(gpu, model_path, max_segment_bytes)?
+    defer model.release()
+    let vocab = model.plan.token_embd.d1
+    for token in tokens { if token.to_u64() >= vocab { fail MetalError { message: "Invalid parity token" } } }
+    let HybridMoeBackbone { state: metal } = hybrid_moe_backbone_from_model(gpu, model, tokens.len().to_u32())?
+    defer metal.release()
+    let stock = HybridMoeScalarRunner.new(model, 73)
+    let scalar = HybridMoeScalarRunner.new(model, 73)
+    let baseline = HybridMoeParityStats.default()
+    let stats = HybridMoeParityStats.default()
+    let audit = HybridMoeParityRouting.default()
+    let last = tokens.len() - 1
+    for i in 0..last {
+        let token = tokens[i]
+        let (routes, b) = hybrid_moe_parity_routes(mut metal, token)?
+        baseline.add(stock.step(model, token)?, b, vocab)?
+        stats.add(hybrid_moe_parity_step(mut scalar, model, token, routes, mut audit)?, b, vocab)?
+    }
+    let token = tokens[last]
+    let saved_stock = stock.checkpoint()
+    let saved = scalar.checkpoint()
+    let id = metal.checkpoint(last, 1)?
+    let (routes, b) = hybrid_moe_parity_routes(mut metal, token)?
+    let raw = stock.step(model, token)?
+    let a = hybrid_moe_parity_step(mut scalar, model, token, routes, mut audit)?
+    baseline.add(raw, b, vocab)?
+    stats.add(a, b, vocab)?
+    scalar.restore(saved)
+    stock.restore(saved_stock)
+    if !metal.restore(id, 1)? { fail MetalError { message: "Lost parity checkpoint" } }
+    let replay_audit = HybridMoeParityRouting.default()
+    let replay_raw = stock.step(model, token)?
+    let replay_a = hybrid_moe_parity_step(mut scalar, model, token, routes, mut replay_audit)?
+    let replay_b = metal.step_token(token)?
+    let exact = hybrid_moe_parity_exact(raw, replay_raw) && hybrid_moe_parity_exact(a, replay_a) && hybrid_moe_parity_exact(b, replay_b)
+    metal.purge_privacy(2)?
+    HybridMoeParityReport {
+        tokens_tested: tokens.len(), max_abs_diff: stats.peak.to_f32(),
+        mean_abs_diff: (stats.total / (tokens.len() * vocab).to_f64()).to_f32(),
+        cosine_sim: stats.cosine(), top1_matches: stats.matches,
+        checkpoint_replay_exact: exact, purge_all_zero: hybrid_moe_parity_zero(metal)? && metal.checkpoint_label(id) == .None,
+        routes_tested: tokens.len() * routes.len(), raw_route_matches: audit.raw, forced_route_matches: audit.aligned,
+        stock_cosine_sim: baseline.cosine(), stock_max_abs_diff: baseline.peak.to_f32(),
+        stock_mean_abs_diff: (baseline.total / (tokens.len() * vocab).to_f64()).to_f32(), stock_top1_matches: baseline.matches
+    }
+}
