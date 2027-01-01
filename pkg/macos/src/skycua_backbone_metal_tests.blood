@@ -1,0 +1,317 @@
+namespace fall.macos
+
+test "skycua_backbone direction padding scalar parity and privacy" {
+    provide { std.sys.Host, std.Unsafe, MetalSystem, SkyCuaFileApi } {
+        let m = sky_bb_fixture()?
+        defer sky_bb_test_close(mut m)
+        let span = SkyCuaSpan { n: 5, action: 4, image_start: 0, images: 5 }
+        let positions = [0u32,1,1,1,5, 0,1,1,2,5, 0,1,2,1,5]
+        let x = [((i*13+i/64*7+i%11*3)%97).to_f32()/32.0f32-1.5f32 for i in 0u64..320]
+        let changed = x.clone()
+        for i in 256u64..320 { changed[i] = -x[i] }
+        let g0 = sky_bb_first_layer(m,x,span)?
+        let g1 = sky_bb_first_layer(m,changed,span)?
+        for j in 0u64..64 { assert g0[j].to_bits() == g1[j].to_bits() }
+        m.forward(x,positions,span)?
+        let baseline = m.output.visual.clone()
+        let maps = m.output.maps.clone()
+        let keys = m.output.pointer_keys.clone()
+        let (scalar, expected_maps) = sky_bb_oracle(x,positions)
+        let cosine = sky_bb_similarity(baseline,scalar,false)
+        let map_cosine = sky_bb_similarity(maps,expected_maps,false)
+        std.sys.Stdio.eprintln("SkyCUA mini backbone cosine=$cosine maps cosine=$map_cosine")
+        assert cosine >= 0.99999 && map_cosine >= 0.99999
+        for i in 0u64..maps.len() { assert (maps[i]-expected_maps[i]).abs() < 0.03f32 }
+        m.forward(changed,positions,span)?
+        assert sky_bb_similarity(baseline[0..64],m.output.visual[0..64],false) < 0.99999
+        // Poison every scratch allocation, including all padded GEMM rows.
+        for b in m.pool.buffers { b.write(0,Vec.filled(b.length,0x36u8))? }
+        m.forward(x,positions,span)?
+        for i in 0u64..baseline.len() { assert baseline[i].to_bits() == m.output.visual[i].to_bits() }
+        for i in 0u64..maps.len() { assert maps[i].to_bits() == m.output.maps[i].to_bits() }
+        for i in 0u64..keys.len() { assert keys[i].to_bits() == m.output.pointer_keys[i].to_bits() }
+        assert m.output.peak > 0.0
+        m.purge_privacy()?
+        for b in m.pool.buffers {
+            let bytes = Vec.filled(b.length,1u8)
+            b.read(0,mut bytes)?
+            for v in bytes { assert v == 0 }
+        }
+        for v in m.output.visual { assert v.to_bits() == 0 }
+        for v in m.output.h_action { assert v.to_bits() == 0 }
+        for v in m.output.maps { assert v.to_bits() == 0 }
+        for v in m.output.pointer_keys { assert v.to_bits() == 0 }
+        assert m.output.peak == 0.0
+    }
+}
+
+priv fn sky_bb_test_close(mut m: SkyCuaBackboneMetal) needs { MetalSystem, std.Unsafe, std.sys.Stdio } {
+    m.close() catch { MetalError { message } => std.sys.Stdio.eprintln(message) }
+}
+
+// Narrow 64-channel residual/MLP fixture, retaining the real 48:16 and 24:4
+// head groupings. A row selects one source column, so the independent oracle
+// can apply projections directly without a second matrix implementation.
+priv fn sky_bb_sparse(mut p: SkyBbPool, rows: u64, cols: u64, kind: str, gain: f32) -> MetalBuf needs { MetalSystem, SkyCuaFileApi } fails { MetalError } {
+    let a = Vec.filled(rows*cols,0.0f32)
+    for r in 0u64..rows {
+        let c = match kind {
+            "qkv" => if r < 2048 { (r+r/128)%64 } else if r < 4096 { (r+2*(r%2048/128))%64 } else { (r+7)%64 },
+            "delta" => 3*128+r,
+            "q" => (r+r/512)%64,
+            "k" => (r+2*(r/256))%64,
+            "v" => (r+r/256)%64,
+            "full" => 7*256+r,
+            _ => r%64,
+        }
+        a[r*cols+c] = gain
+    }
+    sky_bb_half(mut p,a)?
+}
+
+priv fn sky_bb_fixture() -> SkyCuaBackboneMetal needs { MetalSystem, SkyCuaFileApi, std.Unsafe } fails { MetalError } {
+    let m = sky_bb_create(64,64,64)?
+    errdefer sky_bb_destroy(mut m)
+    let norm = sky_bb_floats(mut m.weights,Vec.filled(64,1.0f32))?
+    let mlp_gate = sky_bb_sparse(mut m.weights,64,64,"identity",0.25f32)?
+    let up = sky_bb_sparse(mut m.weights,64,64,"identity",0.5f32)?
+    let down = sky_bb_sparse(mut m.weights,64,64,"identity",1.0f32)?
+    let zero = sky_bb_sparse(mut m.weights,48,64,"identity",0.0f32)?
+    let conv = Vec.filled(10240*4,0.0f32)
+    for i in 0u64..10240 { conv[i*4+2] = 0.25f32; conv[i*4+3] = 1.0f32 }
+    let g = SkyBbGdn {
+        qkv: sky_bb_sparse(mut m.weights,10240,64,"qkv",1.0f32)?, z: sky_bb_sparse(mut m.weights,6144,64,"identity",1.0f32)?,
+        a: zero, b: zero, conv: sky_bb_floats(mut m.weights,conv)?, neg: sky_bb_floats(mut m.weights,Vec.filled(48,-1.0f32))?,
+        dt: sky_bb_floats(mut m.weights,Vec.filled(48,0.0f32))?, norm: sky_bb_floats(mut m.weights,Vec.filled(128,1.0f32))?,
+        out: sky_bb_sparse(mut m.weights,64,6144,"delta",1.0f32)?,
+    }
+    let hnorm = sky_bb_floats(mut m.weights,Vec.filled(256,1.0f32))?
+    let a = SkyBbFull {
+        q: sky_bb_sparse(mut m.weights,12288,64,"q",1.0f32)?, k: sky_bb_sparse(mut m.weights,1024,64,"k",1.0f32)?,
+        v: sky_bb_sparse(mut m.weights,1024,64,"v",1.0f32)?, qnorm: hnorm, knorm: hnorm,
+        out: sky_bb_sparse(mut m.weights,64,6144,"full",1.0f32)?,
+    }
+    m.layers.push(SkyBbLayer { input: norm, mixer: .Delta(move g), post: norm, gate: mlp_gate, up, down })
+    m.layers.push(SkyBbLayer { input: norm, mixer: .Full(move a), post: norm, gate: mlp_gate, up, down })
+    m.final_weights = .Some(SkyBbFinal { norm, key_norm: norm, key_bias: sky_bb_floats(mut m.weights,Vec.filled(64,0.0f32))?,
+        key: sky_bb_sparse(mut m.weights,512,64,"identity",1.0f32)? })
+    move m
+}
+
+priv fn sky_bb_similarity(x: [f32], y: [f32], center: bool) -> f64 {
+    if x.len() != y.len() || x.is_empty() { return -1.0 }
+    let mx = 0.0
+    let my = 0.0
+    if center {
+        for i in 0u64..x.len() { mx += x[i].to_f64(); my += y[i].to_f64() }
+        mx /= x.len().to_f64()
+        my /= y.len().to_f64()
+    }
+    let xx = 0.0
+    let yy = 0.0
+    let xy = 0.0
+    for i in 0u64..x.len() {
+        let a = x[i].to_f64()-mx
+        let b = y[i].to_f64()-my
+        xx += a*a
+        yy += b*b
+        xy += a*b
+    }
+    xy/(xx*yy).sqrt()
+}
+
+test "skycua_backbone real fast prefix 64 layers router and Trade click" {
+    provide { std.sys.Host, std.Unsafe, MetalSystem, SkyCuaFileApi } {
+        let dir = std.sys.Env.var("BLOODFALL_SKYCUA_DIR") ?? ""
+        let gold = std.sys.Env.var("BLOODFALL_SKYCUA_GOLDENS") ?? ""
+        if dir.is_empty() || gold.is_empty() { std.r#test.skip("Set BLOODFALL_SKYCUA_DIR and BLOODFALL_SKYCUA_GOLDENS"); return }
+        let span = SkyCuaSpan { n: 1591, action: 1590, image_start: 531, images: 1040 }
+        let x = skycua_golden("$gold/r1_bb_inputs_embeds.bin")?
+        let text = skycua_embedding_rows(dir,[248045,8678,198])?
+        assert text.len() == 3*5120 && x.len() == 1591*5120
+        for i in 0u64..text.len() { assert text[i].to_bits() == x[i].to_bits() }
+        let raw = std.sys.Fs.read("$gold/r1_bb_position_ids.bin")?
+        assert raw.len() == 3*1591*4
+        let positions = [std.bytes.load_u32_le(raw,i*4) for i in 0u64..(3*1591)]
+        let target_action = skycua_golden("$gold/r2_bb_h_action.bin")?
+        let target_visual = skycua_golden("$gold/r2_bb_visual_hidden.bin")?
+        let pre = skycua_golden("$gold/r1_bb_heads_arg4.bin")?
+        assert target_action.len() == 5120 && target_visual.len() == 1040*5120 && pre.len() == 4160*1152
+        let policy = skycua_load_policy(dir)?
+        let start = std.perf.now_ns()
+        let m = skycua_backbone_open(dir,1591,policy.heads.pointer) catch { MetalError { message } => { std.sys.Stdio.eprintln(message); fail MetalError { message } } }
+        defer sky_bb_test_close(mut m)
+        let load_ms = (std.perf.now_ns()-start).to_f64()/1e6
+        std.sys.Stdio.eprintln("SkyCUA 64-layer load ms=$load_ms")
+        m.forward(x,positions,span)?
+        let action = sky_bb_similarity(m.output.h_action,target_action,false)
+        let visual = sky_bb_similarity(m.output.visual,target_visual,false)
+        let peak = m.output.peak
+        std.sys.Stdio.eprintln("SkyCUA h_action cosine=$action F cosine=$visual peak SwiGLU=$peak")
+        let grid = fall.core.SkyCuaGrid { rows: 26, cols: 40, width: 1280, height: 835 }
+        let settings = fall.core.SkyCuaPolicy { domain: .Desktop, grid, max_op: 1.0, max_spatial: 1.0 }
+        let head_start = std.perf.now_ns()
+        let decision = policy.heads.forward(settings,m.output.h_action,m.output.visual,m.output.pointer_keys,m.output.maps,pre,[])
+        let head_ms = (std.perf.now_ns()-head_start).to_f64()/1e6
+        let command = match decision {
+            .Act { dsl, .. } => move dsl,
+            .Escalate { reason, .. } => move reason,
+        }
+        std.sys.Stdio.eprintln("SkyCUA prediction=$command heads ms=$head_ms")
+        let times: Vec<u64> = []
+        for run in 0u64..3 {
+            let begin = std.perf.now_ns()
+            m.forward(x,positions,span)?
+            times.push(std.perf.now_ns()-begin)
+        }
+        times.sort_by(|a,b| a.cmp(b))
+        let ms = times[1].to_f64()/1e6
+        std.sys.Stdio.eprintln("SkyCUA 1591-token warm median backbone ms=$ms")
+        let maps = skycua_golden("$gold/r1_bb_heads_arg3.bin")?
+        let pearson = sky_bb_similarity(m.output.maps,maps,true)
+        let (l2, worst, mean) = skycua_metrics(m.output.visual,target_visual,5120)
+        std.sys.Stdio.eprintln("SkyCUA M Pearson=$pearson; F rel_l2=$l2 min_row_cosine=$worst mean_row_cosine=$mean")
+        assert pearson >= 0.9995
+        assert peak > 0.0 && peak.is_finite()
+        assert command == "click 226,203"
+        assert action >= 0.999 && visual >= 0.999
+    }
+}
+
+priv fn sky_bb_first_layer(m: SkyCuaBackboneMetal, x: [f32], span: SkyCuaSpan) -> Vec<f32> needs { MetalSystem, std.Unsafe, SkyCuaFileApi } fails { MetalError } {
+    let b = m.work.x
+    let _ = SkyCuaFileApi.upload_float(b.memcpy_fn,b.contents,x,x.len()*4)
+    let e = m.gpu.begin()?
+    sky_bb_layer(m,e,m.layers[0],span,0)?
+    e.commit()
+    let _ = e.wait()?
+    let out = Vec.filled(x.len(),0.0f32)
+    b.read_f32(0,mut out)?
+    move out
+}
+
+priv fn sky_bb_silu(x: f32) -> f32 { x/(1.0f32+(-x).exp()) }
+
+priv fn sky_bb_rms(x: [f32]) -> Vec<f32> {
+    let sq = 0.0f32
+    for v in x { sq += v*v }
+    let inv = 1.0f32/(sq/x.len().to_f32()+0.000001f32).sqrt()
+    [v*inv for v in x]
+}
+
+priv fn sky_bb_ff(x: [f32]) -> Vec<f32> {
+    let norm = sky_bb_rms(x)
+    [x[i]+sky_bb_silu(norm[i]*0.25f32)*norm[i]*0.5f32 for i in 0u64..64]
+}
+
+priv fn sky_bb_oracle_delta(x: [f32]) -> Vec<f32> {
+    // Only value head 3 reaches the residual. It shares Q/K head 1; both
+    // halves of each 128-wide vector repeat the same 64 features.
+    let state = Vec.filled(64*128,0.0f32)
+    let prev = Vec.filled(64,0.0f32)
+    let out: Vec<f32> = []
+    for t in 0u64..5 {
+        let row = x[t*64..(t+1)*64]
+        let z = sky_bb_rms(row)
+        let conv = [sky_bb_silu(z[i]+0.25f32*prev[i]) for i in 0u64..64]
+        let ss = 0.000001f32
+        for v in conv { ss += 2.0f32*v*v }
+        let q = [conv[(i+1)%64]/ss.sqrt() for i in 0u64..128]
+        let k = [conv[(i+2)%64]/ss.sqrt() for i in 0u64..128]
+        let core: Vec<f32> = []
+        for i in 0u64..64 {
+            let predicted = 0.0f32
+            for j in 0u64..128 {
+                state[i*128+j] *= 0.5f32
+                predicted += state[i*128+j]*k[j]
+            }
+            let delta = (conv[(i+7)%64]-predicted)*0.5f32
+            let value = 0.0f32
+            for j in 0u64..128 {
+                state[i*128+j] += delta*k[j]
+                value += state[i*128+j]*q[j]/128.0f32.sqrt()
+            }
+            core.push(value)
+        }
+        let y = sky_bb_rms(core)
+        let residual = [row[i]+y[i]*sky_bb_silu(z[i]) for i in 0u64..64]
+        for v in sky_bb_ff(residual) { out.push(v) }
+        prev = move z
+    }
+    move out
+}
+
+priv fn sky_bb_oracle_rope(x: [f32], positions: [u32], t: u64, shift: u64) -> Vec<f32> {
+    let row = sky_bb_rms([x[t*64+(i+shift)%64] for i in 0u64..256])
+    for i in 0u64..32 {
+        let angle = positions[i%3*5+t].to_f32()/10000000.0f32.pow(i.to_f32()/32.0f32)
+        let a = row[i]
+        let b = row[i+32]
+        row[i] = a*angle.cos()-b*angle.sin()
+        row[i+32] = b*angle.cos()+a*angle.sin()
+    }
+    move row
+}
+
+priv fn sky_bb_oracle(x: [f32], positions: [u32]) -> (Vec<f32>,Vec<f32>) {
+    let hidden = sky_bb_oracle_delta(x)
+    let norm: Vec<f32> = []
+    for t in 0u64..5 { for a in sky_bb_rms(hidden[t*64..(t+1)*64]) { norm.push(a) } }
+    let out: Vec<f32> = []
+    let maps: Vec<f32> = []
+    for h in 0u64..24 {
+        for t in 0u64..5 {
+            if h != 7 && t != 4 { continue }
+            let q = sky_bb_oracle_rope(norm,positions,t,h)
+            let scores: Vec<f32> = []
+            let mass = 0.0f32
+            for j in 0u64..5 {
+                let k = sky_bb_oracle_rope(norm,positions,j,2*(h/6))
+                let dot = 0.0f32
+                for c in 0u64..256 { dot += q[c]*k[c] }
+                let v = dot/16.0f32
+                if t == 4 { maps.push(v) }
+                scores.push(v.exp())
+                mass += v.exp()
+            }
+            if h == 7 {
+                let residual: Vec<f32> = []
+                for c in 0u64..64 {
+                    let y = 0.0f32
+                    for j in 0u64..5 { y += scores[j]*norm[j*64+(c+1)%64]/mass }
+                    residual.push(hidden[t*64+c]+y/(1.0f32+(-norm[t*64+(c+7)%64]).exp()))
+                }
+                for a in sky_bb_rms(sky_bb_ff(residual)) { out.push(a) }
+            }
+        }
+    }
+    (move out,move maps)
+}
+
+test "skycua_backbone overflow scaling is per token and inverted after down projection" {
+    provide { std.sys.Host, std.Unsafe, MetalSystem, SkyCuaFileApi } {
+        let m = sky_bb_fixture()?
+        defer sky_bb_test_close(mut m)
+        let w = m.work
+        let gate = Vec.filled(128,128.0f32)
+        let up = [if i<64 { 1024.0f32 } else { 1.0f32 } for i in 0u64..128]
+        let _ = SkyCuaFileApi.upload_float(w.first.memcpy_fn,w.first.contents,gate,512)
+        let _ = SkyCuaFileApi.upload_float(w.second.memcpy_fn,w.second.contents,up,512)
+        w.peak.zero()?
+        w.x.zero()?
+        let e = m.gpu.begin()?
+        sky_bb_run(e,m.pipes.swiglu,[w.first,w.second,w.packed,w.scale,w.peak],[64],2,1,128)?
+        sky_bb_mm(m,e,m.layers[0].down,w.first,2,64,64)?
+        sky_bb_run(e,m.pipes.residual,[w.x,w.first,w.scale],[32,16,1],1,1,128)?
+        e.commit()
+        let _ = e.wait()?
+        let scales = Vec.filled(2,0.0f32)
+        let output = Vec.filled(128,0.0f32)
+        let peak = Vec.filled(1,0.0f32)
+        w.scale.read_f32(0,mut scales)?
+        w.x.read_f32(0,mut output)?
+        w.peak.read_f32(0,mut peak)?
+        assert scales[0] == 4.0 && scales[1] == 1.0 && peak[0] == 131072.0
+        for i in 0u64..64 { assert output[i] == 131072.0 && output[i+64] == 128.0 }
+    }
+}

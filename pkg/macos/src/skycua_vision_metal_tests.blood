@@ -1,0 +1,288 @@
+namespace fall.macos
+
+test "skycua_vision LoRA rounds only once after scaled BA" {
+    let actual = skycua_merge_lora_to_fp16([128,63, 0,64, 0,191, 128,62], [0.125f32,0.25f32,0.5f32,-0.25f32], [0.25f32,-0.125f32,0.5f32,0.25f32], 2, 2, 2, 0.0625f32)
+    let expected = [0.998046875f32, 2.005859375f32, -0.48828125f32, 0.25390625f32]
+    assert actual.len() == 4
+    for i in 0u64..4 {
+        let bits = expected[i].to_f16().to_bits().to_u32()
+        assert actual[i].to_u32() + 1 >= bits && actual[i].to_u32() <= bits + 1
+    }
+}
+
+test "skycua_vision real bundle manifest" {
+    provide { std.sys.Host, std.Unsafe } { provide { MetalSystem, SkyCuaFileApi } {
+        let dir = std.sys.Env.var("BLOODFALL_SKYCUA_DIR") ?? ""
+        if dir.is_empty() { std.r#test.skip("Set BLOODFALL_SKYCUA_DIR"); return }
+        match skycua_validate_bundle(dir) {
+            .Err(reason) => { std.sys.Stdio.eprintln(reason); assert false },
+            .Ok(m) => {
+                assert m.visual.tensors.len() == 333 && m.policy.tensors.len() == 659
+                assert m.lora_pairs == 298 && m.head_slots == 63
+            },
+        }
+    } }
+}
+
+test "skycua_vision sustained Metal4 448x5120x17408 dispatch comparison" {
+    provide { std.sys.Host, std.Unsafe, MetalSystem } {
+        if (std.sys.Env.var("BLOODFALL_SKYCUA_DIR") ?? "").is_empty() { std.r#test.skip("Set BLOODFALL_SKYCUA_DIR"); return }
+        let gpu = MetalGpu.open_safe_math(omni_vision_msl())?
+        defer gpu.close()
+        let lib = gpu.compile_metal4(skycua_vision_msl(), false)?
+        defer lib.release()
+        let pipe = gpu.pipeline_from(lib, "skycua_linear4", [])?
+        defer pipe.release()
+        let input = gpu.buffer(448 * 5120 * 2)?
+        defer input.release()
+        let dst = gpu.buffer(448 * 17408 * 4)?
+        defer dst.release()
+        let w0 = gpu.buffer(5120 * 17408 * 2)?
+        defer w0.release()
+        let w1 = gpu.buffer(5120 * 17408 * 2)?
+        defer w1.release()
+        let w2 = gpu.buffer(5120 * 17408 * 2)?
+        defer w2.release()
+        let matrices = [w0, w1, w2]
+        let slab = Vec.filled(5120 * 2 * 64, 0x30u8)
+        for i in 0u64..7 { input.write(i * slab.len(), slab)? }
+        for j in 0u64..3 {
+            let w = matrices[j]
+            slab[1] = (0x30 + j).to_u8()
+            for i in 0u64..272 { w.write(i * slab.len(), slab)? }
+        }
+        let expected = fall.core.fp16_to_f32(0x3030) * (5119.0f32 * fall.core.fp16_to_f32(0x3030) + fall.core.fp16_to_f32(0x3230))
+        for mode in [24u32, 8u32] {
+            let elapsed = 0u64
+            for run in 0u64..7 {
+                let e = gpu.begin()?
+                for w in matrices { skycua_linear4(e, pipe, input, SkyCuaPair { weight: w, bias: input }, dst, 448, 5120, 17408, mode)? }
+                e.commit()
+                let span = e.wait()?
+                if run > 0 { elapsed += span.end_ns - span.start_ns }
+            }
+            let tflops = 2.0 * 448.0 * 5120.0 * 17408.0 * 18.0 / elapsed.to_f64() / 1000.0
+            let order = if mode == 8 { "token-first" } else { "column-first" }
+            std.sys.Stdio.eprintln("SkyCUA 448x5120x17408 $order TFLOPS=$tflops")
+            let last = Vec.filled(1, 0.0f32)
+            dst.read_f32(0, mut last)?
+            assert (last[0] - expected).abs() < 0.01f32
+            assert elapsed > 0 && tflops.is_finite()
+            if mode == 8 { assert tflops >= 25.0 }
+        }
+    }
+}
+
+priv fn skycua_metrics(actual: [f32], expected: [f32], width: u64) -> (f64, f64, f64) {
+    if actual.len() != expected.len() || actual.is_empty() || actual.len() % width != 0 { return (1.0, -1.0, -1.0) }
+    let error = 0.0
+    let total = 0.0
+    let sum_cosine = 0.0f64
+    let worst = 1.0f64
+    for row in 0u64..(actual.len()/width) {
+        let aa = 0.0
+        let ab = 0.0
+        let bb = 0.0
+        for c in 0u64..width {
+            let a = actual[row*width+c].to_f64()
+            let b = expected[row*width+c].to_f64()
+            aa += a*a
+            ab += a*b
+            bb += b*b
+            error += (a-b)*(a-b)
+        }
+        if !(aa > 0.0 && bb > 0.0) { return (1.0, -1.0, -1.0) }
+        let cosine = ab / (aa*bb).sqrt()
+        worst = worst.min(cosine)
+        sum_cosine += cosine
+        total += bb
+    }
+    ((error / total).sqrt(), worst, sum_cosine / (actual.len()/width).to_f64())
+}
+
+priv fn skycua_test_close(mut m: SkyCuaVisionMetal) needs { MetalSystem, std.Unsafe, std.sys.Stdio } {
+    m.close() catch { MetalError { message } => std.sys.Stdio.eprintln(message) }
+}
+
+priv fn skycua_golden(path: str) -> Vec<f32> needs { std.sys.Fs } fails { MetalError } {
+    let bytes = std.sys.Fs.read(path) ?? fail MetalError { message: "Cannot read $path" }
+    let .Ok(values) = skycua_decode_f32(bytes, .F32) else { fail MetalError { message: "Invalid $path" } }
+    move values
+}
+
+test "skycua_vision real 27-block pre-merger and pooled parity" {
+    provide { std.sys.Host, std.Unsafe, MetalSystem, SkyCuaFileApi } {
+        let dir = std.sys.Env.var("BLOODFALL_SKYCUA_DIR") ?? ""
+        let gold = std.sys.Env.var("BLOODFALL_SKYCUA_GOLDENS") ?? ""
+        if dir.is_empty() || gold.is_empty() { std.r#test.skip("Set BLOODFALL_SKYCUA_DIR and BLOODFALL_SKYCUA_GOLDENS"); return }
+        let pixels = skycua_golden("$gold/r1_vit_pixel_values.bin")?
+        let pre = skycua_golden("$gold/r2_vit_pre_merger.bin")?
+        let pooled = skycua_golden("$gold/r2_vit_pooler.bin")?
+        let m = skycua_vision_open(dir, 4160)?
+        defer skycua_test_close(mut m)
+        let result = m.encode(pixels, 52, 80)?
+        let (l2, cosine, mean) = skycua_metrics(result.pre_merger, pre, 1152)
+        let (pool_l2, pool_cosine, pool_mean) = skycua_metrics(result.merged, pooled, 5120)
+        std.sys.Stdio.eprintln("SkyCUA R2 pre_merger rel_l2=$l2 min_row_cosine=$cosine mean_row_cosine=$mean; pooler rel_l2=$pool_l2 min_row_cosine=$pool_cosine mean_row_cosine=$pool_mean")
+        let times: Vec<u64> = []
+        for run in 0u64..5 {
+            let start = std.perf.now_ns()
+            let _ = m.encode(pixels, 52, 80)?
+            times.push(std.perf.now_ns() - start)
+        }
+        times.sort_by(|a,b| a.cmp(b))
+        let ms = times[2].to_f64()/1000000.0
+        std.sys.Stdio.eprintln("SkyCUA 4160-patch warm median ViT ms=$ms")
+        assert l2 <= 0.005 && cosine >= 0.9995
+        assert pool_l2 <= 0.005 && pool_cosine >= 0.9995
+    }
+}
+
+test "skycua_vision RGB resize channel temporal and merge order" {
+    let rgb: Vec<u8> = []
+    for y in 0u64..32 {
+        for x in 0u64..64 {
+            rgb.push((y/16*4 + x/16).to_u8())
+            rgb.push(255)
+            rgb.push(0)
+        }
+    }
+    let .Ok(frame) = skycua_preprocess(rgb, 64, 32) else { assert false; return }
+    assert frame.grid_h == 2 && frame.grid_w == 4 && frame.pixels.len() == 8*1536
+    let order = [0u64,1,4,5,2,3,6,7]
+    for t in 0u64..8 {
+        let v = order[t].to_f32()/127.5f32 - 1.0f32
+        for j in 0u64..512 {
+            assert (frame.pixels[t*1536+j] - v).abs() < 1e-6f32
+            assert frame.pixels[t*1536+512+j] == 1.0f32
+            assert frame.pixels[t*1536+1024+j] == -1.0f32
+        }
+    }
+    let .Ok(tiny) = skycua_preprocess([0,0,0,255,255,255], 2, 1) else { assert false; return }
+    assert tiny.grid_h == 2 && tiny.grid_w == 2
+    assert (tiny.pixels[15] + 0.0625f32).abs() < 1e-6f32
+    assert (tiny.pixels[1536] - 0.0625f32).abs() < 1e-6f32
+}
+
+// A diagonal tower makes the entire scalar oracle tractable at production
+// widths. Q and K have two axial biases per head; V copies norm1.
+priv fn skycua_fixture_buffer(gpu: MetalGpu, mut buffers: Vec<MetalBuf>, bytes: u64) -> MetalBuf needs { MetalSystem } fails { MetalError } {
+    let b = gpu.buffer(bytes)?
+    buffers.push(b)
+    b.zero()?
+    b
+}
+
+priv fn skycua_fixture_pair(gpu: MetalGpu, mut buffers: Vec<MetalBuf>, rows: u64, cols: u64, offset: u64) -> SkyCuaPair needs { MetalSystem } fails { MetalError } {
+    let bias = skycua_fixture_buffer(gpu, mut buffers, rows * 4)?
+    let weight = skycua_fixture_buffer(gpu, mut buffers, if cols == 0 { rows * 4 } else { rows * cols * 2 })?
+    if cols == 0 {
+        for i in 0u64..rows { weight.write(i*4, [0,0,128,63])? }
+    } else {
+        for i in 0u64..std.num.min(rows-offset, cols) { weight.write(((i+offset)*cols+i)*2, [0,60])? }
+    }
+    SkyCuaPair { weight, bias }
+}
+
+priv fn skycua_fixture() -> SkyCuaVisionMetal needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let gpu = MetalGpu.open_safe_math(omni_vision_msl())?
+    errdefer gpu.close()
+    let buffers: Vec<MetalBuf> = []
+    let params = try {
+        let qkv = skycua_fixture_pair(gpu, mut buffers, 3456, 1152, 2304)?
+        for head in 0u64..32 {
+            qkv.bias.write(head*72*4, [0,0,0,64])?
+            qkv.bias.write((head*72+18)*4, [0,0,128,63])?
+        }
+        // A plane is its own bilinear interpolant. Its row-wise constant
+        // offsets survive both residuals but cancel in each LayerNorm.
+        let position = skycua_fixture_buffer(gpu, mut buffers, 2304*1152*4)?
+        let plane = Vec.with_capacity<u8>(2304*1152*4)
+        for j in 0u64..2304 {
+            let value = (2*(j/48)+j%48).to_f32()/1024.0f32
+            for c in 0u64..1152 { plane.push_u32_le(value.to_bits()) }
+        }
+        position.write(0, plane)?
+        let blocks: Vec<SkyCuaBlock> = []
+        blocks.push(SkyCuaBlock {
+            norm1: skycua_fixture_pair(gpu, mut buffers, 1152, 0, 0)?,
+            qkv: move qkv,
+            proj: skycua_fixture_pair(gpu, mut buffers, 1152, 1152, 0)?,
+            norm2: skycua_fixture_pair(gpu, mut buffers, 1152, 0, 0)?,
+            up: skycua_fixture_pair(gpu, mut buffers, 4304, 1152, 0)?,
+            down: skycua_fixture_pair(gpu, mut buffers, 1152, 4304, 0)?,
+        })
+        SkyCuaWeights {
+            patch: skycua_fixture_pair(gpu, mut buffers, 1152, 1536, 0)?,
+            position, blocks: move blocks,
+            norm: skycua_fixture_pair(gpu, mut buffers, 1152, 0, 0)?,
+            up: skycua_fixture_pair(gpu, mut buffers, 4608, 4608, 0)?,
+            down: skycua_fixture_pair(gpu, mut buffers, 5120, 4608, 0)?,
+        }
+    } catch { MetalError { message } => { for b in buffers { b.release() }; fail MetalError { message } } }
+    let pool = SkyCuaPool { gpu, buffers, pipes: [], lib4: .None }
+    skycua_build(gpu, move pool, move params, 64)?
+}
+
+// Independent, untiled scalar softmax over all 64 positions. At frequency
+// zero each axis rotates by exactly its integer grid coordinate in radians.
+priv fn skycua_axis_dot(i: u64, j: u64) -> f64 {
+    (i.to_f64() - j.to_f64()).cos()
+}
+
+priv fn skycua_scalar_attention(t: u64) -> f32 {
+    let mass = 0.0
+    let sum = 0.0
+    for j in 0u64..64 {
+        let h = skycua_axis_dot(t/16*2+t/2%2, j/16*2+j/2%2)
+        let w = skycua_axis_dot(t/4%4*2+t%2, j/4%4*2+j%2)
+        let prob = ((4.0*h+w)/72.0f64.sqrt()).exp()
+        mass += prob
+        sum += if j%4 == 3 { -prob } else { prob }
+    }
+    (sum/mass).to_f32().to_f16().to_f32()
+}
+
+test "skycua_vision synthetic scalar tower and privacy purge" {
+    provide { std.sys.Host, std.Unsafe, MetalSystem, SkyCuaFileApi } {
+        let m = skycua_fixture()?
+        defer skycua_test_close(mut m)
+        let pixels: Vec<f32> = []
+        let pre: Vec<f32> = []
+        let merged: Vec<f32> = []
+        for t in 0u64..64 {
+            let attention = skycua_scalar_attention(t)
+            let y = t/16*2+t/2%2
+            let x_pos = t/4%4*2+t%2
+            let pos = (2*y+x_pos).to_f32()*47.0f32/7168.0f32
+            let sign = if t%4 == 3 { -1.0f32 } else { 1.0f32 }
+            for c in 0u64..1536 {
+                let axis = if c%2 == 0 { 1.0f32 } else { -1.0f32 }
+                let x = sign*axis
+                pixels.push(x)
+                if c < 1152 {
+                    let z = x + pos + axis*attention
+                    let gelu = 0.5f32*x*(1.0f32+(0.7978845608f32*(x+0.044715f32*x*x*x)).tanh())
+                    pre.push(z + gelu.to_f16().to_f32())
+                    // erf(1/sqrt(2)) = 0.682689492137086; normalized rows are +/-1.
+                    merged.push((0.5f32*x*(1.0f32+x*0.682689492f32)).to_f16().to_f32())
+                }
+            }
+            if t%4 == 3 { for j in 0u64..512 { merged.push(0.0f32) } }
+        }
+        let actual = m.encode(pixels, 8, 8)?
+        let (err, cosine, _) = skycua_metrics(actual.pre_merger, pre, 1152)
+        let (pool_err, pool_cosine, _) = skycua_metrics(actual.merged, merged, 5120)
+        assert cosine >= 0.99999 && err < 1e-5
+        assert pool_cosine >= 0.99999 && pool_err < 1e-5
+        for buf in m.pool.buffers { buf.write(buf.length-1, [255])? }
+        m.purge_privacy()?
+        for buf in m.pool.buffers {
+            let bytes = Vec.filled(buf.length, 1u8)
+            buf.read(0, mut bytes)?
+            for byte in bytes { assert byte == 0 }
+        }
+        m.close()?
+        assert m.state == .Closed
+    }
+}

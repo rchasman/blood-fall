@@ -1,0 +1,252 @@
+namespace fall.core
+
+// The shared QwenBpe uses dense insertion-order indices. Preserve the actual
+// checkpoint IDs separately: JSON object order is not part of the BPE format.
+pub struct SkyCuaTok {
+    priv bpe: QwenBpe
+    priv ids: Vec<u32>
+    priv added: Map<str, u32>
+}
+
+priv fn sky_prompt_load(vocab_json: str, merges_txt: str, config: str) -> Result<SkyCuaTok, str> fails { std.json.Bad } {
+    let docs = std.json.Cursor.new(config)
+    let .Some(root) = docs.next_doc()? else { return .Err("Missing tokenizer configuration") }
+    if !docs.at_end() || root.bool_or("add_prefix_space", false)? || root.bool_or("split_special_tokens", false)? {
+        return .Err("Unsupported tokenizer configuration")
+    }
+    let added = Map.new<str, u32>()
+    let seen = Set.new<u32>()
+    let entries = root.field("added_tokens_decoder")?
+    while entries.next_field()? is .Some(entry) {
+        let id = std.num.parse_u64(entry.key_str()?) ?? return .Err("Invalid added token ID")
+        let value = entry.value
+        let piece = value.field("content")?.as_str()?
+        if id < 248044 || id > 0xffffffff || !seen.insert(id.to_u32()) || added.contains(piece) || !piece.starts_with("<") ||
+            value.bool_or("lstrip", false)? || value.bool_or("rstrip", false)? || value.bool_or("single_word", false)? || value.bool_or("normalized", false)? {
+            return .Err("Invalid Qwen added token")
+        }
+        added.insert(move piece, id.to_u32())
+    }
+    for (name, id) in [("<|endoftext|>", 248044u32), ("<|im_start|>", 248045), ("<|im_end|>", 248046),
+            ("<|vision_start|>", 248053), ("<|vision_end|>", 248054), ("<|image_pad|>", 248056), ("<think>", 248068), ("</think>", 248069)] {
+        if added.lookup(name) != .Some(id) { return .Err("Wrong SkyCUA token: $name") }
+    }
+    let source = std.json.Cursor.new(vocab_json)
+    let .Some(vocab) = source.next_doc()? else { return .Err("Empty vocabulary") }
+    if !source.at_end() { return .Err("Trailing vocabulary data") }
+    let ids: Vec<u32> = []
+    let bytes = std.bytes.Bytes.with_capacity(vocab_json.len())
+    let starts: Vec<u64> = []
+    let lens: Vec<u32> = []
+    let fixed = 0u32
+    while vocab.next_field()? is .Some(item) {
+        let id = item.value.as_u64()?
+        let piece = item.key_str()?
+        if id >= 248044 || !seen.insert(id.to_u32()) || piece.is_empty() || piece.len() > 0xffffffff || added.contains(piece) {
+            return .Err("Invalid Qwen vocabulary entry")
+        }
+        if (piece == "Ċ" && id == 198) || (piece == "ĊĊ" && id == 271) || (piece == "assistant" && id == 74455) { fixed += 1 }
+        ids.push(id.to_u32())
+        starts.push(bytes.len())
+        lens.push(piece.len().to_u32())
+        bytes.push_str(piece)
+    }
+    if fixed != 3 { return .Err("Missing or mismatched SkyCUA prompt token") }
+    // Keep merge rank in file order. The shipped file has no #version line.
+    let offsets: Vec<u64> = []
+    let lengths: Vec<u32> = []
+    let at = 0u64
+    while at < merges_txt.len() {
+        let next = merges_txt.find_from("\n", at) ?? merges_txt.len()
+        let end = if next > at && merges_txt.byte(next - 1) == 13 { next - 1 } else { next }
+        if end > at && !(at == 0 && merges_txt.starts_with("#version:")) {
+            if end - at > 0xffffffff { return .Err("Oversized Qwen merge") }
+            offsets.push(at)
+            lengths.push((end - at).to_u32())
+        }
+        at = next + 1
+    }
+    let result = QwenBpe.new(bytes, starts, lens, merges_txt, offsets, lengths, 248046)
+    match result {
+        .Err(error) => .Err(move error),
+        .Ok(bpe) => .Ok(SkyCuaTok { bpe, ids, added }),
+    }
+}
+
+pub fn SkyCuaTok.from_vocab_and_merges(vocab_json: str, merges_txt: str, tokenizer_config_json: str) -> Result<SkyCuaTok, str> {
+    sky_prompt_load(vocab_json, merges_txt, tokenizer_config_json) ?? .Err("Malformed Qwen tokenizer JSON")
+}
+
+// HF normalizes plain segments to NFC after splitting off unnormalized added
+// tokens. Canonically order marks within a starter, then compose unblocked pairs.
+priv fn sky_prompt_decompose(c: std.text.Char, mut out: Vec<std.text.Char>) {
+    match std.text.decompose(c) {
+        .Some(.Single(a)) => sky_prompt_decompose(a, mut out),
+        .Some(.Pair(a, b)) => {
+            sky_prompt_decompose(a, mut out)
+            sky_prompt_decompose(b, mut out)
+        },
+        .None => {
+            let cls = std.text.combining_class(c)
+            let i = out.len()
+            out.push(c)
+            while cls != 0 && i > 0 && std.text.combining_class(out[i - 1]) > cls {
+                out[i] = out[i - 1]
+                i -= 1
+            }
+            out[i] = c
+        },
+    }
+}
+
+priv fn sky_prompt_nfc(text: str) -> str {
+    let chars: Vec<std.text.Char> = []
+    for c in text.chars() { sky_prompt_decompose(c, mut chars) }
+    let count = 0u64
+    let starter = 0u64
+    let last = 0u8
+    for i in 0..chars.len() {
+        let c = chars[i]
+        let cls = std.text.combining_class(c)
+        if count > 0 && (last == 0 || last < cls) && std.text.compose(chars[starter], c) is .Some(pair) {
+            chars[starter] = pair
+            continue
+        }
+        if cls == 0 { starter = count }
+        last = cls
+        chars[count] = c
+        count += 1
+    }
+    let normalized = ""
+    for i in 0..count { std.text.push_scalar(mut normalized, chars[i]) }
+    normalized
+}
+
+priv fn SkyCuaTok.plain(tok: SkyCuaTok, text: str, mut out: Vec<u32>) {
+    if text.is_empty() { return }
+    let dense = if std.text.is_ascii(text) { tok.bpe.encode_plain(text) } else {
+        let normalized = sky_prompt_nfc(text)
+        hybrid_moe_tok_marked(tok.bpe, normalized)
+    }
+    for id in dense { out.push(tok.ids[id.to_u64()]) }
+}
+
+pub fn SkyCuaTok.encode(tok: SkyCuaTok, text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let start = 0u64
+    let scan = 0u64
+    while scan < text.len() {
+        let at = text.find_from("<", scan) ?? break
+        let size = 0u64
+        let id = 0u32
+        for name in tok.added.keys_view() {
+            if name.len() > size && text[at..text.len()].starts_with(name) {
+                size = name.len()
+                id = tok.added.get(name) ?? continue
+            }
+        }
+        if size == 0 { scan = at + 1; continue }
+        tok.plain(text[start..at], mut out)
+        out.push(id)
+        start = at + size
+        scan = start
+    }
+    tok.plain(text[start..text.len()], mut out)
+    out
+}
+
+@derive(Copy, Eq)
+pub enum SkyCuaPromptMode { DesktopCompact, Grounding }
+
+pub struct SkyCuaCompiledPrompt {
+    pub input_ids: Vec<u32>
+    pub pos_t: Vec<u32>
+    pub pos_h: Vec<u32>
+    pub pos_w: Vec<u32>
+    pub image_start: u64
+    pub image_count: u64
+    pub grid_rows: u64
+    pub grid_cols: u64
+    pub latent_positions: Vec<u64>
+    pub action_pos: u64
+}
+
+// native_protocol.system_prompt("desktop", ..., system_prompt_variant="compact").
+priv fn sky_prompt_desktop(task: str) -> str {
+    let system = "Desktop agent. Scroll at cursor. Positive amounts scroll up/right, negative down/left (±4096). Drag start optional. \\n presses Enter. Release held inputs. Sequence: 2–32 atomic actions, no nesting, terminal last. Keys and repeat: 1–128.\n"
+    system.push("Coordinates 0–999. CallUser for help, Finished only on success. Return one <action>call</action>.\n")
+    system.push("Click(box=(x1, y1)), or Click()\nDoubleClick(box=(x1, y1)), or DoubleClick()\nTripleClick(box=(x1, y1)), or TripleClick()\n")
+    system.push("RightClick(box=(x1, y1)), or RightClick()\nMiddleClick(box=(x1, y1)), or MiddleClick()\nHover(box=(x1, y1))\n")
+    system.push("Drag(end=(x2, y2), start=(x1, y1))\nSwipe(amount=-5, axis='vertical')\nType(content='')\nHotkey(keys=['ctrl', 'c'], repeat=1)\n")
+    system.push("KeyDown(keys=['shift'])\nKeyUp(keys=['shift'])\nMouseDown(box=(x1, y1)), or MouseDown()\nMouseUp(box=(x1, y1)), or MouseUp()\n")
+    system.push("Sequence(actions=[Click(box=(x1, y1)), Hotkey(keys=['ctrl', 's'])])\nWait()\nCallUser(content='')\nFinished(content='')\nTask: $task")
+    "<|im_start|>system\n${system.trim()}<|im_end|>\n<|im_start|>user\nCurrent Screenshot:\n<|vision_start|>"
+}
+
+// prompt_compiler.compile_prompt's default UI-Venus-2 grounding template.
+priv fn sky_prompt_grounding(task: str) -> str {
+    let instruction = if task.ends_with(".") { task[0..task.len() - 1].clone() } else { task.clone() }
+    let text = "Output the center point of the position corresponding to the following instruction: \n$instruction. \n\n"
+    text.push("The output should just be the coordinates of a point, in the format [x,y]. ")
+    text.push("Additionally, if the task is infeasible (e.g., the task is not related to the image), the output should be [-1,-1].")
+    text
+}
+
+priv fn sky_prompt_safe(task: str) -> bool {
+    if task.trim().is_empty() || task.contains("<|") { return false }
+    if !task.contains("<") { return true }
+    let parts = std.text.lower(task).split("<")
+    for i in 1..parts.len() {
+        let tag = parts[i].trim()
+        if tag.starts_with("/") { tag = tag[1..tag.len()].trim() }
+        for word in ["think", "action", "tool_call", "tool_response", "image", "video", "vision", "tts_pad", "tts_text_bos", "tts_text_eod", "tts_text_bos_single"] {
+            if !tag.starts_with(word) { continue }
+            if tag.len() == word.len() || (!std.text.is_ascii_alnum(tag.byte(word.len())) && tag.byte(word.len()) != '_') { return false }
+        }
+    }
+    true
+}
+
+// Accept merged dimensions: Qwen grid_thw [1, 2*rows, 2*cols]. The fast
+// action slot is the last token. Neither visual boundaries nor slots are image tokens.
+pub fn skycua_compile_fast_prompt(tok: SkyCuaTok, task: str, rows: u64, cols: u64, mode: SkyCuaPromptMode = .DesktopCompact) -> Result<SkyCuaCompiledPrompt, str> {
+    if rows == 0 || cols == 0 || rows > 262144 / cols { return .Err("Invalid merged visual grid") }
+    if !sky_prompt_safe(task) { return .Err("Empty instruction or reserved control token") }
+    let prefix = if mode == .DesktopCompact { sky_prompt_desktop(task) } else { "<|im_start|>user\n<|vision_start|>" }
+    let input_ids = tok.encode(prefix)
+    let image_start = input_ids.len()
+    let image_count = rows * cols
+    for _ in 0..image_count { input_ids.push(248056) }
+    input_ids.push(248054)
+    if mode == .Grounding { input_ids.append_move(tok.encode(sky_prompt_grounding(task))) }
+    // _compile_messages replaces the final [271, </think>, 271] with a
+    // single LF, eight LF slots, LF, </think>, double LF, and the action LF.
+    input_ids.append_move([248046, 198, 248045, 74455, 198, 248068, 198])
+    let latent_positions: Vec<u64> = []
+    for _ in 0..8 {
+        latent_positions.push(input_ids.len())
+        input_ids.push(198)
+    }
+    input_ids.append_move([198, 248069, 271])
+    let action_pos = input_ids.len()
+    input_ids.push(198)
+    if input_ids.len() > 262144 { return .Err("Prompt exceeds Qwen context") }
+    let pos_t = Vec.with_capacity<u32>(input_ids.len())
+    let pos_h = Vec.with_capacity<u32>(input_ids.len())
+    let pos_w = Vec.with_capacity<u32>(input_ids.len())
+    let image_end = image_start + image_count
+    for i in 0..input_ids.len() {
+        if i >= image_start && i < image_end {
+            let patch = i - image_start
+            pos_t.push(image_start.to_u32())
+            pos_h.push((image_start + patch / cols).to_u32())
+            pos_w.push((image_start + patch % cols).to_u32())
+        } else {
+            let p = if i < image_start { i } else { i - image_count + std.num.max(rows, cols) }
+            pos_t.push(p.to_u32())
+            pos_h.push(p.to_u32())
+            pos_w.push(p.to_u32())
+        }
+    }
+    .Ok(SkyCuaCompiledPrompt { input_ids, pos_t, pos_h, pos_w, image_start, image_count, grid_rows: rows, grid_cols: cols, latent_positions, action_pos })
+}

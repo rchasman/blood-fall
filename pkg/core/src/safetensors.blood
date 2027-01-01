@@ -1,0 +1,183 @@
+namespace fall.core
+
+pub fn bf16_to_f32(bits: u16) -> f32 { std.f32.from_bits(bits.to_u32() << 16) }
+
+pub fn fp16_to_f32(bits: u16) -> f32 { std.f16.to_f32(std.f16.from_bits(bits)) }
+
+pub fn f32_to_fp16(val: f32) -> u16 {
+    let word = val.to_bits()
+    let sign = ((word >> 16) & 0x8000).to_u16()
+    let exp = (word >> 23) & 255
+    let fraction = word & 0x7fffff
+    if exp == 255 && fraction != 0 {
+        return sign | 0x7e00 | (fraction >> 13).to_u16()
+    }
+    if exp > 142 { return sign | 0x7c00 }
+    if exp < 102 { return sign }
+
+    // Subnormals use a fixed 2^-24 quantum. Keep the implicit one in the
+    // significand so rounding can carry into a normal or the next exponent.
+    let shift = if exp < 113 { 126 - exp } else { 13 }
+    let base = if exp < 113 { 0u32 } else { (exp - 113) << 10 }
+    let sig = fraction | 0x800000
+    let rounded = sig >> shift
+    let midpoint = 1u32 << (shift - 1)
+    let remainder = sig & ((midpoint << 1) - 1)
+    if remainder > midpoint || (remainder == midpoint && (rounded & 1) != 0) { rounded += 1 }
+    sign | (base + rounded).to_u16()
+}
+
+pub fn bf16_to_fp16(bits: u16) -> u16 { f32_to_fp16(bf16_to_f32(bits)) }
+
+pub fn bf16_slice_to_fp16(src_le: [u8]) -> Result<Vec<u16>, str> {
+    if src_le.len() % 2 != 0 { return .Err("Incomplete BF16 word") }
+    let words = Vec.with_capacity<u16>(src_le.len() / 2)
+    for i in 0..(src_le.len() / 2) {
+        words.push(bf16_to_fp16(std.bytes.load_u16_le(src_le, i * 2)))
+    }
+    .Ok(move words)
+}
+
+@derive(Copy, Eq)
+pub enum SafetensorsDtype { F32, F16, BF16, I64, I32, U8 }
+
+priv fn SafetensorsDtype.width(dtype: SafetensorsDtype) -> u64 {
+    match dtype {
+        .F32 | .I32 => 4,
+        .F16 | .BF16 => 2,
+        .I64 => 8,
+        .U8 => 1,
+    }
+}
+
+pub struct SafetensorsTensor {
+    pub name: str
+    pub dtype: SafetensorsDtype
+    pub shape: Vec<u64>
+    // Half-open offsets relative to SafetensorsHeader.data_start.
+    pub start: u64
+    pub end: u64
+}
+
+pub struct SafetensorsHeader {
+    pub header_len: u64
+    pub data_start: u64
+    pub file_len: u64
+    pub tensors: Vec<SafetensorsTensor>
+}
+
+pub fn SafetensorsHeader.find(header: SafetensorsHeader, name: str) -> Option<SafetensorsTensor> {
+    for tensor in header.tensors {
+        if tensor.name == name { return .Some(tensor.clone()) }
+    }
+    .None
+}
+
+pub fn safetensors_header_bytes_needed(prefix8: [u8], file_len: u64) -> Result<u64, str> {
+    if prefix8.len() < 8 { return .Err("Truncated safetensors prefix") }
+    let n = std.bytes.load_u64_le(prefix8, 0)
+    if n == 0 || n > 128 * 1024 * 1024 { return .Err("Invalid safetensors header length") }
+    if 8 + n > file_len { return .Err("Header exceeds file length") }
+    .Ok(8 + n)
+}
+
+priv fn safetensors_tensor(move name: str, value: std.json.Cursor, data_len: u64) -> Result<SafetensorsTensor, str> fails { std.json.Bad } {
+    let fields = value
+    let kind: Option<SafetensorsDtype> = .None
+    let dims: Option<Vec<u64>> = .None
+    let offsets: Option<(u64, u64)> = .None
+    while fields.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        if key == "dtype" && kind.is_none() {
+            kind = .Some(match field.value.as_str()? {
+                "F32" => .F32, "F16" => .F16, "BF16" => .BF16,
+                "I64" => .I64, "I32" => .I32, "U8" => .U8,
+                _ => return .Err("Unsupported dtype"),
+            })
+        } else if key == "shape" && dims.is_none() {
+            let array = field.value
+            let shape: Vec<u64> = []
+            while array.next_elem()? is .Some(dim) { shape.push(dim.as_u64()?) }
+            dims = .Some(move shape)
+        } else if key == "data_offsets" && offsets.is_none() {
+            let pair = field.value
+            let .Some(lo) = pair.next_elem()? else { return .Err("Missing start offset") }
+            let .Some(hi) = pair.next_elem()? else { return .Err("Missing end offset") }
+            if pair.next_elem()?.is_some() { return .Err("Extra data offset") }
+            offsets = .Some((lo.as_u64()?, hi.as_u64()?))
+        } else { return .Err("Unknown or duplicate tensor field") }
+    }
+    let .Some(dtype) = kind else { return .Err("Missing dtype") }
+    let .Some(shape) = dims else { return .Err("Missing shape") }
+    let .Some((start, end)) = offsets else { return .Err("Missing data_offsets") }
+    if end < start || end > data_len { return .Err("Invalid tensor range") }
+    let expected = dtype.width()
+    for dim in shape {
+        if dim != 0 && expected > std.u64.MAX / dim { return .Err("Tensor size overflow") }
+        expected *= dim
+    }
+    if end - start != expected { return .Err("Tensor byte count does not match shape") }
+    .Ok(SafetensorsTensor { name, dtype, shape, start, end })
+}
+
+priv fn safetensors_header_json(json: [u8], data_start: u64, file_len: u64) -> Result<SafetensorsHeader, str> fails { std.json.Bad } {
+    let docs = std.json.Cursor.new(json)
+    let .Some(root) = docs.next_doc()? else { return .Err("Missing header object") }
+    if !docs.at_end() { return .Err("Trailing header content") }
+    let names = Set.new<str>()
+    let tensors: Vec<SafetensorsTensor> = []
+    while root.next_field()? is .Some(field) {
+        let name = field.key_str()?
+        if !names.insert(name.clone()) { return .Err("Duplicate tensor name") }
+        if name == "__metadata__" { continue }
+        let result = safetensors_tensor(move name, field.value, file_len - data_start)?
+        match result {
+            .Err(reason) => return .Err(move reason),
+            .Ok(tensor) => tensors.push(move tensor),
+        }
+    }
+    // Empty tensors at a shared boundary precede nonempty ones.
+    tensors.sort_by(|a, b| if a.start == b.start { a.end.cmp(b.end) } else { a.start.cmp(b.start) })
+    let previous_end = 0u64
+    for tensor in tensors {
+        if previous_end > tensor.start { return .Err("Overlapping tensors") }
+        previous_end = tensor.end
+    }
+    .Ok(SafetensorsHeader { header_len: json.len(), data_start, file_len, tensors })
+}
+
+pub fn safetensors_parse_header(bytes: [u8], file_len: u64) -> Result<SafetensorsHeader, str> {
+    let data_start = safetensors_header_bytes_needed(bytes, file_len)?
+    if bytes.len() < data_start { return .Err("Truncated safetensors header") }
+    safetensors_header_json(bytes[8..data_start], data_start, file_len) ?? .Err("Malformed safetensors header")
+}
+
+priv fn safetensors_index_json(json_text: str) -> Result<Vec<(str, str)>, str> fails { std.json.Bad } {
+    let docs = std.json.Cursor.new(json_text)
+    let .Some(root) = docs.next_doc()? else { return .Err("Missing index object") }
+    if !docs.at_end() { return .Err("Trailing index content") }
+    let keys = Set.new<str>()
+    let names = Set.new<str>()
+    let entries: Vec<(str, str)> = []
+    while root.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        if !keys.insert(key.clone()) { return .Err("Duplicate index key") }
+        if key != "weight_map" { continue }
+        let weights = field.value
+        while weights.next_field()? is .Some(item) {
+            let name = item.key_str()?
+            if !names.insert(name.clone()) { return .Err("Duplicate weight name") }
+            let shard = item.value.as_str()?
+            if shard.is_empty() || shard == "." || shard.contains("..") || shard.contains("/") || shard.contains("\\") || shard.contains("\0") {
+                return .Err("Unsafe shard filename")
+            }
+            entries.push((move name, move shard))
+        }
+    }
+    if entries.is_empty() { return .Err("Missing or empty weight_map") }
+    .Ok(move entries)
+}
+
+pub fn safetensors_parse_index(json_text: str) -> Result<Vec<(str, str)>, str> {
+    safetensors_index_json(json_text) ?? .Err("Malformed safetensors index")
+}

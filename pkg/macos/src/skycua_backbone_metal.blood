@@ -1,0 +1,470 @@
+namespace fall.macos
+
+// Weight and scratch registries have distinct lifetimes. No embedding table,
+// lm_head or source shard is ever made resident with the decoder.
+priv struct SkyBbPool { gpu: MetalGpu, buffers: Vec<MetalBuf>, pipes: Vec<MetalPipe> }
+
+priv fn sky_bb_buffer(mut pool: SkyBbPool, bytes: u64) -> MetalBuf needs { MetalSystem } fails { MetalError } {
+    let b = pool.gpu.buffer(bytes)?
+    pool.buffers.push(b)
+    b
+}
+
+priv fn sky_bb_pipe(mut pool: SkyBbPool, lib: MetalLib, name: str) -> MetalPipe needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let pipe = pool.gpu.pipeline_from(lib, name, [])?
+    pool.pipes.push(pipe)
+    if pipe.info(1) != 32 || pipe.info(0) < 128 { fail MetalError { message: "Unsupported SkyCUA pipeline: $name" } }
+    pipe
+}
+
+priv fn sky_bb_release(pool: SkyBbPool) needs { MetalSystem } {
+    for b in pool.buffers { b.release() }
+    for p in pool.pipes { p.release() }
+}
+
+priv struct SkyBbGdn {
+    qkv: MetalBuf, z: MetalBuf, a: MetalBuf, b: MetalBuf, conv: MetalBuf
+    neg: MetalBuf, dt: MetalBuf, norm: MetalBuf, out: MetalBuf
+}
+priv struct SkyBbFull { q: MetalBuf, k: MetalBuf, v: MetalBuf, qnorm: MetalBuf, knorm: MetalBuf, out: MetalBuf }
+priv enum SkyBbMixer { Delta(SkyBbGdn), Full(SkyBbFull) }
+priv struct SkyBbLayer {
+    input: MetalBuf, mixer: SkyBbMixer, post: MetalBuf, gate: MetalBuf, up: MetalBuf, down: MetalBuf
+}
+priv struct SkyBbFinal { norm: MetalBuf, key_norm: MetalBuf, key_bias: MetalBuf, key: MetalBuf }
+priv struct SkyBbPipes {
+    mm: MetalPipe, norm: MetalPipe, conv: MetalPipe, l2: MetalPipe, gates: MetalPipe, delta: MetalPipe
+    gated: MetalPipe, rope: MetalPipe, attention: MetalPipe, swiglu: MetalPipe, residual: MetalPipe
+    finish: MetalPipe, keys: MetalPipe, convert: MetalPipe, merge: MetalPipe
+}
+priv struct SkyBbWork {
+    x: MetalBuf, packed: MetalBuf, first: MetalBuf, second: MetalBuf, z: MetalBuf, v: MetalBuf
+    a: MetalBuf, b: MetalBuf, scale: MetalBuf, peak: MetalBuf, pos: MetalBuf, maps: MetalBuf, keys: MetalBuf
+}
+
+pub struct SkyCuaBackboneOutput {
+    pub h_action: Vec<f32>, pub visual: Vec<f32>, pub maps: Vec<f32>, pub pointer_keys: Vec<f32>, pub peak: f32
+}
+
+pub struct SkyCuaBackboneMetal {
+    priv gpu: MetalGpu, priv lib: MetalLib, priv pipes: SkyBbPipes, priv pool: SkyBbPool, priv weights: SkyBbPool
+    priv work: SkyBbWork, priv layers: Vec<SkyBbLayer>, priv final_weights: Option<SkyBbFinal>
+    priv residency: Option<u64>, priv state: OmniVisionState, priv capacity: u32, priv d: u32, priv ff: u32
+    pub output: SkyCuaBackboneOutput
+}
+
+@derive(Copy)
+pub struct SkyCuaSpan { pub n: u32, pub action: u32, pub image_start: u32, pub images: u32 }
+
+priv fn sky_bb_pad(n: u32) -> u32 { (n+63)/64*64 }
+
+priv fn sky_bb_create(capacity: u32, d: u32, ff: u32) -> SkyCuaBackboneMetal needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    if capacity == 0 || capacity > 16384 || d == 0 || d%64 != 0 || ff%64 != 0 || ff < d {
+        fail MetalError { message: "Invalid SkyCUA decoder capacity" }
+    }
+    let gpu = MetalGpu.open_safe_math("#include <metal_stdlib>\nusing namespace metal;\n")?
+    errdefer gpu.close()
+    let lib = gpu.compile_metal4(skycua_backbone_msl(), false)?
+    errdefer lib.release()
+    let p = SkyBbPool { gpu, buffers: [], pipes: [] }
+    errdefer sky_bb_release(p)
+    let pipes = SkyBbPipes {
+        mm: sky_bb_pipe(mut p,lib,"sky_bb_mm")?, norm: sky_bb_pipe(mut p,lib,"sky_bb_norm")?,
+        conv: sky_bb_pipe(mut p,lib,"sky_bb_conv")?, l2: sky_bb_pipe(mut p,lib,"sky_bb_l2")?,
+        gates: sky_bb_pipe(mut p,lib,"sky_bb_gates")?, delta: sky_bb_pipe(mut p,lib,"sky_bb_delta")?,
+        gated: sky_bb_pipe(mut p,lib,"sky_bb_gated")?, rope: sky_bb_pipe(mut p,lib,"sky_bb_rope")?,
+        attention: sky_bb_pipe(mut p,lib,"sky_bb_attention")?, swiglu: sky_bb_pipe(mut p,lib,"sky_bb_swiglu")?,
+        residual: sky_bb_pipe(mut p,lib,"sky_bb_residual")?, finish: sky_bb_pipe(mut p,lib,"sky_bb_finish")?,
+        keys: sky_bb_pipe(mut p,lib,"sky_bb_keys")?, convert: sky_bb_pipe(mut p,lib,"sky_bb_convert")?,
+        merge: sky_bb_pipe(mut p,lib,"sky_bb_merge")?,
+    }
+    let n = sky_bb_pad(capacity).to_u64()
+    let wide = n * std.num.max(12288u64, ff.to_u64())
+    let work = SkyBbWork {
+        x: sky_bb_buffer(mut p,n*d.to_u64()*4)?, packed: sky_bb_buffer(mut p,wide*2)?,
+        first: sky_bb_buffer(mut p,wide*4)?, second: sky_bb_buffer(mut p,wide*4)?,
+        z: sky_bb_buffer(mut p,n*6144*4)?, v: sky_bb_buffer(mut p,n*6144*4)?,
+        a: sky_bb_buffer(mut p,n*48*4)?, b: sky_bb_buffer(mut p,n*48*4)?,
+        scale: sky_bb_buffer(mut p,n*4)?, peak: sky_bb_buffer(mut p,4)?, pos: sky_bb_buffer(mut p,n*3*4)?,
+        maps: sky_bb_buffer(mut p,n*384*4)?, keys: sky_bb_buffer(mut p,n*512*4)?,
+    }
+    SkyCuaBackboneMetal {
+        gpu, lib, pipes, work, pool: move p, weights: SkyBbPool { gpu, buffers: [], pipes: [] },
+        layers: [], final_weights: .None, residency: .None, state: .Ready, capacity, d, ff,
+        output: SkyCuaBackboneOutput { h_action: [], visual: [], maps: [], pointer_keys: [], peak: 0.0 },
+    }
+}
+
+priv fn sky_bb_wipe(mut out: SkyCuaBackboneOutput) {
+    std.mem.volatile_zero_slice(mut out.h_action)
+    std.mem.volatile_zero_slice(mut out.visual)
+    std.mem.volatile_zero_slice(mut out.maps)
+    std.mem.volatile_zero_slice(mut out.pointer_keys)
+    out.peak = 0.0
+}
+
+pub fn SkyCuaBackboneMetal.purge_privacy(mut m: SkyCuaBackboneMetal) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    if m.state == .Closed { fail MetalError { message: "SkyCUA backbone closed" } }
+    m.state = .PurgePending
+    sky_bb_wipe(mut m.output)
+    omni_gguf_purge_buffers(m.gpu, m.pool.buffers)?
+    m.state = .Ready
+}
+
+pub fn SkyCuaBackboneMetal.close(mut m: SkyCuaBackboneMetal) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    if m.state == .Closed { return }
+    defer sky_bb_destroy(mut m)
+    m.purge_privacy()?
+}
+
+// Failed construction has never accepted an input; live instances always
+// drain and scrub through close before releasing the allocation registries.
+priv fn sky_bb_destroy(mut m: SkyCuaBackboneMetal) needs { MetalSystem } {
+    m.state = .Closed
+    if m.residency is .Some(set) { m.gpu.release_residency(set) }
+    sky_bb_release(m.weights)
+    sky_bb_release(m.pool)
+    m.lib.release()
+    m.gpu.close()
+}
+
+// Both loader dispatches and the four-layer batches enter here. MetalEnc
+// binding/dispatch methods own their error cleanup; only preflight failures
+// leave a live encoder for us to discard (metal_sys.blood:512,583).
+priv fn sky_bb_preflight(pipe: MetalPipe, buffers: [MetalBuf]) fails { MetalError } {
+    if pipe.raw == 0 { fail MetalError { message: "Missing SkyCUA pipeline" } }
+    for b in buffers {
+        if b.raw == 0 || b.length == 0 { fail MetalError { message: "Missing SkyCUA buffer" } }
+    }
+}
+
+priv fn sky_bb_run(e: MetalEnc, pipe: MetalPipe, buffers: [MetalBuf], params: [u32], gx: u32, gy: u32, threads: u32) needs { MetalSystem } fails { MetalError } {
+    sky_bb_preflight(pipe,buffers) catch {
+        MetalError { message } => { e.discard(); fail MetalError { message } },
+    }
+    e.pipeline(pipe)
+    for i in 0u64..buffers.len() { e.buffer(i.to_u32(), buffers[i], 0)? }
+    e.u32s(buffers.len().to_u32(), params)?
+    e.dispatch(gx, gy, 1, threads, 1, 1)?
+    e.barrier()
+}
+
+priv fn sky_bb_mm(m: SkyCuaBackboneMetal, e: MetalEnc, w: MetalBuf, dst: MetalBuf, n: u32, inner: u32, cols: u32) needs { MetalSystem } fails { MetalError } {
+    let rows = sky_bb_pad(n)
+    sky_bb_run(e, m.pipes.mm, [m.work.packed,w,dst], [rows,inner,cols], if cols == 48 { 3 } else { cols/64 }, rows/64, 128)?
+}
+
+priv fn sky_bb_layer(m: SkyCuaBackboneMetal, e: MetalEnc, layer: SkyBbLayer, span: SkyCuaSpan, full: u32) needs { MetalSystem } fails { MetalError } {
+    let n = span.n
+    let d = m.d
+    let ff = m.ff
+    let w = m.work
+    let p = m.pipes
+    sky_bb_run(e,p.norm,[w.x,layer.input,w.packed],[d],n,1,32)?
+    match layer.mixer {
+        .Delta(g) => {
+            sky_bb_mm(m,e,g.qkv,w.first,n,d,10240)?
+            sky_bb_mm(m,e,g.z,w.z,n,d,6144)?
+            sky_bb_mm(m,e,g.a,w.a,n,d,48)?
+            sky_bb_mm(m,e,g.b,w.b,n,d,48)?
+            sky_bb_run(e,p.conv,[w.first,g.conv,w.second],[n],n*80,1,128)?
+            sky_bb_run(e,p.l2,[w.second],[n],32,n,32)?
+            sky_bb_run(e,p.gates,[w.a,w.b,g.neg,g.dt],[n*48],(n*48+127)/128,1,128)?
+            sky_bb_run(e,p.delta,[w.second,w.a,w.b,w.v],[n],32,48,32)?
+            sky_bb_run(e,p.gated,[w.v,g.norm,w.z,w.packed],[n],n*48,1,32)?
+            sky_bb_mm(m,e,g.out,w.first,n,6144,d)?
+        },
+        .Full(a) => {
+            sky_bb_mm(m,e,a.q,w.first,n,d,12288)?
+            sky_bb_mm(m,e,a.k,w.second,n,d,1024)?
+            sky_bb_mm(m,e,a.v,w.v,n,d,1024)?
+            sky_bb_run(e,p.rope,[w.first,w.second,a.qnorm,a.knorm,w.pos],[n],28,n,32)?
+            sky_bb_run(e,p.attention,[w.first,w.second,w.v,w.packed,w.maps],[n,span.action,span.image_start,span.images,full],24,n,32)?
+            sky_bb_mm(m,e,a.out,w.first,n,6144,d)?
+        },
+    }
+    sky_bb_run(e,p.residual,[w.x,w.first,w.scale],[n*d/4,d/4,0],(n*d+511)/512,1,128)?
+    sky_bb_run(e,p.norm,[w.x,layer.post,w.packed],[d],n,1,32)?
+    sky_bb_mm(m,e,layer.gate,w.first,n,d,ff)?
+    sky_bb_mm(m,e,layer.up,w.second,n,d,ff)?
+    sky_bb_run(e,p.swiglu,[w.first,w.second,w.packed,w.scale,w.peak],[ff],n,1,128)?
+    sky_bb_mm(m,e,layer.down,w.first,n,ff,d)?
+    sky_bb_run(e,p.residual,[w.x,w.first,w.scale],[n*d/4,d/4,1],(n*d+511)/512,1,128)?
+}
+
+/// Single unpadded fast prompt. Position IDs are three contiguous N-element
+/// axes. The caller owns the source embeddings; output belongs to the engine.
+pub fn SkyCuaBackboneMetal.forward(mut m: SkyCuaBackboneMetal, embeddings: [f32], positions: [u32], span: SkyCuaSpan) needs { MetalSystem, SkyCuaFileApi, std.Unsafe } fails { MetalError } {
+    let n = span.n
+    if m.state != .Ready || n == 0 || n > m.capacity || span.action >= n || span.images == 0 || span.images > n ||
+       span.image_start > n-span.images || embeddings.len() != (n*m.d).to_u64() || positions.len() != (3*n).to_u64() {
+        fail MetalError { message: "Invalid SkyCUA backbone prompt or state" }
+    }
+    let .Some(end) = m.final_weights else { fail MetalError { message: "Incomplete SkyCUA backbone" } }
+    m.state = .PurgePending
+    sky_bb_wipe(mut m.output)
+    let w = m.work
+    let _ = SkyCuaFileApi.upload_float(w.x.memcpy_fn,w.x.contents,embeddings,embeddings.len()*4)
+    let bytes = Vec.with_capacity<u8>(positions.len()*4)
+    for i in positions { bytes.push_u32_le(i) }
+    w.pos.write(0,bytes)?
+    std.mem.volatile_zero_slice(mut bytes)
+    w.peak.zero()?
+    let full = 0u32
+    let first = 0u64
+    while first < m.layers.len() {
+        let limit = std.num.min(first+4,m.layers.len())
+        let e = m.gpu.begin()?
+        for i in first..limit {
+            sky_bb_layer(m,e,m.layers[i],span,full)?
+            if m.layers[i].mixer is .Full(_) { full += 1 }
+        }
+        if limit == m.layers.len() {
+            sky_bb_run(e,m.pipes.finish,[w.x,end.norm],[m.d],n,1,32)?
+            sky_bb_run(e,m.pipes.keys,[w.x,end.key_norm,end.key_bias,w.packed],[m.d,span.image_start],span.images,1,32)?
+            sky_bb_mm(m,e,end.key,w.keys,span.images,m.d,512)?
+        }
+        e.commit()
+        let _ = e.wait()?
+        first = limit
+    }
+    let d = m.d.to_u64()
+    let images = span.images.to_u64()
+    m.output.h_action = Vec.filled(d,0.0f32)
+    m.output.visual = Vec.filled(images*d,0.0f32)
+    m.output.maps = Vec.filled(images*24*full.to_u64(),0.0f32)
+    m.output.pointer_keys = Vec.filled(images*512,0.0f32)
+    w.x.read_f32(span.action.to_u64()*d*4,mut m.output.h_action)?
+    w.x.read_f32(span.image_start.to_u64()*d*4,mut m.output.visual)?
+    w.maps.read_f32(0,mut m.output.maps)?
+    w.keys.read_f32(0,mut m.output.pointer_keys)?
+    let peak = Vec.filled(1,0.0f32)
+    w.peak.read_f32(0,mut peak)?
+    m.output.peak = peak[0]
+    m.state = .Ready
+}
+
+priv struct SkyBbPolicyFile { path: str, header: fall.core.SafetensorsHeader }
+
+priv fn sky_bb_policy_file(dir: str) -> SkyBbPolicyFile needs { SkyCuaFiles } fails { MetalError } {
+    let path = "$dir/policy/model.safetensors"
+    let .Ok(header) = skycua_header(path) else { fail MetalError { message: "Invalid SkyCUA policy file" } }
+    SkyBbPolicyFile { path, header }
+}
+
+priv fn sky_bb_policy_tensor(file: SkyBbPolicyFile, key: str, shape: [u64]) -> Vec<f32> needs { SkyCuaFiles } fails { MetalError } {
+    let t = file.header.find(key) ?? fail MetalError { message: "Missing $key" }
+    if t.dtype != .F32 || t.shape.len() != shape.len() { fail MetalError { message: "Invalid $key" } }
+    for i in 0u64..shape.len() { if t.shape[i] != shape[i] { fail MetalError { message: "Unexpected shape for $key" } } }
+    let .Ok(values) = skycua_tensor_f32(file.path,file.header.data_start+t.start,t.end-t.start,t.dtype) else { fail MetalError { message: "Cannot load $key" } }
+    move values
+}
+
+priv fn sky_bb_linear(f: SkyBbPolicyFile, name: str, rows: u64, cols: u64, bias: bool) -> fall.core.SkyCuaLinear needs { SkyCuaFiles } fails { MetalError } {
+    fall.core.SkyCuaLinear { weight: sky_bb_policy_tensor(f,"heads.$name.weight",[rows,cols])?,
+        bias: if bias { sky_bb_policy_tensor(f,"heads.$name.bias",[rows])? } else { [] } }
+}
+
+priv fn sky_bb_ln(f: SkyBbPolicyFile, name: str, d: u64) -> fall.core.SkyCuaNorm needs { SkyCuaFiles } fails { MetalError } {
+    fall.core.SkyCuaNorm { weight: sky_bb_policy_tensor(f,"heads.$name.weight",[d])?, bias: sky_bb_policy_tensor(f,"heads.$name.bias",[d])? }
+}
+
+priv fn sky_bb_projection(f: SkyBbPolicyFile, name: str, rows: u64, cols: u64, bias: bool) -> fall.core.SkyCuaProjection needs { SkyCuaFiles } fails { MetalError } {
+    fall.core.SkyCuaProjection { norm: sky_bb_ln(f,"$name.0",cols)?, linear: sky_bb_linear(f,"$name.1",rows,cols,bias)? }
+}
+
+pub fn skycua_load_policy(dir: str) -> fall.core.SkyCuaPolicyWeights needs { SkyCuaFiles } fails { MetalError } {
+    let f = sky_bb_policy_file(dir)?
+    let heads = fall.core.SkyCuaHeads {
+        op_head: sky_bb_projection(f,"op_head",17,5120,true)?,
+        arguments: fall.core.SkyCuaArguments {
+            key: sky_bb_linear(f,"arguments.key_head",63,5120,true)?, combo: sky_bb_linear(f,"arguments.combo_head",35,5120,true)?,
+            direction: sky_bb_linear(f,"arguments.direction_head",4,5120,true)?, amount: sky_bb_linear(f,"arguments.amount_head",8,5120,true)?,
+            clear: sky_bb_linear(f,"arguments.clear_head",2,5120,true)?, enter: sky_bb_linear(f,"arguments.enter_head",2,5120,true)?,
+            grounded: sky_bb_linear(f,"arguments.grounded_head",2,5120,true)?, select: sky_bb_linear(f,"arguments.select_head",2,5120,true)?,
+        },
+        point_embedding: sky_bb_policy_tensor(f,"heads.point_embedding.weight",[18,5120])?,
+        start_projection: sky_bb_projection(f,"start_projection",512,5120,false)?, start_up: sky_bb_linear(f,"start_projection.2",5120,512,false)?,
+        pointer: fall.core.SkyCuaPointer { query: sky_bb_projection(f,"pointer.query",512,5120,false)?, key: sky_bb_projection(f,"pointer.key",512,5120,false)? },
+        pointer_scale: sky_bb_policy_tensor(f,"heads.pointer_scale",[])?[0],
+        router: fall.core.SkyCuaRouter { prior: sky_bb_policy_tensor(f,"heads.router.prior",[384])?, norm: sky_bb_ln(f,"router.norm",5120)?,
+            route: sky_bb_linear(f,"router.route",384,5120,false)?, cond_scale: sky_bb_policy_tensor(f,"heads.router.cond_scale",[])?[0] },
+        offset: fall.core.SkyCuaOffset {
+            action: sky_bb_projection(f,"offset.action",256,5120,true)?, visual: sky_bb_projection(f,"offset.visual",256,5120,true)?,
+            subpatch: sky_bb_projection(f,"offset.subpatch",128,1152,true)?, attention: sky_bb_projection(f,"offset.attention",256,3456,true)?,
+            fuse: sky_bb_linear(f,"offset.fuse.0",256,1289,true)?, ox: sky_bb_linear(f,"offset.ox",8,256,true)?,
+            oy: sky_bb_linear(f,"offset.oy",8,256,true)?, res64: sky_bb_linear(f,"offset.res64",64,256,true)?,
+        },
+    }
+    fall.core.SkyCuaPolicyWeights { heads: move heads, latent_slots: sky_bb_policy_tensor(f,"latent_slots.weight",[32,5120])?,
+        action_slots: sky_bb_policy_tensor(f,"action_slots.weight",[1,5120])? }
+}
+
+priv fn sky_bb_floats(mut pool: SkyBbPool, values: [f32]) -> MetalBuf needs { MetalSystem, SkyCuaFileApi } fails { MetalError } {
+    let b = sky_bb_buffer(mut pool,values.len()*4)?
+    let _ = SkyCuaFileApi.upload_float(b.memcpy_fn,b.contents,values,values.len()*4)
+    b
+}
+
+priv fn sky_bb_half(mut pool: SkyBbPool, values: [f32]) -> MetalBuf needs { MetalSystem, SkyCuaFileApi } fails { MetalError } {
+    let words = Vec.with_capacity<u16>(values.len())
+    for v in values { words.push(fall.core.f32_to_fp16(v)) }
+    let b = sky_bb_buffer(mut pool,words.len()*2)?
+    let _ = SkyCuaFileApi.upload_half(b.memcpy_fn,b.contents,words,words.len()*2)
+    b
+}
+
+/// Gather only requested text rows. Vision features and learned slots are
+/// spliced by the caller; the 2.54 GB embedding table stays on disk.
+pub fn skycua_embedding_rows(dir: str, ids: [u32]) -> Vec<f32> needs { SkyCuaFiles } fails { MetalError } {
+    let path = "$dir/backbone/model-00003-of-00018.safetensors"
+    let .Ok(header) = skycua_header(path) else { fail MetalError { message: "No embedding shard" } }
+    let t = header.find("model.language_model.embed_tokens.weight") ?? fail MetalError { message: "Missing embeddings" }
+    if t.dtype != .BF16 || t.shape.len() != 2 || t.shape[0] != 248320 || t.shape[1] != 5120 || ids.len() > 16384 {
+        fail MetalError { message: "Invalid embedding table or token count" }
+    }
+    let (fd,length) = metal_open_file(path)?
+    defer { let _ = MetalPosix.close(sys_sym("close"),fd) }
+    let out = Vec.with_capacity<f32>(ids.len()*5120)
+    errdefer std.mem.volatile_zero_slice(mut out)
+    for id in ids {
+        if id >= 248320 { fail MetalError { message: "Token outside vocabulary" } }
+        let offset = header.data_start + t.start + id.to_u64()*10240
+        let .Ok(row) = skycua_read_range(fd,length,offset,10240) else { fail MetalError { message: "Short embedding read" } }
+        for j in 0u64..5120 { out.push(fall.core.bf16_to_f32(std.bytes.load_u16_le(row,j*2))) }
+    }
+    move out
+}
+
+priv struct SkyBbTensor { name: str, shape: Vec<u64>, buf: MetalBuf }
+
+priv fn sky_bb_lookup(table: [SkyBbTensor], name: str, shape: [u64]) -> MetalBuf fails { MetalError } {
+    for item in table {
+        if item.name != name { continue }
+        if shape.len() != item.shape.len() { fail MetalError { message: "Bad tensor rank: $name" } }
+        for i in 0u64..shape.len() { if shape[i] != item.shape[i] { fail MetalError { message: "Bad tensor dimensions: $name" } } }
+        return item.buf
+    }
+    fail MetalError { message: "Missing backbone weight: $name" }
+}
+
+priv fn sky_bb_weights(table: [SkyBbTensor], i: u64) -> SkyBbLayer fails { MetalError } {
+    let prefix = "model.language_model.layers.$i"
+    let mixer: SkyBbMixer = if i%4 == 3 {
+        let a = "$prefix.self_attn"
+        .Full(SkyBbFull {
+            q: sky_bb_lookup(table,"$a.q_proj.weight",[12288,5120])?, k: sky_bb_lookup(table,"$a.k_proj.weight",[1024,5120])?,
+            v: sky_bb_lookup(table,"$a.v_proj.weight",[1024,5120])?, out: sky_bb_lookup(table,"$a.o_proj.weight",[5120,6144])?,
+            qnorm: sky_bb_lookup(table,"$a.q_norm.weight",[256])?, knorm: sky_bb_lookup(table,"$a.k_norm.weight",[256])?,
+        })
+    } else {
+        let a = "$prefix.linear_attn"
+        .Delta(SkyBbGdn {
+            qkv: sky_bb_lookup(table,"$a.in_proj_qkv.weight",[10240,5120])?, z: sky_bb_lookup(table,"$a.in_proj_z.weight",[6144,5120])?,
+            a: sky_bb_lookup(table,"$a.in_proj_a.weight",[48,5120])?, b: sky_bb_lookup(table,"$a.in_proj_b.weight",[48,5120])?,
+            conv: sky_bb_lookup(table,"$a.conv1d.weight",[10240,1,4])?, neg: sky_bb_lookup(table,"$a.A_log",[48])?,
+            dt: sky_bb_lookup(table,"$a.dt_bias",[48])?, norm: sky_bb_lookup(table,"$a.norm.weight",[128])?,
+            out: sky_bb_lookup(table,"$a.out_proj.weight",[5120,6144])?,
+        })
+    }
+    SkyBbLayer {
+        input: sky_bb_lookup(table,"$prefix.input_layernorm.weight",[5120])?, mixer: move mixer,
+        post: sky_bb_lookup(table,"$prefix.post_attention_layernorm.weight",[5120])?,
+        gate: sky_bb_lookup(table,"$prefix.mlp.gate_proj.weight",[17408,5120])?, up: sky_bb_lookup(table,"$prefix.mlp.up_proj.weight",[17408,5120])?,
+        down: sky_bb_lookup(table,"$prefix.mlp.down_proj.weight",[5120,17408])?,
+    }
+}
+
+priv fn sky_bb_upload_matrix(mut m: SkyCuaBackboneMetal, file: SkyBbPolicyFile, t: fall.core.SafetensorsTensor,
+        raw: [u8], mut merged: u64) -> MetalBuf needs { SkyCuaFiles, std.Unsafe } fails { MetalError } {
+    let rows = t.shape[0]
+    let cols = t.shape[1]
+    if rows == 0 || rows > 17408 || cols == 0 || cols > 17408 || cols%4 != 0 { fail MetalError { message: "Invalid SkyCUA matrix" } }
+    let dst = sky_bb_buffer(mut m.weights,raw.len())?
+    dst.write(0,raw)?
+    let count = (raw.len()/8).to_u32()
+    let suffix = t.name.replace(".weight", "")
+    let prefix = "backbone.base_model.model.$suffix"
+    let key = "$prefix.lora_A.default.weight"
+    if file.header.find(key).is_some() {
+        let a = sky_bb_policy_tensor(file,key,[64,cols])?
+        let b = sky_bb_policy_tensor(file,"$prefix.lora_B.default.weight",[rows,64])?
+        let scratch = SkyBbPool { gpu: m.gpu, buffers: [], pipes: [] }
+        defer sky_bb_release(scratch)
+        let ga = sky_bb_floats(mut scratch,a)?
+        let gb = sky_bb_floats(mut scratch,b)?
+        let e = m.gpu.begin()?
+        sky_bb_run(e,m.pipes.merge,[dst,ga,gb],[count,cols.to_u32()],(count+127)/128,1,128)?
+        e.commit()
+        // Overlap the first-row scalar reference with the GPU pass. A separate
+        // rank-64 check on every pair catches wrong transpose/scale or dtype.
+        let reference = skycua_merge_lora_to_fp16(raw[0..(cols*2)],a,b[0..64],1,cols,64,2.0f32)
+        let _ = e.wait()?
+        let row = Vec.filled(cols*2,0u8)
+        dst.read(0,mut row)?
+        for j in 0u64..cols {
+            let actual = fall.core.fp16_to_f32(std.bytes.load_u16_le(row,j*2))
+            let expected = fall.core.fp16_to_f32(reference[j])
+            if !actual.is_finite() || (actual-expected).abs() > expected.abs()*0.001f32+0.00000006f32 {
+                fail MetalError { message: "LoRA reference mismatch at $key column $j" }
+            }
+        }
+        merged += 1
+    } else {
+        let e = m.gpu.begin()?
+        sky_bb_run(e,m.pipes.convert,[dst],[count],(count+127)/128,1,128)?
+        e.commit()
+        let _ = e.wait()?
+    }
+    dst
+}
+
+priv fn sky_bb_load_shard(mut m: SkyCuaBackboneMetal, path: str, file: SkyBbPolicyFile, mut table: Vec<SkyBbTensor>, mut merged: u64) needs { SkyCuaFiles, std.Unsafe } fails { MetalError } {
+    let .Ok(header) = skycua_header(path) else { fail MetalError { message: "Cannot parse $path" } }
+    let (fd,length) = metal_open_file(path)?
+    defer { let _ = MetalPosix.close(sys_sym("close"),fd) }
+    for t in header.tensors {
+        let name = t.name
+        if !name.starts_with("model.language_model.layers.") && name != "model.language_model.norm.weight" { continue }
+        if t.dtype != .BF16 || t.end-t.start > 17408*5120*2 { fail MetalError { message: "Unexpected backbone tensor $name" } }
+        let .Ok(raw) = skycua_read_range(fd,length,header.data_start+t.start,t.end-t.start) else { fail MetalError { message: "Short read: $name" } }
+        let buf = if t.shape.len() == 2 {
+            sky_bb_upload_matrix(mut m,file,t,raw,mut merged)?
+        } else {
+            let .Ok(values) = skycua_decode_f32(raw,.BF16) else { fail MetalError { message: "Bad BF16 vector" } }
+            if name.ends_with(".A_log") {
+                for j in 0u64..values.len() { values[j] = -values[j].exp() }
+            } else if name.ends_with("norm.weight") && !name.ends_with(".linear_attn.norm.weight") {
+                for j in 0u64..values.len() { values[j] += 1.0f32 }
+            }
+            sky_bb_floats(mut m.weights,values)?
+        }
+        table.push(SkyBbTensor { name: name.clone(), shape: t.shape.clone(), buf })
+    }
+}
+
+pub fn skycua_backbone_open(dir: str, capacity: u32, pointer: fall.core.SkyCuaPointer) -> SkyCuaBackboneMetal needs { SkyCuaFiles, std.Unsafe } fails { MetalError } {
+    if pointer.key.norm.weight.len() != 5120 || pointer.key.norm.bias.len() != 5120 || pointer.key.linear.weight.len() != 512*5120 {
+        fail MetalError { message: "Invalid pointer key projection" }
+    }
+    if skycua_validate_bundle(dir) is .Err(reason) { fail MetalError { message: move reason } }
+    let m = sky_bb_create(capacity,5120,17408)?
+    errdefer sky_bb_destroy(mut m)
+    if m.gpu.info(1) < 50000000000 { fail MetalError { message: "Insufficient Metal working set for SkyCUA-27B" } }
+    let f = sky_bb_policy_file(dir)?
+    let table: Vec<SkyBbTensor> = []
+    let merged = 0u64
+    for i in 1u64..19 {
+        let shard = if i < 10 { "model-0000$i-of-00018.safetensors" } else { "model-000$i-of-00018.safetensors" }
+        sky_bb_load_shard(mut m,"$dir/backbone/$shard",f,mut table,mut merged)?
+    }
+    if merged != 298 { fail MetalError { message: "Expected 298 merged LoRA pairs" } }
+    for i in 0u64..64 { m.layers.push(sky_bb_weights(table,i)?) }
+    m.final_weights = .Some(SkyBbFinal {
+        norm: sky_bb_lookup(table,"model.language_model.norm.weight",[5120])?,
+        key_norm: sky_bb_floats(mut m.weights,pointer.key.norm.weight)?, key_bias: sky_bb_floats(mut m.weights,pointer.key.norm.bias)?,
+        key: sky_bb_half(mut m.weights,pointer.key.linear.weight)?,
+    })
+    m.residency = .Some(m.gpu.resident(m.weights.buffers)?)
+    move m
+}
