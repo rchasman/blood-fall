@@ -8,18 +8,48 @@ test "hybrid_moe_parity_end_to_end" {
         hybrid_moe_write_synthetic_gguf(path)?
         let gpu = MetalGpu.open("kernel void noop() {}")?
         defer gpu.close()
-        let stride = hybrid_moe_parity_segment_bytes(gpu, path)?
-        assert stride < 4 * 1048576
-        let probe = HybridMoeModel.open(gpu, path, stride)?
-        defer probe.release()
-        assert probe.mapped.buffers().len() > 1
         let model = HybridMoeModel.open(gpu, path, 1048576)?
         defer model.release()
-        assert model.mapped.buffers().len() == 4 && model.plan.refs.len() == 76
+        assert model.mapped.buffers().len() > 1 && model.plan.refs.len() == 76
+        let bases = model.mapped.file_bases()
+        assert bases[1] < model.mapped.buffers()[0].length
+        let straddled = false
+        for ref in model.plan.refs {
+            let start = ref.file_offset
+            assert model.mapped.resolve_range(start, ref.byte_len) == .Some((ref.segment, ref.offset))
+            if start / 1048576 != (start + ref.byte_len - 1) / 1048576 { straddled = true }
+        }
+        assert straddled
         assert model.plan.layers.len() == 4 && model.plan.config.full_attention_interval == 4
         assert model.plan.token_embd.dtype == fall.core.GGUF_TYPE_Q4_K
         assert model.plan.output_norm.dtype == fall.core.GGUF_TYPE_F32
         assert model.plan.output.dtype == fall.core.GGUF_TYPE_Q6_K
+        let context = model.plan.config.context_length
+        model.plan.config.context_length = 65536
+        let HybridMoeBackbone { state: capped } = hybrid_moe_backbone_from_model(gpu, model, 0)?
+        defer capped.release()
+        assert capped.spec.capacity == 16384
+        let HybridMoeBackbone { state: custom } = hybrid_moe_backbone_from_model(gpu, model, 16385)?
+        defer custom.release()
+        assert custom.spec.capacity == 16385
+        model.plan.config.context_length = context
+        let HybridMoeBackbone { state: small } = hybrid_moe_backbone_from_model(gpu, model, 0)?
+        defer small.release()
+        assert small.spec.capacity.to_u64() == context
+        // Compare a scalar-dequantized Q4_K row with the token lookup on Metal.
+        let table = model.plan.token_embd
+        let row = Vec.filled(table.byte_len / table.d1, 0u8)
+        model.mapped.buffers()[table.segment].read(table.offset + 17 * row.len(), mut row)?
+        let emb: Vec<f32> = []
+        for i in 0..table.d0 {
+            if hybrid_moe_scalar_weight(row, table.dtype, i) is .Ok(x) { emb.push(x.to_f32()) }
+        }
+        assert emb.len() == table.d0
+        let _ = small.step_token(3)?
+        let checkpoint = small.checkpoint(1, 1)?
+        let expected = small.step_token(17)?
+        assert small.restore(checkpoint, 1)?
+        assert small.step_embedding(emb, 1)? == expected
         let report = hybrid_moe_parity_compare(gpu, path, [3, 17, 42, 5, 63], 1048576)?
         std.sys.Stdio.eprintln("qwen35moe stock scalar vs Metal: cosine=${report.cosine_sim} max=${report.max_abs_diff} mean=${report.mean_abs_diff} top1=${report.top1_matches}/${report.tokens_tested} raw routes=${report.raw_route_matches}/${report.routes_tested}")
         assert report.tokens_tested == 5
@@ -34,35 +64,6 @@ test "hybrid_moe_parity_end_to_end" {
     } }
 }
 
-// A fixed power-of-two boundary can land in the middle of an expert bank.
-// Plan in absolute offsets first, then move each offending boundary back to
-// the last page before that tensor. Only metadata is read during this pass.
-priv fn hybrid_moe_parity_segment_bytes(gpu: MetalGpu, path: str) -> u64 needs { MetalSystem } fails { MetalError } {
-    let limit = gpu.info(0)
-    let page = gpu.info(5)
-    let mapped = gpu.map_file_segmented(path, limit)?
-    defer mapped.release()
-    let (file, _) = hybrid_moe_cfg_header(mapped)?
-    let plan = match fall.core.HybridMoeModelPlan.build(file, mapped.len(), mapped.len()) {
-        .Ok(p) => move p,
-        .Err(message) => fail MetalError { message: move message },
-    }
-    let stride = std.num.min(limit, mapped.len() - 1) / page * page
-    while stride > 0 {
-        let next = stride
-        for ref in plan.refs {
-            let boundary = ref.offset / stride + 1
-            if ref.byte_len > stride - ref.offset % stride {
-                next = std.num.min(next, ref.offset / boundary / page * page)
-            }
-        }
-        if stride == next { return stride }
-        stride = next
-    }
-    if mapped.len() <= limit { return limit }
-    fail MetalError { message: "No page-aligned, non-straddling Metal mapping for qwen35moe" }
-}
-
 test "hybrid_moe_parity_real_gguf_probe" {
     provide { std.sys.Host } {
         let path = std.sys.Env.var("BLOODFALL_MINICPM_GGUF") ?? ""
@@ -73,12 +74,11 @@ test "hybrid_moe_parity_real_gguf_probe" {
         provide { std.Unsafe } { provide { MetalSystem } {
             let gpu = MetalGpu.open("kernel void noop() {}")?
             defer gpu.close()
-            let stride = hybrid_moe_parity_segment_bytes(gpu, path)?
-            let model = HybridMoeModel.open(gpu, path, stride)?
+            let model = HybridMoeModel.open(gpu, path, gpu.info(0))?
             defer model.release()
             assert model.plan.layers.len() == 40 && model.plan.refs.len() == 733
             for ref in model.plan.refs {
-                let start = ref.segment * stride + ref.offset
+                let start = ref.file_offset
                 assert model.mapped.resolve_range(start, ref.byte_len) == .Some((ref.segment, ref.offset))
             }
             let HybridMoeBackbone { state: metal } = hybrid_moe_backbone_from_model(gpu, model, 8)?

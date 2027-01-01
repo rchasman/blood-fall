@@ -1,0 +1,232 @@
+namespace fall.core
+
+@derive(Copy, Eq)
+pub enum HybridMoePreKind { Qwen2, Qwen35 }
+
+pub struct HybridMoeTok {
+    pub bpe: QwenBpe
+    pub pre_kind: HybridMoePreKind
+    pub bos_id: u32
+    pub eos_id: u32
+    pub pad_id: u32
+    priv controls: Vec<bool>
+}
+
+priv fn hybrid_moe_tok_marker(piece: str) -> bool needs {} {
+    piece == "<tool_call>" || piece == "</tool_call>" || piece == "<think>" || piece == "</think>" ||
+        piece == "<tool_response>" || piece == "</tool_response>"
+}
+
+pub fn HybridMoeTok.from_gguf(file: GgufFile) -> Result<HybridMoeTok, str> needs {} {
+    if file.kv_str("tokenizer.ggml.model") != .Some("gpt2") { return .Err("expected GPT-2 tokenizer") }
+    let pre = file.kv_str("tokenizer.ggml.pre") ?? return .Err("missing tokenizer.ggml.pre")
+    let pre_kind: HybridMoePreKind = if pre == "qwen2" { .Qwen2 } else if pre == "qwen35" { .Qwen35 }
+        else { return .Err("unsupported tokenizer.ggml.pre") }
+    let tokens = file.kv_str_arena("tokenizer.ggml.tokens") ?? return .Err("missing tokenizer.ggml.tokens")
+    let merges = file.kv_str_arena("tokenizer.ggml.merges") ?? return .Err("missing tokenizer.ggml.merges")
+    let bos_id = file.kv_u32("tokenizer.ggml.bos_token_id") ?? return .Err("missing BOS id")
+    let eos_id = file.kv_u32("tokenizer.ggml.eos_token_id") ?? return .Err("missing EOS id")
+    let pad_id = file.kv_u32("tokenizer.ggml.padding_token_id") ?? return .Err("missing padding id")
+    if bos_id.to_u64() >= tokens.len() || eos_id.to_u64() >= tokens.len() || pad_id.to_u64() >= tokens.len() {
+        return .Err("special token outside vocabulary")
+    }
+    let types: Vec<u32> = match file.kv_u32_array("tokenizer.ggml.token_type") {
+        .None => [],
+        .Some(values) => {
+            if values.len() != tokens.len() { return .Err("invalid tokenizer.ggml.token_type length") }
+            move values
+        },
+    }
+    let bpe = QwenBpe.new(tokens.bytes, tokens.starts, tokens.lens, merges.bytes, merges.starts, merges.lens, eos_id)?
+    let controls: Vec<bool> = []
+    let added = bpe.find_special_id("<|endoftext|>") ?? 0xffffffffu32
+    let pieces = bpe.pieces.keys_view()
+    for i in 0u64..pieces.len() {
+        let piece: view str = pieces[i]
+        let id = i.to_u32()
+        let kind = if types.is_empty() { 1u32 } else { types[i] }
+        // GGML normal and byte pieces are data. Added markers can also be
+        // marked normal, so never rely exclusively on the token type array.
+        controls.push(id == bos_id || id == eos_id || id == pad_id || (kind != 1 && kind != 6) ||
+            piece == "<asr_text>" || (piece.starts_with("<|") && piece.ends_with("|>")) ||
+            (id >= added && piece.starts_with("<") && piece.ends_with(">")) || hybrid_moe_tok_marker(piece))
+    }
+    for id in bpe.alphabet {
+        if controls[id.to_u64()] { return .Err("special token aliases byte alphabet") }
+    }
+    .Ok(HybridMoeTok { bpe: move bpe, pre_kind, bos_id, eos_id, pad_id, controls: move controls })
+}
+
+pub fn HybridMoeTok.encode_control(tok: HybridMoeTok, name: str) -> Option<u32> needs {} {
+    let id = tok.bpe.find_special_id(name) ?? return .None
+    if !tok.controls[id.to_u64()] { return .None }
+    .Some(id)
+}
+
+// Qwen3.5 includes Unicode marks in letter runs. Keep the shared encoder
+// for all other input, without normalizing or substituting any input bytes.
+priv fn hybrid_moe_tok_has_marks(text: str) -> bool needs {} {
+    for c in text.chars() {
+        if c >= 128 && std.text.mark_kind(c).is_some() { return true }
+    }
+    false
+}
+
+// Rank first, then leftmost byte. The shared heap is a max heap.
+priv fn hybrid_moe_tok_candidate(bpe: QwenBpe, symbols: [QwenSymbol], i: u64, mut queue: std.BinaryHeap<u64>) needs {} {
+    if i >= symbols.len() { return }
+    let next = symbols[i].next
+    if next >= symbols.len() { return }
+    let pair = qwen_pair(symbols[i].id, symbols[next].id)
+    let merge = bpe.merges.get(pair) ?? return
+    queue.push(std.u64.MAX - qwen_pair(merge.rank, i.to_u32()))
+}
+
+priv fn hybrid_moe_tok_marked(bpe: QwenBpe, text: str) -> Vec<u32> needs {} {
+    let chars: Vec<QwenChar> = []
+    let at = 0u64
+    while at < text.len() {
+        let ch = std.text.decode_char(text, at)
+        let kind: QwenClass = if std.text.mark_kind(ch.c).is_some() { .Letter } else { qwen_class(ch.c) }
+        chars.push(QwenChar { at, kind })
+        at += ch.len
+    }
+    // QwenBpe.encode_plain does not expose a pre-segmented word entry point.
+    // Use the same rank heap and linked symbols over the original byte spans.
+    let ids: Vec<u32> = []
+    let symbols: Vec<QwenSymbol> = []
+    let queue = std.BinaryHeap.new<u64>()
+    let pos = 0u64
+    while pos < chars.len() {
+        let start = chars[pos].at
+        pos = qwen_word_end(text, chars, pos)
+        let end = if pos < chars.len() { chars[pos].at } else { text.len() }
+        let n = end - start
+        symbols.clear()
+        for i in 0..n {
+            let id = bpe.alphabet[text.byte(start + i).to_u64()]
+            symbols.push(QwenSymbol { id, prev: if i == 0 { n } else { i - 1 }, next: i + 1 })
+        }
+        for i in 1..n { hybrid_moe_tok_candidate(bpe, symbols, i - 1, mut queue) }
+        while queue.pop() is .Some(item) {
+            let key = std.u64.MAX - item
+            let i = key & 0xffffffff
+            let j = symbols[i].next
+            if j == n { continue }
+            let rule = bpe.merges.get(qwen_pair(symbols[i].id, symbols[j].id)) ?? continue
+            if rule.rank.to_u64() != key >> 32 { continue }
+            let next = symbols[j].next
+            symbols[i].id = rule.id
+            symbols[i].next = next
+            symbols[j].next = n
+            if next < n { symbols[next].prev = i }
+            hybrid_moe_tok_candidate(bpe, symbols, symbols[i].prev, mut queue)
+            hybrid_moe_tok_candidate(bpe, symbols, i, mut queue)
+        }
+        let i = 0u64
+        while i < n {
+            ids.push(symbols[i].id)
+            i = symbols[i].next
+        }
+    }
+    move ids
+}
+
+pub fn HybridMoeTok.encode_untrusted(tok: HybridMoeTok, text: str) -> Vec<u32> needs {} {
+    let ids = if tok.pre_kind == .Qwen35 && hybrid_moe_tok_has_marks(text) {
+        hybrid_moe_tok_marked(tok.bpe, text)
+    } else { tok.bpe.encode_plain(text) }
+    for i in 0u64..ids.len() {
+        if !tok.controls[ids[i].to_u64()] { continue }
+        // Only a poisoned merge needs expansion. Its spelling is necessarily
+        // a concatenation of GPT-2 byte scalars, never arbitrary Unicode.
+        let safe: Vec<u32> = []
+        let pieces = tok.bpe.pieces.keys_view()
+        for id in ids {
+            if !tok.controls[id.to_u64()] { safe.push(id); continue }
+            let piece: view str = pieces[id.to_u64()]
+            for c in piece.chars() { safe.push(tok.bpe.alphabet[qwen_raw_byte(c).to_u64()]) }
+        }
+        return move safe
+    }
+    move ids
+}
+
+pub fn HybridMoeTok.encode_chat_turn(tok: HybridMoeTok, system: str, user: str) -> Vec<u32> needs {} {
+    // Never fall back to sending an unframed prompt.
+    let start = tok.encode_control("<|im_start|>") ?? return []
+    let end = tok.encode_control("<|im_end|>") ?? return []
+    let nl = tok.bpe.alphabet[10]
+    let ids: Vec<u32> = [start]
+    // Keep content separate so a leading newline cannot merge with the role.
+    ids.append_move(tok.encode_untrusted("system\n"))
+    ids.append_move(tok.encode_untrusted(system))
+    ids.append_move([end, nl, start])
+    ids.append_move(tok.encode_untrusted("user\n"))
+    ids.append_move(tok.encode_untrusted(user))
+    ids.append_move([end, nl, start])
+    ids.append_move(tok.encode_untrusted("assistant\n"))
+    move ids
+}
+
+pub struct HybridMoeUtf8Stream {
+    priv pending: Vec<u8>
+}
+
+pub fn HybridMoeUtf8Stream.new() -> HybridMoeUtf8Stream needs {} {
+    HybridMoeUtf8Stream { pending: [] }
+}
+
+// Only a potentially valid, incomplete scalar can be deferred. Invalid
+// sequences belong to the lossy prefix even if they occur at the very end.
+priv fn hybrid_moe_tok_complete_len(bytes: [u8]) -> u64 needs {} {
+    let n = bytes.len()
+    let at = n
+    while at > 0 && n - at < 3 {
+        at -= 1
+        let lead = bytes[at]
+        if lead >= 128 && lead <= 191 { continue }
+        if lead < 194 || lead > 244 { return n }
+        let width = if lead < 224 { 2u64 } else if lead < 240 { 3u64 } else { 4u64 }
+        if n - at >= width { return n }
+        if n - at > 1 {
+            let second = bytes[at + 1]
+            if (lead == 224 && second < 160) || (lead == 237 && second >= 160) ||
+                (lead == 240 && second < 144) || (lead == 244 && second >= 144) { return n }
+        }
+        return at
+    }
+    n
+}
+
+pub fn HybridMoeUtf8Stream.clear(mut stream: HybridMoeUtf8Stream) needs {} {
+    for i in 0u64..stream.pending.len() { stream.pending[i] = 0 }
+    stream.pending.clear()
+}
+
+pub fn HybridMoeUtf8Stream.flush_lossy(mut stream: HybridMoeUtf8Stream) -> str needs {} {
+    let text = std.text.from_utf8_lossy(stream.pending)
+    stream.clear()
+    move text
+}
+
+pub fn HybridMoeUtf8Stream.push_token(mut stream: HybridMoeUtf8Stream, tok: HybridMoeTok, id: u32) -> str needs {} {
+    let pieces = tok.bpe.pieces.keys_view()
+    let i = id.to_u64()
+    if i >= pieces.len() || id == tok.eos_id || id == tok.bos_id || id == tok.pad_id { return "" }
+    let piece: view str = pieces[i]
+    if tok.controls[i] && !hybrid_moe_tok_marker(piece) { return "" }
+    let bytes: Vec<u8> = []
+    for byte in stream.pending { bytes.push(byte) }
+    stream.clear()
+    for c in piece.chars() {
+        if c <= 323 && qwen_byte_scalar(qwen_raw_byte(c)) == c {
+            bytes.push(qwen_raw_byte(c))
+        } else {
+            bytes.append_move(std.bytes.of_str(std.text.from_scalar(c)))
+        }
+    }
+    let cut = hybrid_moe_tok_complete_len(bytes)
+    for j in cut..bytes.len() { stream.pending.push(bytes[j]) }
+    std.text.from_utf8_lossy(bytes[0..cut])
+}
