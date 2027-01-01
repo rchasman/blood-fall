@@ -1,0 +1,107 @@
+namespace fall.macos
+
+// Keep MPP headers out of the baseline library, including on older Metal compilers.
+priv fn omni_vision_metal4_msl() -> str {
+    r#"
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp;
+using namespace mpp::tensor_ops;
+
+// Same Chebyshev coefficients and rounding order as the Metal 3 projector.
+static inline float omni_vision_erf(float x) {
+    const float z = abs(x), u = z * z;
+    if (z < 1.0f) {
+        float r = fma(-9.6670445799e-6f, u, 0.0001126595902f);
+        r = fma(r, u, -0.00084840804033f);
+        r = fma(r, u, 0.0052210318077f);
+        r = fma(r, u, -0.026865430728f);
+        r = fma(r, u, 0.11283782495f);
+        r = fma(r, u, -0.37612638468f);
+        return fma(fma(r, u, 0.12837916706f), x, x);
+    }
+    if (z >= 4.0f) return copysign(1.0f, x);
+    const float t = 1.0f / (1.0f + z) - 0.375f;
+    float r = fma(-0.60016186768f, t, -0.28060613671f);
+    r = fma(r, t, 0.53273650611f);
+    r = fma(r, t, -0.1531889993f);
+    r = fma(r, t, -0.4299033275f);
+    r = fma(r, t, 0.4507747165f);
+    r = fma(r, t, 1.0009191662f);
+    return copysign(fma(-precise::exp(-u), fma(r, t, 0.2962874769f), 1.0f), x);
+}
+
+static inline void omni_vision_store4(float sum, uint row, uint col, uint cols, uint mode,
+    device const float *bias, device const float *residual, device float *output) {
+    uint index = row * cols + col;
+    // Fuse the conversion only when the following projection consumes half.
+    bool pack = (mode & 8) != 0;
+    mode &= 7;
+    float z = sum + bias[col];
+    if (mode == 1) z = 0.5f * z * (1.0f + tanh(0.7978845608f * z * (1.0f + 0.044715f * z * z)));
+    if (mode == 2) z += output[index];
+    if (mode == 3) z += residual[index];
+    if (mode == 4) z = 0.5f * z * (1.0f + omni_vision_erf(z * 0.7071067811865475f));
+    if (pack) ((device half *)output)[index] = half(z);
+    else output[index] = z;
+}
+
+kernel void omni_vision_cast4(device const float4 *src [[buffer(0)]], device half4 *dst [[buffer(1)]],
+    constant uint &count [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i < count) dst[i] = half4(src[i]);
+}
+
+// Direct device inputs and a register-resident FP32 result. The lane layout
+// is implementation-defined, so derive both coordinates from the tensor.
+template<int Size, typename Scope>
+static inline void omni_vision_tile4(device half *input, device half *weights,
+    device const float *bias, device const float *residual, device float *output,
+    uint n, uint inner, uint cols, uint mode, uint row, uint col) {
+    auto A = tensor(input, dextents<int,2>(inner,n), array<int,2>{1,int(inner)});
+    auto B = tensor(weights, dextents<int,2>(inner,cols), array<int,2>{1,int(inner)});
+    constexpr auto desc = matmul2d_descriptor(Size,Size,dynamic_extent,false,true);
+    mpp::tensor_ops::matmul2d<desc, Scope> op;
+    auto left = A.slice<dynamic_extent,Size>(0,row);
+    auto right = B.slice<dynamic_extent,Size>(0,col);
+    auto tile = op.template get_destination_cooperative_tensor<decltype(left),decltype(right),float>();
+    op.run(left,right,tile);
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < tile.get_capacity(); ++i) {
+        if (tile.is_valid_element(i)) {
+            auto pos = tile.get_multidimensional_index(i);
+            omni_vision_store4(tile[i], row + pos[1], col + pos[0], cols, mode, bias, residual, output);
+        }
+    }
+}
+
+kernel void omni_vision_linear4(device half *input [[buffer(0)]], device half *weights [[buffer(1)]],
+    device const float *bias [[buffer(2)]], device const float *residual [[buffer(3)]],
+    device float *output [[buffer(4)]], constant uint *p [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    uint n = p[0], inner = p[1], cols = p[2], mode = p[3];
+    uint row = tg.y * 64, col = tg.x * 64;
+    if (row + 64 <= n && col + 64 <= cols) {
+        omni_vision_tile4<32,execution_simdgroup>(input, weights, bias, residual, output,
+            n, inner, cols, mode, row + (sg / 2) * 32, col + (sg % 2) * 32);
+    } else if (row + 64 <= n && col + 16 == cols) {
+        // The final strip of the 4304-wide FFN fits four exact 16x16 tiles.
+        omni_vision_tile4<16,execution_simdgroup>(input, weights, bias, residual, output,
+            n, inner, cols, mode, row + sg * 16, col);
+    } else {
+        // Other partial tiles never enter a static MPP slice.
+        uint width = min(64u, cols - col), height = min(64u, n - row);
+        for (uint i = tid; i < width * height; i += 128) {
+            uint r = row + i / width, c = col + i % width;
+            device const half4 *a = (device const half4 *)(input + r * inner);
+            device const half4 *b = (device const half4 *)(weights + c * inner);
+            float4 acc = 0;
+            for (uint k = 0; k < inner / 4; ++k) acc = fma(float4(a[k]), float4(b[k]), acc);
+            omni_vision_store4(acc.x + acc.y + acc.z + acc.w, r, c, cols, mode, bias, residual, output);
+        }
+    }
+}
+"#
+}

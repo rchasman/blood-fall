@@ -167,7 +167,80 @@ priv fn omni_vision_weights(file: fall.core.GgufFile, file_len: u64, s: OmniVisi
 
 // Register every writable buffer at allocation time, including frame and output.
 // The read-only GGUF mapping is never part of the privacy sweep.
-priv struct OmniVisionPool { gpu: MetalGpu, buffers: Vec<MetalBuf>, pipes: Vec<MetalPipe> }
+priv struct OmniVisionPool { gpu: MetalGpu, buffers: Vec<MetalBuf>, pipes: Vec<MetalPipe>, lib4: Option<MetalLib> }
+
+@derive(Copy)
+priv struct OmniVisionMetal4 { lib: MetalLib, cast: MetalPipe, linear: MetalPipe }
+
+priv fn omni_vision_release4(fast: OmniVisionMetal4) needs { MetalSystem } {
+    fast.linear.release()
+    fast.cast.release()
+    fast.lib.release()
+}
+
+priv fn omni_vision_force_metal3() -> bool needs { MetalSystem, std.Unsafe } {
+    let rt = ObjcRt.open()
+    rt.with_pool() {
+        let info = rt.msg0(rt.cls("NSProcessInfo"), rt.sel("processInfo"))
+        let env = rt.msg0(info, rt.sel("environment"))
+        rt.from_ns_string(rt.msg1(env, rt.sel("objectForKey:"), rt.ns_string("BLOODFALL_FORCE_METAL3"))) == "1"
+    }
+}
+
+priv fn omni_vision_metal4_create(gpu: MetalGpu) -> OmniVisionMetal4 needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let lib = gpu.compile_metal4(omni_vision_metal4_msl(), false)?
+    errdefer lib.release()
+    let cast = gpu.pipeline_from(lib, "omni_vision_cast4", [])?
+    errdefer cast.release()
+    let linear = gpu.pipeline_from(lib, "omni_vision_linear4", [])?
+    errdefer linear.release()
+    if cast.info(0) < 128 || linear.info(0) < 128 || linear.info(1) != 32 {
+        fail MetalError { message: "Unsupported vision Metal 4 workgroup" }
+    }
+    let fast = OmniVisionMetal4 { lib, cast, linear }
+    // Distinct row/column scales check the GGUF transpose, all four SIMD
+    // quadrants, the FFN strip and the bounded final row before any frame.
+    let src = gpu.buffer(65 * 48 * 4)?
+    defer src.release()
+    let scratch = gpu.buffer(65 * 48 * 2)?
+    defer scratch.release()
+    let weight = gpu.buffer(80 * 48 * 2)?
+    defer weight.release()
+    let bias = gpu.buffer(80 * 4)?
+    defer bias.release()
+    let dst = gpu.buffer(65 * 80 * 4)?
+    defer dst.release()
+    let a: Vec<u8> = []
+    let b: Vec<u8> = []
+    for i in 0u64..(65 * 48) { a.push_u32_le((1 + i / 48).to_f32().to_bits()) }
+    for i in 0u64..(80 * 48) { b.push_u16_le((2 + i / 48).to_f32().to_f16().to_bits()) }
+    src.write(0, a)?
+    weight.write(0, b)?
+    bias.zero()?
+    let e = gpu.begin()?
+    omni_vision_linear4(fast, e, src, scratch, weight, 0, bias, 0, src, dst, 65, 48, 80, 0)?
+    e.commit()
+    let _ = e.wait()?
+    let values = Vec.filled(65 * 80, 0.0f32)
+    dst.read_f32(0, mut values)?
+    for i in 0u64..values.len() {
+        if values[i] != (48 * (1 + i / 80) * (2 + i % 80)).to_f32() {
+            fail MetalError { message: "Vision Metal 4 numeric self-test failed at $i" }
+        }
+    }
+    fast
+}
+
+priv fn OmniVisionPool.omni_vision_enable4(mut p: OmniVisionPool, bytes: u64) -> (OmniVisionMetal4, MetalBuf) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let fast = omni_vision_metal4_create(p.gpu)?
+    errdefer omni_vision_release4(fast)
+    let half_in = p.omni_vision_buffer(bytes)?
+    // Transfer ownership only after every optional allocation has succeeded.
+    p.lib4 = .Some(fast.lib)
+    p.pipes.push(fast.cast)
+    p.pipes.push(fast.linear)
+    (fast, half_in)
+}
 
 priv fn OmniVisionPool.omni_vision_buffer(mut p: OmniVisionPool, bytes: u64) -> MetalBuf needs { MetalSystem } fails { MetalError } {
     let b = p.gpu.buffer(bytes)?
@@ -184,6 +257,7 @@ priv fn OmniVisionPool.omni_vision_pipe(mut p: OmniVisionPool, name: str, thread
 
 priv fn OmniVisionPool.omni_vision_release(p: OmniVisionPool) needs { MetalSystem } {
     for pipe in p.pipes { pipe.release() }
+    if p.lib4 is .Some(lib) { lib.release() }
     for b in p.buffers { b.release() }
 }
 
@@ -196,12 +270,18 @@ pub struct OmniVisionMetal {
     priv gpu: MetalGpu, priv weights: MetalBuf, priv shape: OmniVisionShape, priv params: OmniVisionWeights
     priv patch: MetalPipe, priv norm: MetalPipe, priv linear: MetalPipe, priv attention: MetalPipe, priv merge: MetalPipe
     priv window_attention: MetalPipe
+    priv fast: Option<(OmniVisionMetal4, MetalBuf)>
     priv pixels: MetalBuf, priv x: MetalBuf, priv tmp: MetalBuf, priv hidden: MetalBuf
     priv q: MetalBuf, priv k: MetalBuf, priv v: MetalBuf, priv output: MetalBuf
     priv pool: OmniVisionPool, priv readback: Vec<f32>, priv state: OmniVisionState
 }
 
-priv fn omni_vision_build(gpu: MetalGpu, weights: MetalBuf, file: fall.core.GgufFile, s: OmniVisionShape) -> OmniVisionMetal needs { MetalSystem, std.Unsafe } fails { MetalError } {
+/// True when the accelerator passed startup and has not failed a frame.
+pub fn OmniVisionMetal.uses_metal4(m: OmniVisionMetal) -> bool {
+    m.state != .Closed && m.fast is .Some(_)
+}
+
+priv fn omni_vision_build(gpu: MetalGpu, weights: MetalBuf, file: fall.core.GgufFile, s: OmniVisionShape, force_metal3: bool) -> OmniVisionMetal needs { MetalSystem, std.Unsafe } fails { MetalError } {
     if s.width == 0 || s.width > 32 || s.width % 4 != 0 || s.height == 0 || s.height > 32 || s.height % 4 != 0 ||
        s.patch == 0 || s.patch > 14 || s.d == 0 || s.d > 1152 || s.ff == 0 || s.ff > 4304 || s.heads == 0 ||
        s.d % s.heads != 0 || s.d / s.heads > 72 || s.blocks > 27 || s.split >= s.blocks ||
@@ -212,15 +292,21 @@ priv fn omni_vision_build(gpu: MetalGpu, weights: MetalBuf, file: fall.core.Gguf
     // Both callers release weights on failure after this residency unwinds.
     let residency = gpu.resident([weights])?
     errdefer gpu.release_residency(residency)
-    let p = OmniVisionPool { gpu, buffers: [], pipes: [] }
+    let p = OmniVisionPool { gpu, buffers: [], pipes: [], lib4: .None }
     errdefer p.omni_vision_release()
     let n = (s.width * s.height).to_u64()
     let row_bytes = n * s.d.to_u64() * 4
     let count = n / 16 * s.out.to_u64()
     // Merger uses N/4 rows of 4*ff. Projector uses N/16 rows of 4*d.
     let hidden_bytes = std.num.max(n * s.ff.to_u64() * 4, row_bytes / 4)
+    let fast: Option<(OmniVisionMetal4, MetalBuf)> = .None
+    if !force_metal3 && gpu.supports_apple10() {
+        // Only norm and attention outputs are cast. The widest norm has
+        // (n / 4) * (4 * d) values, and GELU writes packed hidden directly.
+        fast = try { .Some(p.omni_vision_enable4(row_bytes / 2)?) } catch { MetalError { .. } => .None }
+    }
     OmniVisionMetal {
-        gpu, weights, residency, shape: s, params: move params, gate: omni_vision_change_gate(2),
+        gpu, weights, residency, shape: s, params: move params, gate: omni_vision_change_gate(2), fast,
         patch: p.omni_vision_pipe("omni_vision_patch", 128)?, norm: p.omni_vision_pipe("omni_vision_norm", 128)?,
         linear: p.omni_vision_pipe("omni_vision_linear", 256)?, attention: p.omni_vision_pipe("omni_vision_attention", 128)?,
         window_attention: p.omni_vision_pipe("omni_vision_window_attention", 128)?,
@@ -236,6 +322,10 @@ priv fn omni_vision_build(gpu: MetalGpu, weights: MetalBuf, file: fall.core.Gguf
 
 /// Open the published 448x448 MiniCPM-o 5.5 vision tower. Keep the file intact until close.
 pub fn omni_vision_open(path: str) -> OmniVisionMetal needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    omni_vision_open_backend(path, omni_vision_force_metal3())?
+}
+
+priv fn omni_vision_open_backend(path: str, force_metal3: bool) -> OmniVisionMetal needs { MetalSystem, std.Unsafe } fails { MetalError } {
     let gpu = MetalGpu.open_safe_math(omni_vision_msl())?
     errdefer gpu.close()
     let (weights, _) = gpu.map_file(path)?
@@ -248,11 +338,15 @@ pub fn omni_vision_open(path: str) -> OmniVisionMetal needs { MetalSystem, std.U
     let shape = OmniVisionShape { width: side, height: side, patch: config.patch_size.to_u32(),
         d: config.embedding_length.to_u32(), ff: config.feed_forward_length.to_u32(), heads: config.head_count.to_u32(),
         blocks: config.block_count.to_u32(), split: 6, table: 70, out: 2048 }
-    omni_vision_build(gpu, weights, file, shape)?
+    omni_vision_build(gpu, weights, file, shape, force_metal3)?
 }
 
 /// Synthetic fixtures use the same descriptor validation and kernels, not a CPU fallback.
 priv fn omni_vision_from_bytes(bytes: [u8], shape: OmniVisionShape) -> OmniVisionMetal needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    omni_vision_from_bytes_backend(bytes, shape, omni_vision_force_metal3())?
+}
+
+priv fn omni_vision_from_bytes_backend(bytes: [u8], shape: OmniVisionShape, force_metal3: bool) -> OmniVisionMetal needs { MetalSystem, std.Unsafe } fails { MetalError } {
     let .Ok(file) = fall.core.gguf_parse_prefix(bytes, bytes.len()) else { fail MetalError { message: "Malformed vision fixture" } }
     // Synthetic files contain only the merger KV, not general.architecture.
     omni_gguf_validate_spans(file, bytes.len(), 27 + 16 * shape.blocks.to_u64())?
@@ -261,7 +355,7 @@ priv fn omni_vision_from_bytes(bytes: [u8], shape: OmniVisionShape) -> OmniVisio
     let weights = gpu.buffer(bytes.len())?
     errdefer weights.release()
     weights.write(0, bytes)?
-    omni_vision_build(gpu, weights, file, shape)?
+    omni_vision_build(gpu, weights, file, shape, force_metal3)?
 }
 
 /// All encodes wait for terminal GPU completion. Fence again at the boundary and
@@ -298,10 +392,52 @@ priv fn omni_vision_norm(m: OmniVisionMetal, e: MetalEnc, src: MetalBuf, w: Omni
     e.dispatch(n, 1, 1, 128, 1, 1)?
 }
 
+priv fn omni_vision_cast4(fast: OmniVisionMetal4, e: MetalEnc, src: MetalBuf, half_in: MetalBuf, count: u32) needs { MetalSystem } fails { MetalError } {
+    e.pipeline(fast.cast)
+    e.buffer(0, src, 0)?
+    e.buffer(1, half_in, 0)?
+    e.u32s(2, [count / 4])?
+    e.dispatch((count + 511) / 512, 1, 1, 128, 1, 1)?
+    e.barrier()
+}
+
+priv fn omni_vision_product4(fast: OmniVisionMetal4, e: MetalEnc, half_in: MetalBuf, weights: MetalBuf, offset: u64,
+                             bias: MetalBuf, bias_offset: u64, residual: MetalBuf, dst: MetalBuf,
+                             n: u32, inner: u32, cols: u32, mode: u32) needs { MetalSystem } fails { MetalError } {
+    e.pipeline(fast.linear)
+    e.buffer(0, half_in, 0)?
+    e.buffer(1, weights, offset)?
+    e.buffer(2, bias, bias_offset)?
+    e.buffer(3, residual, 0)?
+    e.buffer(4, dst, 0)?
+    e.u32s(5, [n, inner, cols, mode])?
+    e.dispatch((cols + 63) / 64, (n + 63) / 64, 1, 128, 1, 1)?
+}
+
+priv fn omni_vision_linear4(fast: OmniVisionMetal4, e: MetalEnc, src: MetalBuf, half_in: MetalBuf, weights: MetalBuf, offset: u64,
+                            bias: MetalBuf, bias_offset: u64, residual: MetalBuf, dst: MetalBuf,
+                            n: u32, inner: u32, cols: u32, mode: u32) needs { MetalSystem } fails { MetalError } {
+    omni_vision_cast4(fast, e, src, half_in, n * inner)?
+    omni_vision_product4(fast, e, half_in, weights, offset, bias, bias_offset, residual, dst, n, inner, cols, mode)?
+}
+
+priv fn omni_vision_aligned4(n: u32, inner: u32, cols: u32) -> bool {
+    n >= 64 && cols >= 64 && inner >= 32 && inner % 16 == 0
+}
+
 // Epilogues: plain (0), tanh-GELU (1), add in place (2), add spatial mean (3), erf-GELU (4).
 // A read-only input must not alias the writable output.
 priv fn omni_vision_linear(m: OmniVisionMetal, e: MetalEnc, src: MetalBuf, w: OmniVisionPair, residual: MetalBuf, dst: MetalBuf,
                            n: u32, inner: u32, cols: u32, mode: u32) needs { MetalSystem } fails { MetalError } {
+    if m.fast is .Some((fast, half_in)) && omni_vision_aligned4(n, inner, cols) {
+        omni_vision_linear4(fast, e, src, half_in, m.weights, w.weight, m.weights, w.bias, residual, dst, n, inner, cols, mode)?
+        return
+    }
+    omni_vision_linear3(m, e, src, w, residual, dst, n, inner, cols, mode)?
+}
+
+priv fn omni_vision_linear3(m: OmniVisionMetal, e: MetalEnc, src: MetalBuf, w: OmniVisionPair, residual: MetalBuf, dst: MetalBuf,
+                            n: u32, inner: u32, cols: u32, mode: u32) needs { MetalSystem } fails { MetalError } {
     e.pipeline(m.linear)
     e.buffer(0, src, 0)?
     e.buffer(1, m.weights, w.weight)?
@@ -312,15 +448,24 @@ priv fn omni_vision_linear(m: OmniVisionMetal, e: MetalEnc, src: MetalBuf, w: Om
     e.dispatch((cols + 63) / 64, (n + 63) / 64, 1, 256, 1, 1)?
 }
 
-priv fn omni_vision_attention(m: OmniVisionMetal, e: MetalEnc, w: OmniVisionAttention, n: u32, windowed: bool) needs { MetalSystem } fails { MetalError } {
+priv fn omni_vision_attention(m: OmniVisionMetal, e: MetalEnc, w: OmniVisionAttention, n: u32, windowed: bool, first: bool) needs { MetalSystem } fails { MetalError } {
     let d = m.shape.d
     let heads = m.shape.heads
     omni_vision_norm(m, e, m.x, w.norm, n, d)?
     e.barrier()
-    // Only these three projections share a phase: tmp is read-only until all finish.
-    omni_vision_linear(m, e, m.tmp, w.q, m.x, m.q, n, d, d, 0)?
-    omni_vision_linear(m, e, m.tmp, w.k, m.x, m.k, n, d, d, 0)?
-    omni_vision_linear(m, e, m.tmp, w.v, m.x, m.v, n, d, d, 0)?
+    // Rounding the first block's normalized patch inputs to half exceeded the
+    // real GGUF norm tolerance. Keep those Q/K/V inputs in FP32. Later blocks
+    // share one conversion, read-only until all three projections finish.
+    if !first && m.fast is .Some((fast, half_in)) && omni_vision_aligned4(n, d, d) {
+        omni_vision_cast4(fast, e, m.tmp, half_in, n * d)?
+        for (pair, dst) in [(w.q, m.q), (w.k, m.k), (w.v, m.v)] {
+            omni_vision_product4(fast, e, half_in, m.weights, pair.weight, m.weights, pair.bias, m.x, dst, n, d, d, 0)?
+        }
+    } else {
+        omni_vision_linear3(m, e, m.tmp, w.q, m.x, m.q, n, d, d, 0)?
+        omni_vision_linear3(m, e, m.tmp, w.k, m.x, m.k, n, d, d, 0)?
+        omni_vision_linear3(m, e, m.tmp, w.v, m.x, m.v, n, d, d, 0)?
+    }
     e.barrier()
     let (pipeline, extent) = if windowed { (m.window_attention, m.shape.width) } else { (m.attention, n) }
     e.pipeline(pipeline)
@@ -346,6 +491,24 @@ priv fn omni_vision_merge(m: OmniVisionMetal, e: MetalEnc, src: MetalBuf, width:
     e.dispatch((m.shape.d + 127) / 128, n / 4, 1, 128, 1, 1)?
 }
 
+// When both projections qualify, store the GELU result directly in the
+// first half of hidden. The next product reads it without a round-trip via
+// float and without a second cast dispatch. Metal 3 always uses full hidden.
+priv fn omni_vision_mlp(m: OmniVisionMetal, e: MetalEnc, w: OmniVisionMlp, src: MetalBuf, dst: MetalBuf,
+                        n: u32, inner: u32, hidden: u32, cols: u32, activation: u32, mode: u32) needs { MetalSystem } fails { MetalError } {
+    omni_vision_norm(m, e, src, w.norm, n, inner)?
+    e.barrier()
+    if m.fast is .Some((fast, half_in)) && omni_vision_aligned4(n, inner, hidden) && omni_vision_aligned4(n, hidden, cols) {
+        omni_vision_linear4(fast, e, m.tmp, half_in, m.weights, w.up.weight, m.weights, w.up.bias, m.k, m.hidden, n, inner, hidden, activation + 8)?
+        e.barrier()
+        omni_vision_product4(fast, e, m.hidden, m.weights, w.down.weight, m.weights, w.down.bias, m.k, dst, n, hidden, cols, mode)?
+    } else {
+        omni_vision_linear3(m, e, m.tmp, w.up, m.k, m.hidden, n, inner, hidden, activation)?
+        e.barrier()
+        omni_vision_linear3(m, e, m.hidden, w.down, m.k, dst, n, hidden, cols, mode)?
+    }
+}
+
 priv fn omni_vision_dispatch(m: OmniVisionMetal, e: MetalEnc, channels: u32) needs { MetalSystem } fails { MetalError } {
     let s = m.shape
     let n = s.width * s.height
@@ -361,25 +524,16 @@ priv fn omni_vision_dispatch(m: OmniVisionMetal, e: MetalEnc, channels: u32) nee
     e.barrier()
     for i in 0u32..s.blocks {
         let block = m.params.blocks[i.to_u64()]
-        omni_vision_attention(m, e, block.attention, n, false)?
-        omni_vision_norm(m, e, m.x, block.mlp.norm, n, d)?
-        e.barrier()
-        omni_vision_linear(m, e, m.tmp, block.mlp.up, m.x, m.hidden, n, d, s.ff, 1)?
-        e.barrier()
-        omni_vision_linear(m, e, m.hidden, block.mlp.down, m.k, m.x, n, s.ff, d, 2)?
+        omni_vision_attention(m, e, block.attention, n, false, i == 0)?
+        omni_vision_mlp(m, e, block.mlp, m.x, m.x, n, d, s.ff, d, 1, 2)?
         e.barrier()
         // The index is inclusive: block 6 still sees the full 32x32 raster.
         if i == s.split {
-            omni_vision_attention(m, e, m.params.merger.attention, n, true)?
+            omni_vision_attention(m, e, m.params.merger.attention, n, true, false)?
             omni_vision_merge(m, e, m.x, s.width, n)?
             e.barrier()
             n /= 4
-            let ds = m.params.merger.mlp
-            omni_vision_norm(m, e, m.q, ds.norm, n, 4 * d)?
-            e.barrier()
-            omni_vision_linear(m, e, m.tmp, ds.up, m.k, m.hidden, n, 4 * d, 4 * s.ff, 1)?
-            e.barrier()
-            omni_vision_linear(m, e, m.hidden, ds.down, m.k, m.x, n, 4 * s.ff, d, 3)?
+            omni_vision_mlp(m, e, m.params.merger.mlp, m.q, m.x, n, 4 * d, 4 * s.ff, d, 1, 3)?
             e.barrier()
         }
     }
@@ -388,12 +542,19 @@ priv fn omni_vision_dispatch(m: OmniVisionMetal, e: MetalEnc, channels: u32) nee
     omni_vision_merge(m, e, m.tmp, s.width / 2, n)?
     e.barrier()
     n /= 4
-    let mm = m.params.projector
-    omni_vision_norm(m, e, m.q, mm.norm, n, 4 * d)?
-    e.barrier()
-    omni_vision_linear(m, e, m.tmp, mm.up, m.x, m.hidden, n, 4 * d, 4 * d, 4)?
-    e.barrier()
-    omni_vision_linear(m, e, m.hidden, mm.down, m.x, m.output, n, 4 * d, s.out, 0)?
+    omni_vision_mlp(m, e, m.params.projector, m.q, m.output, n, 4 * d, 4 * d, s.out, 4, 0)?
+}
+
+priv fn omni_vision_submit(mut m: OmniVisionMetal, channels: u32) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let e = m.gpu.begin()?
+    omni_vision_dispatch(m, e, channels)?
+    e.commit()
+    let _ = e.wait()?
+    m.output.read_f32(0, mut m.readback)?
+    // Half overflow does not fail a Metal command. Never publish a nonfinite row.
+    for value in m.readback {
+        if !value.is_finite() { fail MetalError { message: "Nonfinite vision embedding" } }
+    }
 }
 
 /// Packed RGB (3) or BGRA (4). Returns a borrowed, token-major 64x2048 F32
@@ -405,10 +566,12 @@ pub fn OmniVisionMetal.omni_vision_encode(mut m: OmniVisionMetal, pixels: [u8], 
         fail MetalError { message: "Invalid packed vision frame" }
     }
     m.pixels.write(0, pixels)?
-    let e = m.gpu.begin()?
-    omni_vision_dispatch(m, e, channels)?
-    e.commit()
-    let _ = e.wait()?
-    m.output.read_f32(0, mut m.readback)?
+    // A failed encoder has been discarded or reached terminal completion.
+    // Restart from the uploaded pixels, never from partial residuals.
+    omni_vision_submit(mut m, channels) catch { MetalError { message } => {
+        if !m.uses_metal4() { fail MetalError { message } }
+        m.fast = .None
+        omni_vision_submit(mut m, channels)?
+    } }
     m.readback[0..m.readback.len()]
 }

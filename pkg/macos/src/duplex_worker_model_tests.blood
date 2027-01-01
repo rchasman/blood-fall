@@ -295,6 +295,167 @@ priv fn duplex_worker_assert_erased(b: MetalBuf) needs { MetalSystem } fails { M
     for x in bytes { assert x == 0 }
 }
 
+test "duplex_worker speech capture admits at most 64 complete rows and rejects private or structured output" {
+    let lease = DuplexWorkerSpeech {}
+    defer lease.revoke()
+    assert !lease.capture(1, .None)
+    assert !lease.capture(1, .Some(Vec.filled(2047, 1.0f32)))
+    assert !lease.capture(1, .Some(Vec.filled(2049, 1.0f32)))
+    for i in 0u32..64 { assert lease.capture(i, .Some(Vec.filled(2048, i.to_f32()))) }
+    assert !lease.capture(64, .Some(Vec.filled(2048, 1.0f32)))
+    assert lease.tokens.len() == 64 && lease.rows.len() == 64 * 2048 && lease.rows[63 * 2048] == 63.0f32
+    lease.revoke()
+    for raw in ["<think>secret</think>Ok", "<|im_start|>", "<tool_call>{\"name\":\"run\",\"arguments\":{}}</tool_call>",
+            "<tool_call>broken", "{\"arguments\":{}}", "   "] {
+        assert lease.capture(1, .Some(Vec.filled(2048, 1.0f32)))
+        lease.seal(2, 7, 8, raw, fall.core.duplex_proposal_parse(raw))
+        assert lease.proposal_seq == 0 && lease.tokens.is_empty() && lease.rows.is_empty()
+    }
+}
+
+test "duplex_worker speech leases serialize bounded signed PCM once and erase delivered samples" {
+    let lease = DuplexWorkerSpeech {}
+    defer lease.revoke()
+    let samples = Vec.filled(24001, 1.0f32)
+    samples[0] = -1.0f32
+    samples[24000] = 0.0f32
+    assert lease.start(2, 7, 33, samples)? == 2
+    let wrong = try lease.take_chunk(34, 0)
+    let skipped = try lease.take_chunk(33, 1)
+    assert wrong is .Err(_) && skipped is .Err(_)
+    let first = lease.take_chunk(33, 0)?
+    defer std.mem.volatile_zero_slice(mut first)
+    assert first.len() == 48000 && first[0] == 1 && first[1] == 128 && first[2] == 255 && first[3] == 127
+    for i in 0u64..48000 { assert lease.pcm[i] == 0 }
+    let duplicate = try lease.take_chunk(33, 0)
+    assert duplicate is .Err(_)
+    assert lease.take_chunk(33, 1)? == [0u8, 0]
+    assert lease.utterance_id == 0 && lease.pcm.is_empty()
+    let expired = try lease.take_chunk(33, 1)
+    assert expired is .Err(_)
+    let invalid = try lease.start(2, 7, 34, [1.0f32, std.f32.from_bits(0x7f800000)])
+    assert invalid is .Err(_) && lease.pcm.is_empty() && lease.utterance_id == 0
+}
+
+priv fn duplex_worker_capture_fixture(mut lease: DuplexWorkerSpeech, generation: u64, epoch: u64, turn: u64) {
+    assert lease.capture(1, .Some(Vec.filled(2048, 1.0f32)))
+    lease.seal(generation, epoch, turn, "Hi", fall.core.duplex_proposal_parse("Hi"))
+    assert lease.slot_generation == generation && lease.privacy_epoch == epoch && lease.proposal_seq == turn
+    assert lease.tokens == [1u32] && lease.rows.len() == 2048 && lease.rows[2047] == 1.0f32
+}
+
+priv fn duplex_worker_assert_revoked(lease: DuplexWorkerSpeech) {
+    assert lease.slot_generation == 0 && lease.privacy_epoch == 0 && lease.proposal_seq == 0
+    assert lease.tokens.is_empty() && lease.rows.is_empty() && lease.pcm.is_empty()
+}
+
+test "duplex_worker speech IPC rejects stale keys and retires PCM on cancel, interruption and final delivery" {
+    provide { std.Unsafe } { provide { std.sys.Host, MetalSystem, CoreSysApi } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move temp)?
+        let s = duplex_worker_raw_fixture(temp.join("lease.gguf")?)?
+        defer s.release()?
+        let _ = s.handle(duplex_worker_raw_step(1, [0], 1))?
+        let raw = try s.handle(.SpeechBegin { slot_generation: 2, privacy_epoch: 7, seq: 2, turn_seq: 1, utterance_id: 10 })
+        assert raw is .Err(_) && s.backbone.state.pos == 2
+        assert s.lease.start(2, 7, 11, [1.0f32])? == 1
+        let stale = try s.handle(.SpeechNext { slot_generation: 2, privacy_epoch: 6, seq: 3, utterance_id: 11, chunk_index: 0 })
+        assert stale is .Err(_) && s.lease.pcm.is_empty()
+        assert s.lease.start(2, 7, 12, [1.0f32])? == 1
+        assert s.handle(.SpeechCancel { slot_generation: 2, privacy_epoch: 7, seq: 4, utterance_id: 12 })? == .SpeechCancelled { seq: 4, utterance_id: 12 }
+        let cancelled = try s.handle(.SpeechNext { slot_generation: 2, privacy_epoch: 7, seq: 5, utterance_id: 12, chunk_index: 0 })
+        assert cancelled is .Err(_) && s.lease.pcm.is_empty()
+        assert s.lease.start(2, 7, 13, [1.0f32])? == 1
+        let _ = s.handle(.CreateCheckpoint { slot_generation: 2, privacy_epoch: 7, seq: 6, checkpoint_id: 1 })?
+        assert s.lease.pcm.is_empty()
+        assert s.lease.start(2, 7, 14, [1.0f32])? == 1
+        assert s.handle(.SpeechNext { slot_generation: 2, privacy_epoch: 7, seq: 7, utterance_id: 14, chunk_index: 0 })? ==
+            .SpeechChunk { slot_generation: 2, privacy_epoch: 7, seq: 7, utterance_id: 14, chunk_index: 0, is_final: true, pcm_s16le: [255, 127] }
+        assert s.lease.pcm.is_empty() && s.backbone.state.pos == 2
+        assert s.lease.start(2, 7, 15, [1.0f32])? == 1
+        let _ = s.handle(duplex_worker_raw_step(8, [0], 1))?
+        duplex_worker_assert_revoked(s.lease)
+        duplex_worker_capture_fixture(mut s.lease, 2, 7, 8)
+        let _ = s.handle(.RestoreCheckpoint { slot_generation: 2, privacy_epoch: 7, seq: 9, checkpoint_id: 1 })?
+        duplex_worker_assert_revoked(s.lease)
+        assert s.backbone.state.pos == 2
+        duplex_worker_capture_fixture(mut s.lease, 2, 7, 9)
+        let _ = s.handle(.ResetSession { slot_generation: 2, privacy_epoch: 7, seq: 10 })?
+        duplex_worker_assert_revoked(s.lease)
+        assert s.backbone.state.pos == 0
+        duplex_worker_capture_fixture(mut s.lease, 2, 7, 10)
+        let _ = s.handle(.PurgePrivacy { privacy_epoch: 8, seq: 11 })?
+        duplex_worker_assert_revoked(s.lease)
+        assert s.generation == 3 && s.privacy_epoch == 8
+        // Current request keys must not authorize an earlier generation's rows,
+        // even if the turn number matches and only one lease tag is stale.
+        for seq in 12u64..14 {
+            let generation = if seq == 12 { 2u64 } else { 3u64 }
+            let epoch = if seq == 12 { 8u64 } else { 7u64 }
+            duplex_worker_capture_fixture(mut s.lease, generation, epoch, 10)
+            let blocked = try {
+                let _ = s.handle(.SpeechBegin { slot_generation: 3, privacy_epoch: 8, seq, turn_seq: 10, utterance_id: 16 })?
+                false
+            } catch { MetalError { message } => message == "Stale duplex speech lease" }
+            assert blocked
+            duplex_worker_assert_revoked(s.lease)
+        }
+    } }
+}
+
+test "duplex_worker optional speech failure preserves text and privacy purge wipes every speech queue" {
+    provide { std.Unsafe } { provide { std.sys.Host, MetalSystem, CoreSysApi } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move temp)?
+        let s = duplex_worker_raw_fixture(temp.join("speech-backbone.gguf")?)?
+        defer s.release()?
+        assert !s.try_load_speech("", "")
+        assert !s.try_load_speech(temp.join("missing.gguf")?, temp.path())
+        assert s.handle(duplex_worker_raw_step(1, [0], 1))? is .Base(.SlotProposal { context_tokens: 2, .. })
+        std.sys.Fs.write(temp.join("tts.gguf")?, omni_tts_fixture().bytes)?
+        std.sys.Fs.write(temp.join("projector.gguf")?, omni_tts_fixture_projector().bytes)?
+        std.sys.Fs.write(temp.join("flow_matching.gguf")?, omni_flow_fixture(false).bytes)?
+        std.sys.Fs.write(temp.join("causal_hift.gguf")?, omni_vocoder_fixture().bytes)?
+        let _ = omni_conformer_fixture(temp.path())?
+        let speech = omni_speech_fixture_open(temp.path())?
+        let markers = [speech.hift.scratch[0], speech.flow.scratch[0], speech.conformer.scratch[0], speech.tts.scratch[0]]
+        s.speech = .Some(move speech)
+        duplex_worker_model_test_tokenizer(mut s, [])?
+        assert s.handle(.StepSlot { slot_generation: 2, privacy_epoch: 7, seq: 2, prompt_tokens: [0], max_new_tokens: 1 })? is .Base(.SlotProposal { text: "\"", .. })
+        // Synthetic backbone rows are only 256 wide. They must not be leased.
+        assert s.lease.proposal_seq == 0 && s.lease.tokens.is_empty() && s.lease.rows.is_empty()
+        // The tiny TTS fixture expects 64-wide input, forcing an actual clean
+        // synthesis error after the worker has accepted a full-width prefix.
+        duplex_worker_capture_fixture(mut s.lease, 2, 7, 2)
+        let pos = s.backbone.state.pos
+        let rng = s.backbone.state.rng_state
+        let rejected = try {
+            let _ = s.handle(.SpeechBegin { slot_generation: 2, privacy_epoch: 7, seq: 3, turn_seq: 2, utterance_id: 1 })?
+            false
+        } catch { MetalError { message } => message == "Invalid TTS text ID or hidden width" }
+        assert rejected
+        assert !s.backbone.state.purge_pending && s.backbone.state.pos == pos && s.backbone.state.rng_state == rng
+        assert s.lease.proposal_seq == 0 && s.lease.tokens.is_empty() && s.lease.rows.is_empty()
+        assert s.handle(.StepSlot { slot_generation: 2, privacy_epoch: 7, seq: 4, prompt_tokens: [0], max_new_tokens: 1 })? is .Base(.SlotProposal { context_tokens: 6, .. })
+        for b in markers { b.write(0, [165u8])? }
+        assert s.lease.start(2, 7, 2, [0.5f32])? == 1
+        assert s.handle(.PurgePrivacy { privacy_epoch: 8, seq: 5 })? == .Base(.PurgeAck { privacy_epoch: 8, seq: 5 })
+        assert s.lease.pcm.is_empty()
+        assert s.lease.proposal_seq == 0 && s.lease.tokens.is_empty() && s.lease.rows.is_empty()
+        for b in markers { duplex_worker_assert_erased(b)? }
+        // A failed speech fence must withhold the session-wide acknowledgement.
+        let .Some(fault) = move std.mem.take(mut s.speech) else { fail NotFound {} }
+        fault.tts.scratch.push(fault.tts.weights)
+        s.speech = .Some(move fault)
+        let failed = try s.handle(.PurgePrivacy { privacy_epoch: 9, seq: 6 })
+        let .Some(repaired) = move std.mem.take(mut s.speech) else { fail NotFound {} }
+        let _ = repaired.tts.scratch.pop()?
+        s.speech = .Some(move repaired)
+        assert failed is .Err(_) && s.privacy_epoch == 8 && s.backbone.state.purge_pending
+        assert s.handle(.PurgePrivacy { privacy_epoch: 9, seq: 7 })? == .Base(.PurgeAck { privacy_epoch: 9, seq: 7 })
+    } }
+}
+
 test "duplex_worker_model elapsed budget returns the committed partial proposal and leaves the slot live" {
     provide { std.Unsafe } { provide { std.sys.Host, MetalSystem, CoreSysApi } {
         let temp = std.r#test.TempDir.new()?
