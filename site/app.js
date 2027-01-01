@@ -694,15 +694,13 @@ function initPage() {
     const outEl = byId('wf-out');
     const runBtn = byId('wf-run');
     const resumeBtn = byId('wf-resume');
-    const switchBtn = byId('wf-switch');
+    const brainBtns = [...document.querySelectorAll('#multistep [data-brain]')];
     const hijackBtn = byId('wf-hijack');
     if (brainEl && runBtn) {
       const brains = [
-        'LOCAL · Qwen4-35B',
-        'HYBRID · Qwen4 + Gemini',
-        'CLOUD · Claude Opus',
-        'CLOUD · GPT-6.3',
-        'LOCAL · Ollama / LM Studio',
+        { label: 'ALL-LOCAL · 0 cloud', note: 'all-local offline (Qwen4-35B oMLX) · 0 bytes leave your Mac · preferences.json local' },
+        { label: 'HYBRID · local + frontier', note: 'hybrid mode · local fast path + frontier planner for hard tasks · memory stays on your Mac' },
+        { label: 'BYOB · Claude / Gemini / GPT', note: 'any brain (Claude, Gemini, GPT, OpenRouter, Ollama) · swap models anytime, keep 100% of your memory' },
       ];
       const stepCounts = [11, 27, 36, 48, 54];
       const notes = [
@@ -758,16 +756,20 @@ function initPage() {
         resumeBtn.hidden = true;
         advance(3);
       };
-      switchBtn.onclick = () => {
-        opt.brainIdx = (opt.brainIdx + 1) % brains.length;
-        opt.swapAt = performance.now();
-        brainEl.textContent = brains[opt.brainIdx];
-        brainEl.classList.add('flash');
-        memEl.classList.add('flash');
-        setTimeout(() => { brainEl.classList.remove('flash'); memEl.classList.remove('flash'); }, 650);
-        report(outEl, `switched to ${brains[opt.brainIdx]} · preferences.json & session.json stayed on your Mac`);
-        wfSim(650);
-      };
+      for (const btn of brainBtns) {
+        btn.onclick = () => {
+          const idx = Number(btn.dataset.brain);
+          opt.brainIdx = idx;
+          opt.swapAt = performance.now();
+          brainEl.textContent = brains[idx].label;
+          brainEl.classList.add('flash');
+          memEl.classList.add('flash');
+          setTimeout(() => { brainEl.classList.remove('flash'); memEl.classList.remove('flash'); }, 650);
+          for (const b of brainBtns) b.setAttribute('aria-pressed', String(b === btn));
+          report(outEl, brains[idx].note);
+          wfSim(650);
+        };
+      }
       hijackBtn.onclick = () => {
         clearTimeout(timer);
         if (opt.step < 0 || opt.step > 4) opt.step = 1;
