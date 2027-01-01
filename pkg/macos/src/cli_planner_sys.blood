@@ -1,0 +1,129 @@
+namespace fall.macos
+
+priv struct CliJob { child: std.sys.IoChild, dir: str }
+
+// Finder normally supplies only the system PATH. Resolve the executable and its
+// interpreter from the same absolute directories, without importing shell startup files.
+priv fn cli_command(binary: str) -> Option<std.sys.Command> needs { std.sys.Env, std.sys.Fs } {
+    let dirs: Vec<str> = []
+    for path in (std.sys.Env.var("PATH") ?? "").split(":") {
+        if path.starts_with("/") { dirs.push(path.clone()) }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && home.starts_with("/") && !home.contains(":") {
+        for suffix in [".local/bin", ".bun/bin", ".npm-global/bin"] { dirs.push("$home/$suffix") }
+    }
+    for path in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] { dirs.push(path.clone()) }
+    let program = ""
+    for dir in dirs {
+        if std.sys.which("$dir/$binary", .BinaryOnly) is .Some(path) { program = move path; break }
+    }
+    if program.is_empty() { return .None }
+    // Do not inherit API keys, arbitrary hooks or the agent's own environment.
+    let vars: Vec<str> = ["NO_COLOR=1", r#"OPENCODE_CONFIG_CONTENT={"permission":{"*":"deny"}}"#]
+    vars.push("PATH=${std.text.join(dirs, ":")}")
+    for name in ["HOME", "USER", "LANG", "TMPDIR", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME"] {
+        if std.sys.Env.var(name) is .Some(value) { vars.push("$name=$value") }
+    }
+    let cmd = std.sys.command(program)
+    cmd.env = .Some(move vars)
+    .Some(move cmd)
+}
+
+priv fn cli_write_private(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600) ?? return false
+    let written = try std.sys.Fs.write_all(fd, bytes)
+    std.sys.Fs.close(move fd) ?? return false
+    written.is_ok()
+}
+
+priv fn launch_cli(id: str, model: str, messages: Vec<fall.core.ModelMessage>, dir: str) -> Result<u64, str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let system = ""
+    let turn = ""
+    let frame: Option<u64> = .None
+    for i in 0..messages.len() {
+        let msg = messages[i]
+        if msg.role == "system" { system.push(msg.text); continue }
+        turn.push("${msg.role}: ${msg.text}\n")
+        if msg.role == "user" { frame = if msg.jpeg.is_empty() { .None } else { .Some(i) } }
+    }
+    let image = ""
+    if id != "claude-cli" && frame is .Some(i) {
+        image = "$dir/screen.jpg"
+        if !cli_write_private(image, messages[i].jpeg) { return .Err("Cannot prepare CLI screenshot") }
+    }
+    let plan = fall.core.cli_plan(id, model, fall.core.CliTurn { system, text: move turn, image }) ?? return .Err("Unknown CLI provider")
+    let cli = cli_command(plan.program) ?? return .Err("Install ${plan.program} and sign in first")
+    // Avoid a blocking write to a slow child. Only the fixed redirect is shell syntax.
+    if !cli_write_private("$dir/input", plan.input) { return .Err("Cannot prepare CLI input") }
+    let cmd = std.sys.command("/bin/sh")
+    cmd.cwd = dir.clone()
+    cmd.env = move cli.env
+    cmd.args = ["-c", r#"exec "$@" < input"#, "brain", move cli.program]
+    for arg in plan.args { cmd.args.push(arg.clone()) }
+    cmd.timeout_ns = 90_000_000_000
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stderr = .Null
+    let child = std.sys.spawn_io(cmd, options) ?? return .Err("Cannot start ${plan.program}")
+    match std.hot.try_box_new_shared(CliJob { child, dir: dir.clone() }) {
+        .Ok(handle) => .Ok(handle),
+        .Err(job) => { let CliJob { child, dir: _ } = move job; child.abort(); .Err("Cannot allocate CLI stream") },
+    }
+}
+
+priv fn remove_cli_workspace(dir: str) needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Fs.remove_tree(dir) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("Cannot remove private CLI workspace"),
+    }
+}
+
+priv fn start_cli(id: str, model: str, messages: Vec<fall.core.ModelMessage>) -> Result<u64, str> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, PrefsFiles } {
+    let home = std.sys.Env.var("HOME") ?? return .Err("HOME is not set")
+    if !home.starts_with("/") || !secure_parent(home) { return .Err("Unsafe CLI home directory") }
+    let root = home.clone()
+    for part in ["Library", "Caches", "blood-fall", "cli-planner"] {
+        root.push("/$part")
+        if !secure_directory(root) { return .Err("Cannot create private CLI cache") }
+        let info = std.sys.Fs.lstat(root) ?? return .Err("Cannot inspect CLI cache")
+        if (info.mode & 0o022) != 0 || (part == "cli-planner" && (info.mode & 0o777) != 0o700) {
+            return .Err("Unsafe CLI cache permissions")
+        }
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed("brain")
+    let dir = "$root/$pid-$nonce"
+    std.sys.Fs.create_dir_mode(dir, 0o700) ?? return .Err("Cannot create private CLI workspace")
+    let result = launch_cli(id, model, messages, dir)
+    if result.is_err() { remove_cli_workspace(dir) }
+    result
+}
+
+priv fn cancel_cli(id: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    loop {
+        match std.hot.try_box_lease<CliJob>(id, std.hot.box_key<CliJob>()) {
+            .Invalid => return,
+            .Busy => continue,
+            .Claimed(pair) => {
+                let (lease, job) = move pair
+                std.hot.box_retire(move lease)
+                let CliJob { child, dir } = move job
+                child.abort()
+                remove_cli_workspace(dir)
+                return
+            },
+        }
+    }
+}
+
+priv fn poll_cli(id: u64, wait_ns: u64) -> Result<Option<str>, str> needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let .Claimed(pair) = std.hot.try_box_lease<CliJob>(id, std.hot.box_key<CliJob>()) else { return .Err("Inactive CLI stream") }
+    let (lease, job) = move pair
+    let ready = try job.child.wait_within(wait_ns)
+    if ready is .Ok(.None) { std.hot.box_restore(move lease, move job); return .Ok(.None) }
+    std.hot.box_retire(move lease)
+    let CliJob { child, dir } = move job
+    defer { remove_cli_workspace(dir) }
+    if ready.is_err() { child.abort(); return .Err("CLI timed out or stopped responding") }
+    let out = child.close() ?? return .Err("Cannot read CLI output")
+    if !(out.status is .Code { code: 0 }) { return .Err("CLI failed. Check your login and model with the selected CLI.") }
+    .Ok(.Some(fall.core.cli_response(out.stdout)?))
+}

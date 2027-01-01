@@ -294,14 +294,18 @@ In the menu bar, open **Brain: `<model>`** and choose **Configure Brain...**. Se
 
 Enter the fast model, planner model and API key if required. **Test Connection** sends a short text prompt to the fast model and a synthetic JPEG to the planner. It does not capture your screen or save your changes. Choose **Save** to switch providers without restarting the HUD. A running task keeps its original settings. The next task uses the saved settings, including changes made from the CLI. If you switch from local to cloud, earlier conversation can go to the new provider.
 
+To use an existing Claude Pro/Max, ChatGPT Plus/Pro or OpenCode login, sign in with the corresponding CLI first. Choose `claude-cli`, `codex-cli` or `opencode-cli` without a separate API key. Leave the model unset to use the CLI default. These clients can send turn text to their providers. Codex and OpenCode also receive the latest screenshot when available. Claude Code runs text-only. The CLI's own retention and usage limits apply.
+
 ```bash
+blood-fall brain discover
+blood-fall brain set --provider claude-cli
 blood-fall brain show
 pbpaste | blood-fall brain set --provider ai-gateway --model google/gemini-4-neon-fast --api-key-stdin
 blood-fall run "Find Export" --provider openai --model gpt-6-luna-fast --planner gpt-6.2-sol-fast --mode guide
 blood-fall brain reset
 ```
 
-`brain show` and `status` display the provider, protocol, URL origin, model IDs and key source. Use `--api-key-stdin` to keep the key out of shell history. Saved settings and keys are in `~/.config/blood-fall/brain.json` (mode `0600`). The `run` flags apply to one task. `brain reset` removes the saved file and restores environment defaults. Use it to clear a corrupt file.
+`brain show` and `status` display the provider, protocol, URL origin, model IDs and key source. Use `--api-key-stdin` to keep the key out of shell history. Settings are in `~/.config/blood-fall/brain.json` (mode `0600`). New keys go to macOS Keychain under `sh.bloodfall.api-key`. Provider environment keys take precedence over Keychain, then legacy keys in the file. Re-enter a legacy key to migrate it. Use `brain set --provider ID --clear-key` to remove a stored key before resetting settings. Reset alone keeps Keychain entries. The `run` flags apply to one task. `brain reset` removes the saved file and restores environment defaults. Use it to clear a corrupt file.
 
 **Release note:** Plain HTTP is restricted to loopback (`127.0.0.1`, `localhost`, `::1`). Remote endpoints require HTTPS.
 
