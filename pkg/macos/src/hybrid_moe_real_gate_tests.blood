@@ -198,69 +198,65 @@ priv fn HybridMoeGateHeader.tensor(mut f: HybridMoeGateHeader, name: str, dtype:
     f.offset += bytes
 }
 
-// A fixed worker transcript, not another implementation of duplex_slot_step.
-// The controller is optional only because fall.core currently seals construction.
+// Count worker operations independently so a sequence reset cannot go unnoticed.
 priv struct HybridMoeGateTrace {
-    controller: Vec<fall.core.DuplexSlot>
+    slot: fall.core.DuplexSlot
     wire: u64 = 0
-    epoch: u64 = 1
 }
 
-priv fn HybridMoeGateTrace.expect(mut t: HybridMoeGateTrace, event: fall.core.DuplexSlotEvent, expected: fall.core.DuplexSlotEffect) {
-    if !t.controller.is_empty() { assert fall.core.duplex_slot_step(mut t.controller[0], event) == expected }
-}
-
-priv fn HybridMoeGateTrace.complete(mut t: HybridMoeGateTrace, metal: HybridMoeBackboneState, expected: fall.core.DuplexSlotEffect) {
-    assert metal.pos == metal.kv_len(3) && metal.privacy_epoch == t.epoch
-    let event = fall.core.DuplexSlotEvent.Completed { slot_generation: t.epoch, seq: t.wire, context_tokens: metal.pos, taint: .Clean }
-    t.expect(event, expected)
+priv fn HybridMoeGateTrace.run(mut t: HybridMoeGateTrace, effect: fall.core.DuplexSlotEffect, phase: fall.core.DuplexSlotPhase, generation: u64) {
+    t.wire += 1
+    assert effect == .Run { phase, slot_generation: generation, seq: t.wire }
+    assert t.slot.phase == phase && t.slot.slot_generation == generation && t.slot.seq == t.wire
 }
 
 priv fn HybridMoeGateTrace.capture(mut t: HybridMoeGateTrace, mut metal: HybridMoeBackboneState, turn: u64) needs { MetalSystem } fails { MetalError } {
-    let saved = metal.checkpoint(turn, t.epoch)?
+    let saved = metal.checkpoint(t.slot.revision, t.slot.privacy_epoch)?
     assert saved == turn
-    let event = fall.core.DuplexSlotEvent.Checkpoint { slot_generation: t.epoch, after_seq: t.wire,
-        privacy_epoch: t.epoch, checkpoint_id: saved, heard_ms_mark: turn * 100,
+    let event = fall.core.DuplexSlotEvent.Checkpoint { slot_generation: t.slot.slot_generation, after_seq: t.slot.last_seq,
+        privacy_epoch: metal.privacy_epoch, checkpoint_id: saved, heard_ms_mark: turn * 100,
         retained_suffix_start: metal.pos - std.num.min(2u64, metal.pos) }
+    let effect = fall.core.duplex_slot_step(mut t.slot, event)
     // First epoch pins 1. Restoring 11 retires 12/13; replay retires 14..16.
     // Later epochs have no clean prefix and use four ordinary FIFO slots.
     let drop = if (turn >= 5 && turn <= 13) || (turn >= 20 && turn <= 25) { turn - 3 }
         else if turn == 16 { 11u64 }
         else if (turn >= 30 && turn <= 40) || turn >= 45 { turn - 4 }
         else { 0u64 }
-    if drop == 0 { t.expect(event, .Accepted) }
-    else {
-        t.expect(event, .DropCheckpoint { checkpoint_id: drop })
-        assert metal.checkpoint_label(drop) == .Some(drop)
-        assert metal.drop_checkpoint(drop) && !metal.restore(drop, t.epoch)?
-    }
+    if effect is .DropCheckpoint { checkpoint_id } {
+        assert checkpoint_id == drop && metal.checkpoint_label(checkpoint_id) == .Some(drop)
+        assert metal.drop_checkpoint(checkpoint_id) && !metal.restore(checkpoint_id, metal.privacy_epoch)?
+        assert fall.core.duplex_slot_checkpoint(t.slot, checkpoint_id) == .None
+    } else { assert effect == .Accepted && drop == 0 }
     let live = 0u64
     for snapshot in metal.ring {
         if snapshot.id == 0 { continue }
-        if !t.controller.is_empty() {
-            let cp = fall.core.duplex_slot_checkpoint(t.controller[0], snapshot.id) ?? fail MetalError { message: "Orphaned Metal checkpoint" }
-            assert cp.token_pos == snapshot.pos && cp.revision == snapshot.label_rev && cp.privacy_epoch == snapshot.privacy_epoch
-        }
+        let cp = fall.core.duplex_slot_checkpoint(t.slot, snapshot.id) ?? fail MetalError { message: "Orphaned Metal checkpoint" }
+        assert cp.token_pos == snapshot.pos && cp.revision == snapshot.label_rev && cp.privacy_epoch == snapshot.privacy_epoch
+        assert cp.heard_ms_mark == snapshot.label_rev * 100 && cp.slot_generation == t.slot.slot_generation
+        if snapshot.id == saved { assert cp.taint == t.slot.taint }
         live += 1
     }
-    assert live <= 4 && metal.checkpoint_label(turn) == .Some(turn)
-    if !t.controller.is_empty() { assert live == fall.core.duplex_slot_count(t.controller[0]) }
+    assert live <= 4 && live == fall.core.duplex_slot_count(t.slot) && metal.checkpoint_label(turn) == .Some(turn)
+    if turn <= 25 {
+        let prefix = fall.core.duplex_slot_checkpoint(t.slot, 1) ?? fail MetalError { message: "Lost clean prefix" }
+        assert prefix.taint == .Clean && prefix.token_pos == 11 && metal.checkpoint_label(1) == .Some(1)
+    }
 }
 
 priv fn HybridMoeGateTrace.purge(mut t: HybridMoeGateTrace, mut metal: HybridMoeBackboneState, mut history: Vec<u32>, prior: u64) needs { MetalSystem, std.Unsafe } fails { MetalError } {
-    let generation = t.epoch
+    let generation = t.slot.slot_generation
     let seq = t.wire
-    let epoch = generation + 1
+    let epoch = metal.privacy_epoch + 1
     assert metal.checkpoint_label(prior) == .Some(prior) && history.len() == metal.pos
-    t.expect(.PrivacyAdvanced { privacy_epoch: epoch, deadline_ms: 1000 }, .PurgeWorker { privacy_epoch: epoch })
+    let effect = fall.core.duplex_slot_step(mut t.slot, .PrivacyAdvanced { privacy_epoch: epoch, deadline_ms: 1000 })
+    let .PurgeWorker { privacy_epoch } = effect else { fail MetalError { message: "Expected purge fence" } }
     t.wire += 1
-    t.epoch = epoch
-    for slot in t.controller {
-        assert slot.slot_generation == epoch && slot.seq == 0 && slot.last_seq == seq + 1
-        assert fall.core.duplex_slot_count(slot) == 0 && slot.context_tokens == 0 && slot.revision == 0
-    }
-    t.expect(.PurgeAcked { privacy_epoch: epoch - 1 }, .Ignored)
-    t.expect(.Completed { slot_generation: generation, seq, context_tokens: 99, taint: .PrivateBlocked }, .Ignored)
+    assert privacy_epoch == epoch && t.slot.privacy_epoch == epoch && t.slot.phase == .Purging
+    assert t.slot.slot_generation == generation + 1 && t.slot.seq == 0 && t.slot.last_seq == t.wire
+    assert fall.core.duplex_slot_count(t.slot) == 0 && t.slot.context_tokens == 0 && t.slot.revision == 0
+    assert fall.core.duplex_slot_step(mut t.slot, .PurgeAcked { privacy_epoch: epoch - 1 }) == .Ignored
+    assert fall.core.duplex_slot_step(mut t.slot, .Completed { slot_generation: generation, seq, context_tokens: 99, taint: .PrivateBlocked }) == .Ignored
     // Seed both the live CPU sampler and the GPU allocations before the
     // worker fence. Audit the actual saved CPU metadata, not just lookup.
     metal.rng_state = 0xa5a5a5a5a5a5a5a5u64
@@ -272,7 +268,7 @@ priv fn HybridMoeGateTrace.purge(mut t: HybridMoeGateTrace, mut metal: HybridMoe
         buf.write(0, poison)?
         assert hybrid_moe_read(buf)? == poison
     }
-    metal.purge_privacy(epoch)?
+    metal.purge_privacy(privacy_epoch)?
     for i in 0..history.len() { history[i] = 0 }
     assert history == Vec.filled(history.len(), 0u32)
     history.truncate(0)
@@ -282,8 +278,8 @@ priv fn HybridMoeGateTrace.purge(mut t: HybridMoeGateTrace, mut metal: HybridMoe
         assert snapshot.pos == 0 && snapshot.committed_len == 0 && snapshot.rng_state == 0
     }
     assert !metal.restore(prior, epoch - 1)? && !metal.restore(prior, epoch)?
-    t.expect(.PurgeAcked { privacy_epoch: epoch }, .Accepted)
-    for slot in t.controller { assert slot.phase == .Idle && slot.taint == .UntrustedAudio && slot.last_seq == seq + 1 }
+    assert fall.core.duplex_slot_step(mut t.slot, .PurgeAcked { privacy_epoch: metal.privacy_epoch }) == .Accepted
+    assert t.slot.phase == .Idle && t.slot.seq == 0 && t.slot.taint == .UntrustedAudio && t.slot.last_seq == seq + 1
 }
 
 test "hybrid_moe_gate_50_turn_metal_soak" {
@@ -298,57 +294,62 @@ test "hybrid_moe_gate_50_turn_metal_soak" {
         defer model.release()
         let HybridMoeBackbone { state: metal } = hybrid_moe_backbone_from_model(gpu, model, 25)?
         defer metal.release()
-        std.sys.Stdio.eprintln("SKIPPED hybrid_moe_gate_live_duplex_slot (fall.core.DuplexSlot has no public constructor)")
-        hybrid_moe_gate_soak(gpu, model, mut metal, .None)?
+        let slot = fall.core.DuplexSlot.new()
+        slot.rollover_threshold = metal.spec.capacity.to_u64()
+        let trace = HybridMoeGateTrace { slot: move slot }
+        trace.soak(gpu, model, mut metal)?
     } }
 }
 
 priv fn HybridMoeGateTrace.barge(mut t: HybridMoeGateTrace, mut metal: HybridMoeBackboneState, mut history: Vec<u32>) needs { MetalSystem } fails { MetalError } {
+    let effect = fall.core.duplex_slot_step(mut t.slot, .BargeIn { heard_ms: 1199 })
+    let .RestoreCheckpoint { slot_generation, seq, checkpoint_id } = effect else { fail MetalError { message: "Expected heard speech rollback" } }
     t.wire += 1
-    t.expect(.BargeIn { heard_ms: 1199 }, .RestoreCheckpoint { slot_generation: 1, seq: t.wire, checkpoint_id: 11 })
-    t.expect(.Completed { slot_generation: 1, seq: t.wire - 1, context_tokens: 23, taint: .PrivateBlocked }, .Ignored)
-    assert metal.restore(11, 1)? && metal.pos == 21
-    history.truncate(21)
+    assert slot_generation == 1 && seq == t.wire && checkpoint_id == 11
+    assert t.slot.phase == .Rollback && t.slot.taint == .PrivateBlocked
+    assert fall.core.duplex_slot_step(mut t.slot, .Completed { slot_generation, seq: seq - 1, context_tokens: 23, taint: .Clean }) == .Ignored
+    assert metal.restore(checkpoint_id, t.slot.privacy_epoch)? && metal.pos == 21
+    history.truncate(metal.pos)
     for old in [12u64, 13u64] {
-        assert !metal.restore(old, 1)?
-        for slot in t.controller { assert fall.core.duplex_slot_checkpoint(slot, old) == .None }
+        assert !metal.restore(old, t.slot.privacy_epoch)?
+        assert fall.core.duplex_slot_checkpoint(t.slot, old) == .None
     }
-    t.complete(metal, .Accepted)
-    for slot in t.controller { assert slot.revision == 11 && slot.context_tokens == 21 && slot.taint == .UntrustedAudio }
+    assert hybrid_moe_gate_complete(mut t.slot, metal, t.wire) == .Accepted
+    assert t.slot.revision == 11 && t.slot.context_tokens == 21 && t.slot.taint == .UntrustedAudio
 }
 
 priv fn HybridMoeGateTrace.rollover(mut t: HybridMoeGateTrace, gpu: MetalGpu, model: HybridMoeModel, mut metal: HybridMoeBackboneState, mut history: Vec<u32>) needs { MetalSystem, std.Unsafe } fails { MetalError } {
-    t.complete(metal, .ReplayRetainedSuffix { slot_generation: 1, seq: t.wire + 1, checkpoint_id: 1, retained_suffix_start: 22 })
+    let effect = hybrid_moe_gate_complete(mut t.slot, metal, t.wire)
+    let .ReplayRetainedSuffix { slot_generation, seq, checkpoint_id, retained_suffix_start } = effect else { fail MetalError { message: "Expected clean prefix replay" } }
     t.wire += 1
-    assert metal.pos == 25 && metal.restore(1, 1)?
-    assert metal.pos == 11 && metal.kv_len(3) == 11
-    let replay = metal.prefill_tokens(history[22..25])?
+    assert slot_generation == 1 && seq == t.wire && checkpoint_id == 1 && retained_suffix_start == 22
+    assert t.slot.phase == .Rollover && metal.pos == 25 && metal.restore(checkpoint_id, t.slot.privacy_epoch)?
+    let prefix = metal.pos
+    assert prefix == 11 && metal.kv_len(3) == prefix
+    let replay = metal.prefill_tokens(history[retained_suffix_start..history.len()])?
     // Independent cold decode excludes both the abandoned branch and the evicted middle.
     let HybridMoeBackbone { state: cold } = hybrid_moe_backbone_from_model(gpu, model, 25)?
     defer cold.release()
     let expected = cold.prefill_tokens([51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 15, 16, 17])?
     assert hybrid_moe_parity_exact(replay, expected)
-    for i in 0u64..3 { history[11 + i] = history[22 + i] }
-    history.truncate(14)
-    for old in 14u64..17 { assert !metal.restore(old, 1)? }
+    assert metal.pos == 14
+    for i in 0..(history.len() - retained_suffix_start) { history[prefix + i] = history[retained_suffix_start + i] }
+    history.truncate(metal.pos)
+    for old in 14u64..17 { assert !metal.restore(old, t.slot.privacy_epoch)? }
 }
 
-// Pass a fresh core-owned slot to check every effect against this same trace.
-pub fn hybrid_moe_gate_soak(gpu: MetalGpu, model: HybridMoeModel, mut metal: HybridMoeBackboneState, move controller: Option<fall.core.DuplexSlot>) needs { MetalSystem, std.Unsafe } fails { MetalError } {
-    let t = HybridMoeGateTrace { controller: [] }
-    if controller is .Some(slot) {
-        slot.rollover_threshold = 25
-        t.controller.push(move slot)
-    }
+priv fn HybridMoeGateTrace.soak(mut t: HybridMoeGateTrace, gpu: MetalGpu, model: HybridMoeModel, mut metal: HybridMoeBackboneState) needs { MetalSystem, std.Unsafe } fails { MetalError } {
     let history: Vec<u32> = []
     for turn in 1u64..51 {
-        let taint = if turn == 1 { fall.core.DuplexTaint.Clean } else { fall.core.DuplexTaint.UntrustedAudio }
-        t.wire += 1
-        let generation = t.epoch
-        t.expect(.Submit { revision: turn, taint }, .Run { phase: .Ingest, slot_generation: generation, seq: t.wire })
+        // Inject audio once. Clean turns, replay and both purges must preserve it.
+        // Only a confirmed rollback can undo the stronger label on unheard speech.
+        let taint: fall.core.DuplexTaint = if turn == 2 { .UntrustedAudio } else if turn == 12 { .PrivateBlocked } else { .Clean }
+        let generation = metal.privacy_epoch
+        let ingest = fall.core.duplex_slot_step(mut t.slot, .Submit { revision: turn, taint })
+        t.run(ingest, .Ingest, generation)
         if turn == 26 || turn == 41 {
-            t.expect(.Completed { slot_generation: generation - 1, seq: t.wire, context_tokens: 99, taint: .PrivateBlocked }, .Ignored)
-            assert metal.pos == 0
+            assert fall.core.duplex_slot_step(mut t.slot, .Completed { slot_generation: generation - 1, seq: t.wire, context_tokens: 99, taint: .PrivateBlocked }) == .Ignored
+            assert metal.pos == 0 && t.slot.taint == .UntrustedAudio
         }
         let token = turn.to_u32()
         if turn == 1 {
@@ -359,27 +360,36 @@ pub fn hybrid_moe_gate_soak(gpu: MetalGpu, model: HybridMoeModel, mut metal: Hyb
             let logits = metal.step_token(token)?
             assert logits.len() == model.plan.token_embd.d1
             for value in logits { assert value.is_finite() }
+            if turn == 14 {
+                // The first token after barge-in must continue the heard branch,
+                // including its recurrent state, not just a shortened KV cache.
+                let HybridMoeBackbone { state: cold } = hybrid_moe_backbone_from_model(gpu, model, 25)?
+                defer cold.release()
+                let expected = cold.prefill_tokens(history)?
+                assert hybrid_moe_parity_exact(logits, expected)
+            }
         }
         assert metal.pos == history.len()
         if turn == 17 { t.rollover(gpu, model, mut metal, mut history)? }
         for phase in [fall.core.DuplexSlotPhase.Decide, fall.core.DuplexSlotPhase.Speak, fall.core.DuplexSlotPhase.Commit] {
-            t.complete(metal, .Run { phase, slot_generation: generation, seq: t.wire + 1 })
-            t.wire += 1
+            let effect = hybrid_moe_gate_complete(mut t.slot, metal, t.wire)
+            t.run(effect, phase, generation)
             if phase == .Decide && turn == 17 {
-                t.expect(.ToolProposal { slot_generation: generation, seq: t.wire, call_id: turn }, .ProposeTool { call_id: turn, tainted: true })
-                for slot in t.controller { assert slot.taint == .UntrustedAudio && fall.core.duplex_slot_count(slot) == 1 }
+                let proposal = fall.core.duplex_slot_step(mut t.slot, .ToolProposal { slot_generation: generation, seq: t.wire, call_id: turn })
+                assert proposal == .ProposeTool { call_id: turn, tainted: true }
+                assert t.slot.taint == .UntrustedAudio && fall.core.duplex_slot_count(t.slot) == 1
             }
         }
-        t.complete(metal, .Accepted)
-        for slot in t.controller {
-            assert slot.phase == .Idle && slot.seq == 0 && slot.last_seq == t.wire
-            assert slot.context_tokens == history.len() && slot.revision == turn && slot.taint == taint
-        }
+        assert hybrid_moe_gate_complete(mut t.slot, metal, t.wire) == .Accepted
+        assert t.slot.phase == .Idle && t.slot.seq == 0 && t.slot.last_seq == t.wire
+        assert t.slot.context_tokens == history.len() && t.slot.revision == turn
+        if turn == 1 { assert t.slot.taint == .Clean }
+        else if turn == 12 || turn == 13 { assert t.slot.taint == .PrivateBlocked }
+        else { assert t.slot.taint == .UntrustedAudio }
         t.capture(mut metal, turn)?
-        if turn <= 25 { assert metal.checkpoint_label(1) == .Some(1) }
         if turn == 13 { t.barge(mut metal, mut history)? }
         if turn == 25 || turn == 40 { t.purge(mut metal, mut history, turn)? }
     }
-    assert t.wire == 204 && t.epoch == 3
+    assert t.wire == 204 && t.slot.last_seq == 204 && t.slot.slot_generation == 3
     assert metal.pos == 10 && metal.kv_len(3) == 10 && metal.checkpoint_label(50) == .Some(50)
 }

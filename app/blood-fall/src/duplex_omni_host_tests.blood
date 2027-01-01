@@ -1,0 +1,147 @@
+namespace fall.app
+
+// The native test executable cannot parse the app's --duplex-worker argv.
+// Substitute only the exchanges. The host owns and closes a real, unspawned
+// linear worker, and the slot and its wire sequence are the production ones.
+layer DuplexOmniIpc.Script(backend: fall.core.DuplexWorkerBackendKind, outcome: fall.macos.DuplexPurgeOutcome): DuplexOmniIpc {
+    fn load(mut _worker: fall.macos.DuplexWorker, build_id: str, path: str, seq: u64, epoch: u64) -> Option<fall.core.DuplexIpcResponse> {
+        assert build_id == "test" && path == "/model.gguf"
+        assert (seq == 1 && epoch == 1) || (seq == 3 && epoch == 3)
+        .Some(.ModelLoaded { seq, backend, model_fingerprint: "fingerprint" })
+    }
+    fn encode(mut _tokenizer: Option<fall.core.HybridMoeTok>, path: str, question: str) -> Vec<u32> {
+        assert path == "/model.gguf"
+        if question == "stale" { return [17] }
+        [13, 7]
+    }
+    fn decide(mut _worker: fall.macos.DuplexWorker, generation: u64, seq: u64, epoch: u64, move tokens: Vec<u32>) -> Option<fall.core.DuplexIpcResponse> {
+        assert generation == 1 && epoch == 1 && (seq == 3 || seq == 7)
+        if tokens == [17u32] { return .Some(omni_proposal(generation, seq - 1)) }
+        assert tokens == [13u32, 7]
+        .Some(omni_proposal(generation, seq))
+    }
+    fn purge(mut _worker: fall.macos.DuplexWorker, epoch: u64, seq: u64) -> fall.macos.DuplexPurgeOutcome {
+        assert epoch == 3 && seq == 2
+        outcome
+    }
+    fn rollback(mut _worker: fall.macos.DuplexWorker, epoch: u64, effect: fall.core.DuplexSlotEffect) -> bool {
+        assert epoch == 1
+        if effect is .ResetSession { slot_generation: 1, seq: 2 } { return true }
+        effect == .RestoreCheckpoint { slot_generation: 1, seq: 3, checkpoint_id: 12 }
+    }
+}
+
+test "duplex_omni G7 Echo cannot arm a HUD even with a valid sequence and fingerprint" {
+    provide { std.Unsafe, std.sys.Host } { provide { fall.macos.DuplexWorkerSystem, DuplexOmniIpc.Script(.Echo, .Acked) } {
+        let vars = std.sys.EnvMap.empty().set("BLOODFALL_DUPLEX_MODEL", "/model.gguf")?
+        let h = provide { std.sys.Env.Fixed(move vars) } { DuplexOmniHost.from_env() }
+        defer DuplexOmniHost.release(move h)
+        assert !h.start("", "test")
+        assert h.slot.last_seq == 1 && !h.ready && h.worker.is_none() && h.model_fingerprint.is_empty()
+        assert h.shutdown()
+    } }
+}
+
+test "duplex_omni G7 purge only reopens on Acked and requires restart after Reaped or Failed" {
+    provide { std.Unsafe, std.sys.Host } { provide { fall.macos.DuplexWorkerSystem } {
+        for outcome in [fall.macos.DuplexPurgeOutcome.Acked, .Reaped, .Failed] {
+            provide { DuplexOmniIpc.Script(.MetalBackbone, outcome) } {
+                let h = DuplexOmniHost { model_path: .Some("/model.gguf") }
+                defer DuplexOmniHost.release(move h)
+                assert h.start("", "test") && h.ready && h.worker.is_some() && h.model_fingerprint == "fingerprint"
+                assert h.on_privacy_purge(3, 100) == outcome
+                assert h.privacy_epoch == 3 && h.slot.privacy_epoch == 3 && h.slot.seq == 0
+                assert h.slot.slot_generation > 1 && h.slot.last_seq == 2
+                if outcome == .Acked {
+                    assert h.ready && h.slot.phase == .Idle && h.worker.is_some()
+                    assert h.on_privacy_purge(2, 110) == .Failed && h.slot.last_seq == 2
+                } else {
+                    assert !h.ready && h.slot.phase == .Dead && h.worker.is_none()
+                    assert fall.core.duplex_slot_step(mut h.slot, .Submit { revision: 1, taint: .Clean }) == .Rejected
+                    assert h.start("", "test") && h.ready && h.slot.phase == .Idle
+                    assert h.privacy_epoch == 3 && h.slot.last_seq == 3 && h.worker.is_some()
+                }
+                assert h.shutdown() && !h.ready && h.worker.is_none() && h.shutdown()
+            }
+        }
+    } }
+}
+
+test "duplex_omni G7 barge-in accumulates utterances and restores exactly the last covered checkpoint" {
+    provide { std.Unsafe, std.sys.Host } { provide { fall.macos.DuplexWorkerSystem, DuplexOmniIpc.Script(.MetalBackbone, .Acked) } {
+        let h = DuplexOmniHost { model_path: .Some("/model.gguf") }
+        defer DuplexOmniHost.release(move h)
+        assert h.start("", "test")
+        h.on_barge_in(75)
+        assert h.session_heard_ms == 75 && h.slot.phase == .Idle && h.slot.last_seq == 2
+        for (id, mark) in [(11u64, 45u64), (12, 120), (13, 121)] {
+            h.slot.context_tokens = id * 10
+            assert fall.core.duplex_slot_step(mut h.slot, .Checkpoint { slot_generation: 1, after_seq: 2, privacy_epoch: 1,
+                checkpoint_id: id, heard_ms_mark: mark, retained_suffix_start: 0 }) == .Accepted
+        }
+        h.on_barge_in(45)
+        assert h.session_heard_ms == 120 && h.ready && h.slot.phase == .Idle
+        assert h.slot.context_tokens == 120 && h.slot.last_seq == 3
+        assert fall.core.duplex_slot_checkpoint(h.slot, 13).is_none() && fall.core.duplex_slot_count(h.slot) == 2
+    } }
+}
+
+priv fn omni_proposal(generation: u64, seq: u64) -> fall.core.DuplexIpcResponse {
+    .SlotProposal { slot_generation: generation, seq, text: "Here's a suggestion.", tool_name: .Some("open"),
+        tool_args_json: "{\"app\":\"Notes\"}", tainted: false, finish_reason: .ToolCall, context_tokens: 14 }
+}
+
+test "duplex_omni conversation fences the actual response and closes the turn before the next request" {
+    provide { std.Unsafe, std.sys.Host } { provide { fall.macos.DuplexWorkerSystem, DuplexOmniIpc.Script(.MetalBackbone, .Acked) } {
+        let h = DuplexOmniHost { model_path: .Some("/model.gguf") }
+        defer DuplexOmniHost.release(move h)
+        assert h.start("", "test")
+        assert h.answer("wrong epoch", 2).is_none() && h.slot.last_seq == 1
+        let .Some(answer) = h.answer("what next?", 1) else { fail NotFound {} }
+        assert answer.spoken_text == "Here's a suggestion." && answer.mission.is_some()
+        assert h.slot.phase == .Idle && h.slot.seq == 0 && h.slot.context_tokens == 14
+        assert h.answer("stale", 1).is_none()
+        assert !h.ready && h.worker.is_none() && h.slot.phase == .Dead
+    } }
+}
+
+test "duplex_omni G7 proposals require the live generation sequence epoch and privacy label" {
+    provide { std.Unsafe, std.sys.Host } { provide { fall.macos.DuplexWorkerSystem, DuplexOmniIpc.Script(.MetalBackbone, .Acked) } {
+        let h = DuplexOmniHost { model_path: .Some("/model.gguf") }
+        defer DuplexOmniHost.release(move h)
+        assert h.start("", "test")
+        assert h.on_proposal(omni_proposal(1, 0)).is_none()
+        let _ = fall.core.duplex_slot_step(mut h.slot, .Submit { revision: 1, taint: .UntrustedAudio })
+        let _ = fall.core.duplex_slot_step(mut h.slot, .Completed { slot_generation: 1, seq: 2, context_tokens: 5, taint: .Clean })
+        assert h.slot.phase == .Decide && h.slot.seq == 3
+        assert h.on_proposal(omni_proposal(2, 3)).is_none()
+        assert h.on_proposal(omni_proposal(1, 2)).is_none()
+        h.privacy_epoch = 2
+        assert h.on_proposal(omni_proposal(1, 3)).is_none()
+        h.privacy_epoch = 1
+        h.slot.taint = .PrivateBlocked
+        assert h.on_proposal(omni_proposal(1, 3)).is_none()
+        h.slot.taint = .UntrustedAudio
+        let .Some(admitted) = h.on_proposal(omni_proposal(1, 3)) else { fail NotFound {} }
+        assert admitted.spoken_text == "Here's a suggestion." && admitted.mission.is_some()
+        assert h.on_proposal(omni_proposal(1, 3)).is_none()
+        let spoken = h.on_proposal(.SlotProposal { slot_generation: 1, seq: 4, text: "Hello", tool_name: .None, tool_args_json: "", tainted: true })
+        assert spoken is .Some(reply) && reply.spoken_text == "Hello" && reply.mission.is_none()
+    } }
+}
+
+test "duplex_omni G7 absent and empty model disable even explicit start" {
+    provide { std.Unsafe, std.sys.Host, std.sys.ProcSys } { provide { fall.macos.DuplexWorkerSystem } {
+        for present in [false, true] {
+            let vars = std.sys.EnvMap.empty()
+            if present { vars = vars.set("BLOODFALL_DUPLEX_MODEL", "")? }
+            let host = provide { std.sys.Env.Fixed(move vars) } { DuplexOmniHost.from_env() }
+            assert host.model_path.is_none() && !host.ready && host.worker.is_none()
+            provide { DuplexOmniIpc.Live } { assert !host.start("", "test") }
+            assert host.worker.is_none() && !host.ready && host.slot.last_seq == 0
+            assert_reaped()
+            assert host.shutdown()
+            DuplexOmniHost.release(move host)
+        }
+    } }
+}
