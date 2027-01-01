@@ -78,6 +78,7 @@ priv struct Step {
     priv prompt_privacy_epoch: u64 = 0
     priv stream_type_blocked: bool = false
     priv object_bound: Option<(u64, u64)> = .None
+    priv standing_history: Option<u64> = .None
     priv order_deadline_ms: u64 = 0
     priv shown_objects: Option<ObjectTracker> = .None
     priv objects_snap: Option<ObjectSnapshot> = .None
@@ -135,6 +136,8 @@ priv struct Step {
 }
 
 priv struct RunState {
+    priv standing: Option<StandingDo> = .None
+    priv standing_summary: str = ""
     priv delegate: DelegateState = DelegateState {}
     priv objects: ObjectTracker = ObjectTracker {}
     priv objects_snap: Option<ObjectSnapshot> = .None
@@ -423,6 +426,14 @@ priv fn agent_refresh_targets(run: RunState, mut step: Step, max_elements: u64, 
 }
 
 priv fn agent_special_action(mut run: RunState, mut step: Step, raw: Action, config: AgentConfig) -> Option<StepOutcome> needs { AgentExecutor, Desktop, Model, Ui, Clock, Trace } {
+    if run.standing.is_some() && raw is .Wait(ms) {
+        step.actions.push(raw.clone())
+        run.turn.acted_or_waited = true
+        return .Some(standing_run_for(mut run, mut step, config, ms))
+    }
+    if raw is .WaitChange(_) || raw is .AwaitText { .. } || raw is .AwaitValue { .. } || raw is .AwaitNews { .. } {
+        standing_stop(mut run, "blocking_wait")
+    }
     let delegation = raw is .Delegate(_) || raw is .CheckDelegate(_) || raw is .PauseDelegate
     if run.delegate.active && raw is .Wait(ms) {
         step.actions.push(raw.clone())
@@ -432,9 +443,9 @@ priv fn agent_special_action(mut run: RunState, mut step: Step, raw: Action, con
     if run.delegate.active && (raw is .AwaitText { .. } || raw is .AwaitValue { .. } || raw is .AwaitNews { .. } || raw is .WaitChange(_) || raw is .Watch(_) || raw is .Arm(_)) {
         return .Some(agent_look_receipt(mut run, "Delegate active; use check MS"))
     }
-    if run.delegate.active && (raw.causes_ui_change() || raw is .Move(_) || raw is .Confirm { .. } || raw is .DoProgram(_) || raw is .Policy(_) || raw is .When { .. } || raw is .Done) {
-        delegate_stop(mut run, "direct")
-    }
+    let direct = raw.causes_ui_change() || raw is .Move(_) || raw is .Confirm { .. } || raw is .DoProgram(_) || raw is .Policy(_) || raw is .When { .. } || raw is .Done
+    if direct && run.delegate.active { delegate_stop(mut run, "direct") }
+    if direct || raw is .Delegate(_) || raw is .PauseDelegate || raw is .Arm(_) || raw is .Watch(_) { standing_stop(mut run, "direct") }
     if raw is .RequireText { .. } || raw is .RequireValue { .. } {
         step.pending_requires.push(raw.clone())
         return .Some(.Continue)
@@ -464,9 +475,21 @@ priv fn agent_special_action(mut run: RunState, mut step: Step, raw: Action, con
     .None
 }
 
-priv fn agent_dispatch(mut run: RunState, mut step: Step, batch: Vec<Action>, config: AgentConfig, allow_mid_speech: bool = false) -> StepOutcome needs { AgentExecutor, Desktop, Model, Ui, Clock, Trace } {
+priv fn agent_wait_profile(run: RunState, step: Step) -> TurnProfile {
     let short_wait = regime_current(run.scene.regime) == .Live || !step.countdown.is_empty()
-    let profile = turn_profile(step.route, run.scene.motion.active, short_wait, run.policy.unattended)
+    turn_profile(step.route, run.scene.motion.active, short_wait, run.policy.unattended)
+}
+
+priv fn agent_wait_budget(run: RunState, mut step: Step, ms: u64) -> u64 needs { Clock } {
+    let profile = agent_wait_profile(run, step)
+    let budget = profile.wait_total_ms - std.num.min(step.motion_wait_ms, profile.wait_total_ms)
+    let capped = agent_remaining(run, std.num.min(std.num.min(ms, profile.wait_each_ms), budget))
+    if profile.wait_total_ms != std.u64.MAX { step.motion_wait_ms += capped }
+    capped
+}
+
+priv fn agent_dispatch(mut run: RunState, mut step: Step, batch: Vec<Action>, config: AgentConfig, allow_mid_speech: bool = false) -> StepOutcome needs { AgentExecutor, Desktop, Model, Ui, Clock, Trace } {
+    defer standing_receipt(mut run)
     for raw in batch {
         step.reply_parsed = true
         let polled = agent_poll(mut run, mut step)
@@ -627,14 +650,9 @@ priv fn agent_dispatch(mut run: RunState, mut step: Step, batch: Vec<Action>, co
             .Scroll { dx, dy, at: .None } if run.policy.unattended => if step.frame is .Some(f) {
                 .Scroll { dx, dy, at: .Some(.Point(agent_unattended_scroll_point(step.snap, f))) }
             } else { action.clone() },
-            .Wait(ms) => {
-                let budget = profile.wait_total_ms - std.num.min(step.motion_wait_ms, profile.wait_total_ms)
-                let capped = agent_remaining(run, std.num.min(std.num.min(ms, profile.wait_each_ms), budget))
-                if profile.wait_total_ms != std.u64.MAX { step.motion_wait_ms += capped }
-                .Wait(capped)
-            },
+            .Wait(ms) => .Wait(agent_wait_budget(run, mut step, ms)),
             .AwaitText { text, ms } => .AwaitText { text: text.clone(), ms: agent_remaining(run, std.num.min(ms, 30_000)) },
-            .WaitChange(ms) => .WaitChange(agent_remaining(run, std.num.min(ms, profile.wait_change_ms))),
+            .WaitChange(ms) => .WaitChange(agent_remaining(run, std.num.min(ms, agent_wait_profile(run, step).wait_change_ms))),
             _ => action.clone(),
         }
         let is_await = resolved is .AwaitText { .. } || resolved is .AwaitValue { .. }
@@ -967,11 +985,18 @@ priv fn agent_stream_messages(mut run: RunState, mut step: Step, config: AgentCo
         let canvas_skip = agent_canvas_publish(mut run, mut step, config.jpeg_quality)
         if !canvas_skip.is_empty() { Trace.line("canvas publish skip=$canvas_skip") }
         if run.delegate.active && !delegate_valid(run, step) { delegate_stop(mut run, "observation") }
+        if run.standing is .Some(owner) && (!canvas_skip.is_empty() || step.objects_snap.is_none() ||
+            agent_focus_changed(owner.original_snap, step.snap) || run.objects.epoch != owner.shown.epoch || run.objects.view != owner.view) {
+            standing_stop(mut run, "observation")
+        }
+        standing_receipt(mut run)
         let built = prompt_build(mut run, step, command, attempt, config)
+        run.standing_summary = ""
         agent_prompt_extra(mut run, step, route_is_motion(step.route), config.enable_watchers, mut built.messages)
         let retry = false
         let outcome = agent_stream_attempt(mut run, mut step, config, move built, watch && interrupts < 2) catch {
             ModelError { code, message } => {
+                standing_stop(mut run, "stream_error")
                 if run.delegate.active { delegate_stop(mut run, "stream_error") }
                 Trace.line("model error: ${scrub_model_error(message, config)}")
                 let emitted = !step.actions.is_empty() || step.previewed
@@ -1224,6 +1249,7 @@ priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentCon
     if agent_expired(run) { return turn_fault(run, .Expired) }
     step.prompt_privacy_epoch = if built.prior_from_desktop { built.prior_epoch } else { Desktop.history_epoch() }
     let id = prompt_send(move built, config, step.route)?
+    let forced_plan = planner && run.turn.force_explore_plan
     agent_regime_start(mut run, step, config)
     defer {
         if !step.streamed_say.is_empty() { Ui.say("") }
@@ -1248,8 +1274,14 @@ priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentCon
         agent_regime_poll(mut run)
         let polled = agent_poll(mut run, mut step)
         if !(polled is .Continue) {
+            standing_stop(mut run, "interrupted")
             if run.delegate.active { delegate_stop(mut run, "interrupted") }
             return agent_abort(id, move polled)
+        }
+        if run.standing is .Some(owner) && !run.delegate.active && Clock.now_ms() >= std.num.min(owner.last_tick_ms + 33, owner.lease_until_ms) {
+            let outcome = standing_do_tick(mut run, config)
+            if !(outcome is .Continue) { return agent_abort(id, move outcome) }
+            if first_delta && run.standing.is_none() { return agent_abort(id, .Look) }
         }
         if run.delegate.active {
             if run.delegate.overlap_start.is_none() { run.delegate.overlap_start = .Some(Clock.now_ms()) }
@@ -1266,24 +1298,27 @@ priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentCon
                 let wants = agent_wants_motion(run, lean, step.snap, config)
                 next_probe = Clock.now_ms() + (if wants { 250u64 } else { 100u64 })
                 step.motion_ended = sent_motion && !wants
-                if wants && !sent_motion && !run.delegate.active {
+                if wants && !sent_motion && !forced_plan && !run.delegate.active {
                     run.turn.acted_or_waited = true
                     return agent_abort(id, .Look)
                 }
             }
         }
         let poll = Model.poll_stream(id)
+        if run.standing is .Some(owner) && (owner.generation != run.delegate.control_e || run.delegate.active) { standing_stop(mut run, "generation") }
         let now = Clock.now_ms()
         // Keep IDs alive across a long model round trip. Never change the
         // snapshot (including the epoch) that was actually sent to the model.
-        if run.live_canvas_sensor && now >= run.objects.last_proc_ms + 33 {
+        if run.standing.is_none() && run.live_canvas_sensor && now >= run.objects.last_proc_ms + 33 {
             let view = if run.objects_snap is .Some(shown) { shown.view } else { run.objects.view }
             if !view.is_empty() { let _ = agent_canvas_tick(mut run, view, now) }
         }
         if watch && !sent_motion && now >= next_focus && agent_monitor_focus(step) {
             next_focus = now + 180u64
             if agent_stream_focus_changed(step.snap) {
+                standing_stop(mut run, "focus")
                 if run.delegate.active { delegate_stop(mut run, "focus") }
+                turn_clear_exploration(mut run.turn)
                 step.focus_interrupt = true
                 return agent_abort(id, .Look)
             }
@@ -1291,6 +1326,7 @@ priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentCon
         let wall_ms = now - std.num.min(now, started)
         let elapsed = wall_ms - std.num.min(wall_ms, dispatch_ms)
         if elapsed >= total_limit || (first_delta && elapsed >= first_limit) {
+            standing_stop(mut run, "stream_error")
             Model.cancel_stream(id)
             if step.typing.is_some() { return .Look }
             fail ModelError { code: 408, message: "Model stream timed out" }
@@ -1325,6 +1361,7 @@ priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentCon
                 }
             },
             .Done(res) => {
+                if !res.normal_stop { standing_stop(mut run, "stream_error") }
                 delegate_overlap(mut run.delegate)
                 let tail = parser.finish(res.normal_stop)
                 if step.typing.is_none() { return agent_drain(mut run, mut step, res, tail, config) }
@@ -1334,6 +1371,7 @@ priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentCon
                 return agent_drain(mut run, mut step, res, [], config)
             },
             .Failed(message) => {
+                standing_stop(mut run, "stream_error")
                 if step.typing.is_some() { return agent_abort(id, .Look) }
                 fail ModelError { code: 0, message: message.clone() }
             },
@@ -1375,6 +1413,7 @@ priv fn agent_step(mut run: RunState, config: AgentConfig) -> StepOutcome needs 
     let step = match move agent_observe_fenced(mut run, config) {
         .Ok(observed) => observed,
         .Err(fault) => {
+            standing_stop(mut run, "observation")
             Ui.error(fault_message(fault))
             let event = agent_event(run.transcript.result.turns.len() + 1, "ax", 0.0, turn_is_planner(run.turn))
             event.escalation_reason = turn_plan_label(run.turn)
@@ -1394,6 +1433,10 @@ priv fn agent_step(mut run: RunState, config: AgentConfig) -> StepOutcome needs 
     }
     agent_prepare_model(mut run, mut step, config)
     let streamed = agent_stream_messages(mut run, mut step, config, .None)
+    if step.route == .Planner {
+        run.turn.force_explore_plan = false
+        run.turn.explore_streak = 0
+    }
     if turn_is_plan_once(run.turn) {
         let aborted = step.route == .Planner && step.event.ttft_ms == 0.0 && run.scene.motion.active
         if aborted { run.turn.plan_aborts += 1 }
@@ -1426,7 +1469,10 @@ priv fn agent_step(mut run: RunState, config: AgentConfig) -> StepOutcome needs 
     let waiting = streamed is .AwaitHuman || streamed is .AwaitScreen
     if waiting { agent_record_turn(mut run, step) }
     let paced = agent_pace(mut run, mut step, move streamed)
-    if run.delegate.active && (agent_cancelled(run.auth.epochs) || paced is .Steered || paced is .Merged || paced is .HumanActed) { delegate_stop(mut run, "interrupted") }
+    if agent_cancelled(run.auth.epochs) || paced is .Steered || paced is .Merged || paced is .HumanActed || paced is .Yielded || paced is .Interrupted || paced is .Failed(_) {
+        standing_stop(mut run, "interrupted")
+        if run.delegate.active { delegate_stop(mut run, "interrupted") }
+    }
     let outcome = if agent_cancelled(run.auth.epochs) { agent_resume(mut run) } else { paced }
     if outcome is .Yielded || outcome is .Merged { return turn_finish(mut run, move outcome, Clock.now_ms()) }
     if !(outcome is .HumanActed) { run.turn.agent_steps_since_human += 1 }
@@ -1464,6 +1510,7 @@ priv fn agent_step(mut run: RunState, config: AgentConfig) -> StepOutcome needs 
 }
 
 priv fn agent_next(mut run: RunState, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Model, Clock, Ui, Trace } {
+    if run.standing.is_some() && agent_cancelled(run.auth.epochs) { standing_stop(mut run, "cancelled") }
     if run.delegate.active && agent_cancelled(run.auth.epochs) { delegate_stop(mut run, "cancelled") }
     let outcome = if agent_stopped(run.auth.epochs) {
         turn_fault(run, .Stopped)
@@ -1503,6 +1550,7 @@ priv fn agent_run(prompt: str, mode: Mode, config: AgentConfig, thread: AgentThr
         agent_advance(mut run, reviewed)
     } else { true }
     if running {
+        defer standing_stop(mut run, "exit")
         defer { if run.delegate.active { delegate_stop(mut run, "exit") } }
         while running {
             let outcome = agent_next(mut run, config)

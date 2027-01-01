@@ -32,6 +32,7 @@ priv enum DoFeedback { Turn(u64), Pulse { pose: AlignPose, positive: bool }, Fin
 priv enum DoOrder {
     Idle
     Stop(str)
+    Done(str)
     Emit { action: Action, anchor: u64, feedback: DoFeedback }
 }
 
@@ -128,7 +129,8 @@ priv fn do_order(mut active: DoActive, mut states: Vec<DoGuardState>, program: D
             let decision = do_tick(mut state, spec, t, now)
             active = .Route(move state)
             match move decision {
-                .Done(reason) | .Stop(reason) => .Stop(move reason),
+                .Done(reason) => .Done(move reason),
+                .Stop(reason) => .Stop(move reason),
                 .Idle => .Idle,
                 .Turn(d) => .Emit { action: .Key(spec.keys[d].clone()), anchor: spec.me, feedback: .Turn(d) },
             }
@@ -216,13 +218,19 @@ priv fn agent_run_do(mut run: RunState, mut step: Step, src: str) -> StepOutcome
     if run.mode == .DryRun || run.mode == .Guide { return agent_do_end(mut run, mut step, timing, [], "dry_run", 0.0, 0, .Look) }
     run.turn.acted_or_waited = true
     let states = [DoGuardState {} for _ in program.guards]
+    let history = Desktop.history_epoch()
+    let reached = false
+    let clean_ttl = false
     let durations: Vec<u64> = []
     let retry_after: Option<u64> = .None
     let sensor_gap: Option<u64> = .None
     let outcome: StepOutcome = .Look
     let reason = loop {
         let start = if durations.is_empty() { timing.started } else { Clock.now_ms() }
-        if start - timing.started >= program.ttl_ms || agent_expired(run) { break "ttl" }
+        if start - timing.started >= program.ttl_ms || agent_expired(run) {
+            clean_ttl = sensor_gap.is_none() && retry_after.is_none()
+            break "ttl"
+        }
         if !durations.is_empty() {
             let checked = policy_ready(mut run, mut step)
             if !(checked is .Continue) { outcome = move checked; break do_fence(run, timing, program.ttl_ms) ?? "not_ready" }
@@ -243,16 +251,17 @@ priv fn agent_run_do(mut run: RunState, mut step: Step, src: str) -> StepOutcome
         let order_ms = Clock.now_ms()
         let order = do_order(mut active, mut states, program, run.objects, shown, mapper, order_ms, run.object_latency_ms)
         durations.push(Clock.now_ms() - start)
+        if order is .Done(reason) { reached = true; break reason.clone() }
         if order is .Stop(reason) { break reason.clone() }
         let .Emit { action, anchor, feedback } = move order else { policy_pace(run, start); continue }
         if !(turn_admit(run, step, action) is .Allow) { break "not_admitted" }
         let checked = policy_ready(mut run, mut step)
         if !(checked is .Continue) { outcome = move checked; break do_fence(run, timing, program.ttl_ms) ?? "not_ready" }
-        if do_fence(run, timing, program.ttl_ms) is .Some(why) { break why }
+        if do_fence(run, timing, program.ttl_ms) is .Some(why) { clean_ttl = why == "ttl"; break why }
         let now = Clock.now_ms()
         let deadline = std.num.min(std.num.min(timing.started + program.ttl_ms, order_ms + 101), now + agent_remaining(run, 101))
         if now >= deadline {
-            if now - timing.started >= program.ttl_ms { break "ttl" }
+            if now - timing.started >= program.ttl_ms { clean_ttl = true; break "ttl" }
             retry_after = .Some(run.objects.prev_ms)
             continue
         }
@@ -284,5 +293,162 @@ priv fn agent_run_do(mut run: RunState, mut step: Step, src: str) -> StepOutcome
         policy_pace(run, start)
     }
     let (pitch, completed) = if active is .Route(s) { (s.pitch, s.completed) } else { (0.0f64, 0u64) }
+    if (reached || clean_ttl) && active is .Route(route) && route.armed && run.mode == .Drive &&
+        run.policy.unattended && !run.delegate.active && !agent_expired(run) && !agent_cancelled(run.auth.epochs) &&
+        AgentExecutor.tap_ready() && Desktop.focused_context() is .Some(front) && wait_focus(step.snap, front) is .Pending &&
+        prompt_focus_key(front) == run.object_focus && history == Desktop.history_epoch() && run.objects.epoch == shown.epoch && !run.objects.cut_recovering {
+        let now = Clock.now_ms()
+        let max_until_ms = if run.auth.budget_ms == 0 { std.u64.MAX } else { run.auth.started_ms + std.num.min(run.auth.budget_ms, std.u64.MAX - run.auth.started_ms) }
+        let like: Option<VisualObject> = if program.driver is .Route(spec) {
+            match spec.target { .Like(id) | .Object(id) => do_shown(shown, id), .Picture(_) => .None }
+        } else { .None }
+        let reacquiring = reached || route.missing_since.is_some()
+        run.delegate.control_e += 1
+        run.standing = .Some(StandingDo { generation: run.delegate.control_e, history, active: move active, program: move program,
+            states: move states, original_snap: step.snap.clone(), shown: shown.clone(), view: shown.view, mapper,
+            lease_until_ms: std.num.min(now + 8_000, max_until_ms), max_until_ms, last_progress_ms: now, last_tick_ms: now,
+            reacquiring, like })
+    }
     agent_do_end(mut run, mut step, timing, move durations, reason, pitch, completed, move outcome)
+}
+
+priv struct StandingDo {
+    priv generation: u64
+    priv history: u64
+    priv active: DoActive
+    priv program: DoProgram
+    priv states: Vec<DoGuardState>
+    priv original_snap: Snapshot
+    priv shown: ObjectSnapshot
+    priv view: Rect
+    priv mapper: CoordinateMapper
+    priv lease_until_ms: u64
+    priv max_until_ms: u64
+    priv last_progress_ms: u64
+    priv ticks: u64 = 0
+    priv inputs: u64 = 0
+    priv reached_delta: u64 = 0
+    priv last_tick_ms: u64
+    priv sensor_gap_start: Option<u64> = .None
+    priv retry_capture: Option<u64> = .None
+    priv reacquiring: bool
+    priv like: Option<VisualObject>
+}
+
+priv fn standing_receipt(mut run: RunState) {
+    if !run.standing_summary.is_empty() && !run.transcript.receipt.contains(run.standing_summary) {
+        run.transcript.receipt.push(" ${run.standing_summary}")
+        run.transcript.receipt_ax = .None
+    }
+}
+
+priv fn standing_stop(mut run: RunState, reason: str) needs { Trace } {
+    let .Some(s) = move std.mem.replace(mut run.standing, .None) else { return }
+    if !run.delegate.active { run.delegate.control_e += 1 }
+    run.standing_summary = "standing_do stop reason=$reason ticks=${s.ticks} inputs=${s.inputs} reached_delta=${s.reached_delta}"
+    Trace.line(run.standing_summary)
+    standing_receipt(mut run)
+}
+
+priv fn standing_invalid(run: RunState, s: StandingDo) -> str needs { Clock, Desktop, AgentExecutor, Ui } {
+    if run.delegate.active || s.generation != run.delegate.control_e { return "generation" }
+    if agent_cancelled(run.auth.epochs) { return "cancelled" }
+    if !AgentExecutor.tap_ready() { return "monitor_lost" }
+    if Clock.now_ms() >= s.lease_until_ms || agent_expired(run) { return "lease" }
+    if !run.policy.unattended || run.mode != .Drive || !run.live_canvas_sensor || !scene_is_live_canvas(run, s.original_snap) { return "disabled" }
+    if run.objects.epoch != s.shown.epoch || run.objects.cut_recovering || run.objects.view != s.view { return "scene_cut" }
+    let .Some(live) = Desktop.focused_context() else { return "focus_lost" }
+    if wait_focus(s.original_snap, live) is .Fatal(_) { return "private" }
+    if Desktop.history_epoch() != s.history { return "history_changed" }
+    if prompt_focus_key(live) != run.object_focus || prompt_focus_key(s.original_snap) != run.object_focus { return "focus_changed" }
+    ""
+}
+
+// One cooperative sample. The owner is moved out for the tick; no reference
+// to a controller can outlive a poll, a replacement or an input approval.
+priv fn standing_do_tick(mut run: RunState, config: AgentConfig) -> StepOutcome needs { Desktop, AgentExecutor, Ui, Clock, Trace } {
+    let .Some(s) = move std.mem.replace(mut run.standing, .None) else { return .Continue }
+    let outcome: StepOutcome = .Continue
+    let why = loop {
+        let invalid = standing_invalid(run, s)
+        if !invalid.is_empty() { break invalid }
+        if !config.run_policy.unattended { break "disabled" }
+        let start = Clock.now_ms()
+        if start < s.last_tick_ms + 33 { break "" }
+        s.last_tick_ms = start
+        let sensed = agent_canvas_tick(mut run, s.view, start)
+        let after = standing_invalid(run, s)
+        if !after.is_empty() { break after }
+        if !sensed && s.sensor_gap_start is .Some(since) && Clock.now_ms() >= since + 250 { break "sensor_unavailable" }
+        if !sensed {
+            if s.retry_capture.is_some() { break "stale" }
+            if s.sensor_gap_start.is_none() { s.sensor_gap_start = .Some(start) }
+            break ""
+        }
+        s.sensor_gap_start = .None
+        if s.retry_capture is .Some(capture) && run.objects.prev_ms <= capture { break "" }
+        s.retry_capture = .None
+        let now = Clock.now_ms()
+        if now >= s.lease_until_ms { break "lease" }
+        if now < run.objects.observed_ms || now - run.objects.observed_ms > 150 { break "stale" }
+        s.ticks += 1
+        // Guards still revoke authority, but a lease grants only steering keys.
+        let guard = do_watch(mut s.states, s.program.guards, run.objects, s.shown, s.mapper, now, run.object_latency_ms)
+        if !(guard is .Idle) { break "when_triggered" }
+        let order = standing_route_order(mut s, run.objects, now)
+        if order is .Stop(reason) { break reason.clone() }
+        let .Emit { action, anchor, feedback } = move order else { break "" }
+        let step = agent_step_new(agent_event(0, "vision", 0.0, false), s.original_snap.clone())
+        if !(turn_admit(run, step, action) is .Allow) { break "not_admitted" }
+        let checked = policy_ready(mut run, mut step)
+        if !(checked is .Continue) { outcome = move checked; break "interrupted" }
+        let fence = standing_invalid(run, s)
+        if !fence.is_empty() { break fence }
+        let deadline = std.num.min(now + 101, s.lease_until_ms)
+        if Clock.now_ms() >= deadline { s.retry_capture = .Some(run.objects.prev_ms); break "" }
+        step.object_bound = .Some((anchor, now))
+        step.order_deadline_ms = deadline
+        step.standing_history = .Some(s.history)
+        let out = agent_execute_timed(mut run, mut step, action, .Agent)
+        let status = agent_log_action(mut run, action, out)
+        if status == .Private { break "private" }
+        if status == .MonitorLost { break "monitor_lost" }
+        if out.delivery == .NotSent && Desktop.history_epoch() != s.history { break "history_changed" }
+        if out.object_expired && out.delivery == .NotSent && !out.denied && !out.prompted {
+            s.retry_capture = .Some(run.objects.prev_ms)
+            break ""
+        }
+        if out.delivery is .Partial { .. } || out.delivery == .Uncertain { break "delivery_unknown" }
+        if !out.ok { outcome = agent_fault(run, out, status); break "fault" }
+        if out.delivery != .Confirmed || out.prompted { break "not_sent" }
+        s.inputs += 1
+        agent_applied(mut run, action)
+        regime_note_ui_action(mut run.scene.regime)
+        do_delivered(mut s.active, feedback, out)
+        break ""
+    }
+    run.standing = .Some(move s)
+    if !why.is_empty() { standing_stop(mut run, why) }
+    if why == "history_changed" { return .Look }
+    if why == "private" { return turn_fatal(mut run, .Private) }
+    if why == "monitor_lost" { return turn_fatal(mut run, .MonitorLost) }
+    if why == "cancelled" { return .Interrupted }
+    if why == "focus_lost" || why == "focus_changed" { turn_clear_exploration(mut run.turn); return .Look }
+    outcome
+}
+
+priv fn standing_run_for(mut run: RunState, mut step: Step, config: AgentConfig, ms: u64) -> StepOutcome needs { Desktop, AgentExecutor, Ui, Clock, Trace } {
+    let start = Clock.now_ms()
+    let end = start + agent_wait_budget(run, mut step, ms)
+    defer { run.rollup.wait_ms += Clock.now_ms() - start }
+    while run.standing.is_some() && Clock.now_ms() < end {
+        let polled = agent_poll(mut run, mut step)
+        if !(polled is .Continue) { standing_stop(mut run, "interrupted"); return polled }
+        let outcome = standing_do_tick(mut run, config)
+        if !(outcome is .Continue) { return outcome }
+        if run.standing.is_none() { return .Look }
+        let now = Clock.now_ms()
+        if now < end { Clock.sleep_ms(agent_remaining(run, std.num.min(15u64, end - now))) }
+    }
+    .Continue
 }
