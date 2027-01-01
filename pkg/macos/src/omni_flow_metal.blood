@@ -1,0 +1,398 @@
+namespace fall.macos
+
+// Use the same bounded GGUF table reader, overlap checks and [in,out]
+// descriptors as the Token2Wav inventory. Offsets are bytes from the mmap.
+priv struct OmniFlowBlock {
+    q: OmniVocoderLayer, k: OmniVocoderLayer, v: OmniVocoderLayer, proj: OmniVocoderLayer
+    q_norm: OmniVocoderLayer, k_norm: OmniVocoderLayer
+    conv1: OmniVocoderLayer, conv_norm: OmniVocoderLayer, conv6: OmniVocoderLayer
+    fc1: OmniVocoderLayer, fc2: OmniVocoderLayer, ada: OmniVocoderLayer
+}
+
+priv struct OmniFlowLayout {
+    time0: OmniVocoderLayer, time2: OmniVocoderLayer, input: OmniVocoderLayer
+    blocks: Vec<OmniFlowBlock>, final_ada: OmniVocoderLayer, linear: OmniVocoderLayer
+}
+
+priv fn omni_flow_layout(file: fall.core.GgufFile, d: u64, depth: u64) -> OmniFlowLayout fails { MetalError } {
+    omni_vocoder_inventory(file, "flow_matching", 10 + 24 * depth)?
+    let blocks: Vec<OmniFlowBlock> = []
+    for i in 0..depth {
+        let p = "estimator.blocks.$i"
+        blocks.push(OmniFlowBlock {
+            q: omni_vocoder_layer(file, "$p.attn.to_q", [d, d])?,
+            k: omni_vocoder_layer(file, "$p.attn.to_k", [d, d])?,
+            v: omni_vocoder_layer(file, "$p.attn.to_v", [d, d])?,
+            proj: omni_vocoder_layer(file, "$p.attn.proj", [d, d])?,
+            q_norm: omni_vocoder_layer(file, "$p.attn.q_norm", [64])?,
+            k_norm: omni_vocoder_layer(file, "$p.attn.k_norm", [64])?,
+            conv1: omni_vocoder_layer(file, "$p.conv.block.1", [3, d, d])?,
+            conv_norm: omni_vocoder_layer(file, "$p.conv.block.3", [d])?,
+            conv6: omni_vocoder_layer(file, "$p.conv.block.6", [3, d, d])?,
+            fc1: omni_vocoder_layer(file, "$p.mlp.fc1", [d, 4 * d])?,
+            fc2: omni_vocoder_layer(file, "$p.mlp.fc2", [4 * d, d])?,
+            ada: omni_vocoder_layer(file, "$p.adaLN_modulation.1", [d, 9 * d])?,
+        })
+    }
+    OmniFlowLayout {
+        time0: omni_vocoder_layer(file, "estimator.t_embedder.mlp.0", [256, d])?,
+        time2: omni_vocoder_layer(file, "estimator.t_embedder.mlp.2", [d, d])?,
+        input: omni_vocoder_layer(file, "estimator.in_proj", [320, d])?, blocks: move blocks,
+        final_ada: omni_vocoder_layer(file, "estimator.final_layer.adaLN_modulation.1", [d, 2 * d])?,
+        linear: omni_vocoder_layer(file, "estimator.final_layer.linear", [d, 80])?,
+    }
+}
+
+@derive(Copy)
+priv struct OmniFlowCache {
+    context: u32, att: u64, cnn: u64, att_stride: u32, cnn_stride: u32, steps: u64
+}
+
+priv fn omni_flow_cache(file: fall.core.GgufFile, d: u64, depth: u64, context: u64, expected: u64) -> OmniFlowCache fails { MetalError } {
+    let production = depth == 16
+    omni_vocoder_inventory(file, "t2w_prompt_cache", if production { 5u64 } else { 2u64 })?
+    if production {
+        let _ = omni_vocoder_tensor(file, "prompt_cache.spk_cb", [192, 1])?
+        let _ = omni_vocoder_tensor(file, "prompt_cache.conformer_cnn_cache", [512, 6, 1])?
+        let _ = omni_vocoder_tensor(file, "prompt_cache.conformer_att_cache", [128, 302, 8, 10])?
+    }
+    let name = "prompt_cache.estimator_att_cache"
+    let att = file.find_tensor(name) ?? fail MetalError { message: "Missing DiT attention cache" }
+    let heads = d / 64
+    let steps = att.d2 / (heads * depth)
+    if steps != expected || att.d2 != heads * depth * steps {
+        fail MetalError { message: "Invalid DiT attention timestep count" }
+    }
+    let cnn = omni_vocoder_tensor(file, "prompt_cache.estimator_cnn_cache", [2 * d, 2, depth * steps, 2])?
+    OmniFlowCache {
+        context: context.to_u32(), att: omni_vocoder_tensor(file, name, [128, context, att.d2, 2])?, cnn, steps,
+        att_stride: (128 * context * att.d2).to_u32(), cnn_stride: (4 * d * depth * steps).to_u32(),
+    }
+}
+
+priv struct OmniFlowBuffers {
+    time: MetalBuf, hidden: MetalBuf, embedding: MetalBuf, ada: MetalBuf
+    mu: MetalBuf, spk: MetalBuf, x: MetalBuf, packed: MetalBuf, h: MetalBuf
+    modulated: MetalBuf, q: MetalBuf, k: MetalBuf, v: MetalBuf, work: MetalBuf, wide: MetalBuf, velocity: MetalBuf
+}
+
+@derive(Copy)
+priv struct OmniFlowKernels {
+    gemm: MetalPipe, pack: MetalPipe, norm: MetalPipe, attn: MetalPipe, gate: MetalPipe, euler: MetalPipe
+}
+
+/// Synchronous, reusable DiT. Only `scratch` owns writable GPU allocations.
+/// The caller owns each returned frame-major mel and must close the solver once.
+pub struct OmniFlowMetal {
+    priv gpu: MetalGpu, priv weights: MetalBuf, priv prompt: MetalBuf, priv cache: OmniFlowCache
+    priv layout: OmniFlowLayout, priv width: u64, priv max_frames: u64, priv n_timesteps: u64
+    priv buffers: OmniFlowBuffers, priv kernels: OmniFlowKernels, priv pipes: Vec<MetalPipe>
+    priv scratch: Vec<MetalBuf>, priv upload: Vec<u8>, priv readback: Vec<f32>
+    priv gpu_ms: f64, priv prepared: bool, priv purge_pending: bool
+}
+
+priv fn omni_flow_pipe(gpu: MetalGpu, mut pipes: Vec<MetalPipe>, name: str) -> MetalPipe needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let p = gpu.pipeline(name, [])?
+    pipes.push(p)
+    if p.info(1) != 32 || p.info(0) < 128 { fail MetalError { message: "Incompatible DiT SIMD geometry" } }
+    p
+}
+
+priv fn omni_flow_buffer(gpu: MetalGpu, mut scratch: Vec<MetalBuf>, count: u64) -> MetalBuf needs { MetalSystem } fails { MetalError } {
+    let b = gpu.buffer(4 * count)?
+    scratch.push(b)
+    b
+}
+
+priv fn omni_flow_release_pipes(pipes: [MetalPipe]) needs { MetalSystem } { for p in pipes { p.release() } }
+priv fn omni_flow_release_buffers(scratch: [MetalBuf]) needs { MetalSystem } { for b in scratch { b.release() } }
+
+priv fn omni_flow_allocate(path: str, cache_path: str, max_frames: u64, d: u64, depth: u64, steps: u64, context: u64) -> OmniFlowMetal needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    if max_frames == 0 || max_frames > 3000 || steps == 0 || steps > 128 || cache_path.is_empty() != (context == 0) {
+        fail MetalError { message: "Invalid DiT capacity, step count or prompt mode" }
+    }
+    let gpu = MetalGpu.open_safe_math(omni_flow_msl())?
+    errdefer gpu.close()
+    let (weights, _) = gpu.map_file(path)?
+    errdefer weights.release()
+    let layout = omni_flow_layout(omni_vocoder_header(weights)?, d, depth)?
+    // Bind a valid read-only placeholder in uncached mode. C=0 suppresses
+    // every prefix load, and the alias is never released a second time.
+    let prompt = weights
+    if context > 0 {
+        let (mapped, _) = gpu.map_file(cache_path)?
+        prompt = mapped
+    }
+    errdefer { if context > 0 { prompt.release() } }
+    let cache = if context == 0 {
+        OmniFlowCache { context: 0, att: 0, cnn: 0, att_stride: 0, cnn_stride: 0, steps }
+    } else { omni_flow_cache(omni_vocoder_header(prompt)?, d, depth, context, steps)? }
+    let pipes: Vec<MetalPipe> = []
+    errdefer omni_flow_release_pipes(pipes)
+    let kernels = OmniFlowKernels {
+        gemm: omni_flow_pipe(gpu, mut pipes, "omni_flow_gemm")?, pack: omni_flow_pipe(gpu, mut pipes, "omni_flow_pack")?,
+        norm: omni_flow_pipe(gpu, mut pipes, "omni_flow_norm")?, attn: omni_flow_pipe(gpu, mut pipes, "omni_flow_attn")?,
+        gate: omni_flow_pipe(gpu, mut pipes, "omni_flow_gate")?, euler: omni_flow_pipe(gpu, mut pipes, "omni_flow_euler")?,
+    }
+    let scratch: Vec<MetalBuf> = []
+    errdefer omni_flow_release_buffers(scratch)
+    let rows = 2 * max_frames
+    let buffers = OmniFlowBuffers {
+        time: omni_flow_buffer(gpu, mut scratch, steps * 256)?, hidden: omni_flow_buffer(gpu, mut scratch, steps * d)?,
+        embedding: omni_flow_buffer(gpu, mut scratch, steps * d)?, ada: omni_flow_buffer(gpu, mut scratch, steps * d * (9 * depth + 2))?,
+        mu: omni_flow_buffer(gpu, mut scratch, max_frames * 80)?, spk: omni_flow_buffer(gpu, mut scratch, 80)?,
+        x: omni_flow_buffer(gpu, mut scratch, max_frames * 80)?, packed: omni_flow_buffer(gpu, mut scratch, rows * 320)?,
+        h: omni_flow_buffer(gpu, mut scratch, rows * d)?, modulated: omni_flow_buffer(gpu, mut scratch, rows * d)?,
+        q: omni_flow_buffer(gpu, mut scratch, rows * d)?, k: omni_flow_buffer(gpu, mut scratch, rows * d)?,
+        v: omni_flow_buffer(gpu, mut scratch, rows * d)?, work: omni_flow_buffer(gpu, mut scratch, rows * d)?,
+        wide: omni_flow_buffer(gpu, mut scratch, rows * 4 * d)?, velocity: omni_flow_buffer(gpu, mut scratch, rows * 80)?,
+    }
+    OmniFlowMetal { gpu, weights, prompt, cache, layout: move layout, width: d, max_frames, n_timesteps: cache.steps,
+        buffers: move buffers, kernels, pipes: move pipes, scratch: move scratch, upload: Vec.with_capacity<u8>(max_frames * 320),
+        readback: [], gpu_ms: 0.0, prepared: false, purge_pending: false }
+}
+
+// Mode: plain, SiLU, shift/scale/gate projection, GELU-tanh, causal Conv1d.
+// The prefix base addresses [step, block] in lane zero; strides are floats.
+priv fn OmniFlowMetal.omni_flow_gemm(s: OmniFlowMetal, e: MetalEnc, layer: OmniVocoderLayer, x: MetalBuf, y: MetalBuf,
+        rows: u32, mode: u32, dst: u64 = 0, cnn: u64 = 0, part: u32 = 0) needs { MetalSystem } fails { MetalError } {
+    e.pipeline(s.kernels.gemm)
+    e.buffer(0, x, 0)?
+    e.buffer(1, s.weights, layer.weight)?
+    e.buffer(2, s.weights, layer.bias)?
+    e.buffer(3, y, dst)?
+    e.buffer(4, s.prompt, cnn)?
+    e.u32s(5, [rows, layer.input, layer.output, mode, s.cache.context, s.cache.cnn_stride, part])?
+    e.dispatch(((rows + 31) / 32) * ((layer.output + 31) / 32), 1, 1, 128, 1, 1)?
+}
+
+priv fn omni_flow_time(k: u64, steps: u64) -> f64 {
+    1.0 - (1.5707963267948966 * k.to_f64() / steps.to_f64()).cos()
+}
+
+// Project every timestep together once. Ada uses block-major [block,step,9D]
+// followed by [step,2D]. A successful privacy sweep invalidates this table.
+priv fn OmniFlowMetal.omni_flow_prepare(mut s: OmniFlowMetal) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let b = s.buffers
+    let steps = s.n_timesteps
+    let bytes = Vec.with_capacity<u8>(steps * 1024)
+    defer std.mem.volatile_zero_slice(mut bytes)
+    let log_step = 10000.0f64.ln() / -128.0
+    let freq = [(log_step * j.to_f64()).exp() for j in 0u64..128]
+    for k in 0..steps {
+        let t = 1000.0 * omni_flow_time(k, steps)
+        for f in freq { bytes.push_u32_le((t * f).cos().to_f32().to_bits()) }
+        for f in freq { bytes.push_u32_le((t * f).sin().to_f32().to_bits()) }
+    }
+    b.time.write(0, bytes)?
+    let e = s.gpu.begin_serial()?
+    let rows = steps.to_u32()
+    s.omni_flow_gemm(e, s.layout.time0, b.time, b.hidden, rows, 1)?
+    s.omni_flow_gemm(e, s.layout.time2, b.hidden, b.embedding, rows, 1)?
+    let offset = 0u64
+    for block in s.layout.blocks {
+        s.omni_flow_gemm(e, block.ada, b.embedding, b.ada, rows, 2, offset)?
+        offset += 4 * steps * 9 * s.width
+    }
+    s.omni_flow_gemm(e, s.layout.final_ada, b.embedding, b.ada, rows, 2, offset)?
+    e.commit()
+    let _ = e.wait()?
+    s.prepared = true
+}
+
+priv fn omni_flow_open(flow_path: str, cache_path: str, max_frames: u64, width: u64, blocks: u64, steps: u64, context: u64) -> OmniFlowMetal needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let s = omni_flow_allocate(flow_path, cache_path, max_frames, width, blocks, steps, context)?
+    s.omni_flow_prepare() catch {
+        MetalError { message } => {
+            let cause = move message
+            s.omni_flow_close() catch {
+                MetalError { message } => fail MetalError { message: "DiT preparation: $cause; cleanup: $message" }
+            }
+            fail MetalError { message: move cause }
+        }
+    }
+    move s
+}
+
+/// Open the published 16-block model and its five-step, dual-lane prefix.
+pub fn OmniFlowMetal.omni_flow_open(dir: str, max_frames: u64) -> OmniFlowMetal needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    omni_flow_open("$dir/flow_matching.gguf", "$dir/prompt_cache.gguf", max_frames, 512, 16, 5, 302)?
+}
+
+/// No prompt prefix. The caller selects 1..128 cosine-scheduled Euler steps.
+pub fn OmniFlowMetal.omni_flow_open_uncached(flow_path: str, max_frames: u64, steps: u64) -> OmniFlowMetal needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    omni_flow_open(flow_path, "", max_frames, 512, 16, steps, 0)?
+}
+
+priv fn OmniFlowMetal.omni_flow_norm(s: OmniFlowMetal, e: MetalEnc, x: MetalBuf, y: MetalBuf, params: MetalBuf,
+        scale: u64, shift: u64, rows: u32, width: u32, mode: u32) needs { MetalSystem } fails { MetalError } {
+    e.pipeline(s.kernels.norm)
+    e.buffer(0, x, 0)?
+    e.buffer(1, params, scale)?
+    e.buffer(2, params, shift)?
+    e.buffer(3, y, 0)?
+    e.u32s(4, [width, mode])?
+    e.dispatch(rows, 1, 1, 32, 1, 1)?
+}
+
+priv fn OmniFlowMetal.omni_flow_modulate(s: OmniFlowMetal, e: MetalEnc, rows: u32, shift: u64) needs { MetalSystem } fails { MetalError } {
+    let b = s.buffers
+    s.omni_flow_norm(e, b.h, b.modulated, b.ada, shift + 4 * s.width, shift, rows, s.width.to_u32(), 0)?
+}
+
+priv fn OmniFlowMetal.omni_flow_gate(s: OmniFlowMetal, e: MetalEnc, rows: u32, shift: u64) needs { MetalSystem } fails { MetalError } {
+    let count = rows * s.width.to_u32()
+    e.pipeline(s.kernels.gate)
+    e.buffer(0, s.buffers.h, 0)?
+    e.buffer(1, s.buffers.work, 0)?
+    e.buffer(2, s.buffers.ada, shift + 8 * s.width)?
+    e.u32s(3, [count, s.width.to_u32()])?
+    e.dispatch((count + 127) / 128, 1, 1, 128, 1, 1)?
+}
+
+priv fn OmniFlowMetal.omni_flow_attention(s: OmniFlowMetal, e: MetalEnc, block: OmniFlowBlock, rows: u32, slice: u64) needs { MetalSystem } fails { MetalError } {
+    let b = s.buffers
+    let heads = s.width.to_u32() / 64
+    s.omni_flow_gemm(e, block.q, b.modulated, b.work, rows, 0)?
+    s.omni_flow_norm(e, b.work, b.q, s.weights, block.q_norm.weight, block.q_norm.bias, rows * heads, 64, 1)?
+    s.omni_flow_gemm(e, block.k, b.modulated, b.work, rows, 0)?
+    s.omni_flow_norm(e, b.work, b.k, s.weights, block.k_norm.weight, block.k_norm.bias, rows * heads, 64, 1)?
+    s.omni_flow_gemm(e, block.v, b.modulated, b.v, rows, 0)?
+    // Prefix K is already normalized. The attention kernel addresses only the
+    // query's own lane, including for the bidirectional live portion.
+    e.pipeline(s.kernels.attn)
+    e.buffer(0, b.q, 0)?
+    e.buffer(1, b.k, 0)?
+    e.buffer(2, b.v, 0)?
+    e.buffer(3, s.prompt, s.cache.att + slice * heads.to_u64() * s.cache.context.to_u64() * 128 * 4)?
+    e.buffer(4, b.modulated, 0)?
+    e.u32s(5, [rows / 2, heads, s.cache.context, s.cache.att_stride])?
+    e.dispatch(rows * heads, 1, 1, 32, 1, 1)?
+    s.omni_flow_gemm(e, block.proj, b.modulated, b.work, rows, 0)?
+}
+
+priv fn OmniFlowMetal.omni_flow_step(s: OmniFlowMetal, n: u32, step: u64) -> f64 needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let e = s.gpu.begin_serial()?
+    let b = s.buffers
+    let rows = 2 * n
+    let d = s.width
+    let depth = s.layout.blocks.len()
+    e.pipeline(s.kernels.pack)
+    e.buffer(0, b.x, 0)?
+    e.buffer(1, b.mu, 0)?
+    e.buffer(2, b.spk, 0)?
+    e.buffer(3, b.packed, 0)?
+    e.u32s(4, [n])?
+    e.dispatch((rows * 320 + 127) / 128, 1, 1, 128, 1, 1)?
+    s.omni_flow_gemm(e, s.layout.input, b.packed, b.h, rows, 0)?
+    for i in 0..depth {
+        let block = s.layout.blocks[i]
+        let slice = step * depth + i
+        // Storage order attn, MLP, conv. Execution order attn, conv, MLP.
+        let att = (i * s.n_timesteps + step) * 9 * d * 4
+        let mlp = att + 3 * d * 4
+        let conv = mlp + 3 * d * 4
+        s.omni_flow_modulate(e, rows, att)?
+        s.omni_flow_attention(e, block, rows, slice)?
+        s.omni_flow_gate(e, rows, att)?
+        s.omni_flow_modulate(e, rows, conv)?
+        let cnn = if s.cache.context == 0 { 0u64 } else { s.cache.cnn + slice * 2 * 2 * d * 4 }
+        s.omni_flow_gemm(e, block.conv1, b.modulated, b.work, rows, 4, 0, cnn)?
+        s.omni_flow_norm(e, b.work, b.modulated, s.weights, block.conv_norm.weight, block.conv_norm.bias, rows, d.to_u32(), 2)?
+        s.omni_flow_gemm(e, block.conv6, b.modulated, b.work, rows, 4, 0, cnn, d.to_u32())?
+        s.omni_flow_gate(e, rows, conv)?
+        s.omni_flow_modulate(e, rows, mlp)?
+        s.omni_flow_gemm(e, block.fc1, b.modulated, b.wide, rows, 3)?
+        s.omni_flow_gemm(e, block.fc2, b.wide, b.work, rows, 0)?
+        s.omni_flow_gate(e, rows, mlp)?
+    }
+    s.omni_flow_modulate(e, rows, (depth * s.n_timesteps * 9 + step * 2) * d * 4)?
+    s.omni_flow_gemm(e, s.layout.linear, b.modulated, b.velocity, rows, 0)?
+    let dt = omni_flow_time(step + 1, s.n_timesteps) - omni_flow_time(step, s.n_timesteps)
+    e.pipeline(s.kernels.euler)
+    e.buffer(0, b.x, 0)?
+    e.buffer(1, b.velocity, 0)?
+    e.u32s(2, [n * 80, dt.to_f32().to_bits()])?
+    e.dispatch((n * 80 + 127) / 128, 1, 1, 128, 1, 1)?
+    e.commit()
+    let span = e.wait()?
+    (span.end_ns - span.start_ns).to_f64() / 1000000.0
+}
+
+/// Deterministic Box-Muller pairs from two open-interval uniforms. Supplying
+/// noise directly to solve also permits replay of another runtime's samples.
+pub fn omni_flow_gaussian_noise(seed: u64, len: u64) -> Vec<f32> {
+    let state = 1 + seed % 2147483646
+    let noise = Vec.with_capacity<f32>(len)
+    while noise.len() < len {
+        state = state * 48271 % 2147483647
+        let radius = (-2.0 * (state.to_f64() / 2147483647.0).ln()).sqrt()
+        state = state * 48271 % 2147483647
+        let phase = 6.283185307179586 * state.to_f64() / 2147483647.0
+        noise.push((radius * phase.cos()).to_f32())
+        if noise.len() < len { noise.push((radius * phase.sin()).to_f32()) }
+    }
+    noise
+}
+
+priv fn omni_flow_upload(mut bytes: Vec<u8>, dst: MetalBuf, values: [f32]) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    std.mem.volatile_zero_slice(mut bytes)
+    bytes.clear()
+    for x in values {
+        if !x.is_finite() { fail MetalError { message: "Nonfinite DiT input" } }
+        bytes.push_u32_le(x.to_bits())
+    }
+    dst.write(0, bytes)?
+}
+
+/// mu and noise are [N,80], spk is [80]. The two branches share x only at
+/// Euler boundaries. There is no intermediate readback of model activations.
+pub fn OmniFlowMetal.omni_flow_solve(mut s: OmniFlowMetal, mu: [f32], spk: [f32], noise: [f32]) -> Vec<f32> needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    if s.purge_pending { fail MetalError { message: "DiT privacy purge incomplete" } }
+    let frames = mu.len() / 80
+    if frames == 0 || frames > s.max_frames || mu.len() != frames * 80 || spk.len() != 80 || noise.len() != mu.len() {
+        fail MetalError { message: "Invalid DiT mu, speaker or noise shape" }
+    }
+    errdefer { s.omni_flow_purge_privacy() catch { MetalError { .. } => { s.purge_pending = true } } }
+    if !s.prepared { s.omni_flow_prepare()? }
+    omni_flow_upload(mut s.upload, s.buffers.mu, mu)?
+    omni_flow_upload(mut s.upload, s.buffers.spk, spk)?
+    omni_flow_upload(mut s.upload, s.buffers.x, noise)?
+    s.gpu_ms = 0.0
+    for step in 0..s.n_timesteps {
+        let elapsed = s.omni_flow_step(frames.to_u32(), step)?
+        s.gpu_ms += elapsed
+    }
+    std.mem.volatile_zero_slice(mut s.readback)
+    s.readback = Vec.filled(mu.len(), 0.0f32)
+    s.buffers.x.read_f32(0, mut s.readback)?
+    for x in s.readback { if !x.is_finite() { fail MetalError { message: "Nonfinite DiT mel" } } }
+    s.readback.clone()
+}
+
+/// Preserve the first error, but always wipe CPU staging and visit every
+/// allocation. A partial sweep blocks reuse until a complete sweep succeeds.
+pub fn OmniFlowMetal.omni_flow_purge_privacy(mut s: OmniFlowMetal) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    s.purge_pending = true
+    s.prepared = false
+    let first_error: Option<str> = try {
+        let fence = s.gpu.begin_serial()?
+        fence.commit()
+        let _ = fence.wait()?
+        .None
+    } catch { MetalError { message } => .Some(move message) }
+    std.mem.volatile_zero_slice(mut s.upload)
+    std.mem.volatile_zero_slice(mut s.readback)
+    for b in s.scratch { b.zero_best_effort(mut first_error) }
+    if first_error is .Some(message) { fail MetalError { message } }
+    s.purge_pending = false
+}
+
+pub fn OmniFlowMetal.omni_flow_close(mut s: OmniFlowMetal) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    defer s.gpu.close()
+    defer s.weights.release()
+    defer { if s.cache.context > 0 { s.prompt.release() } }
+    defer omni_flow_release_pipes(s.pipes)
+    defer omni_flow_release_buffers(s.scratch)
+    s.omni_flow_purge_privacy()?
+}

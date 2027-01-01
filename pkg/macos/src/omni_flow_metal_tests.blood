@@ -1,0 +1,528 @@
+namespace fall.macos
+
+// Preserve the original coefficients separately from the serialized GGUF so
+// the scalar solver never consults Metal's descriptors or mapped offsets.
+priv struct OmniFlowFixture {
+    bytes: Vec<u8>, payload: Vec<u8>, values: Map<str, Vec<f32>>, seed: u64
+}
+
+priv fn omni_flow_text(mut bytes: Vec<u8>, text: str) {
+    bytes.push_u64_le(text.len())
+    for i in 0..text.len() { bytes.push(text.byte(i)) }
+}
+
+priv fn omni_flow_fixture_header(arch: str, count: u64) -> OmniFlowFixture {
+    let f = OmniFlowFixture { bytes: [], payload: [], values: Map.new(), seed: 7919 }
+    f.bytes.push_u32_le(0x46554747)
+    f.bytes.push_u32_le(3)
+    f.bytes.push_u64_le(count)
+    f.bytes.push_u64_le(1)
+    omni_flow_text(mut f.bytes, "general.architecture")
+    f.bytes.push_u32_le(8)
+    omni_flow_text(mut f.bytes, arch)
+    f
+}
+
+priv fn omni_flow_fixture_tensor(mut f: OmniFlowFixture, name: str, shape: [u64], center: f32, spread: f32) {
+    omni_flow_text(mut f.bytes, name)
+    f.bytes.push_u32_le(shape.len().to_u32())
+    let size = 1u64
+    for d in shape { f.bytes.push_u64_le(d); size *= d }
+    f.bytes.push_u32_le(fall.core.GGUF_TYPE_F32)
+    f.bytes.push_u64_le(f.payload.len())
+    let values = Vec.with_capacity<f32>(size)
+    for _i in 0..size {
+        f.seed = (f.seed * 48271) % 2147483647
+        let v = center + ((f.seed % 255).to_f32() - 127.0f32) * (spread / 127.0f32)
+        values.push(v)
+        f.payload.push_u32_le(v.to_bits())
+    }
+    f.values.insert(name.clone(), move values)
+    while f.payload.len() % 32 != 0 { f.payload.push(0) }
+}
+
+priv fn omni_flow_fixture_layer(mut f: OmniFlowFixture, name: str, shape: [u64]) {
+    let output = shape[shape.len() - 1]
+    let fan = if shape.len() == 3 { shape[0] * shape[1] } else { shape[0] }
+    let center = if shape.len() == 1 { 1.0f32 } else { 0.0f32 }
+    omni_flow_fixture_tensor(mut f, "$name.weight", shape, center, 1.4f32 / fan.to_f32().sqrt())
+    omni_flow_fixture_tensor(mut f, "$name.bias", [output], 0.0f32, 0.15f32)
+}
+
+priv fn omni_flow_fixture(cache: bool) -> OmniFlowFixture {
+    let f = if cache { omni_flow_fixture_header("t2w_prompt_cache", 2) } else { omni_flow_fixture_header("flow_matching", 58) }
+    if cache {
+        omni_flow_fixture_tensor(mut f, "prompt_cache.estimator_att_cache", [128, 3, 8, 2], 0.0f32, 1.5f32)
+        omni_flow_fixture_tensor(mut f, "prompt_cache.estimator_cnn_cache", [256, 2, 4, 2], 0.0f32, 1.5f32)
+    } else {
+        omni_flow_fixture_layer(mut f, "estimator.t_embedder.mlp.0", [256, 128])
+        omni_flow_fixture_layer(mut f, "estimator.t_embedder.mlp.2", [128, 128])
+        omni_flow_fixture_layer(mut f, "estimator.in_proj", [320, 128])
+        for i in 0u64..2 {
+            let p = "estimator.blocks.$i"
+            for op in ["to_q", "to_k", "to_v", "proj"] { omni_flow_fixture_layer(mut f, "$p.attn.$op", [128, 128]) }
+            for op in ["q_norm", "k_norm"] { omni_flow_fixture_layer(mut f, "$p.attn.$op", [64]) }
+            omni_flow_fixture_layer(mut f, "$p.mlp.fc1", [128, 512])
+            omni_flow_fixture_layer(mut f, "$p.mlp.fc2", [512, 128])
+            omni_flow_fixture_layer(mut f, "$p.conv.block.1", [3, 128, 128])
+            omni_flow_fixture_layer(mut f, "$p.conv.block.3", [128])
+            omni_flow_fixture_layer(mut f, "$p.conv.block.6", [3, 128, 128])
+            omni_flow_fixture_layer(mut f, "$p.adaLN_modulation.1", [128, 1152])
+        }
+        omni_flow_fixture_layer(mut f, "estimator.final_layer.adaLN_modulation.1", [128, 256])
+        omni_flow_fixture_layer(mut f, "estimator.final_layer.linear", [128, 80])
+    }
+    while f.bytes.len() % 32 != 0 { f.bytes.push(0) }
+    for byte in f.payload { f.bytes.push(byte) }
+    f
+}
+
+priv fn omni_flow_scalar_linear(f: OmniFlowFixture, name: str, x: [f64]) -> Vec<f64> {
+    let w = f.values.lookup("$name.weight") ?? return []
+    let b = f.values.lookup("$name.bias") ?? return []
+    let width = w.len() / b.len()
+    let y: Vec<f64> = []
+    for t in 0..(x.len() / width) {
+        for o in 0..b.len() {
+            let sum = b[o].to_f64()
+            for c in 0..width { sum += x[t * width + c] * w[o * width + c].to_f64() }
+            y.push(sum)
+        }
+    }
+    y
+}
+
+priv fn omni_flow_scalar_norm(x: [f64], width: u64, eps: f64) -> Vec<f64> {
+    let y: Vec<f64> = []
+    for t in 0..(x.len() / width) {
+        let mean = 0.0f64
+        for i in 0..width { mean += x[t * width + i] }
+        mean /= width.to_f64()
+        let variance = 0.0f64
+        for i in 0..width {
+            let d = x[t * width + i] - mean
+            variance += d * d
+        }
+        let sigma = (variance / width.to_f64() + eps).sqrt()
+        for i in 0..width { y.push((x[t * width + i] - mean) / sigma) }
+    }
+    y
+}
+
+priv fn omni_flow_scalar_affine(f: OmniFlowFixture, name: str, x: [f64]) -> Vec<f64> {
+    let w = f.values.lookup("$name.weight") ?? return []
+    let b = f.values.lookup("$name.bias") ?? return []
+    let y = omni_flow_scalar_norm(x, w.len(), 1e-5)
+    for i in 0..y.len() { y[i] = y[i] * w[i % w.len()].to_f64() + b[i % b.len()].to_f64() }
+    y
+}
+
+priv fn omni_flow_scalar_modulate(x: [f64], ada: [f64], offset: u64) -> Vec<f64> {
+    let y = omni_flow_scalar_norm(x, 128, 1e-6)
+    for i in 0..y.len() {
+        let j = offset + i % 128
+        y[i] = y[i] * (1.0 + ada[j + 128]) + ada[j]
+    }
+    y
+}
+
+// Build explicit K and V histories per head. Each query sees all live rows,
+// including future frames, but never rows from the other CFG lane.
+priv fn omni_flow_scalar_attn(f: OmniFlowFixture, p: str, x: [f64], cache: [f32], slot: u64) -> Vec<f64> {
+    let q = omni_flow_scalar_affine(f, "$p.q_norm", omni_flow_scalar_linear(f, "$p.to_q", x))
+    let k = omni_flow_scalar_affine(f, "$p.k_norm", omni_flow_scalar_linear(f, "$p.to_k", x))
+    let v = omni_flow_scalar_linear(f, "$p.to_v", x)
+    let rows = x.len() / 128
+    let prefix = cache.len() / (2 * 2 * 2 * 2 * 128)
+    let y = Vec.filled(x.len(), 0.0f64)
+    for head in 0u64..2 {
+        let keys: Vec<f64> = []
+        let values: Vec<f64> = []
+        for t in 0..prefix {
+            let base = ((slot * 2 + head) * prefix + t) * 128
+            for c in 0u64..64 {
+                keys.push(cache[base + c].to_f64())
+                values.push(cache[base + 64 + c].to_f64())
+            }
+        }
+        for t in 0..rows {
+            for c in 0u64..64 {
+                let i = t * 128 + head * 64 + c
+                keys.push(k[i])
+                values.push(v[i])
+            }
+        }
+        for t in 0..rows {
+            let base = t * 128 + head * 64
+            let scores: Vec<f64> = []
+            let largest = -1e30f64
+            for j in 0..(prefix + rows) {
+                let dot = 0.0f64
+                for c in 0u64..64 { dot += q[base + c] * keys[j * 64 + c] }
+                scores.push(dot / 8.0)
+                largest = largest.max(dot / 8.0)
+            }
+            let total = 0.0f64
+            for j in 0..scores.len() {
+                let weight = (scores[j] - largest).exp()
+                total += weight
+                for c in 0u64..64 { y[base + c] += weight * values[j * 64 + c] }
+            }
+            for c in 0u64..64 { y[base + c] /= total }
+        }
+    }
+    omni_flow_scalar_linear(f, "$p.proj", y)
+}
+
+// Materialize the left padding before doing an ordinary valid cross-correlation.
+priv fn omni_flow_scalar_conv(f: OmniFlowFixture, p: str, x: [f64], cache: [f32], slot: u64, side: u64) -> Vec<f64> {
+    let w = f.values.lookup("$p.weight") ?? return []
+    let b = f.values.lookup("$p.bias") ?? return []
+    let padded: Vec<f64> = []
+    for t in 0u64..2 {
+        for c in 0u64..128 {
+            let i = (slot * 2 + t) * 256 + side * 128 + c
+            padded.push(if cache.len() == 0 { 0.0f64 } else { cache[i].to_f64() })
+        }
+    }
+    for v in x { padded.push(v) }
+    let y: Vec<f64> = []
+    for t in 0..(x.len() / 128) {
+        for o in 0u64..128 {
+            let sum = b[o].to_f64()
+            for c in 0u64..128 {
+                for tap in 0u64..3 { sum += padded[(t + tap) * 128 + c] * w[(o * 128 + c) * 3 + tap].to_f64() }
+            }
+            y.push(sum)
+        }
+    }
+    y
+}
+
+priv fn omni_flow_scalar_tanh(x: f64) -> f64 { 2.0 / (1.0 + (-2.0 * x).exp()) - 1.0 }
+
+priv fn omni_flow_scalar_block(f: OmniFlowFixture, p: str, h: [f64], time: [f64], att: [f32], cnn: [f32], slot: u64) -> Vec<f64> {
+    let ada = omni_flow_scalar_linear(f, "$p.adaLN_modulation.1", time)
+    let a = omni_flow_scalar_attn(f, "$p.attn", omni_flow_scalar_modulate(h, ada, 0), att, slot)
+    let y = [h[i] + a[i] * ada[256 + i % 128] for i in 0..h.len()]
+    // The conv triplet comes last in the modulation projection, but runs second.
+    let first = omni_flow_scalar_conv(f, "$p.conv.block.1", omni_flow_scalar_modulate(y, ada, 768), cnn, slot, 0)
+    let norm = omni_flow_scalar_affine(f, "$p.conv.block.3", first)
+    for i in 0..norm.len() {
+        let z = norm[i]
+        if z <= 20.0 { norm[i] = z * omni_flow_scalar_tanh((1.0 + z.exp()).ln()) }
+    }
+    let second = omni_flow_scalar_conv(f, "$p.conv.block.6", norm, cnn, slot, 1)
+    for i in 0..y.len() { y[i] += second[i] * ada[1024 + i % 128] }
+    let fc = omni_flow_scalar_linear(f, "$p.mlp.fc1", omni_flow_scalar_modulate(y, ada, 384))
+    for i in 0..fc.len() {
+        let z = fc[i]
+        fc[i] = 0.5 * z * (1.0 + omni_flow_scalar_tanh(0.7978845608028654 * (z + 0.044715 * z * z * z)))
+    }
+    let mlp = omni_flow_scalar_linear(f, "$p.mlp.fc2", fc)
+    for i in 0..y.len() { y[i] += mlp[i] * ada[640 + i % 128] }
+    y
+}
+
+priv fn omni_flow_scalar_time(f: OmniFlowFixture, t: f64) -> Vec<f64> {
+    let phase = [1000.0 * t * (0.0001f64.ln() * j.to_f64() / 128.0).exp() for j in 0u64..128]
+    let time = [v.cos() for v in phase]
+    for v in phase { time.push(v.sin()) }
+    for layer in [0u64, 2] {
+        time = omni_flow_scalar_linear(f, "estimator.t_embedder.mlp.$layer", time)
+        for i in 0..time.len() { time[i] /= 1.0 + (-time[i]).exp() }
+    }
+    time
+}
+
+priv fn omni_flow_scalar_lane(f: OmniFlowFixture, x: [f64], mu: [f32], spk: [f32], time: [f64], att: [f32], cnn: [f32], lane: u64, step: u64) -> Vec<f64> {
+    let input = Vec.filled(x.len() * 4, 0.0f64)
+    for t in 0..(x.len() / 80) {
+        for c in 0u64..80 {
+            input[t * 320 + c] = x[t * 80 + c]
+            if lane == 0 {
+                input[t * 320 + 80 + c] = mu[t * 80 + c].to_f64()
+                input[t * 320 + 160 + c] = spk[c].to_f64()
+            }
+        }
+    }
+    let h = omni_flow_scalar_linear(f, "estimator.in_proj", input)
+    for block in 0u64..2 {
+        let slot = lane * 4 + step * 2 + block
+        h = omni_flow_scalar_block(f, "estimator.blocks.$block", h, time, att, cnn, slot)
+    }
+    let final_ada = omni_flow_scalar_linear(f, "estimator.final_layer.adaLN_modulation.1", time)
+    omni_flow_scalar_linear(f, "estimator.final_layer.linear", omni_flow_scalar_modulate(h, final_ada, 0))
+}
+
+priv fn omni_flow_scalar_solve(f: OmniFlowFixture, mu: [f32], spk: [f32], noise: [f32], att: [f32], cnn: [f32]) -> Vec<f64> {
+    let x = [v.to_f64() for v in noise]
+    // Exact endpoints of the two-step cosine schedule.
+    let times = [0.0f64, 1.0 - 0.5f64.sqrt(), 1.0]
+    for step in 0u64..2 {
+        let time = omni_flow_scalar_time(f, times[step])
+        let dt = times[step + 1] - times[step]
+        let cond = omni_flow_scalar_lane(f, x, mu, spk, time, att, cnn, 0, step)
+        let uncond = omni_flow_scalar_lane(f, x, mu, spk, time, att, cnn, 1, step)
+        for i in 0..x.len() { x[i] += dt * (1.7 * cond[i] - 0.7 * uncond[i]) }
+    }
+    x
+}
+
+priv fn omni_flow_test_input(rows: u64) -> Vec<f32> {
+    [((i * 53 + i / 11 * 31) % 509).to_f32() / 254.0f32 - 1.0f32 for i in 0u64..(rows * 80)]
+}
+
+test "omni_flow cached and uncached two-step CFG agree with scalar DiT" {
+    provide { std.Unsafe, std.sys.Host } { provide { MetalSystem } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("flow_matching.gguf")?
+        let prompt = temp.join("prompt_cache.gguf")?
+        let f = omni_flow_fixture(false)
+        let cache = omni_flow_fixture(true)
+        assert f.values.len() == 58 && cache.values.len() == 2
+        std.sys.Fs.write(path, f.bytes)?
+        std.sys.Fs.write(prompt, cache.bytes)?
+        let att = cache.values.lookup("prompt_cache.estimator_att_cache") ?? []
+        let cnn = cache.values.lookup("prompt_cache.estimator_cnn_cache") ?? []
+        assert att.len() == 6144 && cnn.len() == 4096
+        let mu = omni_flow_test_input(5)
+        let spk = omni_flow_test_input(1)
+        let noise = omni_flow_gaussian_noise(42, mu.len())
+        let uncached: Vec<f32> = []
+        for context in [0u64, 3] {
+            let cache_path = if context == 0 { "" } else { prompt }
+            let s = omni_flow_open(path, cache_path, 7, 128, 2, 2, context)?
+            defer s.omni_flow_close()?
+            assert s.n_timesteps == 2
+            let actual = s.omni_flow_solve(mu, spk, noise)?
+            let expected = if context == 0 {
+                omni_flow_scalar_solve(f, mu, spk, noise, [], [])
+            } else { omni_flow_scalar_solve(f, mu, spk, noise, att, cnn) }
+            assert actual.len() == 400 && actual.len() == expected.len()
+            let dot = 0.0f64
+            let aa = 0.0f64
+            let bb = 0.0f64
+            let worst = 0.0f64
+            for i in 0..actual.len() {
+                let a = actual[i].to_f64()
+                let b = expected[i]
+                assert a.is_finite() && b.is_finite()
+                dot += a * b
+                aa += a * a
+                bb += b * b
+                worst = worst.max((a - b).abs())
+            }
+            assert aa > 0.0 && bb > 0.0
+            let cosine = dot / (aa * bb).sqrt()
+            std.sys.Stdio.eprintln("omni_flow synthetic N=5 C=$context cosine=$cosine max_abs=$worst")
+            assert cosine > 0.9999 && worst < 1e-3
+            if context == 0 { uncached = actual.clone() } else { assert actual != uncached }
+            let changed = s.omni_flow_solve(mu, spk, omni_flow_gaussian_noise(43, mu.len()))?
+            assert changed != actual
+            let repeated = s.omni_flow_solve(mu, spk, noise)?
+            assert actual == repeated
+        }
+    } }
+}
+
+test "omni_flow changes conditional hidden rows without leaking across CFG lanes" {
+    provide { std.Unsafe, std.sys.Host } { provide { MetalSystem } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("lanes.gguf")?
+        let f = omni_flow_fixture(false)
+        std.sys.Fs.write(path, f.bytes)?
+        // Only step zero shares exactly the same x across both solves.
+        let s = omni_flow_open(path, "", 7, 128, 2, 1, 0)?
+        defer s.omni_flow_close()?
+        let mu = omni_flow_test_input(5)
+        let spk = omni_flow_test_input(1)
+        let noise = omni_flow_gaussian_noise(1234, mu.len())
+        let first = s.omni_flow_solve(mu, spk, noise)?
+        let width = 5u64 * 128
+        let before = Vec.filled(2 * width, 0.0f32)
+        s.buffers.h.read_f32(0, mut before)?
+        for change_mu in [true, false] {
+            let other_mu = [if change_mu { -v } else { v } for v in mu]
+            let other_spk = [if change_mu { v } else { -v } for v in spk]
+            let second = s.omni_flow_solve(other_mu, other_spk, noise)?
+            assert first != second
+            let after = Vec.filled(2 * width, 0.0f32)
+            s.buffers.h.read_f32(0, mut after)?
+            let delta = 0.0f32
+            let energy = 0.0f32
+            for i in 0..width {
+                delta = delta.max((before[i] - after[i]).abs())
+                assert before[width + i].to_bits() == after[width + i].to_bits()
+                energy += before[width + i].abs()
+            }
+            assert delta > 1e-4f32 && energy.is_finite() && energy > 0.0f32
+        }
+    } }
+}
+
+test "omni_flow rejects mismatched prompt geometry and invalid solve inputs" {
+    provide { std.Unsafe, std.sys.Host } { provide { MetalSystem } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("flow_matching.gguf")?
+        let prompt = temp.join("prompt_cache.gguf")?
+        let f = omni_flow_fixture(false)
+        let cache = omni_flow_fixture(true)
+        std.sys.Fs.write(path, f.bytes)?
+        std.sys.Fs.write(prompt, cache.bytes)?
+        for steps in [1u64, 2] {
+            let context = if steps == 1 { 3u64 } else { 2u64 }
+            let rejected = try {
+                let invalid = omni_flow_open(path, prompt, 2, 128, 2, steps, context)?
+                invalid.omni_flow_close()?
+                false
+            } catch {
+                MetalError { message } => if steps == 1 { message.contains("timestep count") } else { message.contains("Wrong shape") }
+            }
+            assert rejected
+        }
+        let s = omni_flow_open(path, prompt, 2, 128, 2, 2, 3)?
+        defer s.omni_flow_close()?
+        let mu = omni_flow_test_input(2)
+        let spk = omni_flow_test_input(1)
+        let noise = omni_flow_gaussian_noise(5, mu.len())
+        let partial = Vec.filled(81, 1.0f32)
+        let nonfinite = noise.clone()
+        nonfinite[159] = std.f32.from_bits(0x7fc00000)
+        for i in 0u64..6 {
+            let rejected = try {
+                if i == 0 { let _ = s.omni_flow_solve([], spk, [])? }
+                else if i == 1 { let _ = s.omni_flow_solve(omni_flow_test_input(3), spk, omni_flow_test_input(3))? }
+                else if i == 2 { let _ = s.omni_flow_solve(partial, spk, partial)? }
+                else if i == 3 { let _ = s.omni_flow_solve(mu, mu, noise)? }
+                else if i == 4 { let _ = s.omni_flow_solve(mu, spk, spk)? }
+                else { let _ = s.omni_flow_solve(mu, spk, nonfinite)? }
+                false
+            } catch { MetalError { .. } => true }
+            assert rejected
+        }
+        let recovered = s.omni_flow_solve(mu, spk, noise)?
+        assert recovered.len() == mu.len()
+    } }
+}
+
+test "omni_flow privacy purge sweeps all scratch on failure and blocks solve until retry" {
+    provide { std.Unsafe, std.sys.Host } { provide { MetalSystem } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move temp)?
+        let path = temp.join("flow_matching.gguf")?
+        let prompt = temp.join("prompt_cache.gguf")?
+        let f = omni_flow_fixture(false)
+        let cache = omni_flow_fixture(true)
+        std.sys.Fs.write(path, f.bytes)?
+        std.sys.Fs.write(prompt, cache.bytes)?
+        let s = omni_flow_open(path, prompt, 5, 128, 2, 2, 3)?
+        defer s.omni_flow_close()?
+        // Inject a read-only canary, never either of the model mappings.
+        let marker = temp.join("canary")?
+        std.sys.Fs.write(marker, [165u8, 165, 165, 165])?
+        let (canary, _) = s.gpu.map_file(marker)?
+        defer canary.release()
+        let mu = omni_flow_test_input(4)
+        let spk = omni_flow_test_input(1)
+        let noise = omni_flow_gaussian_noise(5, mu.len())
+        let before = s.omni_flow_solve(mu, spk, noise)?
+        assert before.len() == 320 && s.scratch.len() >= 3
+        for inject in [false, true] {
+            let input_size = s.upload.len()
+            let output_size = s.readback.len()
+            assert input_size >= 320 && output_size >= before.len()
+            for i in 0..input_size { s.upload[i] = 165 }
+            for i in 0..output_size { s.readback[i] = -3.0f32 }
+            for buffer in s.scratch { buffer.write(0, Vec.filled(buffer.length, 165u8))? }
+            if inject {
+                // Keep the displaced allocation in the sweep. Restore ownership
+                // before asserting, so deferred close never releases an alias.
+                let middle = s.scratch.len() / 2
+                let saved = s.scratch[middle]
+                s.scratch.push(saved)
+                s.scratch[middle] = canary
+                let failed = try {
+                    s.omni_flow_purge_privacy()?
+                    false
+                } catch { MetalError { message } => message.contains("read-only") }
+                s.scratch[middle] = saved
+                let _ = s.scratch.pop()?
+                assert failed
+            } else { s.omni_flow_purge_privacy()? }
+            assert s.purge_pending == inject
+            assert s.upload == Vec.filled(input_size, 0u8)
+            assert s.readback.len() == output_size
+            for v in s.readback { assert v.to_bits() == 0 }
+            for buffer in s.scratch {
+                let bytes = Vec.filled(buffer.length, 255u8)
+                buffer.read(0, mut bytes)?
+                assert bytes == Vec.filled(buffer.length, 0u8)
+            }
+            let mapped = Vec.filled(f.bytes.len(), 0u8)
+            s.weights.read(0, mut mapped)?
+            assert mapped == f.bytes
+            let prefix = Vec.filled(cache.bytes.len(), 0u8)
+            s.prompt.read(0, mut prefix)?
+            assert prefix == cache.bytes
+            if inject {
+                let blocked = try {
+                    let _ = s.omni_flow_solve(mu, spk, noise)?
+                    false
+                } catch { MetalError { .. } => true }
+                assert blocked && s.purge_pending
+                s.omni_flow_purge_privacy()?
+            }
+            assert !s.purge_pending
+            let after = s.omni_flow_solve(mu, spk, noise)?
+            assert before == after
+        }
+    } }
+}
+
+test "omni_flow deterministic Gaussian noise covers odd lengths and changes with seed" {
+    let samples = omni_flow_gaussian_noise(91, 8193)
+    assert samples.len() == 8193
+    assert samples == omni_flow_gaussian_noise(91, 8193)
+    assert samples != omni_flow_gaussian_noise(92, 8193)
+    let sum = 0.0f64
+    let squares = 0.0f64
+    for v in samples {
+        assert v.is_finite()
+        sum += v.to_f64()
+        squares += v.to_f64() * v.to_f64()
+    }
+    let mean = sum / samples.len().to_f64()
+    let variance = squares / samples.len().to_f64() - mean * mean
+    assert mean.abs() < 0.05 && (variance - 1.0).abs() < 0.1
+}
+
+test "omni_flow real Token2Wav five-step solve produces finite 50x80 mel" {
+    provide { std.Unsafe, std.sys.Host } { provide { MetalSystem } {
+        let dir = std.sys.Env.var("BLOODFALL_MINICPM_TOKEN2WAV_DIR") ?? ""
+        if dir.is_empty() {
+            std.sys.Stdio.eprintln("SKIPPED omni_flow real GGUF: BLOODFALL_MINICPM_TOKEN2WAV_DIR is unset")
+            return
+        }
+        let s = OmniFlowMetal.omni_flow_open(dir, 50)?
+        defer s.omni_flow_close()?
+        assert s.n_timesteps == 5
+        let mu = omni_flow_test_input(50)
+        let spk = omni_flow_test_input(1)
+        let noise = omni_flow_gaussian_noise(2026, 4000)
+        let start = std.perf.now_ns()
+        let mel = s.omni_flow_solve(mu, spk, noise)?
+        let wall_ms = (std.perf.now_ns() - start).to_f64() / 1000000.0
+        assert mel.len() == 4000 && mel != noise
+        let energy = 0.0f64
+        for v in mel {
+            assert v.is_finite()
+            energy += v.to_f64() * v.to_f64()
+        }
+        assert energy > 0.0 && energy.is_finite()
+        std.sys.Stdio.eprintln("omni_flow real 50x80 mel steps=${s.n_timesteps} energy=$energy gpu_ms=${s.gpu_ms} wall_ms=$wall_ms")
+    } }
+}

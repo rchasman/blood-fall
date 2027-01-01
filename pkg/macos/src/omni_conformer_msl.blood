@@ -1,0 +1,171 @@
+namespace fall.macos
+
+priv fn omni_conformer_msl() -> str {
+    r#"
+#include <metal_stdlib>
+using namespace metal;
+
+// Four SIMD groups each compute one 16x16 quadrant of the output tile.
+kernel void omni_conformer_product(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
+                                   device const float *b [[buffer(2)]], device float *out [[buffer(3)]],
+                                   device const float *cnn [[buffer(4)]], device const uint *codes [[buffer(5)]],
+                                   constant uint *p [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]]) {
+    uint rows = p[0], channels = p[1], cols = p[2], taps = p[3], mode = p[4];
+    uint row0 = group.y * 32, col0 = group.x * 32, lane = tid % 32;
+    uint y = (tid / 64) * 16, z = (tid / 32 % 2) * 16;
+    threadgroup float a[32][32], weights[32][32];
+    simdgroup_float8x8 acc[2][2];
+    for (uint i = 0; i < 2; ++i)
+        for (uint j = 0; j < 2; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float,8,8>(0.0f);
+
+    // GGUF stores taps fastest. Cached frames already have the output time
+    // resolution; only the live side of the five-tap convolution is repeated.
+    uint width = channels * taps, left = taps == 4 ? 0 : taps - 1;
+    for (uint base = 0; base < width; base += 32) {
+        uint k = base + lane, c = k / taps, tap = k % taps;
+        for (uint r = tid / 32; r < 32; r += 4) {
+            uint t = row0 + r, o = col0 + r;
+            float value = 0.0f;
+            if (t < rows && k < width) {
+                uint frame = t + tap;
+                if (frame < left) {
+                    if (p[5] != 0) value = cnn[frame * channels + c];
+                } else if (frame - left < rows) {
+                    uint src = frame - left;
+                    if (taps == 5) src /= 2;
+                    if (mode == 4) src = codes[src];
+                    value = x[src * channels + c];
+                }
+            }
+            a[r][lane] = value;
+            weights[r][lane] = o < cols && k < width ? w[o * width + k] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (uint k0 = 0; k0 < 32; k0 += 8) {
+            simdgroup_float8x8 a0, a1, w0, w1;
+            simdgroup_load(a0, &a[y][k0], 32);
+            simdgroup_load(a1, &a[y+8][k0], 32);
+            simdgroup_load(w0, &weights[z][k0], 32, ulong2(0), true);
+            simdgroup_load(w1, &weights[z+8][k0], 32, ulong2(0), true);
+            simdgroup_multiply_accumulate(acc[0][0], a0, w0, acc[0][0]);
+            simdgroup_multiply_accumulate(acc[0][1], a0, w1, acc[0][1]);
+            simdgroup_multiply_accumulate(acc[1][0], a1, w0, acc[1][0]);
+            simdgroup_multiply_accumulate(acc[1][1], a1, w1, acc[1][1]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint i = 0; i < 2; ++i)
+        for (uint j = 0; j < 2; ++j)
+            simdgroup_store(acc[i][j], &a[y+8*i][z+8*j], 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint o = col0 + lane;
+    if (o >= cols) return;
+    for (uint r = tid / 32; r < 32 && row0 + r < rows; r += 4) {
+        uint dst = (row0 + r) * cols + o;
+        float value = a[r][lane];
+        if (mode != 1) value += b[o];
+        if (mode == 2) value += out[dst];
+        if (mode == 3) value /= 1.0f + exp(-value);
+        if (mode == 5 && value < 0.0f) value *= 0.01f;
+        out[dst] = value;
+    }
+}
+
+struct omni_conformer_norm_params { uint width; float epsilon; float scale; };
+
+kernel void omni_conformer_norm(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
+                                device const float *b [[buffer(2)]], device float *out [[buffer(3)]],
+                                constant omni_conformer_norm_params &p [[buffer(4)]],
+                                uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    uint base = row * p.width;
+    float sum = 0.0f;
+    for (uint i = lane; i < p.width; i += 32) sum += x[base+i];
+    float mean = simd_sum(sum) / float(p.width);
+    float squares = 0.0f;
+    for (uint i = lane; i < p.width; i += 32) {
+        float centered = x[base+i] - mean;
+        squares += centered * centered;
+    }
+    float inv = rsqrt(simd_sum(squares) / float(p.width) + p.epsilon);
+    for (uint i = lane; i < p.width; i += 32)
+        out[base+i] = ((x[base+i] - mean) * inv * w[i] + b[i]) * p.scale;
+}
+
+kernel void omni_conformer_speaker(device const float *spk_cb [[buffer(0)]], device const float *w [[buffer(1)]],
+                                   device const float *b [[buffer(2)]], device float *out [[buffer(3)]],
+                                   uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    float squares = 0.0f;
+    for (uint i = lane; i < 192; i += 32) squares += spk_cb[i] * spk_cb[i];
+    float norm = max(sqrt(simd_sum(squares)), 1.0e-12f);
+    float sum = 0.0f;
+    for (uint i = lane; i < 192; i += 32) sum += (spk_cb[i] / norm) * w[row * 192 + i];
+    float value = simd_sum(sum);
+    if (lane == 0) out[row] = value + b[row];
+}
+
+kernel void omni_conformer_pe(device float *out [[buffer(0)]], constant uint *p [[buffer(1)]],
+                              uint i [[thread_position_in_grid]]) {
+    uint length = p[0], width = p[1];
+    if (i >= (2 * length - 1) * width) return;
+    uint channel = i % width;
+    float position = float(length - 1) - float(i / width);
+    float angle = position * exp(-log(10000.0f) * float(channel / 2 * 2) / float(width));
+    out[i] = channel % 2 == 0 ? sin(angle) : cos(angle);
+}
+
+kernel void omni_conformer_validate(device const uint *cache [[buffer(0)]], device float *status [[buffer(1)]],
+                                    constant uint *p [[buffer(2)]], uint group [[threadgroup_position_in_grid]],
+                                    uint lane [[thread_index_in_simdgroup]]) {
+    uint words = 2 * p[1], span = p[0] * words, base = group * 2 * span;
+    bool match = true;
+    for (uint i = lane; i < words; i += 32) match = match && cache[base+i] == cache[base+span+i];
+    bool valid = simd_all(match);
+    if (lane == 0) status[group] = valid ? 1.0f : 0.0f;
+}
+
+kernel void omni_conformer_attention(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],
+                                     device const float *v [[buffer(2)]], device const float *pos [[buffer(3)]],
+                                     device const float *uBias [[buffer(4)]], device const float *vBias [[buffer(5)]],
+                                     device const float *cache [[buffer(6)]], device float *out [[buffer(7)]],
+                                     constant uint *p [[buffer(8)]], threadgroup float *scores [[threadgroup(0)]],
+                                     uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    uint rows = p[0], width = p[1], dim = width / p[2], context = p[3], length = context + rows;
+    uint head = group.y * dim, dst = group.x * width + head, cacheBase = group.y * p[4] * 2 * dim;
+    float scale = rsqrt(float(dim)), peak = -INFINITY;
+    // The query is at context + group.x in the combined sequence. The PE
+    // table runs from length-1 to 1-length, so the context cancels here.
+    for (uint j = 0; j < length; ++j) {
+        uint rel = (rows - 1 - group.x + j) * width + head;
+        float sum = 0.0f;
+        for (uint i = lane; i < dim; i += 32) {
+            float key = j < context ? cache[cacheBase + j * 2 * dim + i] : k[(j-context) * width + head+i];
+            float query = q[dst+i];
+            sum += (query + uBias[head+i]) * key + (query + vBias[head+i]) * pos[rel+i];
+        }
+        float score = simd_sum(sum) * scale;
+        if (lane == 0) scores[j] = score;
+        peak = max(peak, score);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    float denom = 0.0f;
+    for (uint j = lane; j < length; j += 32) {
+        float weight = exp(scores[j] - peak);
+        scores[j] = weight;
+        denom += weight;
+    }
+    denom = simd_sum(denom);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = lane; i < dim; i += 32) {
+        float sum = 0.0f;
+        for (uint j = 0; j < length; ++j) {
+            float value = j < context ? cache[cacheBase + (2*j+1) * dim + i] : v[(j-context) * width + head+i];
+            sum += scores[j] * value;
+        }
+        out[dst+i] = sum / denom;
+    }
+}
+"#
+}
