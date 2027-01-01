@@ -4,20 +4,37 @@ namespace fall.app
 // Substitute only the exchanges. The host owns and closes a real, unspawned
 // linear worker, and the slot and its wire sequence are the production ones.
 layer DuplexOmniIpc.Script(backend: fall.core.DuplexWorkerBackendKind, outcome: fall.macos.DuplexPurgeOutcome): DuplexOmniIpc {
+    fn prepare(mut _tokenizer: Option<fall.core.HybridMoeTok>, path: str) -> Option<(str, u64)> {
+        assert path == "/model.gguf"
+        .Some(("/resolved.gguf", 16384))
+    }
     fn load(mut _worker: fall.macos.DuplexWorker, build_id: str, path: str, seq: u64, epoch: u64) -> Option<fall.core.DuplexIpcResponse> {
-        assert build_id == "test" && path == "/model.gguf"
+        assert build_id == "test" && path == "/resolved.gguf"
         assert (seq == 1 && epoch == 1) || (seq == 3 && epoch == 3)
         .Some(.ModelLoaded { seq, backend, model_fingerprint: "fingerprint" })
     }
-    fn encode(mut _tokenizer: Option<fall.core.HybridMoeTok>, path: str, question: str) -> Vec<u32> {
-        assert path == "/model.gguf"
+    fn encode(_tokenizer: Option<fall.core.HybridMoeTok>, question: str) -> Vec<u32> {
         if question == "stale" { return [17] }
+        if question == "at limit" || question == "over limit" {
+            let tokens: Vec<u32> = []
+            for _ in 0..512 { tokens.push(19) }
+            if question == "over limit" { tokens.push(19) }
+            return tokens
+        }
+        if question == "needs reset" { return [23, 7] }
         [13, 7]
     }
     fn decide(mut _worker: fall.macos.DuplexWorker, generation: u64, seq: u64, epoch: u64, move tokens: Vec<u32>) -> Option<fall.core.DuplexIpcResponse> {
-        assert generation == 1 && epoch == 1 && (seq == 3 || seq == 7)
-        if tokens == [17u32] { return .Some(omni_proposal(generation, seq - 1)) }
-        assert tokens == [13u32, 7]
+        assert generation == 1 && epoch == 1
+        if tokens == [17u32] {
+            assert seq == 7
+            return .Some(omni_proposal(generation, seq - 1))
+        }
+        if tokens == [23u32, 7] {
+            assert seq == 4 && outcome == .Acked
+        } else {
+            assert seq == 3 && (tokens == [13u32, 7] || tokens.len() == 512)
+        }
         .Some(omni_proposal(generation, seq))
     }
     fn purge(mut _worker: fall.macos.DuplexWorker, epoch: u64, seq: u64) -> fall.macos.DuplexPurgeOutcome {
@@ -26,7 +43,7 @@ layer DuplexOmniIpc.Script(backend: fall.core.DuplexWorkerBackendKind, outcome: 
     }
     fn rollback(mut _worker: fall.macos.DuplexWorker, epoch: u64, effect: fall.core.DuplexSlotEffect) -> bool {
         assert epoch == 1
-        if effect is .ResetSession { slot_generation: 1, seq: 2 } { return true }
+        if effect is .ResetSession { slot_generation: 1, seq: 2 } { return outcome == .Acked }
         effect == .RestoreCheckpoint { slot_generation: 1, seq: 3, checkpoint_id: 12 }
     }
 }
@@ -89,6 +106,53 @@ test "duplex_omni G7 barge-in accumulates utterances and restores exactly the la
 priv fn omni_proposal(generation: u64, seq: u64) -> fall.core.DuplexIpcResponse {
     .SlotProposal { slot_generation: generation, seq, text: "Here's a suggestion.", tool_name: .Some("open"),
         tool_args_json: "{\"app\":\"Notes\"}", tainted: false, finish_reason: .ToolCall, context_tokens: 14 }
+}
+
+test "duplex_omni rejects 513 encoded tokens before IPC and still accepts 512" {
+    provide { std.Unsafe, std.sys.Host } { provide { fall.macos.DuplexWorkerSystem, DuplexOmniIpc.Script(.MetalBackbone, .Acked) } {
+        let h = DuplexOmniHost { model_path: .Some("/model.gguf") }
+        defer DuplexOmniHost.release(move h)
+        assert h.start("", "test")
+        assert h.answer("over limit", 1).is_none()
+        assert h.ready && h.worker.is_some() && h.slot.phase == .Idle
+        assert h.slot.last_seq == 1 && h.slot.seq == 0
+        assert h.answer("at limit", 1).is_some()
+        assert h.ready && h.slot.phase == .Idle && h.slot.last_seq == 5
+    } }
+}
+
+test "duplex_omni resets only at the context boundary and requires a worker acknowledgement" {
+    provide { std.Unsafe, std.sys.Host } { provide { fall.macos.DuplexWorkerSystem } {
+        for outcome in [fall.macos.DuplexPurgeOutcome.Acked, .Failed] {
+            provide { DuplexOmniIpc.Script(.MetalBackbone, outcome) } {
+                let h = DuplexOmniHost { model_path: .Some("/model.gguf"), session_heard_ms: 75 }
+                defer DuplexOmniHost.release(move h)
+                assert h.start("", "test")
+                h.slot.context_tokens = 16384 - 2 - 32
+                let reply = h.answer("needs reset", 1)
+                if outcome == .Acked {
+                    assert reply.is_some() && h.ready && h.slot.phase == .Idle
+                    assert h.session_heard_ms == 0 && h.slot.last_seq == 6 && h.slot.context_tokens == 14
+                } else {
+                    assert reply.is_none() && !h.ready && h.worker.is_none()
+                }
+            }
+        }
+        provide { DuplexOmniIpc.Script(.MetalBackbone, .Acked) } {
+            let h = DuplexOmniHost { model_path: .Some("/model.gguf"), session_heard_ms: 75 }
+            defer DuplexOmniHost.release(move h)
+            assert h.start("", "test")
+            h.slot.context_tokens = 16384 - 2 - 32 - 1
+            assert h.answer("what next?", 1).is_some()
+            assert h.ready && h.slot.phase == .Idle && h.slot.last_seq == 5 && h.session_heard_ms == 75
+        }
+    } }
+}
+
+test "duplex_omni GGUF NeedMore requires a strictly larger prefix" {
+    assert omni_next_prefix(65536, 65536).is_none()
+    assert omni_next_prefix(65536, 65535).is_none()
+    assert omni_next_prefix(65536, 65537) == .Some(65537)
 }
 
 test "duplex_omni conversation fences the actual response and closes the turn before the next request" {
