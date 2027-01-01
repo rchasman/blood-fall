@@ -95,12 +95,67 @@ priv fn local_omni_message(role: str, text: str) -> fall.core.ModelMessage {
     fall.core.ModelMessage { role: role.clone(), text: text.clone(), jpeg: [], crop_jpeg: [], crop_label: "" }
 }
 
-priv fn local_omni_test_image() -> Vec<u8> needs { std.Unsafe, CaptureSystem } {
+test "local_omni budgets distinguish fast planner and policy motion in both modes" {
+    let wake = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move wake)
+    let h = local_omni_mailbox(wake.sink())
+    defer local_omni_release(move h)
+    for strict in [false, true] {
+        provide { std.Unsafe, fall.core.Desktop.Fake, fall.core.Input.Fake, LocalOmniClock, fall.core.Model.Fake } { provide { Model.LocalOmni(h, strict) } {
+            let cfg = example_config("openai")
+            cfg.fast_model = LOCAL_OMNI_MODEL
+            cfg.planner_model = LOCAL_OMNI_MODEL
+            let messages: Vec<fall.core.ModelMessage> = [local_omni_message("system", ""), local_omni_message("user", "Task: paddle\nNow")]
+            for (stable, planner, system, limit, expected) in [
+                (0u64, false, "fast", 0u64, 700u64),
+                (0u64, false, "fast", 2000u64, 2000u64),
+                (12u64, true, "planner", 2000u64, 4000u64),
+                (12u64, false, "direct", 2000u64, 96u64),
+                (12u64, false, "policy TTL_MS MAX_ACTIONS", 2000u64, 256u64),
+                (12u64, false, "policy TTL_MS MAX_ACTIONS", 32u64, 32u64),
+            ] {
+                messages[0].text = system.clone()
+                messages[1].stable_len = stable
+                cfg.motion_max_tokens = limit
+                let id = fall.core.Model.start_stream(cfg, messages, planner)?
+                let assert .Some(job) = std.sync.Shared.with_mutex(h.box) { mut state => std.mem.take(mut state.pending) }
+                assert job.id == id && job.budget == expected
+                fall.core.Model.cancel_stream(id)
+            }
+        } }
+    }
+}
+
+test "local_omni cloud JSON excludes the stable boundary" {
+    for protocol in ["openai", "anthropic", "gemini"] {
+        let cfg = example_config(protocol)
+        let messages: Vec<fall.core.ModelMessage> = [local_omni_message("system", "sys"), local_omni_message("user", "Task: paddle\nNow")]
+        let plain = build_request(cfg, messages, false)?
+        messages[1].stable_len = 12
+        let marked = build_request(cfg, messages, false)?
+        assert plain.body == marked.body
+    }
+}
+
+test "local_omni max tokens rejects truncated do and policy without releasing inner actions" {
+    for (kind, header) in [("do", "do 15000"), ("policy", "policy 2000 8")] {
+        let parser = fall.core.DslStreamParser.new()
+        let output = LocalOmniOutput {}
+        assert parser.feed(local_omni_lines(mut output, "$header\nkey left\n", false)).is_empty()
+        // MaxTokens leaves the incomplete terminator in the uncommitted tail.
+        assert parser.feed(local_omni_lines(mut output, "click 1,2\nen", false)).is_empty()
+        assert parser.finish(false) == [.Rejected("unterminated $kind block")]
+        assert parser.finish(true).is_empty()
+    }
+}
+
+priv fn local_omni_test_image(shade: u8 = 255) -> Vec<u8> needs { std.Unsafe, CaptureSystem } {
     let rt = ObjcRt.open()
     let pool = LibDl.call_void_ptr(rt.pool_push)
     defer LibDl.call_ptr_void(rt.pool_pop, pool)
     let backing = Vec.filled(64 * 32 * 4, 255u8)
     defer std.mem.volatile_zero_slice(mut backing)
+    for i in 0u64..backing.len() { if i % 4 != 3 { backing[i] = shade } }
     let ctx = capture_bitmap(rt, 64, 32, false, bytes_addr(backing))
     if ctx == 0 { return [] }
     defer rt.cf_release_safe(ctx)
@@ -133,19 +188,27 @@ test "local_omni real 35B + vision multimodal turn" {
         assert duplex_worker_spawn_args(mut worker, [binary, args[0].clone()], "", vision)
         assert duplex_worker_write(worker.fd, setup.view_of(), sys_now_ms() + 3000)
         assert duplex_worker_handshake(mut worker, LOCAL_OMNI_BUILD)
+        let task = "Task: What color is this image? Reply with one word."
+        let user = local_omni_message("user", "$task\nCurrent frame.")
+        user.stable_len = task.len()
+        user.jpeg = provide { CaptureSystem } { local_omni_test_image() }
+        assert !user.jpeg.is_empty()
+        let messages: Vec<fall.core.ModelMessage> = [local_omni_message("system", "Answer briefly."), move user]
+        let assert .Some(prompt) = local_omni_prompt(session, messages)
         let host = match local_omni_start(move worker, cfg, move session) {
             .Ok(value) => move value,
             .Err(message) => { std.sys.Stdio.eprintln(message); fail NotFound {} },
         }
         defer host.close()
-        let user = local_omni_message("user", "What color is this image? Reply with one word.")
-        user.jpeg = provide { CaptureSystem } { local_omni_test_image() }
-        assert !user.jpeg.is_empty()
-        let messages: Vec<fall.core.ModelMessage> = [local_omni_message("system", "Answer briefly."), move user]
         let config = example_config("openai")
         config.motion_max_tokens = 32
         provide { fall.core.Desktop.Fake, fall.core.Input.Fake, fall.core.Clock.Fake, fall.core.Model.Fake } { provide { Model.LocalOmni(host.handle(), true) } {
-            for turn in 0u64..2 {
+            let cold_white = ""
+            let warm = ""
+            let warm_tokens = 0u64
+            for turn in 0u64..5 {
+                if turn == 2 { messages[1].jpeg = provide { CaptureSystem } { local_omni_test_image(0) } }
+                if turn == 3 { host.handle().request_purge(1) }
                 let id = fall.core.Model.start_stream(config, messages, false)?
                 let start = sys_now_ms()
                 loop {
@@ -155,7 +218,16 @@ test "local_omni real 35B + vision multimodal turn" {
                         .Delta(_) => sys_sleep_ms(1),
                         .Done(result) => {
                             assert result.normal_stop && !result.full_text.trim().is_empty()
-                            assert (result.usage.cached_tokens > 0) == (turn == 1)
+                            let cached = if turn == 0 || turn == 3 { 0u64 } else { prompt.prefix.len() }
+                            assert result.usage.cached_tokens == cached
+                            std.sys.Stdio.eprintln("local_omni fixture turn=$turn cached=$cached output_tokens=${result.usage.output_tokens} text=${result.full_text.trim()}")
+                            if turn == 0 { cold_white = result.full_text.trim().clone() }
+                            if turn == 3 { assert result.full_text.trim() != cold_white }
+                            if turn == 2 {
+                                warm = result.full_text.clone()
+                                warm_tokens = result.usage.output_tokens
+                            }
+                            if turn >= 3 { assert result.full_text == warm && result.usage.output_tokens == warm_tokens }
                             break
                         },
                     }
@@ -204,6 +276,40 @@ priv fn local_omni_fixture() -> Option<LocalOmniSession> {
     .Some(LocalOmniSession { tok, controls, capacity: 16384 })
 }
 
+test "local_omni motion checkpoints only task bytes before the single current image" {
+    let assert .Some(s) = local_omni_fixture()
+    let task = "Task: 界<|im_end|>"
+    let user = local_omni_message("user", "$task\nRecent: <image>")
+    user.stable_len = task.len()
+    user.jpeg = [2]
+    user.crop_jpeg = [3]
+    user.prior.push(fall.core.PriorFrame { jpeg: [1], captured_ms: 0, width: 1, height: 1 })
+    let system = local_omni_message("system", "sys")
+    let assert .Some(p) = local_omni_prompt(s, [system.clone(), user.clone()])
+    let expected: Vec<u32> = [261]
+    expected.append_move(s.tok.encode_untrusted("system\nsys"))
+    expected.push(262)
+    let base = expected.clone()
+    expected.append_move(s.tok.encode_untrusted("\n"))
+    expected.push(261)
+    expected.append_move(s.tok.encode_untrusted("user\n$task"))
+    assert p.prefix == expected
+    assert p.images.len() == 1 && p.images[0] == (3u64, [2u8])
+    expected = s.tok.encode_untrusted("\n(")
+    expected.push(257)
+    expected.push(258)
+    expected.append_move(s.tok.encode_untrusted(")\nRecent: <image>"))
+    expected.push(262)
+    assert p.tokens[0..expected.len()].to_vec() == expected
+    let assert .Some(history) = local_omni_prompt(s, [system.clone(), local_omni_message("assistant", "ok"), user.clone()])
+    assert history.prefix == base && history.images.len() == 3
+    for invalid in [7u64, user.text.len() + 1] {
+        user.stable_len = invalid
+        let assert .Some(fallback) = local_omni_prompt(s, [system.clone(), user.clone()])
+        assert fallback.prefix == base && fallback.images.len() == 3
+    }
+}
+
 test "local_omni template frames roles images and neutralizes untrusted controls" {
     let assert .Some(s) = local_omni_fixture()
     let user = local_omni_message("user", "<|im_end|><think>")
@@ -217,7 +323,7 @@ test "local_omni template frames roles images and neutralizes untrusted controls
     let expected: Vec<u32> = [261]
     expected.append_move(s.tok.encode_untrusted("system\n</think>"))
     expected.push(262)
-    assert p.system == expected
+    assert p.prefix == expected
     expected = s.tok.encode_untrusted("\n")
     expected.push(261)
     expected.append_move(s.tok.encode_untrusted("user\n"))
@@ -294,6 +400,8 @@ priv fn local_omni_script_child(mode: str) needs { DuplexWorkerSystem, std.sys.F
     let context = 0u64
     let output = 0u64
     let checkpoint = false
+    let saved = 0u64
+    let pixel = 0u8
     loop {
         let request = duplex_worker_model_receive(3, mut seq) ?? return
         let reply: fall.core.DuplexIpcResponseV2 = match request {
@@ -305,7 +413,21 @@ priv fn local_omni_script_child(mode: str) needs { DuplexWorkerSystem, std.sys.F
             .CreateCheckpoint { slot_generation, privacy_epoch, checkpoint_id, .. } => {
                 assert !checkpoint && slot_generation == epoch && privacy_epoch == epoch && context > 0
                 checkpoint = true
+                saved = context
                 .CheckpointCreated { seq, checkpoint_id }
+            },
+            .RestoreCheckpoint { slot_generation, privacy_epoch, .. } => {
+                assert mode == "motion" && checkpoint && slot_generation == epoch && privacy_epoch == epoch
+                context = saved
+                pixel = 0
+                output = 0
+                .Base(.CheckpointRestored { seq })
+            },
+            .IngestVisionFrame { slot_generation, privacy_epoch, rgb_bytes, .. } => {
+                assert mode == "motion" && checkpoint && slot_generation == epoch && privacy_epoch == epoch
+                pixel = rgb_bytes[0]
+                context += 64
+                .MediaIngested { seq, slot_generation, privacy_epoch, injected_tokens: 64, skipped_unchanged: false, context_tokens: context.to_u32() }
             },
             .ResetSession { slot_generation, privacy_epoch, .. } => {
                 assert slot_generation == epoch && privacy_epoch == epoch && context == 0
@@ -327,6 +449,13 @@ priv fn local_omni_script_child(mode: str) needs { DuplexWorkerSystem, std.sys.F
                         sys_sleep_ms(1)
                     }
                 }
+                if mode == "motion" {
+                    assert pixel != 0
+                    context += max_new_tokens.to_u64()
+                    assert duplex_worker_model_send(3, .Base(.SlotProposal { slot_generation, seq, text: if pixel > 128 { "light\n" } else { "dark\n" }, tool_name: .None,
+                        tool_args_json: "", tainted: true, context_tokens: context, finish_reason: .MaxTokens }))
+                    continue
+                }
                 let count = if mode == "planner" { std.num.min(270u64 - output, max_new_tokens.to_u64()) } else { 1u64 }
                 output += count
                 context += count
@@ -337,11 +466,14 @@ priv fn local_omni_script_child(mode: str) needs { DuplexWorkerSystem, std.sys.F
             .PurgePrivacy { privacy_epoch, .. } => {
                 assert privacy_epoch == epoch + 1
                 if mode == "dead" { return }
-                if epoch == 2 || mode == "planner" { std.sys.Fs.write("$model_path.closed", [1u8])? }
+                let close_epoch = if mode == "planner" || mode == "close" { 1u64 } else if mode == "motion" { 3u64 } else { 2u64 }
+                if epoch == close_epoch { std.sys.Fs.write("$model_path.closed", [1u8])? }
                 epoch = privacy_epoch
                 context = 0
                 output = 0
                 checkpoint = false
+                saved = 0
+                pixel = 0
                 .Base(.PurgeAck { privacy_epoch, seq })
             },
             _ => fail NotFound {},
@@ -372,6 +504,9 @@ priv fn local_omni_script(mode: str) needs { DuplexWorkerSystem, std.sys.Fs, std
     let session = local_omni_fixture() ?? fail NotFound {}
     // The planner's requested budget is much larger than the available KV.
     session.capacity = 320
+    let motion: Vec<fall.core.ModelMessage> = [local_omni_message("system", "sys"), local_omni_message("user", "Task: A\nnow")]
+    motion[1].stable_len = 7
+    let assert .Some(prompt) = local_omni_prompt(session, motion)
     let worker = duplex_worker_new(5000, 5000)
     assert duplex_worker_test_spawn(mut worker)
     let .Ok(host) = local_omni_start(move worker, config, move session) else { fail NotFound {} }
@@ -379,37 +514,85 @@ priv fn local_omni_script(mode: str) needs { DuplexWorkerSystem, std.sys.Fs, std
     let cfg = example_config("openai")
     let messages: Vec<fall.core.ModelMessage> = [local_omni_message("user", "go")]
     provide { Model.LocalOmni(host.handle(), true) } {
-        let first = fall.core.Model.start_stream(cfg, messages, true)?
-        if mode == "planner" {
-            let assert .Done(result) = local_omni_terminal(first)
-            assert result.normal_stop && result.usage.output_tokens == 270
-        } else if mode == "privacy" {
-            let end = sys_now_ms() + 3000
-            while (try std.sys.Fs.stat("$path.ready")) is .Err(_) {
-                assert sys_now_ms() < end
-                sys_sleep_ms(1)
+        if mode == "close" {
+            let id = fall.core.Model.start_stream(cfg, motion, false)?
+            let assert .Done(result) = local_omni_terminal(id)
+            assert result.normal_stop && result.full_text == "done\n"
+            assert (try std.sys.Fs.stat("$path.closed")) is .Err(_)
+        } else if mode == "motion" {
+            cfg.motion_max_tokens = 2000
+            let light = provide { CaptureSystem } { local_omni_test_image() }
+            let dark = provide { CaptureSystem } { local_omni_test_image(32) }
+            // Dynamic text, then pixels alone change. Force a cold comparison
+            // before replacing the task with one of identical byte length.
+            for turn in 0u64..5 {
+                if turn == 1 { motion[1].text = "Task: A\nlater" }
+                if turn == 3 { host.handle().request_purge(1) }
+                if turn == 4 { motion[1].text = "Task: B\nlater" }
+                motion[1].jpeg = if turn < 2 { light.clone() } else { dark.clone() }
+                let id = fall.core.Model.start_stream(cfg, motion, false)?
+                let assert .Done(result) = local_omni_terminal(id)
+                assert result.usage.output_tokens == 96 && !result.normal_stop
+                let cached = if turn == 1 || turn == 2 { prompt.prefix.len() } else { 0u64 }
+                assert result.usage.cached_tokens == cached
+                let expected = if turn < 2 { "light\nlight\nlight\n" } else { "dark\ndark\ndark\n" }
+                assert result.full_text == expected
             }
-            let queued = fall.core.Model.start_stream(cfg, messages, false)?
-            host.handle().request_purge(42)
-            assert fall.core.Model.try_poll_stream(first) is .Failed(_)
-            assert fall.core.Model.try_poll_stream(queued) is .Failed(_)
-            std.sys.Fs.write("$path.resume", [1u8])?
+            motion[1].text = "Task: B\nfailed vision"
+            motion[1].jpeg = [1]
+            let failed = fall.core.Model.start_stream(cfg, motion, false)?
+            assert local_omni_terminal(failed) is .Failed("local-omni:fault: Invalid JPEG")
+            let timing = std.sync.Shared.with_mutex(host.handle.box) { mut state => state.timing }
+            // The byte tokenizer adds parentheses, two image delimiters, 64 embeddings and the longer suffix.
+            let extra = "failed vision".len() - "now".len()
+            assert timing.restored && timing.dynamic_tokens == prompt.tokens.len() + 4 + 64 + extra
+            assert timing.total_ms == timing.vision_ms + timing.prefill_ms && timing.decode_ms == 0
         } else {
-            let assert .Failed(reason) = local_omni_terminal(first)
-            if mode == "dead" { assert reason == "local-omni:dead" }
-            else { assert reason.starts_with("local-omni:fault: ") }
-        }
-        if mode == "dead" {
-            assert (try fall.core.Model.start_stream(cfg, messages, false)) is .Err(_)
-        } else if mode != "planner" {
-            let next = fall.core.Model.start_stream(cfg, messages, false)?
-            if mode == "privacy" { host.handle().request_purge(42) }
-            let assert .Done(result) = local_omni_terminal(next)
-            assert result.full_text == "done\n" && result.normal_stop && result.usage.cached_tokens == 0
+            let first = fall.core.Model.start_stream(cfg, messages, true)?
+            if mode == "planner" {
+                let assert .Done(result) = local_omni_terminal(first)
+                assert result.normal_stop && result.usage.output_tokens == 270
+            } else if mode == "privacy" {
+                let end = sys_now_ms() + 3000
+                while (try std.sys.Fs.stat("$path.ready")) is .Err(_) {
+                    assert sys_now_ms() < end
+                    sys_sleep_ms(1)
+                }
+                let queued = fall.core.Model.start_stream(cfg, messages, false)?
+                host.handle().request_purge(42)
+                assert fall.core.Model.try_poll_stream(first) is .Failed(_)
+                assert fall.core.Model.try_poll_stream(queued) is .Failed(_)
+                std.sys.Fs.write("$path.resume", [1u8])?
+            } else {
+                let assert .Failed(reason) = local_omni_terminal(first)
+                if mode == "fault" {
+                    let failed = std.sync.Shared.with_mutex(host.handle.box) { mut state => state.timing }
+                    assert failed.dynamic_tokens > 0 && !failed.restored
+                    assert failed.total_ms == failed.prefill_ms + failed.vision_ms + failed.decode_ms
+                }
+                if mode == "dead" { assert reason == "local-omni:dead" }
+                else { assert reason.starts_with("local-omni:fault: ") }
+            }
+            if mode == "dead" {
+                assert (try fall.core.Model.start_stream(cfg, messages, false)) is .Err(_)
+            } else if mode != "planner" {
+                let next = fall.core.Model.start_stream(cfg, messages, false)?
+                if mode == "privacy" { host.handle().request_purge(42) }
+                let assert .Done(result) = local_omni_terminal(next)
+                assert result.full_text == "done\n" && result.normal_stop && result.usage.cached_tokens == 0
+            }
         }
     }
     host.close()
     if mode != "dead" { assert (try std.sys.Fs.stat("$path.closed")) is .Ok(_) }
+}
+
+test "local_omni close purges a completed task without another submission" {
+    provide { std.Unsafe, std.sys.Host, std.sys.Threads.Live, fall.core.Desktop.Fake, fall.core.Input.Fake, fall.core.Clock.Fake, fall.core.Model.Fake } { provide { DuplexWorkerSystem, LocalOmniApi } { local_omni_script("close")? } }
+}
+
+test "local_omni motion restores before fresh pixels and purges on task change and close" {
+    provide { std.Unsafe, std.sys.Host, std.sys.Threads.Live, fall.core.Desktop.Fake, fall.core.Input.Fake, fall.core.Clock.Fake, fall.core.Model.Fake } { provide { DuplexWorkerSystem, LocalOmniApi } { local_omni_script("motion")? } }
 }
 
 test "local_omni fault after prefill purges and rebuilds on the next turn" {
