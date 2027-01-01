@@ -1,0 +1,201 @@
+namespace fall.macos
+
+/// One serial utterance at a time. The caller owns and must scrub both output vectors.
+pub struct OmniSpeechResult {
+    pub codes: Vec<u32>, pub pcm_24k: Vec<f32>, pub sample_rate: u32 = 24000,
+    pub tts_ms: f64, pub conformer_ms: f64, pub flow_ms: f64, pub hift_ms: f64
+}
+
+pub struct OmniSpeechMetal {
+    tts: OmniTtsMetal, conformer: OmniConformerMetal, flow: OmniFlowMetal, hift: OmniVocoderHift,
+    purge_pending: bool = false
+}
+
+pub fn OmniSpeechMetal.open(tts_path: str, dir: str) -> OmniSpeechMetal needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let tts = OmniTtsMetal.omni_tts_open(tts_path, "$dir/MiniCPM-o-5_5-projector-F16.gguf", 1024)?
+    errdefer { let _ = try tts.omni_tts_close() }
+    let conformer = OmniConformerMetal.open(dir, 750)?
+    errdefer { let _ = try conformer.close() }
+    let flow = OmniFlowMetal.omni_flow_open(dir, 1500)?
+    errdefer { let _ = try flow.omni_flow_close() }
+    let hift = OmniVocoderHift.open("$dir/causal_hift.gguf", 1500)?
+    OmniSpeechMetal { tts: move tts, conformer: move conformer, flow: move flow, hift: move hift }
+}
+
+/// A failing fence or wipe in one queue must never strand data in another.
+pub fn OmniSpeechMetal.purge_privacy(mut s: OmniSpeechMetal) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    s.purge_pending = true
+    let first: Option<str> = .None
+    s.hift.purge_privacy() catch { MetalError { message } => { first = .Some(move message) } }
+    s.flow.omni_flow_purge_privacy() catch { MetalError { message } => { if first is .None { first = .Some(move message) } } }
+    s.conformer.purge_privacy() catch { MetalError { message } => { if first is .None { first = .Some(move message) } } }
+    s.tts.omni_tts_purge_privacy() catch { MetalError { message } => { if first is .None { first = .Some(move message) } } }
+    if first is .Some(message) { fail MetalError { message } }
+    s.purge_pending = false
+}
+
+pub fn OmniSpeechMetal.close(mut s: OmniSpeechMetal) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let first: Option<str> = .None
+    s.purge_privacy() catch { MetalError { message } => { first = .Some(move message) } }
+    s.purge_pending = true
+    s.hift.close() catch { MetalError { message } => { if first is .None { first = .Some(move message) } } }
+    s.flow.omni_flow_close() catch { MetalError { message } => { if first is .None { first = .Some(move message) } } }
+    s.conformer.close() catch { MetalError { message } => { if first is .None { first = .Some(move message) } } }
+    s.tts.omni_tts_close() catch { MetalError { message } => { if first is .None { first = .Some(move message) } } }
+    if first is .Some(message) { fail MetalError { message } }
+}
+
+priv fn omni_speech_valid_prefix(tokens: u64, floats: u64, minimum: u32, maximum: u32) -> bool {
+    tokens > 0 && tokens <= 1022 && floats == tokens * 2048 && minimum <= maximum &&
+        maximum > 0 && maximum <= 750 && tokens + 2 + maximum.to_u64() <= 1024
+}
+
+priv fn omni_speech_complete(count: u64, eos: bool, require_eos: bool) -> bool {
+    count != 0 && (eos || !require_eos)
+}
+
+priv fn omni_speech_sample(mut logits: Vec<f32>, count: u64, minimum: u32, draw: f32) -> Option<u32> fails { MetalError } {
+    if logits.len() != 6562 { fail MetalError { message: "Invalid speech head" } }
+    if count < minimum.to_u64() {
+        // The strict sampler rejects infinities. Fail closed if even the
+        // masked EOS wins against a corrupt but finite head.
+        logits[6561] = -1.0e9f32
+        let code = omni_tts_sample_codec(logits, 25, 0.8f32, draw)? ?? fail MetalError { message: "No usable speech code" }
+        return .Some(code)
+    }
+    omni_tts_sample_codec(logits, 25, 0.8f32, draw)?
+}
+
+priv fn OmniSpeechMetal.omni_speech_generate(mut s: OmniSpeechMetal, tokens: [u32], rows: [f32], minimum: u32,
+        maximum: u32, seed: u64, require_eos: bool) -> (Vec<u32>, u64) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    // Never append a second utterance to a previous KV prefix.
+    if s.tts.position != 0 { s.tts.omni_tts_purge_privacy()? }
+    for i in 0..tokens.len() {
+        let row = s.tts.omni_tts_step_condition(tokens[i], rows[i * 2048..(i + 1) * 2048])?
+        defer std.mem.volatile_zero_slice(mut row)
+    }
+    let end_text = s.tts.step_text_only(248101)?
+    defer std.mem.volatile_zero_slice(mut end_text)
+    let codes = Vec.with_capacity<u32>(maximum.to_u64())
+    errdefer std.mem.volatile_zero_slice(mut codes)
+    let state = 1 + seed % 2147483646
+    let eos = false
+    while codes.len() < maximum.to_u64() || (require_eos && codes.len() == maximum.to_u64()) {
+        let logits = if codes.is_empty() { s.tts.step_text_only(248100)? }
+            else { s.tts.omni_tts_step_codec(codes[codes.len() - 1])? }
+        defer std.mem.volatile_zero_slice(mut logits)
+        state = state * 48271 % 2147483647
+        let draw = (state >> 7).to_f32() / 16777216.0f32
+        let .Some(code) = omni_speech_sample(mut logits, codes.len(), minimum, draw)? else { eos = true; break }
+        if codes.len() == maximum.to_u64() { break }
+        codes.push(code)
+    }
+    if !omni_speech_complete(codes.len(), eos, require_eos) { fail MetalError { message: "Empty or unterminated speech" } }
+    // Flow uses the same Park-Miller sequence, initialized to 1 + seed.
+    // Continue after the last codec draw rather than replaying its uniforms.
+    (move codes, state - 1)
+}
+
+// Preserve transient shape: the offline path can apply one gain across the
+// utterance instead of flattening individual peaks in the iSTFT kernel.
+priv fn omni_speech_headroom(mut pcm: Vec<f32>, limit: f32) fails { MetalError } {
+    let peak = 0.0f32
+    for x in pcm { peak = peak.max(x.abs()) }
+    if peak >= 4.0f32 * limit { fail MetalError { message: "HiFT audio exceeded headroom" } }
+    if peak >= limit {
+        let gain = 0.95f32 * limit / peak
+        for i in 0..pcm.len() { pcm[i] *= gain }
+    }
+}
+
+priv fn omni_speech_vocode(mut hift: OmniVocoderHift, mel: [f32], seed: u32)
+        -> Vec<f32> needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    // Reserve 12 dB in the private float readback only. A hit on this guard
+    // is an error, never a clipped take. Restore the model limit on all exits.
+    let limit = hift.layout.limit
+    defer hift.layout.limit = limit
+    hift.layout.limit = 4.0f32 * limit
+    let pcm = hift.synthesize(mel, mel.len() / 80, seed)?
+    errdefer std.mem.volatile_zero_slice(mut pcm)
+    omni_speech_headroom(mut pcm, limit)?
+    move pcm
+}
+
+priv fn OmniSpeechMetal.omni_speech_render(mut s: OmniSpeechMetal, codes: [u32], noise_seed: u64, hift_seed: u32)
+        -> (Vec<f32>, f64, f64, f64) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    if s.purge_pending { fail MetalError { message: "Speech privacy purge incomplete" } }
+    if codes.is_empty() || codes.len() > 750 { fail MetalError { message: "Invalid speech code count" } }
+    for code in codes { if code >= 6561 { fail MetalError { message: "Invalid speech code" } } }
+    errdefer { s.purge_privacy() catch { MetalError { .. } => { s.purge_pending = true } } }
+    let start = std.perf.now_ns()
+    let features = s.conformer.encode(codes, true)?
+    defer std.mem.volatile_zero_slice(mut features.mu)
+    defer std.mem.volatile_zero_slice(mut features.spk)
+    let encoded = std.perf.now_ns()
+    let noise = omni_flow_gaussian_noise(noise_seed, features.mu.len())
+    defer std.mem.volatile_zero_slice(mut noise)
+    let mel = s.flow.omni_flow_solve(features.mu, features.spk, noise)?
+    defer std.mem.volatile_zero_slice(mut mel)
+    let solved = std.perf.now_ns()
+    let pcm = omni_speech_vocode(mut s.hift, mel, hift_seed)?
+    let finished = std.perf.now_ns()
+    (move pcm, (encoded - start).to_f64() / 1e6, (solved - encoded).to_f64() / 1e6, (finished - solved).to_f64() / 1e6)
+}
+
+/// 25 codec rows/s -> 50 mel frames/s -> 24000 mono samples/s.
+pub fn OmniSpeechMetal.synthesize_codes(mut s: OmniSpeechMetal, codes: [u32], noise_seed: u64, hift_seed: u32)
+        -> Vec<f32> needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let (pcm, _, _, _) = s.omni_speech_render(codes, noise_seed, hift_seed)?
+    move pcm
+}
+
+pub fn OmniSpeechMetal.synthesize_from_hidden(mut s: OmniSpeechMetal, text_tokens: [u32], hidden_rows: [f32],
+        min_codes: u32, max_codes: u32, rng_seed: u64, require_eos: bool = true)
+        -> OmniSpeechResult needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    if s.purge_pending { fail MetalError { message: "Speech privacy purge incomplete" } }
+    if !omni_speech_valid_prefix(text_tokens.len(), hidden_rows.len(), min_codes, max_codes) {
+        fail MetalError { message: "Invalid speech prefix or generation limits" }
+    }
+    let start = std.perf.now_ns()
+    let (codes, noise_seed) = s.omni_speech_generate(text_tokens, hidden_rows, min_codes, max_codes, rng_seed, require_eos) catch {
+        MetalError { message } => {
+            s.purge_privacy() catch { MetalError { .. } => { s.purge_pending = true } }
+            fail MetalError { message }
+        }
+    }
+    errdefer std.mem.volatile_zero_slice(mut codes)
+    let tts_ms = (std.perf.now_ns() - start).to_f64() / 1e6
+    let (pcm, conformer_ms, flow_ms, hift_ms) = s.omni_speech_render(codes, noise_seed, (rng_seed & 0xffffffff).to_u32())?
+    OmniSpeechResult { codes: move codes, pcm_24k: move pcm, tts_ms, conformer_ms, flow_ms, hift_ms }
+}
+
+/// Capture both epochs before synthesis. Bind only now, with the full waveform
+/// ready. Success means submitted, not heard: speech_poll_live owns final drain.
+pub fn omni_speech_play_pcm_24k(utterance_id: u64, text: str, mut pcm: Vec<f32>, stop_epoch: u64, privacy_epoch: u64)
+        -> bool needs { UiSystem, std.Unsafe } {
+    defer std.mem.volatile_zero_slice(mut pcm)
+    if pcm.is_empty() || pcm.len() > 750 * 960 || stop_epoch != input_stop_epoch() { return false }
+    for x in pcm { if !x.is_finite() { return false } }
+    let start = sys_now_ms()
+    let key = speech_native_begin_live(utterance_id, text, 24000, stop_epoch, SpeechPrivacyGate { privacy_epoch }, start) ?? return false
+    let budget = SPEECH_START_TIMEOUT_MS + pcm.len() / 24
+    let offset = 0u64
+    while offset < pcm.len() {
+        let now = sys_now_ms()
+        let current = false
+        let _ = speech_access() { mut live => current = live.native_matches(key) && !live.fallback_only }
+        if !current || input_stop_epoch() != stop_epoch || draw_age(now, start) >= budget {
+            let _ = speech_native_flush(key, now)
+            return false
+        }
+        let end = std.num.min(offset + 4800, pcm.len())
+        if speech_native_push_pcm(key, pcm.view_of()[offset..end], end == pcm.len(), now) {
+            offset = end
+        } else {
+            // The ring can hold less than an utterance. Never replay a consumed chunk.
+            let _ = speech_native_drain(key, sys_now_ms())
+            sys_sleep_ms(2)
+        }
+    }
+    true
+}

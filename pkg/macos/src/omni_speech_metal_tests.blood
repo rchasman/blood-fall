@@ -1,0 +1,208 @@
+namespace fall.macos
+
+test "omni_speech finite minimum mask, stripped EOS and strict generation limits" {
+    let logits = Vec.filled(6562, -100.0f32)
+    defer std.mem.volatile_zero_slice(mut logits)
+    logits[17] = 20.0f32
+    logits[6561] = 100.0f32
+    assert omni_speech_sample(mut logits, 1, 2, 0.5f32)? == .Some(17)
+    assert logits[6561].is_finite() && logits[6561] <= -1.0e9f32
+    logits[6561] = 100.0f32
+    assert omni_speech_sample(mut logits, 2, 2, 0.5f32)? == .None
+    assert !omni_speech_complete(0, true, false)
+    assert !omni_speech_complete(2, false, true)
+    assert omni_speech_complete(2, false, false)
+    assert omni_speech_complete(2, true, true)
+    assert omni_speech_valid_prefix(1, 2048, 1, 750)
+    assert !omni_speech_valid_prefix(1, 2048, 1, 751)
+    assert !omni_speech_valid_prefix(0, 0, 1, 2)
+    assert !omni_speech_valid_prefix(2, 2048, 1, 2)
+    assert !omni_speech_valid_prefix(1, 2048, 3, 2)
+    assert !omni_speech_valid_prefix(300, 614400, 1, 750)
+}
+
+test "omni_speech offline headroom preserves transient ratios without boosting quiet speech" {
+    let quiet: Vec<f32> = [0.0f32, -0.25f32, 0.75f32]
+    let original = quiet.clone()
+    omni_speech_headroom(mut quiet, 0.99f32)?
+    assert quiet == original
+    let peaks: Vec<f32> = [-1.5f32, 0.75f32, 1.25f32]
+    omni_speech_headroom(mut peaks, 0.99f32)?
+    assert peaks[0] > -0.99f32 && peaks[0] < -0.9f32 && peaks[0] == -2.0f32 * peaks[1]
+    assert peaks[2] > peaks[1] && peaks[2] < -peaks[0]
+    let invalid: Vec<f32> = [4.0f32]
+    let rejected = try { omni_speech_headroom(mut invalid, 0.99f32)?; false } catch { MetalError { .. } => true }
+    assert rejected
+}
+
+test "omni_speech raw 24 kHz handoff binds original epochs and submits two terminally drained chunks" {
+    provide { std.Unsafe } { provide { UiSystem } {
+        let rendered = 0u64
+        speech_test_live() { ctx, id, epoch =>
+            let stale = Vec.filled(4800, 0.25f32)
+            assert !omni_speech_play_pcm_24k(41, "Stale", mut stale, epoch, 2)
+            assert stale == Vec.filled(4800, 0.0f32)
+            let cancelled = Vec.filled(4800, 0.25f32)
+            assert !omni_speech_play_pcm_24k(41, "Stopped", mut cancelled, epoch + 1, 1)
+            assert cancelled == Vec.filled(4800, 0.0f32)
+            let pcm = Vec.filled(9600, 0.25f32)
+            assert omni_speech_play_pcm_24k(42, "Hello", mut pcm, epoch, 1)
+            assert pcm == Vec.filled(9600, 0.0f32)
+            // The 16 kHz device must see one conversion, not 9600 or 4267 frames.
+            let capture = std.hot.try_box_take<AudioCapture>(id) ?? { assert false; return }
+            let chunks = capture.playback.pending.len()
+            std.hot.box_put(id, move capture)
+            assert chunks == 2 && audio_playback_queued_ms(id) == .Some(400)
+            audio_playback_render(ctx, audio_scratch(ctx), 6400)
+            let now = sys_now_ms()
+            let _ = speech_poll_live(now)
+            let _ = speech_poll_live(now + 10)
+            let receipt = speech_pcm_poll_receipt(now + 11) ?? { assert false; return }
+            assert receipt.finished && !receipt.failed && receipt.utterance_id == 42
+            rendered = receipt.rendered_frames
+        }
+        assert rendered == 6400
+    } }
+}
+
+priv fn omni_speech_fixture_open(dir: str) -> OmniSpeechMetal needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let tts = omni_tts_open_configured("$dir/tts.gguf", "$dir/projector.gguf", 8, omni_tts_test_config())?
+    errdefer { let _ = try tts.omni_tts_close() }
+    let conformer = omni_conformer_open(dir, 4, 16, 2, 2, 16)?
+    errdefer { let _ = try conformer.close() }
+    let flow = omni_flow_open("$dir/flow_matching.gguf", "", 8, 128, 2, 5, 0)?
+    errdefer { let _ = try flow.omni_flow_close() }
+    let hift = omni_vocoder_open("$dir/causal_hift.gguf", 16, 8)?
+    OmniSpeechMetal { tts: move tts, conformer: move conformer, flow: move flow, hift: move hift }
+}
+
+test "omni_speech any engine purge failure still wipes all four queues and blocks both synthesis routes" {
+    provide { std.Unsafe, std.sys.Host } { provide { MetalSystem } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move temp)?
+        let tts_path = temp.join("tts.gguf")?
+        let projector = temp.join("projector.gguf")?
+        let flow_path = temp.join("flow_matching.gguf")?
+        let hift_path = temp.join("causal_hift.gguf")?
+        std.sys.Fs.write(tts_path, omni_tts_fixture().bytes)?
+        std.sys.Fs.write(projector, omni_tts_fixture_projector().bytes)?
+        std.sys.Fs.write(flow_path, omni_flow_fixture(false).bytes)?
+        std.sys.Fs.write(hift_path, omni_vocoder_fixture().bytes)?
+        let _ = omni_conformer_fixture(temp.path())?
+        let s = omni_speech_fixture_open(temp.path())?
+        defer s.close()?
+        let oversized = Vec.filled(751, 1u32)
+        for bad in [0u64, 1, 2] {
+            let rejected = try {
+                if bad == 0 { let _ = s.synthesize_codes([], 1, 1)? }
+                else if bad == 1 { let _ = s.synthesize_codes([6561], 1, 1)? }
+                else { let _ = s.synthesize_codes(oversized, 1, 1)? }
+                false
+            } catch { MetalError { message } => message.contains("Invalid speech code") }
+            assert rejected
+        }
+        let hidden = Vec.filled(2048, 0.0f32)
+        for stage in 0u64..4 {
+            let pcm = s.synthesize_codes([3, 4], 7, 33)?
+            defer std.mem.volatile_zero_slice(mut pcm)
+            assert pcm.len() == 1920
+            let logits = s.tts.step_text_only(7)?
+            defer std.mem.volatile_zero_slice(mut logits)
+            let markers = [s.hift.scratch[0], s.flow.scratch[0], s.conformer.scratch[0], s.tts.scratch[0]]
+            for b in markers { b.write(0, [165u8])? }
+            // A borrowed read-only mapping forces a real sweep error. Remove
+            // the alias before any assertion or teardown can release it.
+            if stage == 0 { s.hift.scratch.push(s.hift.weights) }
+            if stage == 1 { s.flow.scratch.push(s.flow.weights) }
+            if stage == 2 { s.conformer.scratch.push(s.conformer.encoder) }
+            if stage == 3 { s.tts.scratch.push(s.tts.weights) }
+            let failed = try { s.purge_privacy()?; false } catch { MetalError { message } => message.contains("read-only") }
+            if stage == 0 { let _ = s.hift.scratch.pop()? }
+            if stage == 1 { let _ = s.flow.scratch.pop()? }
+            if stage == 2 { let _ = s.conformer.scratch.pop()? }
+            if stage == 3 { let _ = s.tts.scratch.pop()? }
+            assert failed && s.purge_pending && s.tts.position == 0
+            for b in markers {
+                let byte = Vec.filled(1, 255u8)
+                b.read(0, mut byte)?
+                assert byte[0] == 0
+            }
+            for x in s.hift.readback { assert x.to_bits() == 0 }
+            for x in s.flow.readback { assert x.to_bits() == 0 }
+            for x in s.conformer.mu { assert x.to_bits() == 0 }
+            for x in s.tts.readback { assert x.to_bits() == 0 }
+            let blocked = try { let _ = s.synthesize_codes([3], 1, 1)?; false }
+                catch { MetalError { message } => message == "Speech privacy purge incomplete" }
+            let blocked_prefix = try { let _ = s.synthesize_from_hidden([7], hidden, 1, 2, 7)?; false }
+                catch { MetalError { message } => message == "Speech privacy purge incomplete" }
+            assert blocked && blocked_prefix
+            s.purge_privacy()?
+            assert !s.purge_pending
+        }
+    } }
+}
+
+test "omni_speech real 35B backbone to 24 kHz neural PCM" {
+    provide { std.Unsafe, std.sys.Host } { provide { MetalSystem } {
+        let path = std.sys.Env.var("BLOODFALL_MINICPM_GGUF") ?? ""
+        let tts_path = std.sys.Env.var("BLOODFALL_MINICPM_TTS_GGUF") ?? ""
+        let dir = std.sys.Env.var("BLOODFALL_MINICPM_TOKEN2WAV_DIR") ?? ""
+        if path.is_empty() || tts_path.is_empty() || dir.is_empty() {
+            std.r#test.skip("Set BLOODFALL_MINICPM_GGUF, BLOODFALL_MINICPM_TTS_GGUF and BLOODFALL_MINICPM_TOKEN2WAV_DIR")
+            return
+        }
+        let gpu = MetalGpu.open("kernel void noop() {}")?
+        defer gpu.close()
+        let model = HybridMoeModel.open(gpu, path, gpu.info(0))?
+        defer model.release()
+        assert model.plan.layers.len() == 40 && model.plan.config.embedding_length == 2048 && model.plan.config.expert_count == 256
+        let first = model.mapped.buffers()[0]
+        let header = hybrid_moe_cfg_header(gpu, -1, model.mapped.len(), first.length, .Some(first))?
+        let .Ok(tok) = fall.core.HybridMoeTok.from_gguf(header) else { assert false; return }
+        let tokens = tok.encode_untrusted("Hello from Blood Fall.")
+        defer std.mem.volatile_zero_slice(mut tokens)
+        assert !tokens.is_empty()
+        let HybridMoeBackbone { state: backbone } = hybrid_moe_backbone_from_model(gpu, model, 1024)?
+        defer backbone.release()
+        defer backbone.purge_privacy(1)?
+        let speech = OmniSpeechMetal.open(tts_path, dir)?
+        defer speech.close()?
+        assert speech.tts.capacity == 1024 && speech.flow.n_timesteps == 5
+        let rows = Vec.with_capacity<f32>(tokens.len() * 2048)
+        defer std.mem.volatile_zero_slice(mut rows)
+        let start = std.perf.now_ns()
+        for id in tokens {
+            let logits = backbone.step_token(id)?
+            defer std.mem.volatile_zero_slice(mut logits)
+            let .Some(hidden) = backbone.last_hidden() else { assert false; return }
+            defer std.mem.volatile_zero_slice(mut hidden)
+            assert hidden.len() == 2048
+            for x in hidden { rows.push(x) }
+        }
+        let backbone_ms = (std.perf.now_ns() - start).to_f64() / 1e6
+        let limit = speech.hift.layout.limit
+        let result = speech.synthesize_from_hidden(tokens, rows, 10, 150, 2026)?
+        assert speech.hift.layout.limit == limit && limit <= 1.0f32
+        defer std.mem.volatile_zero_slice(mut result.codes)
+        defer std.mem.volatile_zero_slice(mut result.pcm_24k)
+        let samples = result.pcm_24k.len()
+        assert result.sample_rate == 24000 && result.codes.len() >= 10 && samples == 960 * result.codes.len()
+        for code in result.codes { assert code < 6561 }
+        let duration_s = samples.to_f64() / 24000.0
+        let rtf = (result.tts_ms + result.conformer_ms + result.flow_ms + result.hift_ms) / (1000.0 * duration_s)
+        let peak = 0.0f32
+        let clipped = 0u64
+        let energy = 0.0f64
+        for x in result.pcm_24k {
+            assert x.is_finite()
+            peak = peak.max(x.abs())
+            if x.abs() >= speech.hift.layout.limit { clipped += 1 }
+            energy += x.to_f64() * x.to_f64()
+        }
+        let end_to_end_rtf = rtf + backbone_ms / (1000.0 * duration_s)
+        std.sys.Stdio.eprintln("omni_speech backbone_ms=$backbone_ms tts_ms=${result.tts_ms} conformer_ms=${result.conformer_ms} flow_ms=${result.flow_ms} hift_ms=${result.hift_ms} codes=${result.codes.len()} samples=$samples duration_s=$duration_s rtf=$rtf end_to_end_rtf=$end_to_end_rtf peak=$peak clipped=$clipped")
+        assert energy.is_finite() && energy > 0.0 && clipped == 0 && peak < speech.hift.layout.limit
+        speech.purge_privacy()?
+        assert !speech.purge_pending && speech.tts.position == 0
+    } }
+}
