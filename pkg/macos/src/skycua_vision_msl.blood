@@ -1,0 +1,110 @@
+namespace fall.macos
+
+// Share the Metal 4 headers, FP32 erf implementation and packing kernel. The
+// baseline library provides the global 64-query, 32-key tiled online softmax.
+priv fn skycua_vision_msl() -> str {
+    let common = omni_vision_metal4_msl()
+    let kernels = r#"
+// Low bits select the epilogue, bit 3 suppresses bias, bit 4 swaps dispatch
+// axes for the benchmark. Bias, activation and residual stay in FP32.
+static inline void skycua_store(float sum, uint r, uint c, uint rows, uint cols, uint mode,
+    device const float *bias, device float *dst) {
+    if (r >= rows || c >= cols) return;
+    uint i = r * cols + c;
+    float z = (mode & 8) ? sum : sum + bias[c];
+    switch (mode & 7) {
+        case 1: z = 0.5f*z*(1.0f+tanh(0.7978845608f*(z+0.044715f*z*z*z))); break;
+        case 2: z += dst[i]; break;
+        case 3: z = 0.5f*z*(1.0f+omni_vision_erf(z*0.7071067811865475f)); break;
+    }
+    dst[i] = z;
+}
+
+template<int Size>
+static inline void skycua_tile(device half *input, device half *weights,
+    device const float *bias, device float *dst, uint n, uint inner, uint cols,
+    uint mode, uint row, uint col) {
+    auto A = tensor(input, dextents<int,2>(inner,n), array<int,2>{1,int(inner)});
+    auto B = tensor(weights, dextents<int,2>(inner,cols), array<int,2>{1,int(inner)});
+    constexpr auto desc = matmul2d_descriptor(Size,Size,dynamic_extent,false,true);
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroup> op;
+    auto left = A.slice<dynamic_extent,Size>(0,row);
+    auto right = B.slice<dynamic_extent,Size>(0,col);
+    auto tile = op.template get_destination_cooperative_tensor<decltype(left),decltype(right),float>();
+    op.run(left,right,tile);
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < tile.get_capacity(); ++i) {
+        if (tile.is_valid_element(i)) {
+            auto pos = tile.get_multidimensional_index(i);
+            skycua_store(tile[i], row+pos[1], col+pos[0], n, cols, mode, bias, dst);
+        }
+    }
+}
+
+kernel void skycua_linear4(device half *input [[buffer(0)]], device half *weights [[buffer(1)]],
+    device const float *bias [[buffer(2)]], device float *dst [[buffer(3)]], constant uint *p [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    uint n=p[0], inner=p[1], cols=p[2], mode=p[3];
+    // Adjacent threadgroups reuse the same 64 x inner weight slab.
+    uint row = ((mode & 16) ? tg.y : tg.x)*64, col = ((mode & 16) ? tg.x : tg.y)*64;
+    if (row >= n || col >= cols) return;
+    if (row+64 <= n && col+64 <= cols) {
+        skycua_tile<32>(input,weights,bias,dst,n,inner,cols,mode,row+32*(sg/2),col+32*(sg%2));
+    } else if (row+64 <= n && col+16 == cols) {
+        skycua_tile<16>(input,weights,bias,dst,n,inner,cols,mode,row+16*sg,col);
+    } else if (row+16 == n && col+64 <= cols) {
+        skycua_tile<16>(input,weights,bias,dst,n,inner,cols,mode,row,col+16*sg);
+    } else {
+        uint width = min(64u,cols-col), height = min(64u,n-row);
+        for (uint i=tid; i<width*height; i+=128) {
+            uint r=row+i/width, c=col+i%width;
+            device const half4 *a=(device const half4 *)(input+r*inner);
+            device const half4 *b=(device const half4 *)(weights+c*inner);
+            float4 acc=0;
+            for (uint k=0; k<inner/4; ++k) acc=fma(float4(a[k]),float4(b[k]),acc);
+            skycua_store(acc.x+acc.y+acc.z+acc.w,r,c,n,cols,mode,bias,dst);
+        }
+    }
+}
+
+static inline uint2 skycua_hw(uint t, uint w) {
+    return uint2(2*(t/4/(w/2))+(t/2)%2, 2*(t/4%(w/2))+t%2);
+}
+
+kernel void skycua_position(device float *x [[buffer(0)]], device const float *table [[buffer(1)]],
+    constant uint *grid [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    uint row=i/1152, c=i%1152;
+    if (row>=grid[0]*grid[1]) return;
+    float2 hw=float2(skycua_hw(row,grid[1]))*47.0f/float2(grid[0]-1,grid[1]-1);
+    uint2 lo=uint2(hw), hi=min(lo+1,47u);
+    float2 f=hw-float2(lo);
+    float pos = table[(lo.x*48+lo.y)*1152+c]*((1-f.x)*(1-f.y))
+              + table[(lo.x*48+hi.y)*1152+c]*((1-f.x)*f.y)
+              + table[(hi.x*48+lo.y)*1152+c]*(f.x*(1-f.y))
+              + table[(hi.x*48+hi.y)*1152+c]*(f.x*f.y);
+    x[i] += pos;
+}
+
+// The fused projection is [token, QKV, head, channel]. Each lane owns a
+// rotate_half pair; channels 0..17 use height and 18..35 use width.
+kernel void skycua_rope(device const float *src [[buffer(0)]], device float *q [[buffer(1)]],
+    device float *k [[buffer(2)]], device float *v [[buffer(3)]], constant uint *grid [[buffer(4)]],
+    uint i [[thread_position_in_grid]]) {
+    uint row=i/576, head=i/36%16, c=i%36;
+    if (row>=grid[0]*grid[1]) return;
+    uint2 hw=skycua_hw(row,grid[1]);
+    float angle=float(c<18 ? hw.x : hw.y)/pow(10000.0f,float(c%18)/18.0f);
+    float co=cos(angle), si=sin(angle);
+    uint a=row*3456+head*72+c, b=row*1152+head*72+c;
+    for (uint p=0; p<2; ++p) {
+        device float *dst=p ? k : q;
+        float l=src[a+p*1152], r=src[a+p*1152+36];
+        dst[b]=l*co-r*si; dst[b+36]=r*co+l*si;
+    }
+    v[b]=src[a+2304]; v[b+36]=src[a+2304+36];
+}
+
+"#
+    "$common$kernels"
+}

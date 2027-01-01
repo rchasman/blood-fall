@@ -1,0 +1,365 @@
+namespace fall.macos
+
+test "local_venus resolves only absolute regular files and rejects all HTTP paths" {
+    provide { std.sys.Host } {
+        assert local_venus_resolve_paths("relative", "/bin/sh").is_err()
+        assert local_venus_resolve_paths("/bin/sh", "/private/tmp").is_err()
+        assert local_venus_resolve_paths("/bin/sh", "/private/tmp/no-such-venus-projector").is_err()
+        assert local_venus_resolve_paths("/bin/sh", "/bin/ls").is_ok()
+        let cfg = example_config("openai")
+        cfg.fast_model = " local-venus "
+        assert select_endpoint(cfg, false).is_err()
+        cfg.planner_model = LOCAL_VENUS_MODEL
+        assert select_endpoint(cfg, true).is_err()
+        cfg.fast_model = "cloud"
+        cfg.api_key = ""
+        cfg.local_model = LOCAL_VENUS_MODEL
+        cfg.local_base_url = "http://127.0.0.1:9999"
+        assert select_endpoint(cfg, false).is_err()
+    }
+}
+
+// The local dataset has 40 Web targets on 20 JPEGs. Use 24 evenly spaced
+// targets, retaining every JPEG, and the reference's first frame per game.
+priv fn local_venus_cases(raw: str) -> Vec<SkyEvalCase> fails { std.json.Bad } {
+    let cursor = std.json.Cursor.new(raw)
+    let .Some(root) = cursor.next_doc()? else { return [] }
+    let web = root.field("web")?
+    let items: Vec<SkyEvalCase> = []
+    while web.next_elem()? is .Some(item) {
+        let label = item.field("label")?.as_str()?
+        let prompt = "Click the \"$label\" button/control."
+        items.push(SkyEvalCase { task: item.field("task")?.as_str()?, jpg: item.field("jpg")?.as_str()?, label, prompt,
+            width: item.field("w")?.as_u64()?, height: item.field("h")?.as_u64()?, x: item.field("x")?.as_u64()?, y: item.field("y")?.as_u64()? })
+    }
+    if items.len() < 24 { return [] }
+    let cases: Vec<SkyEvalCase> = []
+    for i in 0u64..24 {
+        let c = items[i*items.len()/24]
+        cases.push(SkyEvalCase { task: c.task.clone(), jpg: c.jpg.clone(), label: c.label.clone(), prompt: c.prompt.clone(),
+            width: c.width, height: c.height, x: c.x, y: c.y })
+    }
+    let play = root.field("play")?
+    let at = 0u64
+    while play.next_elem()? is .Some(item) {
+        if at%3 == 0 { cases.push(SkyEvalCase { task: item.field("task")?.as_str()?, jpg: item.field("jpg")?.as_str()?,
+            label: "Play", prompt: item.field("prompt")?.as_str()?, width: 0, height: 0, x: 0, y: 0 }) }
+        at += 1
+    }
+    move cases
+}
+
+priv fn local_venus_eval_messages(c: SkyEvalCase) -> Vec<fall.core.ModelMessage> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let system = if c.width > 0 {
+        "You are a GUI grounding agent. Return only the Micro-DSL command click X,Y at the center of the requested control. Use integer pixel coordinates in this ${c.width}x${c.height} screenshot. Example for the center: click ${c.width/2},${c.height/2}. No brackets, spaces after commas, tags or explanation."
+    } else { "You play desktop games. Reply only with one immediate Micro-DSL command: press KEY, click X,Y (screenshot pixels), or wait. No explanation." }
+    let user = local_omni_message("user",c.prompt)
+    user.jpeg = std.sys.Fs.read(c.jpg)?
+    [local_omni_message("system",system),move user]
+}
+
+test "local_venus real Web and Play grounding benchmark" {
+    provide { std.sys.Host, std.Unsafe, MetalSystem, SkyCuaFileApi } { provide { CaptureSystem } {
+        let dataset = std.sys.Env.var("BLOODFALL_VENUS_DATASET") ?? ""
+        if dataset.is_empty() { std.r#test.skip("Set BLOODFALL_VENUS_DATASET and Venus weight paths"); return }
+        let assert .Ok(paths) = local_venus_resolve_paths("","")
+        let assert .Ok(cap) = local_venus_pixels()
+        let cases = local_venus_cases(std.sys.Fs.read_text(dataset)?)?
+        assert cases.len() == 28
+        let engine = match local_venus_engine_open(paths) {
+            .Err(reason) => { std.sys.Stdio.eprintln(reason); fail NotFound {} }, .Ok(value) => move value,
+        }
+        defer { if engine.close() is .Err(reason) { std.sys.Stdio.eprintln(reason) } }
+        let warm = local_venus_eval_messages(cases[0])?
+        warm[1].stable_len = warm[1].text.len()
+        for run in 0u64..2 {
+            let result = engine.generate_turn(warm,32,false,cap)
+            if result is .Err(reason) { std.sys.Stdio.eprintln(reason); fail NotFound {} }
+            let assert .Ok(reply) = result
+            assert (reply.cached_tokens > 0) == (run == 1)
+        }
+        let times: Vec<u64> = []
+        let errors: Vec<f64> = []
+        let hit30 = 0u64
+        let hit55 = 0u64
+        for i in 0u64..cases.len() {
+            let c = cases[i]
+            let messages = local_venus_eval_messages(c)?
+            let start = std.perf.now_ns()
+            let result = engine.generate_turn(messages,32,false,cap)
+            let ns = std.perf.now_ns()-start
+            let ms = ns.to_f64()/1e6
+            let text = match result {
+                .Ok(reply) => if reply.normal_stop { reply.text.trim() } else { "truncated:${reply.text}" },
+                .Err(reason) => "error:$reason",
+            }
+            if i < 24 {
+                times.push(ns)
+                let err = sky_eval_error(c,text)
+                if err >= 0.0 {
+                    errors.push(err)
+                    if err <= 30.0 { hit30 += 1 }
+                    if err <= 55.0 { hit55 += 1 }
+                }
+                std.sys.Stdio.eprintln("Venus Web $i ${c.label} -> $text error_px=$err ms=$ms")
+            } else { std.sys.Stdio.eprintln("Venus Play ${c.task} -> $text ms=$ms") }
+        }
+        times.sort_by(|a,b| a.cmp(b))
+        errors.sort_by(|a,b| if a < b { .Less } else if a > b { .Greater } else { .Equal })
+        let parsed = errors.len()
+        let med = if parsed == 0 { -1.0 } else { errors[parsed/2] }
+        let p50 = times[12].to_f64()/1e6
+        let p95 = times[22].to_f64()/1e6
+        std.sys.Stdio.eprintln("Venus Web max_pixels=$cap parse=$parsed/24 <=30px=$hit30/24 <=55px=$hit55/24 median_px=$med p50_ms=$p50 p95_ms=$p95")
+        assert engine.close().is_ok() && parsed > 0
+    } }
+}
+
+test "local_venus bounded wire round trip preserves stable text prior and crop" {
+    let messages = sky_test_messages()
+    messages[1].prior.push(fall.core.PriorFrame { jpeg: [7,8], label: "older", width: 12, height: 10, captured_ms: 3 })
+    let bytes: Vec<u8> = []
+    assert local_venus_pack(mut bytes,messages)
+    let assert .Some(decoded) = local_venus_unpack(bytes)
+    assert decoded.len() == 2 && decoded[1].text == messages[1].text && decoded[1].stable_len == messages[1].stable_len
+    assert decoded[1].crop_jpeg == [6u8,7] && decoded[1].prior[0].jpeg == [7u8,8] && decoded[1].prior[0].label == "older"
+    assert local_venus_unpack(bytes[0..bytes.len()-1]).is_none()
+    bytes.push(1)
+    assert local_venus_unpack(bytes).is_none()
+}
+
+test "local_venus wraps high-bit cloud IDs and invalidates ready results on either epoch" {
+    let wake = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move wake)
+    let h = local_omni_mailbox(wake.sink())
+    defer local_omni_release(move h)
+    let cancelled = std.sync.Channel.new<u64>(2)
+    defer std.sync.Channel.release(move cancelled)
+    let sink = cancelled.sink()
+    defer std.sync.Sink.release(move sink)
+    provide { std.Unsafe } { provide { fall.core.Desktop.Fake, fall.core.Input.Fake, fall.core.Clock.Fake, LocalOmniInner(false,sink) } {
+        provide { Model.LocalVenus(h,false) } {
+            let cfg = example_config("openai")
+            cfg.fast_model = "collision"
+            let cloud = fall.core.Model.start_stream(cfg,[],false)?
+            assert cloud > 0 && cloud>>63 == 0
+            fall.core.Model.cancel_stream(cloud)
+            assert cancelled.try_recv() is .Ok(id) && id == (1u64<<63)+7
+            assert fall.core.Model.try_poll_stream(cloud) is .Failed("local-venus:unknown_stream")
+            cfg.fast_model = LOCAL_VENUS_MODEL
+            let planner = fall.core.Model.start_stream(cfg,[],true)?
+            assert fall.core.Model.poll_stream(planner) is .Delta("planner")
+            fall.core.Desktop.FakeControl.set_vision_epoch(100)
+            let id = fall.core.Model.start_stream(cfg,sky_test_messages(),false)?
+            assert id>>63 == 1
+            local_omni_publish(h,id,.Delta("click 1,2"))
+            fall.core.Desktop.FakeControl.set_vision_epoch(101)
+            assert fall.core.Model.try_poll_stream(id) is .Failed("local-venus:scope_changed")
+            let second = fall.core.Model.start_stream(cfg,sky_test_messages(),false)?
+            local_omni_publish(h,second,.Delta("click 3,4"))
+            fall.core.Input.FakeControl.set_stop_epoch(2)
+            assert fall.core.Model.poll_stream(second) is .Failed("local-venus:stopped")
+            let third = fall.core.Model.start_stream(cfg,sky_test_messages(),false)?
+            fall.core.Model.cancel_stream(third)
+            local_omni_publish(h,third,.Delta("click 5,6"))
+            assert fall.core.Model.try_poll_stream(third) is .Failed("local-venus:cancelled")
+        }
+        provide { Model.LocalVenus(h,true) } {
+            let cfg = example_config("openai")
+            let id = fall.core.Model.start_stream(cfg,sky_test_messages(),true)?
+            assert id>>63 == 1 && fall.core.Model.start_decide(local_omni_decide()) == 0
+            local_venus_failed(h)
+            assert fall.core.Model.poll_stream(id) is .Failed("local-venus:worker_failed")
+        }
+    } }
+}
+
+test "local_venus close interrupts stalled worker and removes pending jobs" {
+    provide { std.Unsafe, std.sys.Host, std.sys.Threads.Live } { provide { DuplexWorkerSystem } {
+        for active in [false,true] {
+            let (parent,peer) = duplex_worker_pair() ?? fail NotFound {}
+            defer script_close(parent)
+            defer script_close(peer)
+            assert skycua_socket(parent) && skycua_socket(peer)
+            let worker = duplex_worker_new(1000,1000)
+            worker.fd = parent
+            let assert .Ok(host) = local_venus_start(move worker,524288)
+            if active {
+                let msg = local_omni_message("user","test")
+                msg.jpeg = Vec.filled(4*1024*1024,12u8)
+                assert (local_venus_submit(host.handle(),[move msg],32,0,0) ?? 0) > 0
+                let prefix = std.bytes.Bytes.new()
+                assert duplex_worker_fill(peer,mut prefix,128,sys_now_ms()+2000)
+            } else { assert duplex_worker_write(peer,[1],sys_now_ms()+500) }
+            let start = sys_now_ms()
+            host.close()
+            assert sys_now_ms()-start < 1500
+        }
+    } }
+}
+
+test "local_venus isolated sandbox IPC smoke" {
+    provide { std.Unsafe, std.sys.Host, std.sys.Threads.Live } { provide { DuplexWorkerSystem, std.os.KqueueSys, SkyCuaFileApi } {
+        if std.sys.Env.var("BLOODFALL_DUPLEX_CHILD") == .Some("1") { local_venus_child_main(); return }
+        if std.sys.Env.var("BLOODFALL_VENUS_IPC") != .Some("1") { std.r#test.skip("Set BLOODFALL_VENUS_IPC=1"); return }
+        let assert .Ok(paths) = local_venus_resolve_paths("","")
+        let dataset = std.sys.Env.var("BLOODFALL_VENUS_DATASET") ?? fail NotFound {}
+        let cases = local_venus_cases(std.sys.Fs.read_text(dataset)?)?
+        let args = std.os.args()
+        assert args.len() == 1 && cases.len() == 28
+        let binary = duplex_worker_executable() ?? fail NotFound {}
+        let host = match local_venus_spawn([binary,args[0].clone()],paths) {
+            .Ok(value) => move value,
+            .Err(reason) => { std.sys.Stdio.eprintln(reason); fail NotFound {} },
+        }
+        defer host.close()
+        let cfg = example_config("openai")
+        cfg.fast_model = LOCAL_VENUS_MODEL
+        let messages = local_venus_eval_messages(cases[5])?
+        provide { fall.core.Desktop.Fake, fall.core.Input.Fake, SkyHostClock, fall.core.Model.Fake } { provide { Model.LocalVenus(host.handle(),true) } {
+            let id = fall.core.Model.start_stream(cfg,messages,false)?
+            let deadline = sys_now_ms()+65000
+            let received = ""
+            loop {
+                assert sys_now_ms() < deadline
+                match fall.core.Model.poll_stream(id) {
+                    .Delta(text) => received.push(text),
+                    .Failed(reason) => { std.sys.Stdio.eprintln(reason); assert false; break },
+                    .Done(result) => {
+                        assert !received.is_empty() && result.normal_stop && received == result.full_text && result.usage.input_tokens > 260
+                        std.sys.Stdio.eprintln("Venus sandbox: $received ms=${result.total_ms}")
+                        break
+                    },
+                }
+            }
+        } }
+    } }
+}
+
+test "local_venus review status whitelist and injected output preserve worker" {
+    let wake = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move wake)
+    let h = local_omni_mailbox(wake.sink())
+    defer local_omni_release(move h)
+    for (code,name) in [(1u32,"context_overflow"),(2,"truncated"),(3,"invalid_image"),(4,"bad_output"),(5,"engine_failed"),(6,"cancelled")] {
+        assert local_venus_status(name) == code
+        assert local_venus_reason(code) == .Some("local-venus:$name")
+    }
+    for code in [0u32,7,8,0xffffffff] { assert local_venus_reason(code).is_none() }
+    assert local_venus_status("privacy_purge") == 7
+    assert local_venus_status("arbitrary child text") == 5
+    provide { fall.core.Desktop.Fake, fall.core.Input.Fake, fall.core.Clock.Fake } {
+        for text in ["local-venus:worker_failed","click 1,2\0","<think>wait</think>"] {
+            let id = local_venus_submit(h,[],32,fall.core.Desktop.vision_epoch(),fall.core.Input.stop_epoch())?
+            let before = std.sync.Shared.with_mutex(h.box) { mut state => local_venus_drop(mut state); state.purge_requested_epoch }
+            local_venus_output(h,id,std.bytes.of_str(text),fall.core.ModelUsage {},1.0)
+            assert local_venus_poll(h,id) is .Failed("local-venus:bad_output")
+            assert std.sync.Shared.with_mutex(h.box) { mut state => !state.dead && state.purge_requested_epoch > before }
+        }
+        let id = local_venus_submit(h,[],32,fall.core.Desktop.vision_epoch(),fall.core.Input.stop_epoch())?
+        local_venus_output(h,id,std.bytes.of_str("wait"),fall.core.ModelUsage {},1.0)
+        assert local_venus_poll(h,id) is .Delta("wait")
+    }
+}
+
+test "local_venus review reserves output drops oldest prior before shrinking current image" {
+    let old = LocalVenusImage { w: 640, h: 416, prior: true, label: 12 }
+    let recent = LocalVenusImage { w: 320, h: 320, prior: true, label: 10 }
+    let current = LocalVenusImage { w: 1280, h: 832, prior: false, label: 0 }
+    let images = [old,recent,current]
+    let assert .Ok((skip,cap)) = local_venus_fit(1200,200,images,524288)
+    assert skip == 1 && cap == 524288
+    let assert .Ok((all,small)) = local_venus_fit(1400,300,images,524288)
+    assert all == 2 && small == 327680
+    let assert .Ok((_,tiny)) = local_venus_fit(1600,300,images,524288)
+    assert tiny == 131072
+    assert local_venus_fit(1800,300,[],524288) == .Err("context_overflow")
+    assert local_venus_fit(1748,300,[],524288) == .Ok((0u64,524288u64))
+    assert local_venus_fit(1748,300,[current],524288).is_err()
+}
+
+test "local_venus review mid-generation cancel sends purge and drains stale reply before ack" {
+    provide { std.Unsafe, std.sys.Host, std.sys.Threads.Live } { provide { DuplexWorkerSystem } {
+        let (parent,peer) = duplex_worker_pair() ?? fail NotFound {}
+        defer script_close(parent)
+        defer script_close(peer)
+        assert skycua_socket(parent) && skycua_socket(peer)
+        let worker = duplex_worker_new(1000,1000)
+        worker.fd = parent
+        let assert .Ok(host) = local_venus_start(move worker,524288)
+        defer host.close()
+        provide { fall.core.Desktop.Fake, fall.core.Input.Fake, fall.core.Clock.Fake, fall.core.Model.Fake } { provide { Model.LocalVenus(host.handle(),true) } {
+            let cfg = example_config("openai")
+            for round in 0u64..2 {
+                let id = fall.core.Model.start_stream(cfg,[local_omni_message("user","hello")],false)?
+                let deadline = std.sys.Clock.now()+2000000000
+                let header = Vec.filled(12,0u8)
+                assert skycua_ipc_transfer(peer,mut header,false,deadline)
+                if std.bytes.load_u32_le(header,0) == 0 {
+                    assert round == 0 && header[4] == 1
+                    assert duplex_worker_write(peer,[1],sys_now_ms()+500)
+                    assert skycua_ipc_transfer(peer,mut header,false,deadline)
+                }
+                let body = Vec.filled(std.bytes.load_u32_le(header,0).to_u64(),0u8)
+                assert !body.is_empty() && skycua_ipc_transfer(peer,mut body,false,deadline)
+                assert !local_venus_abort(peer)
+                if round == 0 {
+                    fall.core.Model.cancel_stream(id)
+                    assert skycua_ipc_ready(peer,std.os.POLLIN,deadline) && local_venus_abort(peer)
+                    assert skycua_ipc_transfer(peer,mut header,false,deadline) && header[4] == 1
+                    assert std.bytes.load_u32_le(header,0) == 0
+                }
+                let reply: Vec<u8> = []
+                for word in [4u32,12,1,0] { reply.push_u32_le(word) }
+                reply.append_move(std.bytes.of_str("wait"))
+                if round == 0 { reply.push(1) }
+                assert duplex_worker_write(peer,reply,sys_now_ms()+500)
+                if round == 1 {
+                    loop {
+                        assert sys_now_ms() < deadline/1000000
+                        let event = fall.core.Model.try_poll_stream(id)
+                        if event is .Delta("") { continue }
+                        assert event is .Delta("wait")
+                        break
+                    }
+                }
+            }
+            assert duplex_worker_write(peer,[1],sys_now_ms()+500)
+        } }
+    } }
+}
+
+test "local_venus review rejects invalid UTF-8 checkpoints before wire and isolates nested SkyCUA IDs" {
+    let msg = local_omni_message("user","跳过")
+    msg.stable_len = 2
+    let bytes: Vec<u8> = []
+    assert !local_venus_pack(mut bytes,[move msg]) && bytes.is_empty()
+    let a = std.sync.Channel.new<bool>(1)
+    let b = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move a)
+    defer std.sync.Channel.release(move b)
+    let venus = local_omni_mailbox(a.sink())
+    let sky = SkyCuaHandle { inner: local_omni_mailbox(b.sink()) }
+    defer local_omni_release(move venus)
+    defer local_omni_release(move sky.inner)
+    provide { fall.core.Desktop.Fake, fall.core.Input.Fake, fall.core.Clock.Fake, fall.core.Model.Fake } {
+        provide { Model.LocalVenus(venus,false) } { provide { Model.SkyCua(sky,false) } {
+            let cfg = example_config("openai")
+            cfg.fast_model = LOCAL_VENUS_MODEL
+            cfg.motion_model = SKYCUA_MODEL
+            let fast = fall.core.Model.start_stream(cfg,sky_test_messages(),false)?
+            cfg.fast_model = cfg.motion_model.clone()
+            let motion = fall.core.Model.start_stream(cfg,sky_test_messages(),false)?
+            assert fast>>63 == 0 && motion>>63 == 1
+            let inner = local_omni_cloud_lookup(sky.inner,fast)
+            assert inner == motion
+            local_omni_publish(venus,inner,.Delta("wait"))
+            local_omni_publish(sky.inner,motion,.Delta("click 1,2"))
+            assert fall.core.Model.poll_stream(fast) is .Delta("wait")
+            fall.core.Model.cancel_stream(fast)
+            assert !local_omni_active(venus,inner) && local_omni_active(sky.inner,motion)
+            assert fall.core.Model.poll_stream(motion) is .Delta("click 1,2")
+            fall.core.Model.cancel_stream(motion)
+        } }
+    }
+}

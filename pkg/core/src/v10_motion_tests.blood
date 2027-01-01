@@ -104,14 +104,15 @@ test "v10 planner hint is quoted scoped short lived and never revived by old not
 
 priv layer Model.V10Failure(reason: str, at_start: bool, strict: bool): Model needs { Model } {
     fn start_stream(config: AgentConfig, messages: Vec<ModelMessage>, use_planner: bool) -> u64 fails { ModelError } {
-        let local = if use_planner { config.planner_model == "local-omni" } else { config.fast_model == "local-omni" }
+        let model = if use_planner { config.planner_model } else { config.fast_model }
+        let local = model == "local-omni" || model == "local-venus"
         assert !strict || local
         if at_start && (local || use_planner) { fail ModelError { code: -1, message: reason.clone() } }
         Model.start_stream(config, messages, use_planner)?
     }
     fn poll_stream(id: u64) -> StreamPoll {
         let event = Model.poll_stream(id)
-        if event is .Done(result) && result.model == "local-omni" { return .Failed(reason.clone()) }
+        if event is .Done(result) && (result.model == "local-omni" || result.model == "local-venus") { return .Failed(reason.clone()) }
         event
     }
     ..
@@ -422,5 +423,117 @@ test "v10 review strict fast and planner never retry worker diagnostics as cloud
         assert classify_model_error(0, "local-omni:fault: HTTP 401") == .ServerError
         assert classify_model_error(-1, "local-omni:busy") == .Overloaded
         assert retry_decision(classify_model_error(0, "local-omni:dead"), 0, false, .None) is .Fail
+    }
+}
+
+priv layer Model.SkyReview(reason: str, at_start: bool, stop: bool): Model needs { Model, Input.FakeControl } {
+    fn start_stream(config: AgentConfig, messages: Vec<ModelMessage>, use_planner: bool) -> u64 fails { ModelError } {
+        if at_start && !use_planner && config.fast_model == "skycua" {
+            if stop { Input.FakeControl.set_stop_epoch(99) }
+            fail ModelError { code: -1, message: reason.clone() }
+        }
+        Model.start_stream(config,messages,use_planner)?
+    }
+    fn poll_stream(id: u64) -> StreamPoll {
+        let result = Model.poll_stream(id)
+        if result is .Done(response) && response.model == "skycua" {
+            if stop { Input.FakeControl.set_stop_epoch(99) }
+            return .Failed(reason.clone())
+        }
+        move result
+    }
+    ..
+}
+
+test "skycua_review stop during submission or inference never schedules a planner" {
+    for start in [true,false] {
+        for live in [true,false] {
+            let reason = if live { "skycua:escalate:high_op_entropy" } else { "skycua:stopped" }
+            provide { Desktop.Fake, Ui.Fake, Clock.Fake, Model.Fake, Input.Fake, Confirm.Allow, Trace.Off, AgentExecutor.ObjectGate } {
+                provide { Model.SkyReview(reason,start,live) } {
+                    let run = align_run()
+                    let cfg = v10_config()
+                    cfg.motion_model = "skycua"
+                    let step = v10_step()
+                    Model.FakeControl.set_script([],true)
+                    assert agent_stream_messages(mut run,mut step,cfg,.None) is .Interrupted
+                    assert !turn_is_planner(run.turn) && Input.FakeControl.performed_count() == 0
+                    assert Model.FakeControl.requests().len() == (if start { 0u64 } else { 1u64 })
+                }
+            }
+        }
+    }
+}
+
+test "skycua_review entropy schedules one planner then restores motion with bounded cooldown" {
+    for start in [true,false] {
+        provide { Desktop.Fake, Ui.Fake, Clock.Fake, Model.Fake, Input.Fake, Confirm.Allow, Trace.Off, AgentExecutor.ObjectGate } {
+            provide { Model.SkyReview("skycua:escalate:high_op_entropy",start,false) } {
+                let run = align_run()
+                let cfg = v10_config()
+                cfg.motion_model = "skycua"
+                let step = v10_step()
+                Model.FakeControl.set_script([],true)
+                assert agent_stream_messages(mut run,mut step,cfg,.None) is .Look
+                assert turn_is_plan_once(run.turn) && turn_plan_label(run.turn) == "skycua_escalate"
+                let planner = v10_step()
+                planner.route = .Planner
+                Model.FakeControl.set_script(["note \"move right\"\n"],true)
+                let _ = agent_stream_messages(mut run,mut planner,cfg,.None)
+                assert planner.event.model == cfg.planner_model && !turn_is_planner(run.turn)
+                assert !bypass_local_motion(run.turn,cfg)
+                let retry = v10_step()
+                Model.FakeControl.set_script([],true)
+                assert agent_stream_messages(mut run,mut retry,cfg,.None) is .Look
+                assert retry.event.model == "skycua" && turn_is_plan_once(run.turn)
+                assert run.turn.local_motion_cooldown == 2 && !run.turn.local_motion_disabled
+            }
+        }
+    }
+}
+
+test "skycua_review broken workers and invalid prompts fall back to fast without replay" {
+    for reason in ["skycua:worker_failed","skycua:offline","skycua:exhausted","skycua:escalate:invalid_prompt","skycua:escalate:prompt_too_long"] {
+        provide { Desktop.Fake, Ui.Fake, Clock.Fake, Model.Fake, Input.Fake, Confirm.Allow, Trace.Off, AgentExecutor.ObjectGate } {
+            provide { Model.SkyReview(reason,true,false) } {
+                let run = align_run()
+                let cfg = v10_config()
+                cfg.motion_model = "skycua"
+                let step = v10_step()
+                assert agent_stream_messages(mut run,mut step,cfg,.None) is .Look
+                assert run.turn.local_motion_disabled && !turn_is_planner(run.turn)
+                let next = v10_step()
+                Model.FakeControl.set_script(["wait 10\n"],true)
+                let _ = agent_stream_messages(mut run,mut next,cfg,.None)
+                assert next.event.model == "fast" && Model.FakeControl.requests().len() == 1
+            }
+        }
+    }
+}
+
+test "local_venus review agent stops reobserves and only bypasses failed motion turns" {
+    for reason in ["local-venus:stopped","local-venus:scope_changed","local-venus:worker_failed","local-venus:context_overflow","local-venus:bad_output"] {
+        for start in [false,true] {
+            provide { Desktop.Fake, Ui.Fake, Clock.Fake, Model.Fake, Model.V10Failure(reason,start,false), Input.Fake, Confirm.Allow, Trace.Off, AgentExecutor.ObjectGate } {
+                let run = align_run()
+                let cfg = v10_config()
+                cfg.motion_model = "local-venus"
+                let step = v10_step()
+                let outcome = agent_stream_messages(mut run,mut step,cfg,.None)
+                assert Model.FakeControl.requests().len() <= 1
+                if reason == "local-venus:stopped" { assert outcome is .Interrupted; continue }
+                assert outcome is .Look && bypass_local_motion(run.turn,cfg)
+                assert run.turn.local_motion_disabled == (reason == "local-venus:worker_failed")
+                if reason == "local-venus:scope_changed" { assert run.turn.local_motion_faults == 0 && run.transcript.priors_after_ms > 0 }
+                if reason == "local-venus:bad_output" || reason == "local-venus:context_overflow" { assert run.turn.local_motion_faults == 1 }
+                cfg.fast_model = "local-venus"
+                cfg.planner_model = "local-venus"
+                assert !bypass_local_motion(run.turn,cfg)
+                if reason == "local-venus:worker_failed" {
+                    let next = v10_step()
+                    assert agent_stream_messages(mut run,mut next,cfg,.None) is .Failed(_)
+                }
+            }
+        }
     }
 }
