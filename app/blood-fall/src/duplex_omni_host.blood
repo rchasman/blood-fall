@@ -8,7 +8,11 @@ priv const OMNI_MAX_NEW_TOKENS: u32 = 32
 // one synchronous exchange, never for a callback into the HUD.
 service DuplexOmniIpc {
     fn prepare(mut tokenizer: Option<fall.core.HybridMoeTok>, path: str) -> Option<(str, u64)>
-    fn load(mut worker: fall.macos.DuplexWorker, build_id: str, path: str, seq: u64, epoch: u64) -> Option<fall.core.DuplexIpcResponse>
+    fn load(mut worker: fall.macos.DuplexWorker, build_id: str, paths: fall.macos.DuplexWorkerPaths, seq: u64, epoch: u64) -> Option<fall.core.DuplexIpcResponse>
+    fn speech(mut worker: fall.macos.DuplexWorker, move request: fall.core.DuplexIpcRequest) -> Option<fall.core.DuplexIpcResponseV2>
+    fn bind(utterance_id: u64, text: str, stop_epoch: u64, privacy_epoch: u64) -> Option<fall.macos.SpeechNativeBinding>
+    fn push(key: fall.macos.SpeechNativeBinding, samples: [f32], terminal: bool) -> bool
+    fn flush(key: fall.macos.SpeechNativeBinding)
     fn encode(tokenizer: Option<fall.core.HybridMoeTok>, question: str) -> Vec<u32>
     fn decide(mut worker: fall.macos.DuplexWorker, generation: u64, seq: u64, epoch: u64, move tokens: Vec<u32>) -> Option<fall.core.DuplexIpcResponse>
     fn purge(mut worker: fall.macos.DuplexWorker, epoch: u64, seq: u64) -> fall.macos.DuplexPurgeOutcome
@@ -28,47 +32,38 @@ priv fn omni_model_path(path: str) -> Option<str> needs { fall.macos.ScriptApi, 
     .Some(std.text.from_utf8_slice(buf.view_of()[0..end]) ?? return .None)
 }
 
+// Keep the duplex progress test on the same guard as both GGUF readers.
 priv fn omni_next_prefix(size: u64, next: u64) -> Option<u64> needs {} {
-    if next <= size { return .None }
-    .Some(next)
+    fall.macos.omni_gguf_next_prefix(size, next)
 }
 
-// StepSlot accepts token IDs, not text. Read just the bounded GGUF metadata,
-// once per loaded model. Never fall back to sending raw bytes as token IDs.
-priv fn omni_tokenizer(path: str) -> Option<(fall.core.HybridMoeTok, u64)> needs { std.sys.Fs } {
-    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return .None
-    defer std.sys.Fs.close(move fd) ?? ()
-    let info = std.sys.Fs.stat_fd(fd) ?? return .None
-    if info.kind != .File || info.len == 0 { return .None }
-    let size = std.num.min(info.len, 65536u64)
-    while size <= 128 * 1024 * 1024 {
-        let prefix = std.sys.Fs.read_exact_at(fd, 0, size) ?? return .None
-        match fall.core.gguf_parse_prefix_kquant_stream(prefix.view_of(), info.len) {
-            .Ok(header) => {
-                let config = fall.core.HybridMoeConfig.parse(header).ok() ?? return .None
-                let tok = fall.core.HybridMoeTok.from_gguf(header).ok() ?? return .None
-                return .Some((move tok, std.num.min(config.context_length, OMNI_KV_CAPACITY.to_u64())))
-            },
-            .Err(_) => return .None,
-            .NeedMore(next) => { size = omni_next_prefix(size, next) ?? return .None },
-        }
-    }
-    .None
-}
-
-layer DuplexOmniIpc.Live: DuplexOmniIpc needs { fall.macos.DuplexWorkerSystem, std.sys.Fs } {
+layer DuplexOmniIpc.Live: DuplexOmniIpc needs { fall.macos.DuplexWorkerSystem, std.sys.Fs, std.Unsafe } {
     fn prepare(mut tokenizer: Option<fall.core.HybridMoeTok>, path: str) -> Option<(str, u64)> {
         let canonical = omni_model_path(path) ?? return .None
-        let (tok, capacity) = omni_tokenizer(canonical) ?? return .None
+        let (_, tok, capacity) = fall.macos.omni_gguf_load_backbone_tok(canonical, OMNI_KV_CAPACITY.to_u64(), 1) ?? return .None
         tokenizer = .Some(move tok)
         .Some((move canonical, capacity))
     }
-    fn load(mut worker: fall.macos.DuplexWorker, build_id: str, path: str, seq: u64, epoch: u64) -> Option<fall.core.DuplexIpcResponse> {
-        // Spawn resolves this executable (never a caller-selected binary) and
-        // authenticates the build before sending the sandboxed model request.
-        if !fall.macos.duplex_worker_spawn(mut worker, build_id, path) { return .None }
-        fall.macos.duplex_worker_exchange(mut worker, .LoadModel {
-            model_path: path.clone(), seq, privacy_epoch: epoch, kv_capacity: OMNI_KV_CAPACITY, seed: 1 })
+    fn load(mut worker: fall.macos.DuplexWorker, build_id: str, paths: fall.macos.DuplexWorkerPaths, seq: u64, epoch: u64) -> Option<fall.core.DuplexIpcResponse> {
+        if !fall.macos.duplex_worker_spawn_model(mut worker, build_id, paths) { return .None }
+        fall.macos.duplex_worker_exchange(mut worker, .LoadModel { model_path: paths.backbone.clone(),
+            tts: paths.tts.clone(), token2wav_dir: paths.token2wav_dir.clone(), seq, privacy_epoch: epoch, kv_capacity: OMNI_KV_CAPACITY, seed: 1 })
+    }
+    fn speech(mut worker: fall.macos.DuplexWorker, move request: fall.core.DuplexIpcRequest) -> Option<fall.core.DuplexIpcResponseV2> {
+        fall.macos.duplex_worker_exchange_full(mut worker, move request)
+    }
+    fn bind(utterance_id: u64, text: str, stop_epoch: u64, privacy_epoch: u64) -> Option<fall.macos.SpeechNativeBinding> {
+        provide { fall.macos.UiSystem } {
+            fall.macos.speech_native_begin_live(utterance_id, text, 24000, stop_epoch, fall.macos.SpeechPrivacyGate { privacy_epoch }, fall.macos.sys_now_ms())
+        }
+    }
+    fn push(key: fall.macos.SpeechNativeBinding, samples: [f32], terminal: bool) -> bool {
+        provide { fall.macos.UiSystem } {
+            fall.macos.speech_native_push_pcm(key, samples, terminal, fall.macos.sys_now_ms())
+        }
+    }
+    fn flush(key: fall.macos.SpeechNativeBinding) {
+        provide { fall.macos.UiSystem } { let _ = fall.macos.speech_native_flush(key, fall.macos.sys_now_ms()) }
     }
     fn encode(tokenizer: Option<fall.core.HybridMoeTok>, question: str) -> Vec<u32> {
         let .Some(tok) = tokenizer else { return [] }
@@ -94,6 +89,35 @@ layer DuplexOmniIpc.Live: DuplexOmniIpc needs { fall.macos.DuplexWorkerSystem, s
 pub struct DuplexOmniAdmitted {
     pub spoken_text: str
     pub mission: Option<str> = .None
+    pub neural: DuplexNeuralProgress = .Fallback
+}
+
+// The floor, not the worker, owns playback identity. Text-only callers need
+// not supply a ticket. A polling caller can instead begin after revalidation.
+@derive(Copy)
+pub struct DuplexOmniPlayback {
+    pub utterance_id: u64
+    pub stop_epoch: u64
+}
+
+// More requests the next wire chunk. Blocked retains only the unconsumed
+// portion of the current chunk for the next playback poll. Only Fallback
+// authorizes the caller to dispatch this text through AVSpeechSynthesizer.
+@derive(Copy, Eq)
+pub enum DuplexNeuralProgress { More, Blocked, Done, Fallback, Stopped }
+
+priv struct DuplexNeuralLease {
+    generation: u64 = 0
+    epoch: u64 = 0
+    turn_seq: u64 = 0
+    text: str = ""
+    utterance_id: u64 = 0
+    stop_epoch: u64 = 0
+    total: u32 = 0
+    next: u32 = 0
+    key: Option<fall.macos.SpeechNativeBinding> = .None
+    pending: Vec<f32> = []
+    offset: u64 = 0
 }
 
 pub struct DuplexOmniHost {
@@ -103,6 +127,9 @@ pub struct DuplexOmniHost {
     pub session_heard_ms: u64 = 0
     pub privacy_epoch: u64 = 1
     pub ready: bool = false
+    pub speech_ready: bool = false
+    priv speech_paths: Option<fall.macos.DuplexWorkerPaths> = .None
+    priv neural: DuplexNeuralLease = .{}
     pub model_fingerprint: str = ""
     priv tokenizer: Option<fall.core.HybridMoeTok> = .None
     priv reap_failed: bool = false
@@ -111,7 +138,9 @@ pub struct DuplexOmniHost {
 pub fn DuplexOmniHost.from_env() -> DuplexOmniHost needs { std.sys.Env } {
     let path = std.sys.Env.var("BLOODFALL_DUPLEX_MODEL") ?? ""
     if path.is_empty() { return DuplexOmniHost {} }
-    DuplexOmniHost { model_path: .Some(move path) }
+    let paths = fall.macos.DuplexWorkerPaths { backbone: path.clone() }
+    let speech_paths: Option<fall.macos.DuplexWorkerPaths> = if paths.configure_speech() { .Some(move paths) } else { .None }
+    DuplexOmniHost { model_path: .Some(move path), speech_paths }
 }
 
 // Blood requires consuming even a vacant linear Option on replacement.
@@ -132,7 +161,9 @@ priv fn DuplexOmniHost.clear_slot(mut h: DuplexOmniHost, generation: u64) needs 
     h.slot = move slot
 }
 
-pub fn DuplexOmniHost.shutdown(mut h: DuplexOmniHost) -> bool needs { fall.macos.DuplexWorkerSystem } {
+pub fn DuplexOmniHost.shutdown(mut h: DuplexOmniHost) -> bool needs { fall.macos.DuplexWorkerSystem, DuplexOmniIpc } {
+    h.flush_neural()
+    h.speech_ready = false
     if h.ready && h.slot.phase != .Dead {
         // A later start must not revive a request from a reaped child.
         let generation = h.slot.slot_generation + 1
@@ -150,7 +181,7 @@ pub fn DuplexOmniHost.shutdown(mut h: DuplexOmniHost) -> bool needs { fall.macos
 }
 
 // Even an empty Option<DuplexWorker> is linear and must be consumed.
-pub fn DuplexOmniHost.release(move h: DuplexOmniHost) needs { fall.macos.DuplexWorkerSystem } {
+pub fn DuplexOmniHost.release(move h: DuplexOmniHost) needs { fall.macos.DuplexWorkerSystem, DuplexOmniIpc } {
     let _ = h.shutdown()
     let DuplexOmniHost { worker, .. } = move h
     if move worker is .Some(w) { let _ = fall.macos.duplex_worker_close(move w) }
@@ -164,8 +195,11 @@ pub fn DuplexOmniHost.start(mut h: DuplexOmniHost, _exe_path: str, build_id: str
     let (canonical, capacity) = DuplexOmniIpc.prepare(mut tokenizer, path) ?? return false
     let w = fall.macos.duplex_worker_new(30000, OMNI_STEP_MS)
     h.slot.last_seq += 1
-    let reply = DuplexOmniIpc.load(mut w, build_id, canonical, h.slot.last_seq, h.privacy_epoch)
-    if reply is .Some(.ModelLoaded { backend: .MetalBackbone, seq, model_fingerprint }) && seq == h.slot.last_seq && !model_fingerprint.is_empty() {
+    let paths = h.speech_paths ?? fall.macos.DuplexWorkerPaths { backbone: "" }
+    paths.backbone = move canonical
+    let reply = DuplexOmniIpc.load(mut w, build_id, paths, h.slot.last_seq, h.privacy_epoch)
+    if reply is .Some(.ModelLoaded { backend: .MetalBackbone, seq, model_fingerprint, speech_ready }) && seq == h.slot.last_seq && !model_fingerprint.is_empty() {
+        h.speech_ready = speech_ready && h.speech_paths.is_some()
         h.put_worker(move w)
         if h.slot.phase == .Dead {
             let generation = h.slot.slot_generation
@@ -184,6 +218,9 @@ pub fn DuplexOmniHost.start(mut h: DuplexOmniHost, _exe_path: str, build_id: str
 }
 
 pub fn DuplexOmniHost.on_privacy_purge(mut h: DuplexOmniHost, new_epoch: u64, now_ms: u64) -> fall.macos.DuplexPurgeOutcome needs { fall.macos.DuplexWorkerSystem, DuplexOmniIpc } {
+    // The purge itself revokes the child lease. Never wait for cancel IPC
+    // before invalidating the local ring and pending plaintext.
+    h.flush_neural()
     let deadline_ms = now_ms + OMNI_STEP_MS
     let effect = fall.core.duplex_slot_step(mut h.slot, .PrivacyAdvanced { privacy_epoch: new_epoch, deadline_ms })
     if !(effect is .PurgeWorker { .. }) {
@@ -209,7 +246,7 @@ pub fn DuplexOmniHost.on_privacy_purge(mut h: DuplexOmniHost, new_epoch: u64, no
     .Reaped
 }
 
-priv fn DuplexOmniHost.fail_turn(mut h: DuplexOmniHost) needs { fall.macos.DuplexWorkerSystem } {
+priv fn DuplexOmniHost.fail_turn(mut h: DuplexOmniHost) needs { fall.macos.DuplexWorkerSystem, DuplexOmniIpc } {
     let failure = fall.core.DuplexSlotEvent.WorkerFailed { slot_generation: h.slot.slot_generation, seq: h.slot.seq }
     let _ = fall.core.duplex_slot_step(mut h.slot, failure)
     let _ = h.shutdown()
@@ -223,7 +260,8 @@ priv fn omni_complete_local(mut slot: fall.core.DuplexSlot) -> fall.core.DuplexS
 
 // Only a reducer-admitted conversational question reaches this path. Ingest
 // frames the prompt locally; Decide is the sole generation round trip.
-pub fn DuplexOmniHost.answer(mut h: DuplexOmniHost, question: str, privacy_epoch: u64) -> Option<DuplexOmniAdmitted> needs { fall.macos.DuplexWorkerSystem, DuplexOmniIpc } {
+pub fn DuplexOmniHost.answer(mut h: DuplexOmniHost, question: str, privacy_epoch: u64, playback: Option<DuplexOmniPlayback> = .None)
+        -> Option<DuplexOmniAdmitted> needs { fall.macos.DuplexWorkerSystem, DuplexOmniIpc } {
     if !h.ready || privacy_epoch != h.privacy_epoch || privacy_epoch != h.slot.privacy_epoch ||
         h.slot.phase != .Idle || h.slot.taint == .PrivateBlocked || question.is_empty() || question.len() > 4096 { return .None }
     let tokens = DuplexOmniIpc.encode(h.tokenizer, question)
@@ -233,6 +271,7 @@ pub fn DuplexOmniHost.answer(mut h: DuplexOmniHost, question: str, privacy_epoch
     let reserve = tokens.len() + OMNI_MAX_NEW_TOKENS.to_u64()
     let capacity = h.slot.rollover_threshold
     if reserve >= capacity { return .None }
+    h.cancel_neural_speech()
     if h.slot.context_tokens >= capacity - reserve {
         // With no retained checkpoints the reducer issues only ResetSession.
         // Its synchronous acknowledgement must precede this turn's Submit.
@@ -254,6 +293,18 @@ pub fn DuplexOmniHost.answer(mut h: DuplexOmniHost, question: str, privacy_epoch
         // Commit the generated chunk, not a claim that audio was heard. Only
         // PCM receipts contribute to the rollback clock.
         if omni_complete_local(mut h.slot) is .Run { phase: .Commit, .. } && omni_complete_local(mut h.slot) == .Accepted {
+            if h.speech_ready && admitted.mission.is_none() && reply is .SlotProposal { text, finish_reason, .. } &&
+                finish_reason != .ToolCall && admitted.spoken_text == text {
+                h.neural = DuplexNeuralLease { generation: slot_generation, epoch: privacy_epoch, turn_seq: seq, text: text.clone() }
+                if playback is .Some(ticket) {
+                    // Prime just the first chunk. The caller polls the remainder
+                    // so cancellation can preempt playback between exchanges.
+                    let result = admitted.clone()
+                    result.neural = h.begin_neural_speech(ticket.utterance_id, result.spoken_text, ticket.stop_epoch)
+                    if result.neural == .More { result.neural = h.pull_neural_chunk() }
+                    return .Some(move result)
+                }
+            }
             return .Some(admitted.clone())
         }
     }
@@ -261,6 +312,121 @@ pub fn DuplexOmniHost.answer(mut h: DuplexOmniHost, question: str, privacy_epoch
     // an unacknowledged worker context into another question.
     h.fail_turn()
     .None
+}
+
+priv fn DuplexOmniHost.flush_neural(mut h: DuplexOmniHost) needs { DuplexOmniIpc } {
+    if h.neural.key is .Some(key) { DuplexOmniIpc.flush(key) }
+    std.mem.volatile_zero_slice(mut h.neural.pending)
+    h.neural = .{}
+}
+
+priv fn DuplexOmniHost.speech_exchange(mut h: DuplexOmniHost, move request: fall.core.DuplexIpcRequest)
+        -> Option<fall.core.DuplexIpcResponseV2> needs { fall.macos.DuplexWorkerSystem, DuplexOmniIpc } {
+    let .Some(w) = move std.mem.take(mut h.worker) else { return .None }
+    let reply = DuplexOmniIpc.speech(mut w, move request)
+    h.put_worker(move w)
+    // A missing response means the transport was poisoned, unlike a clean
+    // .Error, which only retires the independent speech lease.
+    if reply.is_none() { let _ = h.shutdown() }
+    move reply
+}
+
+pub fn DuplexOmniHost.cancel_neural_speech(mut h: DuplexOmniHost) needs { fall.macos.DuplexWorkerSystem, DuplexOmniIpc } {
+    let utterance_id = h.neural.utterance_id
+    let slot_generation = h.neural.generation
+    let privacy_epoch = h.neural.epoch
+    let active = utterance_id != 0 && h.neural.next < h.neural.total
+    h.flush_neural()
+    if !active || !h.ready || h.slot.slot_generation != slot_generation || h.privacy_epoch != privacy_epoch { return }
+    h.slot.last_seq += 1
+    let reply = h.speech_exchange(.SpeechCancel { slot_generation, privacy_epoch, seq: h.slot.last_seq, utterance_id })
+    if move reply is .Some(.SpeechChunk { pcm_s16le, .. }) { std.mem.volatile_zero_slice(mut pcm_s16le) }
+}
+
+priv fn DuplexOmniHost.neural_current(h: DuplexOmniHost) -> bool {
+    h.ready && h.speech_ready && h.slot.phase == .Idle && h.slot.taint != .PrivateBlocked && h.neural.turn_seq != 0 &&
+        h.neural.generation == h.slot.slot_generation && h.neural.epoch == h.privacy_epoch && h.neural.epoch == h.slot.privacy_epoch
+}
+
+// Call only after the HUD checks the floor's actual playback ID and stop
+// epoch. Never derive either from a model sequence or substitute edited text.
+fn DuplexOmniHost.begin_neural_speech(mut h: DuplexOmniHost, utterance_id: u64, spoken_text: str, stop_epoch: u64)
+        -> DuplexNeuralProgress needs { fall.macos.DuplexWorkerSystem, DuplexOmniIpc } {
+    if h.neural.utterance_id != 0 { return .Stopped }
+    if h.neural.turn_seq != 0 && !h.neural_current() {
+        h.flush_neural()
+        return .Stopped
+    }
+    if !h.neural_current() || spoken_text != h.neural.text || utterance_id == 0 {
+        h.flush_neural()
+        return .Fallback
+    }
+    h.slot.last_seq += 1
+    let seq = h.slot.last_seq
+    let reply = h.speech_exchange(.SpeechBegin { slot_generation: h.neural.generation, privacy_epoch: h.neural.epoch,
+        seq, turn_seq: h.neural.turn_seq, utterance_id })
+    if reply is .Some(.SpeechStarted { slot_generation, privacy_epoch, seq: got, utterance_id: id, total_chunks }) &&
+        got == seq && id == utterance_id && slot_generation == h.neural.generation && privacy_epoch == h.neural.epoch &&
+        total_chunks > 0 && total_chunks <= 30 {
+        h.neural.utterance_id = id
+        h.neural.stop_epoch = stop_epoch
+        h.neural.total = total_chunks
+        return .More
+    }
+    let clean = reply is .Some(.Base(.Error { seq: got, .. })) && got == seq
+    if move reply is .Some(.SpeechChunk { pcm_s16le, .. }) { std.mem.volatile_zero_slice(mut pcm_s16le) }
+    h.flush_neural()
+    if clean { .Fallback } else { .Stopped }
+}
+
+priv fn DuplexOmniHost.receive_pcm(mut h: DuplexOmniHost) -> DuplexNeuralProgress needs { fall.macos.DuplexWorkerSystem, DuplexOmniIpc } {
+    h.slot.last_seq += 1
+    let seq = h.slot.last_seq
+    let reply = h.speech_exchange(.SpeechNext { slot_generation: h.neural.generation, privacy_epoch: h.neural.epoch,
+        seq, utterance_id: h.neural.utterance_id, chunk_index: h.neural.next })
+    if reply is .Some(.Base(.Error { seq: got, .. })) && got == seq && h.neural.next == 0 { return .Fallback }
+    let .Some(.SpeechChunk { slot_generation, privacy_epoch, seq: got, utterance_id, chunk_index, is_final, pcm_s16le }) = move reply else { return .Stopped }
+    defer std.mem.volatile_zero_slice(mut pcm_s16le)
+    if !h.neural_current() || got != seq || slot_generation != h.neural.generation || privacy_epoch != h.neural.epoch ||
+        utterance_id != h.neural.utterance_id || chunk_index != h.neural.next || is_final != (chunk_index + 1 == h.neural.total) ||
+        !fall.core.duplex_ipc_valid_pcm(pcm_s16le) { return .Stopped }
+    if h.neural.key.is_none() {
+        h.neural.key = DuplexOmniIpc.bind(utterance_id, h.neural.text, h.neural.stop_epoch, privacy_epoch)
+        if h.neural.key.is_none() { return .Fallback }
+        h.neural.text = ""
+    }
+    h.neural.pending = Vec.filled(pcm_s16le.len() / 2, 0.0f32)
+    for i in 0u64..h.neural.pending.len() {
+        let raw = std.bytes.load_u16_le(pcm_s16le, 2 * i).to_i32()
+        let signed = if raw >= 32768 { raw - 65536 } else { raw }
+        h.neural.pending[i] = signed.to_f32() / 32768.0f32
+    }
+    .More
+}
+
+// At most one 1 s wire chunk per poll. The native bridge consumes at most
+// 400 ms per push and can decline an entire slice under backpressure.
+fn DuplexOmniHost.pull_neural_chunk(mut h: DuplexOmniHost) -> DuplexNeuralProgress needs { fall.macos.DuplexWorkerSystem, DuplexOmniIpc } {
+    if h.neural.utterance_id == 0 || h.neural.next >= h.neural.total { return .Stopped }
+    if !h.neural_current() { h.cancel_neural_speech(); return .Stopped }
+    if h.neural.pending.is_empty() {
+        let result = h.receive_pcm()
+        if result != .More { h.cancel_neural_speech(); return result }
+    }
+    let .Some(key) = h.neural.key else { h.cancel_neural_speech(); return .Stopped }
+    let final_chunk = h.neural.next + 1 == h.neural.total
+    let size = h.neural.pending.len()
+    while h.neural.offset < size {
+        let start = h.neural.offset
+        let end = std.num.min(start + 4800, size)
+        if !DuplexOmniIpc.push(key, h.neural.pending[start..end], final_chunk && end == size) { return .Blocked }
+        std.mem.volatile_zero_slice(mut h.neural.pending[start..end])
+        h.neural.offset = end
+    }
+    h.neural.pending = []
+    h.neural.offset = 0
+    h.neural.next += 1
+    if final_chunk { .Done } else { .More }
 }
 
 // A SlotProposal echoes only generation and sequence. The outstanding slot
@@ -286,6 +452,7 @@ fn DuplexOmniHost.on_proposal(mut h: DuplexOmniHost, proposal: fall.core.DuplexI
 
 pub fn DuplexOmniHost.on_barge_in(mut h: DuplexOmniHost, utterance_heard_ms: u64) needs { fall.macos.DuplexWorkerSystem, DuplexOmniIpc } {
     if !h.ready || h.slot.privacy_epoch != h.privacy_epoch { return }
+    h.cancel_neural_speech()
     h.session_heard_ms += utterance_heard_ms
     let effect = fall.core.duplex_slot_step(mut h.slot, .BargeIn { heard_ms: h.session_heard_ms })
     let tokens = match effect {

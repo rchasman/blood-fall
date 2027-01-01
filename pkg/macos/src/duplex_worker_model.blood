@@ -3,6 +3,85 @@ namespace fall.macos
 // Keep the wire extension disjoint from voice DuplexSlotPhase (0..8).
 pub const DUPLEX_PHASE_RAW_DSL: u8 = 128
 
+// Only the most recent plain-text proposal can be rendered, exactly once.
+struct DuplexWorkerSpeech {
+    slot_generation: u64 = 0
+    privacy_epoch: u64 = 0
+    proposal_seq: u64 = 0
+    tokens: Vec<u32> = []
+    rows: Vec<f32> = []
+    utterance_id: u64 = 0
+    next_chunk: u32 = 0
+    pcm: Vec<u8> = []
+}
+
+fn DuplexWorkerSpeech.revoke(mut lease: DuplexWorkerSpeech) {
+    lease.slot_generation = 0
+    lease.privacy_epoch = 0
+    std.mem.volatile_zero_slice(mut lease.tokens)
+    std.mem.volatile_zero_slice(mut lease.rows)
+    std.mem.volatile_zero_slice(mut lease.pcm)
+    lease.tokens.clear()
+    lease.rows.clear()
+    lease.pcm.clear()
+    lease.proposal_seq = 0
+    lease.utterance_id = 0
+    lease.next_chunk = 0
+}
+
+fn DuplexWorkerSpeech.capture(mut lease: DuplexWorkerSpeech, id: u32, move hidden: Option<Vec<f32>>) -> bool {
+    let .Some(row) = move hidden else { return false }
+    defer std.mem.volatile_zero_slice(mut row)
+    if row.len() != 2048 || lease.tokens.len() >= 64 { return false }
+    for x in row { if !x.is_finite() { return false } }
+    lease.tokens.push(id)
+    for x in row { lease.rows.push(x) }
+    true
+}
+
+// Filtered text cannot be paired with the raw stream's hidden rows. Also
+// refuse literal JSON and control markers spelled out with ordinary byte IDs.
+fn DuplexWorkerSpeech.seal(mut lease: DuplexWorkerSpeech, generation: u64, epoch: u64, seq: u64, raw: str, parsed: fall.core.DuplexParsedProposal) {
+    if generation != 0 && epoch != 0 && seq != 0 && !lease.tokens.is_empty() && !raw.trim().is_empty() && raw == parsed.spoken_text &&
+        parsed.tool_name is .None && !parsed.had_malformed_tool && !raw.contains("{") && !raw.contains("}") &&
+        !raw.contains("<") && !raw.contains(">") {
+        lease.slot_generation = generation
+        lease.privacy_epoch = epoch
+        lease.proposal_seq = seq
+    } else { lease.revoke() }
+}
+
+fn DuplexWorkerSpeech.start(mut lease: DuplexWorkerSpeech, generation: u64, epoch: u64, utterance_id: u64, samples: [f32]) -> u32 fails { MetalError } {
+    lease.revoke()
+    if generation == 0 || epoch == 0 || utterance_id == 0 || samples.is_empty() || samples.len() > 750 * 960 { fail MetalError { message: "Invalid duplex waveform" } }
+    lease.pcm = Vec.with_capacity<u8>(samples.len() * 2)
+    errdefer lease.revoke()
+    for sample in samples {
+        if !sample.is_finite() { fail MetalError { message: "Non-finite duplex waveform" } }
+        let value = (std.num.clamp(sample.to_f64(), -1.0, 1.0) * 32767.0).to_i32()
+        lease.pcm.push_u16_le((value & 65535).to_u16())
+    }
+    lease.slot_generation = generation
+    lease.privacy_epoch = epoch
+    lease.utterance_id = utterance_id
+    ((lease.pcm.len() + 47999) / 48000).to_u32()
+}
+
+fn DuplexWorkerSpeech.take_chunk(mut lease: DuplexWorkerSpeech, utterance_id: u64, chunk_index: u32) -> Vec<u8> fails { MetalError } {
+    let begin = chunk_index.to_u64() * 48000
+    if utterance_id == 0 || lease.utterance_id != utterance_id || lease.next_chunk != chunk_index || begin >= lease.pcm.len() {
+        fail MetalError { message: "Stale duplex speech chunk" }
+    }
+    let end = std.num.min(begin + 48000, lease.pcm.len())
+    if !fall.core.duplex_ipc_valid_pcm(lease.pcm[begin..end]) { fail MetalError { message: "Invalid duplex PCM" } }
+    let bytes = Vec.with_capacity<u8>(end - begin)
+    for i in begin..end { bytes.push(lease.pcm[i]) }
+    std.mem.volatile_zero_slice(mut lease.pcm[begin..end])
+    lease.next_chunk += 1
+    if end == lease.pcm.len() { lease.revoke() }
+    move bytes
+}
+
 // The backbone owns its command queue but borrows weight buffers. Release it
 // before releasing the mapping and its GPU.
 pub struct DuplexWorkerModelSession {
@@ -16,6 +95,8 @@ pub struct DuplexWorkerModelSession {
     priv backbone: HybridMoeBackbone
     priv audio: Option<OmniAudioMetal> = .None
     priv vision: Option<OmniVisionMetal> = .None
+    priv speech: Option<OmniSpeechMetal> = .None
+    priv lease: DuplexWorkerSpeech = DuplexWorkerSpeech {}
     priv last_seq: u64 = 0
     priv stream: fall.core.HybridMoeUtf8Stream
     priv last_logits: Vec<f32> = []
@@ -108,8 +189,17 @@ pub fn DuplexWorkerModelSession.open_media(path: str, privacy_epoch: u64, kv_cap
     move s
 }
 
+// Speech is optional. A missing or incompatible sidecar cannot prevent text generation.
+pub fn DuplexWorkerModelSession.try_load_speech(mut s: DuplexWorkerModelSession, tts: str, token2wav_dir: str) -> bool needs { MetalSystem, std.Unsafe } {
+    if tts.is_empty() || token2wav_dir.is_empty() || s.backbone.state.spec.width != 2048 || s.tok is .None || s.speech is .Some(_) { return false }
+    let speech = OmniSpeechMetal.open(tts, token2wav_dir) catch { MetalError { .. } => return false }
+    s.speech = .Some(move speech)
+    true
+}
+
 priv fn DuplexWorkerModelSession.scrub_cpu(mut s: DuplexWorkerModelSession) {
     s.raw_open = false
+    s.lease.revoke()
     std.mem.volatile_zero_slice(mut s.last_logits)
     std.mem.volatile_zero_slice(mut s.last_tokens)
     std.mem.volatile_zero_slice(mut s.last_text_bytes)
@@ -136,6 +226,10 @@ priv fn DuplexWorkerModelSession.erase(mut s: DuplexWorkerModelSession, epoch: u
         v.gate.omni_vision_invalidate()
         s.vision = .Some(move v)
     }
+    if move std.mem.take(mut s.speech) is .Some(speech) {
+        speech.purge_pending = true
+        s.speech = .Some(move speech)
+    }
     s.scrub_cpu()
     let first_error: Option<str> = .None
     s.backbone.state.purge_privacy(epoch) catch { MetalError { message } => { first_error = .Some(move message) } }
@@ -150,6 +244,12 @@ priv fn DuplexWorkerModelSession.erase(mut s: DuplexWorkerModelSession, epoch: u
             if closing { v.omni_vision_close()? } else { v.omni_vision_purge_privacy()? }
         } catch { MetalError { message } => { if first_error is .None { first_error = .Some(move message) } } }
         if !closing { s.vision = .Some(move v) }
+    }
+    if move std.mem.take(mut s.speech) is .Some(speech) {
+        try {
+            if closing { speech.close()? } else { speech.purge_privacy()? }
+        } catch { MetalError { message } => { if first_error is .None { first_error = .Some(move message) } } }
+        if !closing { s.speech = .Some(move speech) }
     }
     if first_error is .Some(message) {
         s.backbone.state.purge_pending = true
@@ -169,6 +269,13 @@ priv fn DuplexWorkerModelSession.require_live(mut s: DuplexWorkerModelSession, g
         fail MetalError { message: "Stale duplex slot" }
     }
     s.generation = generation
+}
+
+priv fn DuplexWorkerModelSession.require_speech_lease(mut s: DuplexWorkerModelSession, generation: u64, epoch: u64) fails { MetalError } {
+    s.require_live(generation, epoch)?
+    if generation != s.lease.slot_generation || epoch != s.lease.privacy_epoch {
+        fail MetalError { message: "Stale duplex speech lease" }
+    }
 }
 
 // The host supplies monotonic opaque labels, not the backbone's internal IDs.
@@ -191,6 +298,12 @@ priv fn DuplexWorkerModelSession.generate(mut s: DuplexWorkerModelSession, promp
     s.last_tokens.clear()
     s.last_logits = if prompt.len() == 1 { s.backbone.state.step_token(prompt[0])? }
         else { s.backbone.state.prefill_tokens_batched(prompt)? }
+    let capture = s.speech.is_some() && s.backbone.state.spec.width == 2048
+    if capture {
+        // Avoid leaving sensitive copies behind in resized allocations.
+        s.lease.tokens = Vec.with_capacity<u32>(limit)
+        s.lease.rows = Vec.with_capacity<f32>(limit * 2048)
+    }
     let raw = ""
     let reason: fall.core.DuplexFinishReason = .MaxTokens
     for i in 0u64..limit {
@@ -203,7 +316,14 @@ priv fn DuplexWorkerModelSession.generate(mut s: DuplexWorkerModelSession, promp
         s.last_logits = s.backbone.state.step_token(id)?
         if s.tok is .Some(tok) {
             if id == tok.eos_id || tok.encode_control("<|im_end|>") == .Some(id) { reason = .Eos; break }
-            raw.push(s.stream.push_token(tok, id))
+            let piece = s.stream.push_token(tok, id)
+            // Capture the committed token's own norm row, never prompt or EOS rows.
+            if capture {
+                capture = id.to_u64() < s.raw_controls.len() && !s.raw_controls[id.to_u64()] &&
+                    !piece.contains("<") && !piece.contains("{") && s.lease.capture(id, s.backbone.state.last_hidden())
+                if !capture { s.lease.revoke() }
+            }
+            raw.push(piece)
             if raw.len() > 4000000 { fail MetalError { message: "Oversize duplex proposal" } }
             if raw.ends_with("</tool_call>") && fall.core.duplex_proposal_parse(raw).tool_name.is_some() {
                 reason = .ToolCall
@@ -214,8 +334,27 @@ priv fn DuplexWorkerModelSession.generate(mut s: DuplexWorkerModelSession, promp
     raw.push(s.stream.flush_lossy())
     s.last_text_bytes = std.bytes.of_str(raw)
     let parsed = fall.core.duplex_proposal_parse(raw)
+    if capture { s.lease.seal(s.generation, s.privacy_epoch, seq, raw, parsed) }
     .Base(.SlotProposal { slot_generation: s.generation, seq, text: parsed.spoken_text, tool_name: parsed.tool_name,
         tool_args_json: parsed.tool_args_json, tainted: true, context_tokens: s.backbone.state.pos, finish_reason: reason })
+}
+
+priv fn DuplexWorkerModelSession.render_speech(mut s: DuplexWorkerModelSession, proposal_seq: u64, utterance_id: u64) -> u32 needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    if proposal_seq == 0 || proposal_seq != s.lease.proposal_seq || utterance_id == 0 {
+        fail MetalError { message: "Stale duplex speech proposal" }
+    }
+    let .Some(speech) = move std.mem.take(mut s.speech) else { fail MetalError { message: "No speech engine loaded" } }
+    defer {
+        if speech.purge_pending { s.backbone.state.purge_pending = true }
+        s.speech = .Some(move speech)
+    }
+    // Never use the backbone RNG or advance its KV to recreate a proposal.
+    let result = speech.synthesize_from_hidden(s.lease.tokens, s.lease.rows, 10, 750, s.seed)?
+    defer std.mem.volatile_zero_slice(mut result.codes)
+    defer std.mem.volatile_zero_slice(mut result.pcm_24k)
+    // Only the bounded CPU lease remains live while the host pulls chunks.
+    speech.purge_privacy()?
+    s.lease.start(s.generation, s.privacy_epoch, utterance_id, result.pcm_24k)?
 }
 
 priv fn duplex_worker_raw_argmax(logits: [f32]) -> u32 fails { MetalError } {
@@ -361,6 +500,10 @@ pub fn DuplexWorkerModelSession.handle(mut s: DuplexWorkerModelSession, move req
     // slice ending at a budget boundary can grant the next one.
     let resume_raw = s.raw_open
     s.raw_open = false
+    // A proposal and the resulting PCM are continuations, not a cache. Even a
+    // rejected intervening request invalidates the previous continuation.
+    errdefer s.lease.revoke()
+    if !(request is .SpeechBegin { .. } || request is .SpeechNext { .. } || request is .SpeechCancel { .. }) { s.lease.revoke() }
     let active = duplex_worker_seq(request)
     if active <= s.last_seq { fail MetalError { message: "Stale duplex sequence" } }
     s.last_seq = active
@@ -446,6 +589,22 @@ pub fn DuplexWorkerModelSession.handle(mut s: DuplexWorkerModelSession, move req
             s.last_checkpoint = 0
             .Base(.PurgeAck { privacy_epoch, seq })
         },
-        _ => fail MetalError { message: "Invalid loaded duplex request" },
+        .SpeechBegin { slot_generation, privacy_epoch, seq, turn_seq, utterance_id } => {
+            s.require_speech_lease(slot_generation, privacy_epoch)?
+            let total_chunks = s.render_speech(turn_seq, utterance_id)?
+            .SpeechStarted { slot_generation, privacy_epoch, seq, utterance_id, total_chunks }
+        },
+        .SpeechCancel { slot_generation, privacy_epoch, seq, utterance_id } => {
+            s.require_speech_lease(slot_generation, privacy_epoch)?
+            if utterance_id == 0 || s.lease.utterance_id != utterance_id { fail MetalError { message: "Stale duplex speech cancellation" } }
+            s.lease.revoke()
+            .SpeechCancelled { seq, utterance_id }
+        },
+        .SpeechNext { slot_generation, privacy_epoch, seq, utterance_id, chunk_index } => {
+            s.require_speech_lease(slot_generation, privacy_epoch)?
+            let pcm_s16le = s.lease.take_chunk(utterance_id, chunk_index)?
+            .SpeechChunk { slot_generation, privacy_epoch, seq, utterance_id, chunk_index, is_final: s.lease.pcm.is_empty(), pcm_s16le: move pcm_s16le }
+        },
+        .Handshake { .. } | .LoadModel { .. } | .Shutdown => fail MetalError { message: "Invalid loaded duplex request" },
     }
 }
