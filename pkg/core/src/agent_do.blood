@@ -6,15 +6,18 @@ priv struct DoTiming {
     priv prior_exec_ms: f64
 }
 
-priv fn agent_do_end(mut run: RunState, mut step: Step, timing: DoTiming, move samples: Vec<u64>, reason: str,
+priv fn agent_do_end(mut run: RunState, mut step: Step, timing: DoTiming, move samples: Vec<u64>, stop: str,
     pitch: f64, completed: u64, move outcome: StepOutcome, diagnostic: str = "") -> StepOutcome needs { Clock, Trace } {
-    samples.sort_by(|a, b| if a < b { .Less } else if a > b { .Greater } else { .Equal })
-    let p95 = if samples.is_empty() { 0u64 } else { samples[(samples.len() * 95 - 1) / 100] }
-    step.trace.controller_ticks = samples.len()
+    // Keep the existing do receipt vocabulary for lost window or modal focus.
+    let reason = if stop == "focus_changed" || stop == "modal_opened" { "focus_lost" } else { stop.clone() }
+    let ticks = samples.len()
+    let p95 = canvas_p95_u64(move samples)
+    step.trace.controller_ticks = ticks
     step.trace.tick_p95_ms = p95
     step.trace.stop = if reason.starts_with("reached ") { "goal_done" } else { reason.clone() }
     let detail = if step.trace.controller == "route" { " pitch=$pitch completed=$completed" } else { "" }
-    let receipt = "do stop reason=$reason ticks=${samples.len()} p95_ms=$p95$detail inputs=${step.trace.inputs}$diagnostic"
+    let receipt = canvas_format_receipt("do", reason, ticks, p95, step.trace.inputs, detail)
+    receipt.push(diagnostic)
     let elapsed = Clock.now_ms() - timing.started
     step.event.exec_ms = std.num.max(step.event.exec_ms, timing.prior_exec_ms + elapsed.to_f64())
     run.rollup.control_ms += elapsed
@@ -24,6 +27,7 @@ priv fn agent_do_end(mut run: RunState, mut step: Step, timing: DoTiming, move s
     run.transcript.receipt_ax = .None
     run.transcript.receipt = receipt
     if reason == "cancelled" { return .Interrupted }
+    if reason == "private" || reason == "privacy_changed" { return turn_fatal(mut run, .Private) }
     outcome
 }
 
@@ -181,10 +185,12 @@ priv fn do_delivered(mut active: DoActive, feedback: DoFeedback, out: ExecOutcom
     }
 }
 
-priv fn do_fence(run: RunState, timing: DoTiming, ttl: u64) -> Option<str> needs { AgentExecutor, Ui, Clock, Desktop } {
+priv fn do_fence(run: RunState, timing: DoTiming, ttl: u64, guard: CanvasLoopGuard) -> Option<str> needs { AgentExecutor, Ui, Clock, Desktop } {
     if agent_cancelled(run.auth.epochs) { return .Some("cancelled") }
     let .Some(live) = Desktop.focused_context() else { return .Some("focus_lost") }
     if prompt_focus_key(live) != run.object_focus { return .Some("focus_lost") }
+    if canvas_private_epoch(guard) { return .Some("privacy_changed") }
+    if canvas_window_rect(live) != guard.bounds { return .Some("window_moved") }
     if Clock.now_ms() - timing.started >= ttl || agent_expired(run) { return .Some("ttl") }
     if agent_cancelled(run.auth.epochs) { return .Some("cancelled") }
     .None
@@ -228,20 +234,23 @@ priv fn agent_run_do(mut run: RunState, mut step: Step, src: str) -> StepOutcome
     let .Some(shown) = step.objects_snap else { return agent_do_end(mut run, mut step, timing, [], "no_handles", 0.0, 0, .Look) }
     let .Some(frame) = step.frame else { return agent_do_end(mut run, mut step, timing, [], "no_frame", 0.0, 0, .Look) }
     if !run.policy.unattended || !run.live_canvas_sensor || run.object_focus != prompt_focus_key(step.snap) ||
-        !scene_is_live_canvas(run, step.snap) || !frame.privacy_complete || frame.redacted_count != 0 || frame.width == 0 || frame.height == 0 {
+        !scene_is_live_canvas(run, step.snap) || !agent_canvas_frame_ok(frame) {
         return agent_do_end(mut run, mut step, timing, [], "not_ready", 0.0, 0, .Look)
     }
-    let ready = policy_ready(mut run, mut step)
-    if !(ready is .Continue) {
-        let why = do_fence(run, timing, program.ttl_ms) ?? "not_ready"
-        return agent_do_end(mut run, mut step, timing, [], why, 0.0, 0, move ready)
+    let guard = canvas_guard(mut step, run.scene.windows)
+    if !canvas_rect_contains(guard.bounds, shown.view) {
+        return agent_do_end(mut run, mut step, timing, [], "view_oob", 0.0, 0, .Look)
     }
+    let outcome: StepOutcome = .Look
+    let focus = run.object_focus.clone()
+    let initial = canvas_fence(mut run, mut step, mut outcome, guard, focus)
+    if !initial.is_empty() { return agent_do_end(mut run, mut step, timing, [], initial, 0.0, 0, move outcome) }
     let bound_tick = agent_canvas_tick(mut run, shown.view, timing.started)
     if !bound_tick {
         // Brief fail-closed grace when a preceding key in the same batch invalidated the stream frame.
         let grace_end = timing.started + do_sensor_grace(program, true, program.ttl_ms)
         while !bound_tick && Clock.now_ms() + 15 <= grace_end {
-            if do_fence(run, timing, program.ttl_ms) is .Some(why) {
+            if do_fence(run, timing, program.ttl_ms, guard) is .Some(why) {
                 return agent_do_end(mut run, mut step, timing, [], why, 0.0, 0, .Look)
             }
             Clock.sleep_ms(15)
@@ -269,7 +278,7 @@ priv fn agent_run_do(mut run: RunState, mut step: Step, src: str) -> StepOutcome
         let bind_end = std.num.min(bind_start + retry_ms, timing.started + program.ttl_ms)
         while Clock.now_ms() + 15 <= bind_end {
             Clock.sleep_ms(15)
-            if do_fence(run, timing, program.ttl_ms) is .Some(why) {
+            if do_fence(run, timing, program.ttl_ms, guard) is .Some(why) {
                 return agent_do_end(mut run, mut step, timing, [], why, 0.0, 0, .Look)
             }
             if agent_canvas_tick(mut run, shown.view, Clock.now_ms()) && run.objects.prev_ms > capture && Clock.now_ms() <= bind_end {
@@ -282,13 +291,12 @@ priv fn agent_run_do(mut run: RunState, mut step: Step, src: str) -> StepOutcome
     if run.mode == .DryRun || run.mode == .Guide { return agent_do_end(mut run, mut step, timing, [], "dry_run", 0.0, 0, .Look) }
     run.turn.acted_or_waited = true
     let states = [DoGuardState {} for _ in program.guards]
-    let history = Desktop.history_epoch()
+    let history = guard.history
     let reached = false
     let clean_ttl = false
     let durations: Vec<u64> = []
     let retry_after: Option<u64> = .None
     let sensor_gap: Option<u64> = .None
-    let outcome: StepOutcome = .Look
     let reason = loop {
         let start = if durations.is_empty() { timing.started } else { Clock.now_ms() }
         if start - timing.started >= program.ttl_ms || agent_expired(run) {
@@ -296,11 +304,11 @@ priv fn agent_run_do(mut run: RunState, mut step: Step, src: str) -> StepOutcome
             break "ttl"
         }
         if !durations.is_empty() {
-            let checked = policy_ready(mut run, mut step)
-            if !(checked is .Continue) { outcome = move checked; break do_fence(run, timing, program.ttl_ms) ?? "not_ready" }
+            let before = canvas_fence(mut run, mut step, mut outcome, guard, focus)
+            if !before.is_empty() { break before }
             if !agent_canvas_tick(mut run, shown.view, start) {
                 if retry_after.is_some() { break "stale" }
-                if do_fence(run, timing, program.ttl_ms) is .Some(why) { break why }
+                if do_fence(run, timing, program.ttl_ms, guard) is .Some(why) { break why }
                 let gap_start = sensor_gap ?? start
                 sensor_gap = .Some(gap_start)
                 let gap_end = gap_start + do_sensor_grace(program, false, program.ttl_ms - (gap_start - timing.started))
@@ -321,9 +329,9 @@ priv fn agent_run_do(mut run: RunState, mut step: Step, src: str) -> StepOutcome
         if order is .Stop(reason) { break reason.clone() }
         let .Emit { action, anchor, feedback } = move order else { policy_pace(run, start); continue }
         if !(turn_admit(run, step, action) is .Allow) { break "not_admitted" }
-        let checked = policy_ready(mut run, mut step)
-        if !(checked is .Continue) { outcome = move checked; break do_fence(run, timing, program.ttl_ms) ?? "not_ready" }
-        if do_fence(run, timing, program.ttl_ms) is .Some(why) { clean_ttl = why == "ttl"; break why }
+        let checked = canvas_fence(mut run, mut step, mut outcome, guard, focus)
+        if !checked.is_empty() { break checked }
+        if agent_expired(run) { break "ttl" }
         let now = Clock.now_ms()
         let deadline = std.num.min(std.num.min(timing.started + program.ttl_ms, order_ms + 101), now + agent_remaining(run, 101))
         if now >= deadline {
@@ -333,10 +341,9 @@ priv fn agent_run_do(mut run: RunState, mut step: Step, src: str) -> StepOutcome
         }
         // Every order has a deadline; only a live input target owns an ID.
         step.object_bound = if anchor == 0 { .None } else { .Some((anchor, order_ms)) }
-        step.order_deadline_ms = deadline
-        let out = agent_execute_timed(mut run, mut step, action, .Agent)
+        let standing = step.standing_history
+        let out = canvas_execute(mut run, mut step, action, deadline, standing)
         step.object_bound = .None
-        step.order_deadline_ms = 0
         let status = agent_log_action(mut run, action, out)
         if status == .Private || status == .MonitorLost {
             outcome = turn_fatal(mut run, if status == .Private { .Private } else { .MonitorLost })
@@ -344,7 +351,7 @@ priv fn agent_run_do(mut run: RunState, mut step: Step, src: str) -> StepOutcome
         }
         if out.delivery is .Partial { .. } || out.delivery == .Uncertain { break "delivery_unknown" }
         if out.delivery == .NotSent {
-            if do_fence(run, timing, program.ttl_ms) is .Some(why) { break why }
+            if do_fence(run, timing, program.ttl_ms, guard) is .Some(why) { break why }
             if out.object_expired { retry_after = .Some(run.objects.prev_ms); continue }
         }
         if !out.ok {
@@ -479,9 +486,7 @@ priv fn standing_do_tick(mut run: RunState, config: AgentConfig) -> StepOutcome 
         let deadline = std.num.min(now + 101, s.lease_until_ms)
         if Clock.now_ms() >= deadline { s.retry_capture = .Some(run.objects.prev_ms); break "" }
         step.object_bound = .Some((anchor, now))
-        step.order_deadline_ms = deadline
-        step.standing_history = .Some(s.history)
-        let out = agent_execute_timed(mut run, mut step, action, .Agent)
+        let out = canvas_execute(mut run, mut step, action, deadline, .Some(s.history))
         let status = agent_log_action(mut run, action, out)
         if status == .Private { break "private" }
         if status == .MonitorLost { break "monitor_lost" }
