@@ -19,6 +19,112 @@ pub struct PairKeys {
     pub pos: str
 }
 
+pub enum TagSource {
+    Colors { rgb: Vec<u32>, tol: u32 = 36 }
+    Track { id: u64, epoch: u64 = 0 }
+    Like { id: u64, epoch: u64 = 0 }
+    Mover { settle_ms: u64 = 250, tol: u32 = 24 }
+}
+
+pub struct RoleTag {
+    pub id: u8
+    pub source: TagSource
+}
+
+// Half-open grid coordinates, matching object projection.
+pub struct TrackedCellBox {
+    pub id: u64
+    pub epoch: u64
+    pub like_group: u64
+    pub col0: u32
+    pub row0: u32
+    pub col1: u32
+    pub row1: u32
+    // Fractional cell indices: (0.5,0.5) is the center of the first cell.
+    pub cx: f64 = -1.0
+    pub cy: f64 = -1.0
+    pub vx_cells_per_ms: f64 = 0.0
+    pub vy_cells_per_ms: f64 = 0.0
+}
+
+@derive(Copy, Eq)
+pub enum Drive { Step, Held, Latched }
+
+pub struct AxisPlant {
+    pub keys: PairKeys
+    pub drive: Drive
+    pub gain: f64
+    pub latency_ms: f64
+    pub residual: f64 = 0.0
+    pub samples: u32 = 0
+}
+
+pub enum PlantFit {
+    Probe { key: str, hold_ms: u64 }
+    Ready(AxisPlant)
+    Reject(str)
+}
+
+pub struct AxisObservation {
+    pub key: str
+    pub hold_ms: u64
+    pub dx: f64
+    pub dv: f64 = 0.0
+    pub latency_ms: f64 = 0.0
+}
+
+// Probe suggestions are restricted to movement keys. The runtime never
+// dispatches probes, and learns only from its own directional orders.
+priv fn law_probe_key(key: str) -> bool {
+    match std.text.lower(do_key_norm(key)) {
+        "left" | "right" | "up" | "down" | "w" | "a" | "s" | "d" => true,
+        _ => false,
+    }
+}
+
+pub fn law_fit_axis_plant(keys: PairKeys, drive: Drive, observations: [AxisObservation], moving: bool, multi_candidate: bool = false) -> PlantFit needs {} {
+    if !law_keys([keys.neg.clone(),keys.pos.clone()]) { return .Reject("invalid_keys") }
+    let neg = 0u32
+    let pos = 0u32
+    let mean = 0.0
+    let variance = 0.0
+    let latency = 0.0
+    for obs in observations {
+        if obs.key != keys.neg && obs.key != keys.pos { return .Reject("unknown_key") }
+        let response = if moving { obs.dv } else { obs.dx }
+        if !response.is_finite() || !obs.latency_ms.is_finite() || obs.latency_ms < 0.0 || obs.latency_ms > 500.0 { return .Reject("invalid_sample") }
+        if response == 0.0 { continue }
+        if (response < 0.0) != (obs.key == keys.neg) { return .Reject("contradiction") }
+        let duration = if drive == .Step || moving { 1.0 } else { obs.hold_ms.to_f64() }
+        if duration == 0.0 { return .Reject("missing_duration") }
+        if obs.key == keys.neg { neg += 1 } else { pos += 1 }
+        let gain = response.abs()/duration
+        let delta = gain-mean
+        mean += delta/(neg+pos).to_f64()
+        variance += delta*(gain-mean)
+        latency += obs.latency_ms
+    }
+    let count = neg+pos
+    if neg == 0 || pos == 0 || count < (if multi_candidate { 8u32 } else { 4u32 }) {
+        if !law_probe_key(keys.neg) || !law_probe_key(keys.pos) { return .Reject("unsafe_probe") }
+        let key = if neg <= pos { keys.neg.clone() } else { keys.pos.clone() }
+        return .Probe { key, hold_ms: if drive == .Held { 32u64 } else { 0u64 } }
+    }
+    if !variance.is_finite() || mean <= 0.0 { return .Reject("invalid_fit") }
+    .Ready(AxisPlant { keys: keys.clone(), drive, gain: mean, latency_ms: latency/count.to_f64(),
+        residual: (variance/count.to_f64()).sqrt(), samples: count })
+}
+
+@derive(Copy)
+pub enum WakeRule {
+    Absent { tag: u8, ms: u64 }
+    CountAtMost { tag: u8, n: u32 }
+    Near { a: u8, b: u8, cells: f64 }
+    RegionChanged { area: GridBox }
+    Unresponsive { presses: u32 }
+    Surprise { ratio: f64 }
+}
+
 pub enum WorldModel {
     Grid { view: PolicyView, tags: Vec<CellTag> }
     Arena { view: PolicyView, tags: Vec<CellTag>, bg_sub: bool = false }
@@ -38,6 +144,11 @@ pub struct ControlLawProgram {
     pub max_actions: u64
     pub world: WorldModel
     pub law: ControlLaw
+    pub roles: Vec<RoleTag> = []
+    pub drive: Drive = .Step
+    pub gain: Option<f64> = .None
+    pub latency_ms: f64 = 0.0
+    pub wakes: Vec<WakeRule> = []
 }
 
 @derive(Eq)
@@ -72,7 +183,8 @@ pub fn control_law_bind_well(move program: ControlLawProgram, view: PolicyView, 
     let .Well { min_contrast, .. } = program.world else { return .Err("not_well") }
     if bg > 16777215 { return .Err("invalid_bg") }
     .Ok(ControlLawProgram { ttl_ms: program.ttl_ms, max_actions: program.max_actions,
-        world: .Well { view, bg: .Some(bg), min_contrast }, law: move program.law })
+        world: .Well { view, bg: .Some(bg), min_contrast }, law: move program.law,
+        drive: program.drive, gain: program.gain, latency_ms: program.latency_ms, wakes: move program.wakes })
 }
 
 priv fn law_valid(p: ControlLawProgram) -> bool {
@@ -89,7 +201,19 @@ priv fn law_valid(p: ControlLawProgram) -> bool {
             mask = law_bit(1) | law_bit(2)
         },
         .Grid { tags, .. } | .Arena { tags, .. } => {
-            if tags.is_empty() || tags.len() > 31 { return false }
+            if tags.len()+p.roles.len() > 31 { return false }
+            for role in p.roles {
+                if role.id == 0 || role.id > 31 || law_has(mask,role.id) { return false }
+                mask = mask | law_bit(role.id)
+                match role.source {
+                    .Colors { rgb, .. } => {
+                        if rgb.is_empty() || rgb.len() > 16 { return false }
+                        for c in rgb { if c > 16777215 { return false } }
+                    },
+                    .Mover { settle_ms, tol } => if settle_ms < 30 || settle_ms > 2000 || tol > 765 { return false },
+                    .Track { id, .. } | .Like { id, .. } => if id == 0 { return false },
+                }
+            }
             for t in tags {
                 if law_bit(t.id) == 0 || law_has(mask, t.id) { return false }
                 mask = mask | law_bit(t.id)
@@ -99,6 +223,19 @@ priv fn law_valid(p: ControlLawProgram) -> bool {
                 }
             }
         },
+    }
+    if p.gain is .Some(g) && (!g.is_finite() || g <= 0.0) { return false }
+    if !p.latency_ms.is_finite() || p.latency_ms < 0.0 || p.latency_ms > 500.0 || p.wakes.len() > 32 { return false }
+    for wake in p.wakes {
+        let valid = match wake {
+            .Absent { tag, ms } => law_has(mask,tag) && ms >= 50 && ms <= 3000,
+            .CountAtMost { tag, .. } => law_has(mask,tag),
+            .Near { a, b, cells } => law_has(mask,a) && law_has(mask,b) && cells.is_finite() && cells > 0.0,
+            .RegionChanged { area } => area.w > 0 && area.h > 0 && area.w <= v.cols && area.h <= v.rows && area.col <= v.cols-area.w && area.row <= v.rows-area.h,
+            .Unresponsive { presses } => presses >= 1 && presses <= 12,
+            .Surprise { ratio } => ratio.is_finite() && ratio > 1.0,
+        }
+        if !valid { return false }
     }
     match p.law {
         .GridPath { actor, goal, blocked, escape, keys, head, .. } =>
@@ -158,11 +295,39 @@ priv struct LawWire {
     law: str
 }
 
+priv fn law_options(root: std.json.Cursor, mut src: str) -> u64 fails { std.json.Bad } {
+    let count = 0u64
+    if root.opt_field("drive")? is .Some(field) {
+        let drive = field.as_str()?
+        if drive.contains("\n") { return 100 }
+        src.push("drive $drive\n")
+        count += 1
+    }
+    for key in ["gain","latency"] {
+        if root.opt_field(key)? is .Some(field) {
+            let number = field.as_f64()?
+            src.push("$key $number\n")
+            count += 1
+        }
+    }
+    if root.opt_field("wakes")? is .Some(items) {
+        let list = items
+        count += 1
+        loop {
+            let .Some(item) = list.next_elem()? else { break }
+            let line = item.as_str()?
+            if line.contains("\n") { return 100 }
+            src.push("wake $line\n")
+        }
+    }
+    count
+}
+
 // The JSON envelope uses the same token grammar as individual DSL lines.
 pub fn control_law_parse_json(raw: str) -> Result<ControlLawProgram, str> needs {} {
     // Derived JSON decoders accept unknown fields. Reject them at this boundary.
     let .Ok(value) = try std.json.Value.parse(raw) else { return .Err("invalid control law JSON") }
-    if !value.is_object() || value.len() != 6 { return .Err("expected ttl_ms, max_actions, view, world, tags and law") }
+    if !value.is_object() || value.len() < 6 || value.len() > 10 { return .Err("expected ttl_ms, max_actions, view, world, tags and law") }
     let .Ok(p) = try std.json.decode<LawWire>(raw) else { return .Err("invalid control law JSON") }
     if p.tags.len() > 31 || (p.world != "grid" && p.world != "arena" && !p.world.starts_with("well ")) || p.world.contains("\n") || p.view.contains("\n") || p.law.contains("\n") { return .Err("invalid control law JSON fields") }
     let src = "law ${p.ttl_ms} ${p.max_actions}\nview ${p.view}\n${p.world}\n"
@@ -170,6 +335,8 @@ pub fn control_law_parse_json(raw: str) -> Result<ControlLawProgram, str> needs 
         if t.contains("\n") { return .Err("invalid tag") }
         src.push("tag $t\n")
     }
+    let .Ok(extra) = try law_options(std.json.Cursor.new(raw),mut src) else { return .Err("invalid law options") }
+    if value.len() != 6+extra { return .Err("unknown law option") }
     src.push("${p.law}\nendlaw")
     control_law_parse(src)
 }
@@ -256,6 +423,43 @@ priv fn law_rule(w: Vec<str>) -> Option<ControlLaw> {
     .None
 }
 
+priv fn law_source_tag(w: Vec<str>) -> Option<TagSource> {
+    let n = w.len()
+    if w[2] == "track" || w[2] == "like" {
+        if n != 4 && (n != 6 || w[4] != "epoch") { return .None }
+        let id = dsl_unsigned(w[3])?
+        let epoch = if n == 6 { dsl_unsigned(w[5])? } else { 0u64 }
+        if w[2] == "track" { return .Some(.Track { id, epoch }) }
+        return .Some(.Like { id, epoch })
+    }
+    if w[2] == "mover" {
+        let last = w[n-1]
+        let tuned = last.starts_with("~")
+        let end = if tuned { n-1 } else { n }
+        if end > 4 { return .None }
+        let tol = if tuned { law_mask(last[1..last.len()])? } else { 24u32 }
+        return .Some(.Mover { settle_ms: if end == 4 { dsl_unsigned(w[3])? } else { 250u64 }, tol })
+    }
+    let end = n
+    let tol = 36u32
+    let last = w[n-1]
+    if last.starts_with("~") { end -= 1; tol = law_mask(last[1..last.len()])? }
+    if end < 3 || end > 18 { return .None }
+    let rgb: Vec<u32> = []
+    for i in 2..end { rgb.push(vm_hex(w[i])?) }
+    .Some(.Colors { rgb, tol })
+}
+
+priv fn law_wake(w: Vec<str>) -> Option<WakeRule> {
+    if w.len() == 4 && w[1] == "absent" { return .Some(.Absent { tag: law_id(w[2])?, ms: dsl_unsigned(w[3])? }) }
+    if w.len() == 4 && w[1] == "count_at_most" { return .Some(.CountAtMost { tag: law_id(w[2])?, n: law_mask(w[3])? }) }
+    if w.len() == 5 && w[1] == "near" { return .Some(.Near { a: law_id(w[2])?, b: law_id(w[3])?, cells: dsl_number(w[4])? }) }
+    if w.len() == 3 && w[1] == "region_changed" { return .Some(.RegionChanged { area: law_box(w[2])? }) }
+    if w.len() == 3 && w[1] == "unresponsive" { return .Some(.Unresponsive { presses: law_mask(w[2])? }) }
+    if w.len() == 3 && w[1] == "surprise" { return .Some(.Surprise { ratio: dsl_number(w[2])? }) }
+    .None
+}
+
 // law 60000 500
 // view 0,0,640,480 20x16
 // grid                         (optional; also: arena)
@@ -270,25 +474,43 @@ pub fn control_law_parse(src: str) -> Result<ControlLawProgram, str> needs {} {
         if !text.is_empty() { lines.push(text) }
     }
     let n = lines.len()
-    if n < 5 || n > 36 || lines[n-1] != "endlaw" { return .Err("expected bounded law ... endlaw") }
+    if n < 5 || n > 71 || lines[n-1] != "endlaw" { return .Err("expected bounded law ... endlaw") }
     let h = std.text.split_whitespace(lines[0])
     if h.len() != 3 || h[0] != "law" { return .Err("expected law TTL_MS MAX_ACTIONS") }
     let .Some(view) = vm_view(std.text.split_whitespace(lines[1])) else { return .Err("invalid view") }
-    let tags: Vec<CellTag> = []
+    let roles: Vec<RoleTag> = []
+    let wakes: Vec<WakeRule> = []
+    let drive: Option<Drive> = .None
+    let gain: Option<f64> = .None
+    let latency: Option<f64> = .None
+    let rule: Option<ControlLaw> = .None
     if lines[2] == "arena bg_sub" { return .Err("bg_sub unsupported: specify explicit #RRGGBB tags") }
     let model = std.text.split_whitespace(lines[2])
     let well = model[0] == "well"
-    if well && (n != 5 || model.len() < 2 || model.len() > 3) { return .Err("expected well MIN_CONTRAST [#RRGGBB]") }
+    if well && (model.len() < 2 || model.len() > 3) { return .Err("expected well MIN_CONTRAST [#RRGGBB]") }
     let arena = lines[2] == "arena"
     let start = if well || arena || lines[2] == "grid" { 3u64 } else { 2u64 }
-    for i in start..n-2 {
+    for i in start..n-1 {
         let w = std.text.split_whitespace(lines[i])
-        if w.len() < 3 || w[0] != "tag" || w[2] == "at" { return .Err("expected explicit tag ID #RRGGBB [~tol]") }
-        let id = law_id(w[1]).unwrap_or(0)
-        w[1] = "cell"
-        let .Some(t) = vm_track(w, view) else { return .Err("invalid tag") }
-        if t.r#region is .Some(_) { return .Err("tag regions unsupported") }
-        tags.push(CellTag { id, color: t.color, tol: t.tol })
+        if w[0] == "tag" && !well && w.len() >= 3 {
+            let .Some(source) = law_source_tag(w) else { return .Err("expected tag ID #RRGGBB, track, like or mover") }
+            roles.push(RoleTag { id: law_id(w[1]).unwrap_or(0), source })
+        } else if w[0] == "wake" {
+            let .Some(wake) = law_wake(w) else { return .Err("invalid wake") }
+            wakes.push(move wake)
+        } else if w[0] == "drive" && w.len() == 2 && drive is .None {
+            drive = match w[1] { "step" => .Some(.Step), "held" => .Some(.Held), "latched" => .Some(.Latched), _ => return .Err("invalid drive") }
+        } else if w[0] == "gain" && w.len() == 2 && gain is .None {
+            gain = dsl_number(w[1])
+            if gain is .None { return .Err("invalid gain") }
+        } else if w[0] == "latency" && w.len() == 2 && latency is .None {
+            latency = dsl_number(w[1])
+            if latency is .None { return .Err("invalid latency") }
+        } else {
+            if rule.is_some() { return .Err("duplicate law") }
+            rule = law_rule(w)
+            if rule is .None { return .Err("invalid law fields") }
+        }
     }
     let world: WorldModel = if well {
         let bg: Option<u32> = if model.len() == 3 {
@@ -296,9 +518,15 @@ pub fn control_law_parse(src: str) -> Result<ControlLawProgram, str> needs {} {
             .Some(c)
         } else { .None }
         .Well { view, bg, min_contrast: vm_uint(model[1],255).unwrap_or(0).to_u32() }
-    } else if arena { .Arena { view, tags } } else { .Grid { view, tags } }
-    let .Some(law) = law_rule(std.text.split_whitespace(lines[n-2])) else { return .Err("invalid law fields") }
-    let p = ControlLawProgram { ttl_ms: vm_uint(h[1], 60000).unwrap_or(0), max_actions: vm_uint(h[2], 500).unwrap_or(0), world, law }
+    } else if arena { .Arena { view, tags: [] } } else { .Grid { view, tags: [] } }
+    let .Some(law) = rule else { return .Err("missing law") }
+    let default_drive: Drive = match law {
+        .GridPath { .. } => .Latched,
+        .Intercept { .. } | .BounceAim { .. } => .Held,
+        _ => .Step,
+    }
+    let p = ControlLawProgram { ttl_ms: vm_uint(h[1], 60000).unwrap_or(0), max_actions: vm_uint(h[2], 500).unwrap_or(0), world, law,
+        roles, wakes, drive: drive.unwrap_or(default_drive), gain, latency_ms: latency.unwrap_or(0.0) }
     if !law_valid(p) { return .Err("invalid law limits, tags or keys") }
     .Ok(p)
 }
@@ -316,8 +544,12 @@ priv struct LawState {
     priv head: u64 = 0
     priv tracked: bool = false
     priv obs_dir: u64 = 4
+    priv pending_ms: u64 = 0
+    priv changed: bool = false
+    priv seen_mask: u32 = 0
     priv pending_dir: Option<u64> = .None
     priv actor_count: u64 = 0
+    priv foreground: Option<u64> = .None
     priv latch_sig: u64 = 0
     priv latch_ticks: u64 = 0
     priv latch_active: bool = false
@@ -353,7 +585,39 @@ priv struct WellState {
     priv placement: WellPlacement = WellPlacement {}
 }
 
+priv struct LawPulse {
+    priv key: str
+    priv hold_ms: u64
+    priv sent: u64
+    priv origin: LawPoint
+    priv velocity: f64
+    priv latency: f64 = 0.0
+    priv moved: bool = false
+}
+
+@derive(Copy)
+priv struct LawGroup {
+    priv epoch: u64
+    priv exemplar: u64
+    priv group: u64
+}
+
 pub struct ControlLawRuntime {
+    pub plant: AxisPlant
+    priv colors: Vec<CellTag> = []
+    priv dynamic: bool = false
+    priv previous_rgb: Vec<u32> = []
+    priv cell_changed_ms: Vec<Vec<u64>> = []
+    priv like_groups: Vec<Option<LawGroup>> = []
+    priv absent_since: Vec<Option<u64>> = []
+    priv observed_actions: u64 = 0
+    priv unresponsive: u64 = 0
+    priv actuator: Option<LawPoint> = .None
+    priv axis_velocity: f64 = 0.0
+    priv pulse: Option<LawPulse> = .None
+    priv samples: Vec<AxisObservation> = []
+    priv background: u32 = 0
+    priv surprise: f64 = 0.0
     priv well: WellState = WellState {}
     priv queue: Vec<PolicyAct> = []
     priv next_key: u64 = 0
@@ -363,6 +627,9 @@ pub struct ControlLawRuntime {
     priv started: Option<u64> = .None
     priv frame: Option<u64> = .None
     priv missing: u64 = 0
+    priv startup_ms: u64 = 0
+    priv flash_frames: u64 = 0
+    priv oversized: bool = false
     priv stopped: str = ""
     pub actions_emitted: u64 = 0
 }
@@ -372,11 +639,62 @@ pub fn ControlLawRuntime.new(program: ControlLawProgram) -> ControlLawRuntime ne
     let ok = law_valid(program)
     let n = if ok { (v.cols*v.rows).to_u64() } else { 0u64 }
     let state = LawState { w: v.cols.to_u64(), cells: [0u8 for _ in 0..n], age: [0u64 for _ in 0..n] }
-    ControlLawRuntime { program: program.clone(), state, stopped: if program.world is .Well { bg: .None, .. } { "unbound_well" } else if ok { "" } else { "invalid_program" } }
+    let copy = program.clone()
+    let required = match program.law {
+        .GridPath { goal, .. } => goal,
+        .Intercept { moving, .. } => moving,
+        .BounceAim { target, .. } => target,
+        _ => 0u8,
+    }
+    let absent = required != 0
+    let unresponsive = true
+    let rgb = false
+    for wake in program.wakes {
+        if wake is .Absent { tag, .. } && tag == required { absent = false }
+        if wake is .Unresponsive { .. } { unresponsive = false }
+        if wake is .RegionChanged { .. } { rgb = true }
+    }
+    if absent { copy.wakes.push(.Absent { tag: required, ms: 600 }) }
+    if unresponsive { copy.wakes.push(.Unresponsive { presses: 4 }) }
+    let keys = match program.law {
+        .Intercept { keys, .. } | .BounceAim { steer: keys, .. } | .ColumnDrop { move_keys: keys, .. } => keys.clone(),
+        .GridPath { keys, .. } | .PotentialField { keys, .. } => PairKeys { neg: keys.left.clone(), pos: keys.right.clone() },
+    }
+    let plant = AxisPlant { keys, drive: program.drive, gain: program.gain.unwrap_or(if program.drive == .Held { 0.25 } else { 1.0 }), latency_ms: program.latency_ms }
+    let colors: Vec<CellTag> = match program.world {
+        .Grid { tags, .. } | .Arena { tags, .. } => tags.clone(),
+        _ => [],
+    }
+    let dynamic = false
+    let clocks: Vec<Vec<u64>> = [[] for _ in 0..32]
+    let mover = false
+    let startup_ms = 0u64
+    for role in program.roles {
+        if role.source is .Colors { rgb: palette, tol } {
+            for c in palette { colors.push(CellTag { id: role.id, color: .Hex(c), tol }) }
+        } else { dynamic = true }
+        if role.source is .Mover { settle_ms, .. } && ok {
+            if role.id == law_actor(program.law) { startup_ms = std.num.max(700u64,settle_ms) }
+            mover = true
+            clocks[role.id.to_u64()] = [0u64 for _ in 0..n]
+        }
+    }
+    let history = if mover || rgb { n } else { 0u64 }
+    let stopped = if program.world is .Well { bg: .None, .. } { "unbound_well" } else if ok { "" } else { "invalid_program" }
+    ControlLawRuntime { program: move copy, state, plant, colors, dynamic, stopped, startup_ms,
+        previous_rgb: [0u32 for _ in 0..history], cell_changed_ms: clocks, like_groups: [.None for _ in 0..32],
+        absent_since: [.None for _ in 0..32] }
 }
 
 priv fn law_rgb(g: SenseGrid, i: u64) -> u32 {
     g.rgb[i*3].to_u32()*65536 + g.rgb[i*3+1].to_u32()*256 + g.rgb[i*3+2].to_u32()
+}
+
+priv fn law_color_distance(c: u32, rgb: u32) -> u32 {
+    let d = std.num.max(c/65536,rgb/65536)-std.num.min(c/65536,rgb/65536)
+    d += std.num.max(c/256%256,rgb/256%256)-std.num.min(c/256%256,rgb/256%256)
+    d += std.num.max(c%256,rgb%256)-std.num.min(c%256,rgb%256)
+    d
 }
 
 priv fn law_classify(c: u32, colors: Vec<CellTag>) -> u8 {
@@ -385,23 +703,139 @@ priv fn law_classify(c: u32, colors: Vec<CellTag>) -> u8 {
     for t in colors {
         let .Hex(rgb) = t.color else { continue }
         if c == rgb { return t.id }
-        let d = std.num.max(c/65536,rgb/65536)-std.num.min(c/65536,rgb/65536)
-        d += std.num.max(c/256%256,rgb/256%256)-std.num.min(c/256%256,rgb/256%256)
-        d += std.num.max(c%256,rgb%256)-std.num.min(c%256,rgb%256)
+        let d = law_color_distance(c,rgb)
         if d <= t.tol && d < best { best = d; id = t.id }
     }
     id
 }
 
-priv fn law_scan(mut s: LawState, g: SenseGrid, colors: Vec<CellTag>, actor: u8) -> bool {
+// Integer bounds round outward. A supplied center constrains the largest
+// symmetric footprint inside them. Without it the whole box is covered.
+priv fn law_coverage(cell: u32, center: f64, lo: u32, hi: u32) -> f64 {
+    let radius = std.num.min(center-lo.to_f64(),hi.to_f64()-center)
+    let x = cell.to_f64()
+    std.num.max(0.0,std.num.min(x+1.0,center+radius)-std.num.max(x,center-radius))
+}
+
+priv fn law_paint(mut cells: Vec<u8>, view: PolicyView, box: TrackedCellBox, tag: u8, single: bool) {
+    let right = std.num.min(view.cols,box.col1)
+    let bottom = std.num.min(view.rows,box.row1)
+    if box.col0 >= right || box.row0 >= bottom { return }
+    let cx = if box.cx == -1.0 { (box.col0+right).to_f64()*0.5 } else { box.cx }
+    let cy = if box.cy == -1.0 { (box.row0+bottom).to_f64()*0.5 } else { box.cy }
+    if !cx.is_finite() || !cy.is_finite() || cx < box.col0.to_f64() || cx >= right.to_f64() || cy < box.row0.to_f64() || cy >= bottom.to_f64() { return }
+    let painted = false
+    if !single || right-box.col0 > 2 || bottom-box.row0 > 2 {
+        for y in box.row0..bottom {
+            let h = law_coverage(y,cy,box.row0,bottom)
+            for x in box.col0..right {
+                if h*law_coverage(x,cx,box.col0,right) < 0.5 { continue }
+                cells[(y*view.cols+x).to_u64()] = tag
+                painted = true
+            }
+        }
+    }
+    if !painted { cells[cy.to_u64()*view.cols.to_u64()+cx.to_u64()] = tag }
+}
+
+// A changed edge seeds the entire connected sprite, including unchanged
+// overlapping cells. Never grow a mover into a large contiguous board.
+priv fn law_movers(mut cells: Vec<u8>, rt: ControlLawRuntime, g: SenseGrid, tag: u8, now: u64, settle: u64, tol: u32) -> bool {
+    let column = rt.program.law is .ColumnDrop { active, .. } && active == tag
+    let top = cells.len()
+    let best: Vec<u64> = []
+    let oversized = false
+    let seen = [false for _ in 0..cells.len()]
+    for i in 0..cells.len() {
+        let changed = rt.cell_changed_ms[tag.to_u64()][i]
+        if seen[i] || changed == 0 || now < changed || now-changed > settle { continue }
+        let color = law_rgb(g,i)
+        if law_color_distance(color,rt.background) <= tol { continue }
+        let q: Vec<u64> = [i]
+        seen[i] = true
+        let index = 0u64
+        // Visit each connected cell once, including rejected components:
+        // an unvisited suffix of a flashing stack is not a second piece.
+        let first = i
+        while index < q.len() {
+            for d in 0..4u64 {
+                let j = law_next(q[index],d,rt.state.w,cells.len())
+                if j == cells.len() || seen[j] { continue }
+                let rgb = law_rgb(g,j)
+                if law_color_distance(rgb,color) > tol || law_color_distance(rgb,rt.background) <= tol { continue }
+                seen[j] = true
+                first = std.num.min(first,j)
+                q.push(j)
+            }
+            index += 1
+        }
+        if q.len() > 16 { oversized = true; continue }
+        if !column { for j in q { cells[j] = tag } }
+        else if first < top { top = first; best = move q }
+    }
+    for j in best { cells[j] = tag }
+    column && oversized && best.is_empty()
+}
+
+// Cache a Like exemplar once per binding, never across epochs or remaps.
+priv fn law_overlay(mut rt: ControlLawRuntime, g: SenseGrid, tracks: [TrackedCellBox], epoch: u64, now: u64) -> Vec<u8> {
+    let v = rt.program.view()
+    let cells = [0u8 for _ in 0..rt.state.cells.len()]
+    let actor = if rt.program.law is .GridPath { actor: id, .. } { id } else { 0u8 }
+    for role in rt.program.roles {
+        let .Like { id, epoch: bound } = role.source else { continue }
+        let index = role.id.to_u64()
+        let active = if epoch != 0 { epoch } else { bound }
+        if rt.like_groups[index] is .Some(old) && (old.exemplar != id || (active != 0 && old.epoch != active)) { rt.like_groups[index] = .None }
+        if rt.like_groups[index] is .None {
+            for exemplar in tracks {
+                if exemplar.id == id && (active == 0 || exemplar.epoch == active) {
+                    rt.like_groups[index] = .Some(LawGroup { epoch: exemplar.epoch, exemplar: id, group: exemplar.like_group })
+                    break
+                }
+            }
+        }
+        let .Some(binding) = rt.like_groups[index] else { continue }
+        for box in tracks {
+            if box.epoch == binding.epoch && box.like_group == binding.group { law_paint(mut cells,v,box,role.id,role.id == actor) }
+        }
+    }
+    for role in rt.program.roles {
+        let .Mover { settle_ms, tol } = role.source else { continue }
+        let oversized = law_movers(mut cells,rt,g,role.id,now,settle_ms,tol)
+        if rt.program.law is .ColumnDrop { active, .. } && active == role.id {
+            rt.oversized = oversized
+            // Even untagged colors remain occupied after the mover expires.
+            let sig = 14695981039346656037u64
+            for rgb in rt.previous_rgb {
+                sig = fnv_u64(sig,if law_color_distance(rgb,rt.background) > tol { 1u64 } else { 0u64 })
+            }
+            rt.state.foreground = .Some(sig)
+        }
+    }
+    for role in rt.program.roles {
+        let .Track { id, epoch: bound } = role.source else { continue }
+        for box in tracks {
+            if box.id == id && (epoch == 0 || box.epoch == epoch) && (bound == 0 || box.epoch == bound) { law_paint(mut cells,v,box,role.id,role.id == actor) }
+        }
+    }
+    cells
+}
+
+priv fn law_scan(mut s: LawState, g: SenseGrid, colors: Vec<CellTag>, actor: u8, overlay: Vec<u8> = []) -> bool {
     // Newly occupied cells have age one. Unchanged frames preserve the head.
+    s.changed = false
+    s.seen_mask = 0
     s.actor_count = 0
     let youngest = std.u64.MAX
     let prev = 16777216u32
-    let tag = 0u8
+    let base = 0u8
     for i in 0..s.cells.len() {
         let c = law_rgb(g, i)
-        if c != prev { prev = c; tag = law_classify(c, colors) }
+        if c != prev { prev = c; base = law_classify(c, colors) }
+        let tag = if !overlay.is_empty() && overlay[i] != 0 { overlay[i] } else { base }
+        if s.cells[i] != tag { s.changed = true }
+        s.seen_mask = s.seen_mask | law_bit(tag)
         s.cells[i] = tag
         if tag == actor {
             s.age[i] += 1
@@ -460,14 +894,16 @@ priv fn law_track_head(mut s: LawState, previous: u64, actor: u8, head: Option<u
     true
 }
 
-priv fn law_move(keys: CardinalKeys, dir: u64) -> LawOrder {
-    match dir {
-        0 => .Act(.Press(do_key_norm(keys.up))),
-        1 => .Act(.Press(do_key_norm(keys.down))),
-        2 => .Act(.Press(do_key_norm(keys.left))),
-        3 => .Act(.Press(do_key_norm(keys.right))),
-        _ => .Idle,
+priv fn law_move(keys: CardinalKeys, dir: u64, plant: AxisPlant, checked_step: bool) -> LawOrder {
+    let key = match dir {
+        0 => do_key_norm(keys.up),
+        1 => do_key_norm(keys.down),
+        2 => do_key_norm(keys.left),
+        3 => do_key_norm(keys.right),
+        _ => return .Idle,
     }
+    if checked_step && plant.drive == .Held && 16.0*plant.gain > 1.0 { return .Act(.Press(key)) }
+    law_pulse(key,1.0,plant)
 }
 
 // A single flood returns both shortest first direction and reachable space.
@@ -506,7 +942,7 @@ priv fn law_flood(s: LawState, start: u64, goal: u8, tail: u64, blocked: u32, re
     out
 }
 
-priv fn solve_grid_path(mut s: LawState, goal: u8, blocked: u32, escape: Option<u8>, keys: CardinalKeys, forbid_reverse: bool) -> LawOrder {
+priv fn solve_grid_path(mut s: LawState, goal: u8, blocked: u32, escape: Option<u8>, keys: CardinalKeys, forbid_reverse: bool, plant: AxisPlant, now: u64) -> LawOrder {
     let n = s.cells.len()
     let tail = n
     if escape is .Some(id) {
@@ -515,7 +951,7 @@ priv fn solve_grid_path(mut s: LawState, goal: u8, blocked: u32, escape: Option<
         }
     }
     // At most five bounded floods: the goal search plus one probe per neighbor.
-    let reverse = if forbid_reverse && s.obs_dir < 4 { s.obs_dir ^ 1u64 } else { 4u64 }
+    let reverse = if plant.drive != .Step && forbid_reverse && s.obs_dir < 4 { s.obs_dir ^ 1u64 } else { 4u64 }
     let path = law_flood(s, s.head, goal, n, blocked, reverse)
     let best = LawFlood {}
     let dir = 4u64
@@ -532,9 +968,13 @@ priv fn solve_grid_path(mut s: LawState, goal: u8, blocked: u32, escape: Option<
             dir = d
         }
     }
-    if dir >= 4 || dir == s.obs_dir || s.pending_dir == .Some(dir) { return .Idle }
-    s.pending_dir = .Some(dir)
-    law_move(keys, dir)
+    if plant.drive == .Latched {
+        if now >= s.pending_ms && (now-s.pending_ms).to_f64() >= law_response_ms(plant) { s.pending_dir = .None }
+        if dir >= 4 || dir == s.obs_dir || s.pending_dir == .Some(dir) { return .Idle }
+        s.pending_dir = .Some(dir)
+        s.pending_ms = now
+    }
+    law_move(keys,dir,plant,false)
 }
 
 priv fn law_actor(law: ControlLaw) -> u8 {
@@ -551,11 +991,16 @@ priv fn law_actor(law: ControlLaw) -> u8 {
 priv fn law_effect_signature(s: LawState, law: ControlLaw) -> u64 {
     let mask = match law {
         .BounceAim { stop_mask, .. } => stop_mask,
-        .ColumnDrop { active, settled, .. } => if s.latch_irreversible { law_bit(settled) } else { law_bit(active) | law_bit(settled) },
+        .ColumnDrop { active, settled, .. } => law_bit(active) | law_bit(settled),
         _ => 0u32,
     }
     let sig = 14695981039346656037u64
-    for id in s.cells { sig = fnv_u64(sig, if law_has(mask,id) { id.to_u64() } else { 0u64 }) }
+    let occupancy = s.latch_irreversible && law is .ColumnDrop { .. }
+    if occupancy && s.foreground is .Some(raw) { return raw }
+    for id in s.cells {
+        let value = if occupancy && id != 0 { 1u64 } else if law_has(mask,id) { id.to_u64() } else { 0u64 }
+        sig = fnv_u64(sig,value)
+    }
     sig
 }
 
@@ -591,8 +1036,170 @@ pub fn ControlLawRuntime.drain(mut rt: ControlLawRuntime, now_ms: u64) -> Option
     .Some(act)
 }
 
+priv fn law_actuator(s: LawState, law: ControlLaw) -> Option<LawPoint> {
+    match law {
+        .Intercept { horizontal, actuator, .. } => .Some(LawPoint { x: law_axis(law_centroid(s,actuator)?,horizontal).x }),
+        .BounceAim { indicator, pivot_col, pivot_row, .. } => {
+            let p = law_centroid(s,indicator)?
+            .Some(LawPoint { x: std.f64.atan2(p.x-pivot_col,pivot_row-p.y)/0.017453292519943295 })
+        },
+        .GridPath { .. } => .Some(LawPoint { x: (s.head%s.w).to_f64(), y: (s.head/s.w).to_f64() }),
+        _ => law_centroid(s,law_actor(law)),
+    }
+}
+
+priv fn law_response_ms(plant: AxisPlant) -> f64 { std.num.max(80.0,plant.latency_ms+40.0) }
+
+priv fn law_clipped(s: LawState, law: ControlLaw, negative: bool) -> bool {
+    let .Intercept { actuator, horizontal, walls, .. } = law else { return false }
+    let lo = if horizontal { walls.col } else { walls.row }
+    let hi = lo+(if horizontal { walls.w } else { walls.h })-1
+    for i in 0..s.cells.len() {
+        if s.cells[i] != actuator { continue }
+        let x = if horizontal { i%s.w } else { i/s.w }
+        if (negative && x <= lo.to_u64()) || (!negative && x >= hi.to_u64()) { return true }
+    }
+    false
+}
+
+priv fn law_feedback(mut rt: ControlLawRuntime, elapsed: u64, now: u64, present: bool) {
+    let old = rt.actuator
+    rt.actuator = if present { law_actuator(rt.state,rt.program.law) } else { .None }
+    rt.surprise = 0.0
+    let .Some(prev) = old else { return }
+    let .Some(current) = rt.actuator else { return }
+    if elapsed == 0 { return }
+    rt.axis_velocity = (current.x-prev.x)/elapsed.to_f64()
+    if current.x != prev.x || current.y != prev.y { rt.unresponsive = 0 }
+    let .Some(pulse) = rt.pulse.clone() else { return }
+    if now < pulse.sent { return }
+    let age = (now-pulse.sent).to_f64()
+    let dx = current.x-pulse.origin.x
+    if !pulse.moved && dx == 0.0 && current.y == pulse.origin.y {
+        pulse.latency = age
+        rt.pulse = .Some(move pulse)
+        return
+    }
+    // Use the origin, not the last partial displacement. An unchanged
+    // follow-up or a completed hold closes the single measurement window.
+    let settled = pulse.moved && current.x == prev.x && current.y == prev.y
+    if !settled && age < pulse.hold_ms.to_f64()+pulse.latency && age < law_response_ms(rt.plant) {
+        pulse.moved = true
+        rt.pulse = .Some(move pulse)
+        return
+    }
+    rt.pulse = .None
+    if pulse.key != rt.plant.keys.neg && pulse.key != rt.plant.keys.pos { return }
+    if rt.plant.drive == .Held && pulse.hold_ms == 0 { return }
+    if law_clipped(rt.state,rt.program.law,pulse.key == rt.plant.keys.neg) { return }
+    let obs = AxisObservation { key: pulse.key.clone(), hold_ms: pulse.hold_ms, dx,
+        dv: rt.axis_velocity-pulse.velocity, latency_ms: pulse.latency }
+    let moving = rt.plant.drive == .Latched
+    let response = if moving { obs.dv } else { obs.dx }
+    let duration = if rt.plant.drive == .Held { obs.hold_ms.to_f64() } else { 1.0 }
+    let expected = rt.plant.gain*duration
+    if response == 0.0 { return }
+    if (response < 0.0) != (obs.key == rt.plant.keys.neg) { rt.samples = []; rt.surprise = std.f64.MAX; return }
+    rt.surprise = std.num.max(response.abs()/expected,expected/response.abs())
+    let measured = response.abs()/duration
+    let weight = if rt.plant.samples == 0 { 0.4 } else { 0.5 }
+    let error = measured-rt.plant.gain
+    rt.plant.residual += weight*(error.abs()-rt.plant.residual)
+    let estimate = rt.plant.gain+weight*error
+    rt.plant.gain = if rt.plant.drive == .Held { std.num.min(2.0,std.num.max(0.01,estimate)) } else { estimate }
+    rt.plant.samples += 1
+    rt.samples.push(move obs)
+    if rt.samples.len() >= 4 {
+        let fit = law_fit_axis_plant(rt.plant.keys,rt.plant.drive,rt.samples,moving)
+        if fit is .Ready(axis) {
+            if axis.latency_ms > 0.0 { rt.plant.latency_ms = axis.latency_ms }
+            rt.plant.residual = axis.residual
+            rt.samples = []
+        } else if rt.samples.len() == 8 { rt.samples = [] }
+    }
+}
+
+priv fn law_note_order(mut rt: ControlLawRuntime, act: PolicyAct, now: u64) {
+    if rt.pulse.is_some() || rt.program.law is .ColumnDrop { .. } { return }
+    let .Some(origin) = rt.actuator else { return }
+    let (key,ms) = match act {
+        .Press(k) => (k.clone(),0u64),
+        .Hold { key: k, ms: duration } => (k.clone(),duration),
+        _ => return,
+    }
+    if rt.program.law is .PotentialField { fire: .Some(fire), .. } && key == fire { return }
+    if rt.program.law is .BounceAim { fire, .. } && key == fire { return }
+    rt.pulse = .Some(LawPulse { key, hold_ms: ms, sent: now, origin, velocity: rt.axis_velocity })
+}
+
+// Deadlines share one clock, but a heartbeat is never motion evidence.
+priv fn law_deadlines(mut rt: ControlLawRuntime, now: u64) -> str {
+    if rt.pulse is .Some(pulse) && now >= pulse.sent && (now-pulse.sent).to_f64() >= law_response_ms(rt.plant) {
+        if !pulse.moved { rt.unresponsive += 1 }
+        rt.pulse = .None
+    }
+    if rt.program.world is .Well { .. } && rt.queue.is_empty() && rt.last_key is .Some(sent) && now >= sent && now-sent >= rt.well.settle_ms {
+        rt.unresponsive += rt.actions_emitted-rt.observed_actions
+        rt.observed_actions = rt.actions_emitted
+    }
+    for wake in rt.program.wakes {
+        if wake is .Absent { tag, ms } && rt.absent_since[tag.to_u64()] is .Some(start) && now >= start && now-start >= ms { return "wake:absent" }
+        if wake is .Unresponsive { presses } && rt.unresponsive >= presses.to_u64() { return "wake:unresponsive" }
+    }
+    ""
+}
+
+pub fn ControlLawRuntime.heartbeat(mut rt: ControlLawRuntime, now_ms: u64) -> LawOrder needs {} {
+    if !rt.stopped.is_empty() { return .Stop(rt.stopped.clone()) }
+    if rt.state.latch_active && now_ms >= rt.state.latch_ms && now_ms-rt.state.latch_ms >= 500 { rt.stopped = "no_effect" }
+    else { rt.stopped = law_deadlines(mut rt,now_ms) }
+    if !rt.stopped.is_empty() { return .Stop(rt.stopped.clone()) }
+    .Idle
+}
+
+priv fn law_wake_reason(mut rt: ControlLawRuntime, now: u64) -> str {
+    if rt.program.world is .Well { .. } && rt.state.changed {
+        rt.unresponsive = 0
+        rt.observed_actions = rt.actions_emitted
+    }
+    for wake in rt.program.wakes {
+        match wake {
+            .Absent { tag, .. } => {
+                let index = tag.to_u64()
+                if law_has(rt.state.seen_mask,tag) { rt.absent_since[index] = .None }
+                else if rt.absent_since[index] is .None { rt.absent_since[index] = .Some(now) }
+            },
+            .CountAtMost { tag, n } => {
+                let count = 0u32
+                for cell in rt.state.cells { if cell == tag { count += 1 } }
+                if count <= n { return "wake:count" }
+            },
+            .Near { a, b, cells } => {
+                if law_centroid(rt.state,a) is .Some(p) && law_centroid(rt.state,b) is .Some(q) && law_distance(p,q) <= cells { return "wake:near" }
+            },
+            .RegionChanged { .. } => {}, // Checked against raw RGB before updating history.
+            .Unresponsive { .. } => {},
+            .Surprise { ratio } => if rt.plant.samples >= 3 && rt.surprise >= ratio { return "wake:surprise" },
+        }
+    }
+    law_deadlines(mut rt,now)
+}
+
 pub fn ControlLawRuntime.step(mut rt: ControlLawRuntime, grid: SenseGrid, now_ms: u64) -> LawOrder needs {} {
     if !rt.stopped.is_empty() { return .Stop(rt.stopped.clone()) }
+    rt.step_with_tracks(grid,now_ms,[],0)
+}
+
+pub fn ControlLawRuntime.step_with_tracks(mut rt: ControlLawRuntime, grid: SenseGrid, now_ms: u64, tracks: [TrackedCellBox], track_epoch: u64) -> LawOrder needs {} {
+    if !rt.stopped.is_empty() { return .Stop(rt.stopped.clone()) }
+    if track_epoch != 0 {
+        for role in rt.program.roles {
+            match role.source {
+                .Track { epoch, .. } | .Like { epoch, .. } => if epoch != 0 && epoch != track_epoch { rt.stopped = "binding_lost"; return .Stop("binding_lost") },
+                _ => {},
+            }
+        }
+    }
     let v = rt.program.view()
     let start = rt.started.unwrap_or(now_ms)
     if rt.actions_emitted >= rt.program.max_actions { rt.stopped = "max_actions" }
@@ -601,17 +1208,52 @@ pub fn ControlLawRuntime.step(mut rt: ControlLawRuntime, grid: SenseGrid, now_ms
     if !rt.stopped.is_empty() { return .Stop(rt.stopped.clone()) }
     let effect_timeout = rt.state.latch_active && now_ms >= rt.state.latch_ms && now_ms - rt.state.latch_ms >= 500
     if rt.frame is .Some(id) && (grid.frame_id <= id || grid.captured_ms < rt.state.captured) {
-        if effect_timeout { rt.stopped = "no_effect"; return .Stop("no_effect") }
-        return .Idle
+        return rt.heartbeat(now_ms)
     }
-    if rt.program.world is .Well { .. } && rt.frame.is_some() && grid.captured_ms == rt.state.captured { return .Idle }
+    if rt.frame.is_some() && grid.captured_ms == rt.state.captured { return rt.heartbeat(now_ms) }
     if rt.started is .None { rt.started = .Some(now_ms) }
+    if !rt.previous_rgb.is_empty() {
+        if rt.frame.is_some() {
+            for wake in rt.program.wakes {
+                let .RegionChanged { area } = wake else { continue }
+                for y in area.row..area.row+area.h {
+                    for x in area.col..area.col+area.w {
+                        let i = y.to_u64()*rt.state.w+x.to_u64()
+                        if law_rgb(grid,i) != rt.previous_rgb[i] { rt.stopped = "wake:region_changed"; return .Stop("wake:region_changed") }
+                    }
+                }
+            }
+        }
+        // A hard drop can land and spawn between captures. A changed lower
+        // stack is its receipt, not another moving piece. Keep the spawn band.
+        let landing = rt.state.latch_active && rt.state.latch_irreversible && rt.program.law is .ColumnDrop { .. }
+        let votes = 0u64
+        for i in 0..rt.previous_rgb.len() {
+            let c = law_rgb(grid,i)
+            if rt.frame is .None {
+                // Majority background also handles non-black playfields.
+                if votes == 0 { rt.background = c }
+                if c == rt.background { votes += 1 } else { votes -= 1 }
+            } else if c != rt.previous_rgb[i] {
+                let delta = law_color_distance(c,rt.previous_rgb[i])
+                for role in rt.program.roles {
+                    if role.source is .Mover { tol, .. } && delta > tol {
+                        rt.cell_changed_ms[role.id.to_u64()][i] = if landing && i/rt.state.w >= 4 { 0u64 } else { now_ms }
+                    }
+                }
+            }
+            rt.previous_rgb[i] = c
+        }
+    }
     rt.frame = .Some(grid.frame_id)
     let elapsed = grid.captured_ms-rt.state.captured
     rt.state.captured = grid.captured_ms
     let previous = rt.state.head
     let present = match rt.program.world {
-        .Grid { tags, .. } | .Arena { tags, .. } => law_scan(mut rt.state, grid, tags, law_actor(rt.program.law)),
+        .Grid { .. } | .Arena { .. } => {
+            let overlay: Vec<u8> = if rt.dynamic { law_overlay(mut rt,grid,tracks,track_epoch,now_ms) } else { [] }
+            law_scan(mut rt.state,grid,rt.colors,law_actor(rt.program.law),overlay)
+        },
         .Well { bg, min_contrast, .. } => {
             let order = well_step(mut rt,grid,bg.unwrap_or(0),min_contrast,now_ms)
             if order is .Stop(reason) { rt.stopped = reason.clone() }
@@ -620,10 +1262,23 @@ pub fn ControlLawRuntime.step(mut rt: ControlLawRuntime, grid: SenseGrid, now_ms
             return order
         },
     }
-    if rt.program.law is .ColumnDrop { .. } && rt.state.actor_count > 16 {
+    if rt.program.law is .GridPath { actor, head, .. } {
+        present = law_track_head(mut rt.state, previous, actor, head)
+        if !present { rt.state.head = previous }
+    }
+    law_feedback(mut rt,elapsed,now_ms,present)
+    rt.stopped = law_wake_reason(mut rt,now_ms)
+    if !rt.stopped.is_empty() { return .Stop(rt.stopped.clone()) }
+    if rt.program.law is .ColumnDrop { .. } && (rt.oversized || rt.state.actor_count > 16) {
+        if rt.state.foreground.is_some() && rt.flash_frames < 4 {
+            rt.flash_frames += 1
+            return .Idle
+        }
         rt.stopped = "scene_too_complex"
         return .Stop("scene_too_complex")
     }
+    rt.flash_frames = 0
+    if present { rt.startup_ms = 0 }
     if rt.state.latch_active {
         if law_effect_signature(rt.state,rt.program.law) == rt.state.latch_sig || elapsed == 0 {
             rt.state.latch_ticks += 1
@@ -635,11 +1290,12 @@ pub fn ControlLawRuntime.step(mut rt: ControlLawRuntime, grid: SenseGrid, now_ms
         }
         rt.state.latch_active = false
     }
-    if rt.program.law is .GridPath { actor, head, .. } {
-        present = law_track_head(mut rt.state, previous, actor, head)
-        if !present { rt.state.head = previous }
-    }
     if !present {
+        if rt.startup_ms != 0 {
+            if now_ms-start < rt.startup_ms { return .Idle }
+            rt.stopped = "actor_lost"
+            return .Stop("actor_lost")
+        }
         rt.missing += 1
         rt.state.last = .None
         if rt.missing >= 3 { rt.stopped = "actor_lost"; return .Stop("actor_lost") }
@@ -647,17 +1303,18 @@ pub fn ControlLawRuntime.step(mut rt: ControlLawRuntime, grid: SenseGrid, now_ms
     }
     rt.missing = 0
     let order: LawOrder = match rt.program.law {
-        .GridPath { goal, blocked, escape, keys, forbid_reverse, .. } => solve_grid_path(mut rt.state, goal, blocked, escape, keys, forbid_reverse),
+        .GridPath { goal, blocked, escape, keys, forbid_reverse, .. } => solve_grid_path(mut rt.state, goal, blocked, escape, keys, forbid_reverse, rt.plant, now_ms),
         .Intercept { moving, actuator, horizontal, walls, keys, deadband } =>
-            solve_intercept(mut rt.state, moving, actuator, horizontal, walls, keys, deadband, elapsed),
+            solve_intercept(mut rt.state, moving, actuator, horizontal, walls, keys, deadband, elapsed, rt.plant, rt.axis_velocity),
         .BounceAim { pivot_col, pivot_row, indicator, walls, target, stop_mask, steer, fire, tol_deg } =>
-            solve_bounce_aim(rt.state, LawPoint { x: pivot_col, y: pivot_row }, indicator, walls, target, stop_mask, steer, fire, tol_deg),
+            solve_bounce_aim(rt.state, LawPoint { x: pivot_col, y: pivot_row }, indicator, walls, target, stop_mask, steer, fire, tol_deg, rt.plant),
         .ColumnDrop { active, settled, rotate, move_keys, drop, .. } => solve_column_drop(rt.state, active, settled, rotate, move_keys, drop),
         .PotentialField { actor, attract_mask, repel_mask, avoid_radius, keys, fire, fire_range } =>
-            solve_potential_field(mut rt.state, actor, attract_mask, repel_mask, avoid_radius, keys, fire, fire_range, elapsed),
+            solve_potential_field(mut rt.state, actor, attract_mask, repel_mask, avoid_radius, keys, fire, fire_range, elapsed, rt.plant),
     }
+    if rt.pulse.is_some() && rt.plant.drive != .Latched { return .Idle }
     if order is .Act(.Press(key)) { law_latch(mut rt.state,rt.program.law,key,now_ms) }
-    if order is .Act(_) { rt.actions_emitted += 1 }
+    if order is .Act(act) { law_note_order(mut rt,act,now_ms); rt.actions_emitted += 1 }
     if order is .Stop(reason) { rt.stopped = reason.clone() }
     order
 }
@@ -679,10 +1336,19 @@ priv fn law_reflect(x: f64, lo: f64, hi: f64) -> f64 {
     lo+std.num.min(r,period-r)
 }
 
-priv fn law_steer(keys: PairKeys, delta: f64) -> LawOrder {
+priv fn law_deadband(plant: AxisPlant, minimum: f64) -> f64 {
+    if plant.drive == .Held { std.num.max(minimum,8.0*plant.gain) } else { minimum }
+}
+
+priv fn law_pulse(key: str, distance: f64, plant: AxisPlant) -> LawOrder {
+    if plant.drive != .Held { return .Act(.Press(key.clone())) }
+    let ms = std.num.min(120.0,std.num.max(16.0,distance/plant.gain)).to_u64()
+    .Act(.Hold { key: key.clone(), ms })
+}
+
+priv fn law_steer(keys: PairKeys, delta: f64, plant: AxisPlant) -> LawOrder {
     let key = if delta < 0.0 { do_key_norm(keys.neg) } else { do_key_norm(keys.pos) }
-    let ms = std.num.min(80.0, std.num.max(16.0, delta.abs()*4.0)).to_u64()
-    .Act(.Hold { key, ms })
+    law_pulse(key,delta.abs(),plant)
 }
 
 // In actuator coordinates x runs along the rail; y is normal to it.
@@ -690,7 +1356,7 @@ priv fn law_axis(p: LawPoint, horizontal: bool) -> LawPoint {
     if horizontal { p } else { LawPoint { x: p.y, y: p.x } }
 }
 
-priv fn solve_intercept(mut s: LawState, moving: u8, actuator: u8, horizontal: bool, walls: GridBox, keys: PairKeys, deadband: f64, elapsed: u64) -> LawOrder {
+priv fn solve_intercept(mut s: LawState, moving: u8, actuator: u8, horizontal: bool, walls: GridBox, keys: PairKeys, deadband: f64, elapsed: u64, plant: AxisPlant, velocity: f64) -> LawOrder {
     let .Some(ball) = law_centroid(s, moving) else { s.last = .None; return .Idle }
     let .Some(paddle) = law_centroid(s, actuator) else { return .Idle }
     let m = law_axis(ball, horizontal)
@@ -719,8 +1385,15 @@ priv fn solve_intercept(mut s: LawState, moving: u8, actuator: u8, horizontal: b
         target = law_reflect(m.x+s.velocity.x*horizon,lo,hi)
     }
     if !target.is_finite() || target < lo || target > hi { return .Idle }
-    if (target-a.x).abs() <= deadband { return .Idle }
-    law_steer(keys, target-a.x)
+    let error = target-a.x-velocity*plant.latency_ms
+    if error.abs() <= law_deadband(plant,deadband) { return .Idle }
+    // A hold blocks capture. When the ball travels horizontally, sample
+    // again before it can cross a quarter of the rail and alias a bounce.
+    if plant.drive == .Held && s.velocity.x.abs() > 0.0 {
+        let reach = std.num.max(16.0,(hi-lo)/(4.0*s.velocity.x.abs()))*plant.gain
+        error = std.num.max(-reach,std.num.min(reach,error))
+    }
+    law_steer(keys,error,plant)
 }
 
 priv fn law_component(s: LawState, start: u64, mask: u32, mut seen: Vec<u64>) -> Vec<u64> {
@@ -790,7 +1463,7 @@ priv fn law_ray(s: LawState, sizes: Vec<u64>, pivot: LawPoint, walls: GridBox, m
     -1000000.0
 }
 
-priv fn solve_bounce_aim(s: LawState, pivot: LawPoint, indicator: u8, walls: GridBox, target: u8, mask: u32, steer: PairKeys, fire: str, tol: f64) -> LawOrder {
+priv fn solve_bounce_aim(s: LawState, pivot: LawPoint, indicator: u8, walls: GridBox, target: u8, mask: u32, steer: PairKeys, fire: str, tol: f64, plant: AxisPlant) -> LawOrder {
     let .Some(mark) = law_centroid(s,indicator) else { return .Idle }
     let rad = 0.017453292519943295
     let current = std.f64.atan2(mark.x-pivot.x,pivot.y-mark.y)/rad
@@ -815,7 +1488,8 @@ priv fn solve_bounce_aim(s: LawState, pivot: LawPoint, indicator: u8, walls: Gri
     if (deg-current).abs() <= tol && current.abs() < 90.0 && law_ray(s,sizes,pivot,walls,mask,current*rad) > 0.0 {
         return .Act(.Press(do_key_norm(fire)))
     }
-    law_steer(steer,deg-current)
+    if (deg-current).abs() <= law_deadband(plant,tol) && (deg-current).abs() > tol { return .Idle }
+    law_steer(steer,deg-current,plant)
 }
 
 @derive(Copy)
@@ -1025,6 +1699,7 @@ priv fn well_step(mut rt: ControlLawRuntime, grid: SenseGrid, bg: u32, contrast:
     let .ColumnDrop { lines, .. } = rt.program.law else { return .Stop("invalid_program") }
     let n = rt.state.cells.len()
     let w = rt.state.w
+    let before = rt.state.cells.clone()
     for i in 0..n {
         rt.state.cells[i] = if well_occupied(law_rgb(grid,i),bg,contrast) { 1u8 } else { 0u8 }
     }
@@ -1037,6 +1712,11 @@ priv fn well_step(mut rt: ControlLawRuntime, grid: SenseGrid, bg: u32, contrast:
             if rt.state.cells[i] == 0 { lost = true } else { rt.state.cells[i] = 2 }
         } else if rt.state.cells[i] != 0 { added.push(i) }
     }
+    rt.state.changed = before != rt.state.cells
+    rt.state.seen_mask = 0
+    for tag in rt.state.cells { rt.state.seen_mask = rt.state.seen_mask | law_bit(tag) }
+    let reason = law_wake_reason(mut rt,now)
+    if !reason.is_empty() { return .Stop(reason) }
     let playing = rt.well.placement.plan is .Some(_)
     let supported = for i in added {
         if i+w >= n || rt.well.settled[i+w] != 0 { break true }
@@ -1219,7 +1899,7 @@ priv fn law_clearance(body: Vec<LawPoint>, dx: f64, dy: f64, group: Vec<u64>, w:
     closest.sqrt()
 }
 
-priv fn solve_potential_field(mut s: LawState, actor: u8, attract: u32, repel: u32, radius: f64, keys: CardinalKeys, fire: Option<str>, range: f64, elapsed: u64) -> LawOrder {
+priv fn solve_potential_field(mut s: LawState, actor: u8, attract: u32, repel: u32, radius: f64, keys: CardinalKeys, fire: Option<str>, range: f64, elapsed: u64, plant: AxisPlant) -> LawOrder {
     let .Some(p) = law_centroid(s,actor) else { return .Idle }
     let groups: Vec<Vec<u64>> = []
     let .Some(targets) = law_centers(s,attract,64,mut groups) else { return .Stop("scene_too_complex") }
@@ -1265,5 +1945,5 @@ priv fn solve_potential_field(mut s: LawState, actor: u8, attract: u32, repel: u
         }
         if score > best { best = score; dir = d }
     }
-    law_move(keys,dir)
+    law_move(keys,dir,plant,true)
 }
