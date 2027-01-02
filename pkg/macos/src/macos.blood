@@ -10,6 +10,54 @@ pub layer Clock.Live: fall.core.Clock, WallClock needs { LibDl, CoreSysApi, Inpu
     fn sleep_ms(ms: u64) { ui_sleep_ms(ms) }
 }
 
+// mach_continuous_time includes sleep. Convert ticks with the host timebase, not a fixed CPU frequency.
+priv fn fence_now_ms() -> u64 needs { LibDl, InputCgApi } {
+    let ratio = Vec.filled<u32>(2, 0)
+    if InputCgApi.timebase(sys_sym("mach_timebase_info"), mut ratio.slice_mut(0, 2)) != 0 || ratio[1] == 0 { return 0 }
+    let ticks = LibDl.call_void_ptr(sys_sym("mach_continuous_time"))
+    let divisor = ratio[1].to_u64() * 1_000_000
+    let scale = ratio[0].to_u64()
+    ticks / divisor * scale + (ticks % divisor) * scale / divisor
+}
+
+priv fn fence_session_gate(locked: bool, on_console: bool, secure: bool) -> i32 {
+    if locked || !on_console { return -5 }
+    if secure { return -4 }
+    0
+}
+
+priv fn fence_session_status() -> i32 needs { LibDl, ObjcApi, InputCgApi } {
+    let session = LibDl.call_void_ptr(sys_sym("CGSessionCopyCurrentDictionary"))
+    if session == 0 { return -5 }
+    let rt = ObjcRt.open()
+    defer rt.cf_release_safe(session)
+    rt.with_pool() {
+        let lookup = rt.sel("objectForKey:")
+        let locked = rt.msg1(session, lookup, rt.ns_string("CGSSessionScreenIsLocked"))
+        let console = rt.msg1(session, lookup, rt.ns_string("kCGSSessionOnConsoleKey"))
+        fence_session_gate(rt.msg0_u8(locked, rt.sel("boolValue")) != 0, rt.msg0_u8(console, rt.sel("boolValue")) != 0,
+            InputCgApi.secure(sys_sym("IsSecureEventInputEnabled")) != 0)
+    }
+}
+
+priv fn fence_windows(windows: Vec<fall.core.WindowInfo>, pid: i32, wid: u64) -> Option<(u64, fall.core.Rect)> {
+    let sig = 14695981039346656037u64
+    let bounds: Option<fall.core.Rect> = .None
+    for win in windows {
+        if win.pid != pid || !win.visible { continue }
+        let r = win.frame
+        sig = fall.core.fnv1a_bytes(sig, "${win.number}:${r.x}:${r.y}:${r.width}:${r.height};")
+        if win.number.to_u64() == wid { bounds = .Some(r) }
+    }
+    .Some((sig, bounds?))
+}
+
+priv fn fence_shadow_enabled() -> bool needs { std.sys.Env } { std.sys.Env.var("BLOODFALL_FENCE_SHADOW") == .Some("1") }
+
+priv fn release_fence(move fence: std.sync.Shared<std.sync.Mutex<fall.core.FenceLeaseTracker>>) {
+    std.sync.Shared.release_mutex(move fence)
+}
+
 priv fn release_marker(move marker: std.sync.Shared<std.sync.Mutex<Option<fall.core.Point>>>) {
     std.sync.Shared.release_mutex(move marker)
 }
@@ -17,6 +65,9 @@ priv fn release_marker(move marker: std.sync.Shared<std.sync.Mutex<Option<fall.c
 pub layer Desktop.Live: fall.core.Desktop needs { PrefsIdentity, std.os.Libc, InputFeedback, UiApi, AxSystem, FocusRangeApi, CaptureApi, CaptureHooks, StreamApi, StreamHooks, std.Unsafe, std.sys.Fs, std.sys.Env } {
     let marker: std.sync.Shared<std.sync.Mutex<Option<fall.core.Point>>> = std.sync.Shared.new_mutex<Option<fall.core.Point>>(.None)
     defer release_marker(move marker)
+    let shadow: bool = fence_shadow_enabled()
+    let fence: std.sync.Shared<std.sync.Mutex<fall.core.FenceLeaseTracker>> = std.sync.Shared.new_mutex<fall.core.FenceLeaseTracker>(fall.core.FenceLeaseTracker {})
+    defer release_fence(move fence)
 
     fn target_window() -> Option<fall.core.TargetWindow> { .None }
     fn crop_jpeg(jpeg: [u8], x: u32, y: u32, width: u32, height: u32) -> Option<Vec<u8>> {
@@ -36,7 +87,37 @@ pub layer Desktop.Live: fall.core.Desktop needs { PrefsIdentity, std.os.Libc, In
     }
     fn surface_key() -> Option<str> { ax_surface_key() }
     fn full_element_value(handle: u64) -> Option<str> { ax_full_value(handle) }
-    fn focused_context() -> Option<fall.core.Snapshot> { ax_focused_context() }
+    fn focused_context() -> Option<fall.core.Snapshot> {
+        if !shadow { return ax_focused_context() }
+        let epoch = ax_change_count()
+        let windows = window_list_live()
+        let start = fence_now_ms()
+        let snapshot = ax_focused_context()
+        let probe: Option<fall.core.FenceLease> = .None
+        if start != 0 && snapshot is .Some(snap) && fence_windows(windows, snap.pid, snap.window_id) is .Some(pair) {
+            let (sig, bounds) = pair
+            probe = .Some(fall.core.FenceLease { revoke_epoch: epoch, focus_key: "${snap.bundle_id}:${snap.pid}:${snap.window_id}:${snap.modal_id}",
+                bounds, window_sig: sig, probe_start_ms: start })
+        }
+        let current = ax_change_count()
+        std.sync.Shared.with_mutex(fence) { mut tracker =>
+            if epoch == current {
+                if probe is .Some(lease) { let _ = tracker.publish(lease, current) }
+                else { tracker.revoke(current) }
+            }
+        }
+        move snapshot
+    }
+    fn fence_lease_shadow(expected: fall.core.FocusIdentity) -> Option<fall.core.FenceVerdict> {
+        if !shadow { return .None }
+        let windows = fence_windows(window_list_live(), expected.pid, expected.window_id)
+        let sig = if windows is .Some(pair) { let (value, _) = pair; value } else { 0u64 }
+        let identity_ok = windows.is_some() && expected.pid > 0 && ax_front_pid() == expected.pid
+        let session_ok = fence_session_status() == 0
+        let now = fence_now_ms()
+        let fast = fall.core.FenceFast { now_ms: now, revoke_epoch: ax_change_count(), window_sig: sig, identity_ok, session_ok: session_ok && now != 0 }
+        .Some(std.sync.Shared.with_mutex(fence) { mut tracker => tracker.decide(expected.bound, fast, .None) })
+    }
     fn revalidate(snapshot_id: u64, element_id: u64) -> Option<fall.core.Element> { ax_revalidate(snapshot_id, element_id) }
     fn hit_test(pt: fall.core.Point) -> Option<fall.core.Element> { ax_hit_test(pt) }
     fn cursor_element() -> Option<fall.core.Element> { ax_cursor_element() }
@@ -285,7 +366,7 @@ priv fn perform_type(text: str, epoch: u64, expected: (i32, u32)) -> InputReport
         return input_result(if restored { -3 } else { -8 }, false)
     }
     let before_ax = ax_change_count()
-    let report = input_key_report("cmd+v", epoch)
+    let report = input_key_report("cmd+v", epoch, expected)
     let start = fall.core.Clock.now_ms()
     let changed_at: Option<u64> = .None
     loop {
@@ -313,10 +394,10 @@ priv fn perform_set(handle: u64, pt: fall.core.Point, text: str, pointer_only: b
     let click = input_click_report(pt.x, pt.y, 0, 1, epoch, start)
     if click.code != 0 { return click }
     if !input_focus_current(start) { return input_result(-3, true) }
-    let report = input_key_report("cmd+a", epoch)
+    let report = input_key_report("cmd+a", epoch, start)
     if report.code == 0 {
         if !input_focus_current(start) { return input_result(-3, true) }
-        report = if text.is_empty() { input_key_report("backspace", epoch) } else { input_type_report(text, epoch, start) }
+        report = if text.is_empty() { input_key_report("backspace", epoch, start) } else { input_type_report(text, epoch, start) }
     }
     if report.delivery == .NotSent { report.delivery = .Uncertain }
     report
@@ -344,7 +425,7 @@ priv fn finish_input(report: InputReport, action: fall.core.Action) -> bool fail
         },
         -3 => "Stopped (interrupted)",
         -4 => "Blocked by macOS Secure Keyboard Input",
-        -5 => "Accessibility event tap unavailable",
+        -5 => "Input fence revoked: focus, session, or event tap unavailable",
         -6 => "Target control no longer available ($desc)",
         -7 => "Stroke stopped part-way; part of it is on the canvas",
         -8 => "Could not restore the clipboard after paste",
@@ -410,6 +491,17 @@ priv fn run_script_permit(permit: fall.core.Permit, stop_epoch: u64) -> fall.cor
     script_exec_sandboxed(kind, text, stop_epoch, 5000)
 }
 
+priv fn perform_key_action(action: fall.core.Action, epoch: u64, expected: (i32, u32)) -> InputReport needs { AxSystem, InputFeedback, std.Unsafe } {
+    if expected == (0, 0) { return input_result(-5, false) }
+    match action {
+        .Key(spec) => input_key_report(spec, epoch, expected),
+        .HoldKey { key, ms } => input_hold_key_report(key, ms, epoch, expected),
+        .Combo(spans) => input_combo_report(spans, epoch, expected),
+        .Hotkey(name) => input_key_report(input_hotkey_spec(name), epoch, expected),
+        _ => input_result(-1, false),
+    }
+}
+
 priv fn perform_permit(permit: fall.core.Permit, live_fingerprint: str, rx: f64, ry: f64, rx2: f64, ry2: f64, handle: u64, background_only: bool) -> bool
     needs { std.sys.Clock, InputFeedback, UiApi, CaptureSystem, FocusRangeApi, std.Unsafe, std.sys.Fs, std.sys.Env, fall.core.Clock }
     fails { fall.core.ApprovalError, fall.core.InputError } {
@@ -450,10 +542,7 @@ priv fn perform_permit(permit: fall.core.Permit, live_fingerprint: str, rx: f64,
         .Stroke { points, pace_ms } => input_stroke_path_report(points, pace_ms, epoch, expected),
         .Scroll { dx, dy, at } => input_scroll_report(dx, dy, rx, ry, at.is_some(), epoch, expected),
         .Type(text) => perform_type(text, epoch, expected),
-        .Key(spec) => input_key_report(spec, epoch),
-        .HoldKey { key, ms } => input_hold_key_report(key, ms, epoch),
-        .Combo(spans) => input_combo_report(spans, epoch),
-        .Hotkey(name) => input_result(input_hotkey(name, epoch), true),
+        .Key(_) | .HoldKey { .. } | .Combo(_) | .Hotkey(_) => perform_key_action(permit.action, epoch, expected),
         _ => fail fall.core.InputError { code: -1, message: "Expected an input action", delivery: .NotSent },
     }
     finish_input(report, permit.action)?
