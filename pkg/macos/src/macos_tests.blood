@@ -243,7 +243,7 @@ priv fn cache_message(move role: str, move text: str) -> fall.core.ModelMessage 
     fall.core.ModelMessage { role, text, jpeg: [], crop_jpeg: [], crop_label: "" }
 }
 
-test "OpenAI and Anthropic send now then crop then two labelled earlier images" {
+test "OpenAI and Anthropic preserve current and crop detail before two labelled earlier images" {
     let msg = cache_message("user", "now")
     msg.jpeg = [1]
     for protocol in ["openai", "anthropic"] {
@@ -271,9 +271,35 @@ test "OpenAI and Anthropic send now then crop then two labelled earlier images" 
         for i in 0..expected.len() {
             let image = parts.index(2 * i + 1)?
             let data = expected[i]
-            if protocol == "openai" { assert image.field("image_url")?.field("url")?.as_str()? == "data:image/jpeg;base64,$data" }
-            else { assert image.field("source")?.field("data")?.as_str()? == data }
+            if protocol == "openai" {
+                let url = image.field("image_url")?
+                assert url.field("url")?.as_str()? == "data:image/jpeg;base64,$data"
+                if i < 2 { assert url.opt_field("detail")?.is_none() }
+                else { assert url.field("detail")?.as_str()? == "low" }
+            } else {
+                assert image.field("source")?.field("data")?.as_str()? == data
+                assert !request.body.contains("\"detail\"")
+            }
         }
+    }
+}
+
+test "prior detail stays at normal resolution for canvas and local requests" {
+    let msg = cache_message("user", "now")
+    msg.prior = [fall.core.PriorFrame { jpeg: [3], captured_ms: 1000, width: 1, height: 1 }]
+    for route in ["canvas", "local", "loopback"] {
+        let cfg = example_config("openai")
+        cfg.structured_canvas = route == "canvas"
+        if route == "local" {
+            cfg.local_base_url = "http://192.168.1.10:8000/v1"
+            cfg.local_model = "local"
+        }
+        if route == "loopback" { cfg.base_url = "http://127.0.0.1:8000/v1" }
+        let request = build_request(cfg, [msg.clone()], false)?
+        let parts = std.json.Cursor.new(request.body).field("messages")?.index(0)?.field("content")?
+        let prior = parts.index(2)?.field("image_url")?
+        assert prior.field("url")?.as_str()? == "data:image/jpeg;base64,Aw=="
+        assert prior.opt_field("detail")?.is_none()
     }
 }
 
@@ -306,8 +332,11 @@ test "only remote Claude caches system and last nonempty history before the scre
         assert history.field("text")?.as_str()? == "Answer"
         assert history.field("cache_control")?.field("type")?.as_str()? == "ephemeral"
         assert request.body.split("cache_control").len() == 3
-        let empty = build_request(cfg, [cache_message("system", ""), cache_message("assistant", ""), cache_message("user", "Now")], false)?
+        let empty = build_request(cfg, [cache_message("system", ""), cache_message("assistant", ""), cache_message("user", "Now"), cache_message("assistant", "")], false)?
         assert !empty.body.contains("cache_control")
+        let kept = std.json.Cursor.new(empty.body).field("messages")?
+        assert kept.index(0)?.field("content")?.index(0)?.field("text")?.as_str()? == "Now"
+        assert (try kept.index(1)) is .Err(_)
     }
     let openai = example_config("openai")
     let plain: Vec<fall.core.ModelMessage> = [cache_message("system", "Guide"), cache_message("assistant", "Answer"), cache_message("user", "Now")]
@@ -317,6 +346,55 @@ test "only remote Claude caches system and last nonempty history before the scre
     openai.local_model = "local-claude"
     assert build_request(openai, plain, false)?.body == "{\"model\":\"local-claude\",\"stream\":true,\"max_tokens\":700,\"temperature\":0,\"chat_template_kwargs\":{\"enable_thinking\":false},$strings"
     assert build_request(example_config("gemini"), plain, false)?.body == "{\"generationConfig\":{\"maxOutputTokens\":700,\"thinkingConfig\":{\"thinkingBudget\":0}},\"systemInstruction\":{\"parts\":[{\"text\":\"Guide\"}]},\"contents\":[{\"role\":\"model\",\"parts\":[{\"text\":\"Answer\"}]},{\"role\":\"user\",\"parts\":[{\"text\":\"Now\"}]}]}"
+}
+
+test "stream cache writes survive partial Anthropic and Gateway usage updates" {
+    provide { fall.core.Trace.Off } {
+        for (protocol, initial) in [("anthropic", r#"{"type":"message_start","message":{"usage":{"cache_creation_input_tokens":17}}}"#),
+            ("openai", r#"{"usage":{"cache_creation_input_tokens":17}}"#)] {
+            let s = new_stream(protocol, "fast", 100, false)
+            let _ = feed_stream(mut s, "data: ${initial}\n\n", false, 101)
+            let _ = feed_stream(mut s, "data: {\"usage\":{\"output_tokens\":3}}\n\n", false, 102)
+            let .Done(result) = complete_stream(move s, 103) else { fail NotFound {} }
+            assert result.usage.cache_write_tokens == 17 && result.usage.output_tokens == 3
+        }
+    }
+}
+
+test "OpenAI final usage includes nested cache writes before DONE" {
+    provide { fall.core.Trace.Off } {
+        let s = new_stream("openai", "fast", 100, false)
+        let _ = feed_stream(mut s, "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n", false, 101)
+        let counts = r#"{"choices":[],"usage":{"prompt_tokens_details":{"cached_tokens":7,"cache_write_tokens":13}}}"#
+        let _ = feed_stream(mut s, "data: ${counts}\n\ndata: [DONE]\n\n", false, 102)
+        let .Done(result) = complete_stream(move s, 103) else { fail NotFound {} }
+        assert result.usage.cached_tokens == 7 && result.usage.cache_write_tokens == 13
+    }
+}
+
+test "cancelled stream traces buffered token counts or unknown usage" {
+    provide { fall.core.Trace.Memory } {
+        let s = new_stream("openai", "fast", 100, false)
+        let _ = feed_stream(mut s, "data: {\"usage\":{\"prompt_tokens\":23}}\n\ndata: {\"usage\":{\"cache_creation_", false, 101)
+        trace_abandoned_stream(move s, "input_tokens\":11,\"completion_tokens\":4}}\n\ndata: [DONE]\n\n")
+        trace_abandoned_stream(new_stream("openai", "fast", 100, false), "")
+        let lines = fall.core.Trace.FakeControl.lines()
+        assert lines.len() == 2
+        assert lines[1] == "stream abandoned usage=unknown"
+        assert lines[0] == "stream abandoned input_tokens=23 output_tokens=4 cached_tokens=0 cache_write_tokens=11"
+    }
+}
+
+test "stream timeout retains early cache usage without a completion result" {
+    provide { fall.core.Trace.Memory } {
+        let streams = new_streams()
+        streams.active.insert(1, new_stream("anthropic", "fast", 100, false))
+        let data = "data: {\"message\":{\"usage\":{\"cache_creation_input_tokens\":19}}}\n\n"
+        let read = NetReadResult { code: 1, status: 200, data: std.bytes.of_str(data) }
+        assert process_chunk(mut streams, 1, read, 15_100, true) is .Some(.Failed(_))
+        let lines = fall.core.Trace.FakeControl.lines()
+        assert lines.len() == 1 && lines[0].contains("cache_write_tokens=19")
+    }
 }
 
 test "reasoning without content is truncated even on an explicit normal stop" {
