@@ -92,6 +92,52 @@ priv fn qe_upload(b: MetalBuf, values: [f32]) needs { MetalSystem } fails { Meta
 @derive(Copy)
 priv struct QeGemm { pipe: MetalPipe, tile: u32 }
 
+priv const QE_CACHE_SLOTS: u64 = 64
+priv const QE_MEL_WORDS: u64 = 128 * 100
+priv const QE_CHUNK_FLOATS: u64 = 13 * 1024
+
+priv struct QeCacheKey { valid: bool, hash: u64, bits: Vec<u32> }
+
+// The slot also indexes the immutable packed mel bits retained until drain.
+// No second copy of the speech key is needed on a hit or an aborted run.
+@derive(Copy)
+priv struct QePendingKey { slot: u64, hash: u64 }
+
+@overflow(wrap)
+priv fn qe_chunk_hash(chunk: [f32]) -> u64 {
+    let hash = 14695981039346656037u64
+    // FNV-1a in the same little-endian word order as qe_upload.
+    for x in chunk {
+        let word = x.to_bits()
+        for _byte in 0u32..4 {
+            hash = (hash ^ (word & 255).to_u64()) * 1099511628211u64
+            word >>= 8
+        }
+    }
+    hash
+}
+
+priv fn QeCacheKey.matches(key: QeCacheKey, hash: u64, chunk: [f32]) -> bool {
+    if !key.valid || key.hash != hash { return false }
+    for i in 0..QE_MEL_WORDS {
+        if key.bits[i] != chunk[i].to_bits() { return false }
+    }
+    true
+}
+
+priv fn QeCacheKey.publish(mut key: QeCacheKey, hash: u64, chunk: [f32]) {
+    if key.bits.is_empty() { key.bits = Vec.filled(QE_MEL_WORDS, 0u32) }
+    for i in 0..QE_MEL_WORDS { key.bits[i] = chunk[i].to_bits() }
+    key.hash = hash
+    key.valid = true
+}
+
+priv fn QeCacheKey.clear(mut key: QeCacheKey) {
+    key.valid = false
+    key.hash = 0
+    for i in 0..key.bits.len() { key.bits[i] = 0u32 }
+}
+
 pub struct QwenEncoderMetal {
     priv resources: QeResources, priv weights: MetalBuf, priv enc: QwenEncoderWeights
     priv window: Vec<f32>, priv bank: Vec<f32>, priv basis: fall.core.QwenDftBasis
@@ -99,6 +145,8 @@ pub struct QwenEncoderMetal {
     priv conv: QeGemm, priv tiny: QeGemm, priv project: QeGemm, priv linear: QeGemm, priv large: QeGemm, priv gelu: QeGemm
     priv add_norm: MetalPipe, priv norm: MetalPipe, priv attention: MetalPipe, priv add: MetalPipe
     priv cols: MetalBuf, priv hwc: MetalBuf, priv positions: MetalBuf
+    priv cache_buf: MetalBuf, priv cache_copy: MetalPipe, priv cache_keys: Vec<QeCacheKey>
+    priv cache_gen: u64, priv cache_hits: u64, priv cache_misses: u64
 }
 
 // The model owns the shared GPU and mapped weights. The encoder owns only
@@ -111,6 +159,9 @@ pub fn QwenEncoderMetal.new(model: QwenModel, abort_id: u64) -> QwenEncoderMetal
     QwenEncoderMetal {
         weights: model.weights, enc: model.encoder.clone(), window: model.window.clone(), bank: model.mel_filterbank.clone(),
         basis: fall.core.QwenDftBasis.new(), positions,
+        cache_buf: r.floats(QE_CACHE_SLOTS * QE_CHUNK_FLOATS)?, cache_copy: r.pipe("copy_f32", [], 128)?,
+        cache_keys: [QeCacheKey { valid: false, hash: 0, bits: [] } for _i in 0..QE_CACHE_SLOTS],
+        cache_gen: 0, cache_hits: 0, cache_misses: 0,
         scratch: .None, mel_cols: r.pipe("im2col_3x3_s2_mel", [], 256)?,
         im2col: r.pipe("im2col_3x3_s2", [0, 0, 0, 0, 1], 256)?, flatten: r.pipe("qwen_flatten", [], 256)?,
         tiny: QeGemm { pipe: r.pipe("gemm_f32", [1, 1], 128)?, tile: 16 },
@@ -125,13 +176,26 @@ pub fn QwenEncoderMetal.new(model: QwenModel, abort_id: u64) -> QwenEncoderMetal
     }
 }
 
+pub fn QwenEncoderMetal.cache_stats(e: QwenEncoderMetal) -> (u64, u64) {
+    (e.cache_hits, e.cache_misses)
+}
+
+pub fn QwenEncoderMetal.clear_chunk_cache(mut e: QwenEncoderMetal) {
+    e.cache_gen += 1
+    e.cache_hits = 0
+    e.cache_misses = 0
+    for i in 0..e.cache_keys.len() { e.cache_keys[i].clear() }
+}
+
 // encode drains its command queue on every exit. Preserve the immutable position table.
 pub fn QwenEncoderMetal.purge_privacy(mut e: QwenEncoderMetal) needs { MetalSystem } fails { MetalError } {
-    e.cols.zero()?
-    e.hwc.zero()?
+    e.clear_chunk_cache()
+    let first_error: Option<str> = .None
+    for b in [e.cache_buf, e.cols, e.hwc] { b.zero_best_effort(mut first_error) }
     if e.scratch is .Some(s) {
-        for b in [s.input, s.x, s.normed, s.q, s.k, s.v, s.hidden] { b.zero()? }
+        for b in [s.input, s.x, s.normed, s.q, s.k, s.v, s.hidden] { b.zero_best_effort(mut first_error) }
     }
+    if first_error is .Some(message) { fail MetalError { message } }
 }
 
 pub fn QwenEncoderMetal.close(e: QwenEncoderMetal) needs { MetalSystem } {
@@ -192,7 +256,16 @@ priv fn qe_chunk(e: QwenEncoderMetal, cmd: MetalEnc, mel: MetalBuf, dst: MetalBu
     cmd.u32s(2, [rows])?
     qe_dispatch(cmd, rows * 30, 1, 256)?
     cmd.barrier()
-    e.matmul(cmd, e.project, e.cols, e.enc.conv_out.offset, 0, dst, chunk * 13 * 1024 * 4, rows, 1024, 7680)?
+    e.matmul(cmd, e.project, e.cols, e.enc.conv_out.offset, 0, dst, chunk * QE_CHUNK_FLOATS * 4, rows, 1024, 7680)?
+}
+
+priv fn QwenEncoderMetal.copy_chunk(e: QwenEncoderMetal, cmd: MetalEnc, src: MetalBuf, dst: MetalBuf, slot: u64) needs { MetalSystem } fails { MetalError } {
+    let off = slot * QE_CHUNK_FLOATS * 4
+    cmd.pipeline(e.cache_copy)
+    cmd.buffer(0, src, off)?
+    cmd.buffer(1, dst, off)?
+    cmd.u32s(2, [QE_CHUNK_FLOATS.to_u32(), 0, 0])?
+    qe_dispatch(cmd, QE_CHUNK_FLOATS.to_u32() / 128, 1, 128)?
 }
 
 priv fn QwenEncoderMetal.start(e: QwenEncoderMetal, cmd: MetalEnc, s: QeState) needs { MetalSystem } fails { MetalError } {
@@ -290,6 +363,7 @@ priv fn qe_drain(mut pending: Vec<MetalEnc>) needs { MetalSystem, std.Unsafe } f
 }
 
 priv fn QwenEncoderMetal.run(mut e: QwenEncoderMetal, pcm: [f32], timing: fall.core.QwenEncoderTiming, abort_id: u64) -> Result<QwenEncodedAudio, i32> needs { MetalSystem, SpeakerApi, std.Unsafe } fails { MetalError } {
+    let gen = e.cache_gen
     let gpu = e.resources.gpu
     let mel = qe_mel(pcm, e.window, e.bank, e.basis)?
     qwen_check_abort(abort_id)?
@@ -303,12 +377,31 @@ priv fn QwenEncoderMetal.run(mut e: QwenEncoderMetal, pcm: [f32], timing: fall.c
     errdefer {
         while !pending.is_empty() { qe_drain(mut pending) ?? () }
     }
+    let publish: Vec<QePendingKey> = []
     for i in 0..timing.n_chunks {
         if pending.len() == 8 { qe_drain(mut pending)? }
         qwen_check_abort(abort_id)?
         let cmd = gpu.begin()?
         let rows = std.num.min(13u64, timing.t_enc - 13 * i)
-        qe_chunk(e, cmd, s.input, s.x, i, rows.to_u32())?
+        // A padded 97-99 frame tail also produces 13 rows. Never cache it.
+        let eligible = rows == 13 && i < QE_CACHE_SLOTS && i < timing.n_mel_frames / 100
+        let off = i * QE_MEL_WORDS
+        let chunk = packed[off..off + QE_MEL_WORDS]
+        let hash = if eligible { qe_chunk_hash(chunk) } else { 0u64 }
+        if eligible && e.cache_keys[i].matches(hash, chunk) {
+            e.cache_hits += 1
+            e.copy_chunk(cmd, e.cache_buf, s.x, i)?
+        } else {
+            e.cache_misses += 1
+            qe_chunk(e, cmd, s.input, s.x, i, rows.to_u32())?
+            if eligible {
+                // Save the projection before start adds positions to s.x in place.
+                e.cache_keys[i].valid = false
+                cmd.barrier()
+                e.copy_chunk(cmd, s.x, e.cache_buf, i)?
+                publish.push(QePendingKey { slot: i, hash })
+            }
+        }
         cmd.commit()
         pending.push(move cmd)
     }
@@ -335,6 +428,12 @@ priv fn QwenEncoderMetal.run(mut e: QwenEncoderMetal, pcm: [f32], timing: fall.c
     }
     qe_drain(mut pending)?
     qwen_check_abort(abort_id)?
+    if e.cache_gen == gen {
+        for key in publish {
+            let off = key.slot * QE_MEL_WORDS
+            e.cache_keys[key.slot].publish(key.hash, packed[off..off + QE_MEL_WORDS])
+        }
+    }
     .Ok(QwenEncodedAudio { t_enc: timing.t_enc, embeddings })
 }
 

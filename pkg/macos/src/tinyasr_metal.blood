@@ -21,9 +21,13 @@ priv struct TinyAsrDev {
     abort_id: u64
     buffers: Vec<MetalBuf>
     pipes: Map<str, MetalPipe>
+    // Non-owning upload list. Only put/put_bytes add weights; alloc also serves scratch.
+    weight_bufs: Vec<MetalBuf> = []
+    residency: MetalResidency = MetalResidency {}
 }
 
-priv fn TinyAsrDev.close(d: TinyAsrDev) needs { MetalSystem } {
+priv fn TinyAsrDev.close(mut d: TinyAsrDev) needs { MetalSystem } {
+    d.residency.close(d.gpu)
     for pipe in d.pipes.values_view() { pipe.release() }
     for buf in d.buffers { buf.release() }
     d.gpu.close()
@@ -66,6 +70,7 @@ priv fn TinyAsrDev.alloc(mut d: TinyAsrDev, words: u64) -> u64 needs { MetalSyst
 priv fn TinyAsrDev.put_bytes(mut d: TinyAsrDev, bytes: [u8]) -> u64 needs { MetalSystem } fails { MetalError } {
     let h = d.alloc((bytes.len() + 3) / 4)?
     d.buffers[h].write(0, bytes)?
+    d.weight_bufs.push(d.buffers[h])
     h
 }
 
@@ -78,6 +83,7 @@ priv fn TinyAsrDev.upload(d: TinyAsrDev, h: u64, data: [f32]) needs { MetalSyste
 priv fn TinyAsrDev.put(mut d: TinyAsrDev, data: [f32]) -> u64 needs { MetalSystem } fails { MetalError } {
     let h = d.alloc(data.len())?
     d.upload(h, data)?
+    d.weight_bufs.push(d.buffers[h])
     h
 }
 
@@ -455,12 +461,15 @@ priv struct TinyAsrGDec {
 
 priv fn TinyAsrGDec.upload(mut d: TinyAsrDev, r: TinyAsrRnntModel) -> TinyAsrGDec needs { MetalSystem } fails { MetalError } {
     // Language zero: shared rows (including blank) followed by English rows.
+    // This generated index table is not a model weight.
     let ids: Vec<u8> = Vec.with_capacity(r.nv * 4)
     for i in 0..r.nv { ids.push_u32_le(i.to_u32()) }
+    let id_buf = d.alloc(r.nv)?
+    d.buffers[id_buf].write(0, ids)?
     TinyAsrGDec {
         enc_proj: tiny_glin(mut d, r.enc_proj)?,
         jw: d.put_bytes(r.out_q)?, js: d.put(r.out_s)?, jb: d.put(r.out_b)?,
-        ids: d.put_bytes(ids)?, nv: r.nv, emb: d.put(r.emb)?, conv: d.put(r.conv)?,
+        ids: id_buf, nv: r.nv, emb: d.put(r.emb)?, conv: d.put(r.conv)?,
         dw: d.put_bytes(r.dp_q)?, dws: d.put(r.dp_s)?, db: d.put(r.dp_b)?, ctxn: r.context,
         dec_ep: d.alloc(TINYASR_MAX_TE * 512)?,
         dec_scr: d.alloc(2 * TINYASR_BEAM * 512 + TINYASR_BEAM * r.nv)?,
@@ -530,6 +539,8 @@ priv fn tinyasr_open(path: str, abort_id: u64) -> TinyAsrMetalEngine needs { Met
     d.prepare()?
     let encoder = TinyAsrGEnc.upload(mut d, model)?
     let decoder = TinyAsrGDec.upload(mut d, rnnt)?
+    d.residency = MetalResidency.try_open(d.gpu, d.weight_bufs)
+    d.weight_bufs = []
     tinyasr_check_load(abort_id)?
     let last_pe_n = Vec.filled(encoder.stacks.len(), 0u64)
     TinyAsrMetalEngine { dev: move d, encoder: move encoder, decoder: move decoder, fbank: fall.core.TinyAsrFbank.new(), last_pe_n, pieces, closed: false }
@@ -560,6 +571,19 @@ pub fn TinyAsrMetalEngine.purge_privacy(mut e: TinyAsrMetalEngine) needs { Metal
     }
 }
 
+/// Suspend between runs, after the last command buffer has completed.
+pub fn TinyAsrMetalEngine.suspend_residency(mut e: TinyAsrMetalEngine) needs { MetalSystem } {
+    e.dev.residency.suspend(e.dev.gpu)
+}
+
+pub fn TinyAsrMetalEngine.resume_residency(mut e: TinyAsrMetalEngine) needs { MetalSystem } {
+    e.dev.residency.resume(e.dev.gpu)
+}
+
+pub fn TinyAsrMetalEngine.residency_active(e: TinyAsrMetalEngine) -> bool {
+    e.dev.residency.is_active()
+}
+
 pub fn TinyAsrMetalEngine.close(mut e: TinyAsrMetalEngine) needs { MetalSystem } {
     if e.closed { return }
     e.closed = true
@@ -573,11 +597,12 @@ pub fn TinyAsrMetalEngine.run(mut e: TinyAsrMetalEngine, pcm: [f32]) -> Result<s
     let id = tinyasr_abort_id(e)
     if transcribe_is_aborted(id) { return .Err(TRANSCRIBE_ERR_ABORTED) }
     if pcm.len() < 160 || fall.core.tinyasr_is_silence(pcm) { return .Ok("") }
+    e.resume_residency()
     let chunks: Vec<Vec<u64>> = []
     for (start, end) in fall.core.tinyasr_plan_chunks(pcm, 320_000) {
         if transcribe_is_aborted(id) { return .Err(TRANSCRIBE_ERR_ABORTED) }
         if fall.core.tinyasr_is_silence(pcm[start..end]) { continue }
-        let padded = Vec.filled(end - start + 12_800, 0.0f32)
+        let padded = Vec.filled(end - start + fall.core.tinyasr_tail_pad_samples(end - start), 0.0f32)
         for i in start..end {
             if pcm[i].is_finite() { padded[i - start] = pcm[i] }
         }

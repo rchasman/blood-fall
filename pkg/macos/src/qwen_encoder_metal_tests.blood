@@ -4,6 +4,16 @@ priv fn qwen_test_path() -> str needs { std.sys.Env } {
     transcribe_model_file("Qwen3-ASR-1.7B-Q8_0.gguf")
 }
 
+priv fn qe_test_bytes(mut e: QwenEncoderMetal, pcm: [f32], rows: u64) -> Vec<u8>
+    needs { MetalSystem, SpeakerApi, std.Unsafe } fails { MetalError } {
+    let .Ok(audio) = e.encode(pcm, 0) else { fail MetalError { message: "Qwen test encode failed" } }
+    defer audio.embeddings.release()
+    assert audio.t_enc == rows && audio.embeddings.length == rows * 2048 * 4
+    let bytes = Vec.filled(audio.embeddings.length, 0u8)
+    audio.embeddings.read(0, mut bytes)?
+    move bytes
+}
+
 test "qwen_encoder_metal_privacy_purge_scrubs_full_capacity_and_preserves_positions" {
     provide { std.Unsafe, std.sys.Host } { provide { MetalSystem, SpeakerApi } {
         let model = QwenModel.open(qwen_test_path(), 0)?
@@ -14,18 +24,34 @@ test "qwen_encoder_metal_privacy_purge_scrubs_full_capacity_and_preserves_positi
         e.positions.read(0, mut positions)?
         assert positions != Vec.filled(e.positions.length, 0u8)
         e.purge_privacy()?
-        let .Ok(long) = e.encode(Vec.filled(32000, 0.0f32), 0) else { fail NotFound {} }
-        defer long.embeddings.release()
-        let .Ok(short) = e.encode(Vec.filled(8000, 0.0f32), 0) else { fail NotFound {} }
-        defer short.embeddings.release()
+        let pcm = Vec.filled(32000, 0.0f32)
+        let cold = qe_test_bytes(mut e, pcm, 26)?
+        assert qe_test_bytes(mut e, pcm, 26)? == cold
+        assert e.cache_stats() == (2, 2)
+        assert e.cache_keys[0].valid && e.cache_keys[1].valid
+        let _ = qe_test_bytes(mut e, pcm[0..8000], 7)?
         let .Some(s) = e.scratch else { fail NotFound {} }
-        assert long.t_enc > short.t_enc && s.x.length == long.t_enc * 1024 * 4
+        assert s.x.length == 26 * 1024 * 4
         let buffers = [e.cols, e.hwc, s.input, s.x, s.normed, s.q, s.k, s.v, s.hidden]
         for b in buffers {
             b.write(0, [165u8])?
             b.write(b.length - 1, [165u8])?
         }
+        let cache = e.cache_buf
+        assert cache.length >= 2 * 13 * 1024 * 4
+        cache.write(0, Vec.filled(cache.length, 165u8))?
+        let generation = e.cache_gen
         e.purge_privacy()?
+        assert e.cache_gen != generation && e.cache_stats() == (0, 0)
+        let scrubbed = Vec.filled(cache.length, 255u8)
+        cache.read(0, mut scrubbed)?
+        assert scrubbed == Vec.filled(cache.length, 0u8)
+        for i in 0..e.cache_keys.len() {
+            let key: view QeCacheKey = e.cache_keys[i]
+            assert !key.valid && key.hash == 0
+            if i < 2 { assert key.bits.len() == 12800 }
+            for bit in key.bits { assert bit == 0 }
+        }
         for b in buffers {
             let byte = [255u8]
             b.read(0, mut byte)?
@@ -36,6 +62,8 @@ test "qwen_encoder_metal_privacy_purge_scrubs_full_capacity_and_preserves_positi
         let after = Vec.filled(e.positions.length, 0u8)
         e.positions.read(0, mut after)?
         assert after == positions
+        assert qe_test_bytes(mut e, pcm, 26)? == cold
+        assert e.cache_stats() == (0, 2)
     } }
 }
 
@@ -87,14 +115,21 @@ priv fn qe_speech() -> Vec<f32> needs { std.sys.Host } {
 
 test "qwen_encoder_metal_encodes_real_speech" {
     provide { std.Unsafe, std.sys.Host } { provide { MetalSystem, SpeakerApi } {
-        let pcm = qe_speech()
-        assert !pcm.is_empty()
+        let speech = qe_speech()
+        assert !speech.is_empty()
+        // Leave silence at both chunk boundaries so extending the clip does not
+        // change the reflected STFT window or the peak of the quiet prefix.
+        let pcm = Vec.filled(32000, 0.0f32)
+        for i in 0..pcm.len() {
+            if i % 16000 < 15360 { pcm[i] = speech[i % speech.len()] * 0.125f32 }
+        }
         let model = QwenModel.open(qwen_test_path(), 0)?
         defer model.close()
         let e = QwenEncoderMetal.new(model, 0)?
         defer e.close()
         let .Ok(first) = e.encode(pcm, 0) else { fail NotFound {} }
         defer first.embeddings.release()
+        assert e.cache_stats() == (0, 2)
         let start = std.perf.now_ns()
         let .Ok(warm) = e.encode(pcm, 0) else { fail NotFound {} }
         let elapsed = std.perf.now_ns() - start
@@ -124,8 +159,69 @@ test "qwen_encoder_metal_encodes_real_speech" {
             other.embeddings.read(0, mut bytes)?
             assert cold == bytes
         }
+        assert e.cache_stats() == (10, 2)
         times.sort()
         std.sys.Stdio.eprintln("Qwen warm encoder median: ${times[2].to_f64() / 1000000.0} ms (5 runs, ${pcm.len()} samples, ${warm.t_enc} rows)")
+
+        // Force a matching hash but a different last Mel word.
+        let last = e.cache_keys[0].bits[12799]
+        e.cache_keys[0].bits[12799] = last ^ 1u32
+        assert qe_test_bytes(mut e, pcm, 26)? == cold
+        assert e.cache_stats() == (11, 3) && e.cache_keys[0].bits[12799] == last
+
+        for _i in 0u64..6400 { pcm.push(0.0f32) }
+        let extended = qe_test_bytes(mut e, pcm, 31)?
+        assert e.cache_stats() == (13, 4)
+        e.clear_chunk_cache()
+        assert qe_test_bytes(mut e, pcm, 31)? == extended
+        assert e.cache_stats() == (0, 3)
+
+        // A stronger peak changes the global Mel floor even in the untouched prefix.
+        for i in 35200u64..38400 { pcm[i] = if i % 16 < 8 { 1.0f32 } else { -1.0f32 } }
+        let louder = qe_test_bytes(mut e, pcm, 31)?
+        assert louder != extended && e.cache_stats() == (0, 6)
+        e.clear_chunk_cache()
+        assert qe_test_bytes(mut e, pcm, 31)? == louder
+    } }
+}
+
+test "qwen_encoder_metal_thirteen_rows_do_not_make_a_full_chunk" {
+    provide { std.Unsafe, std.sys.Host } { provide { MetalSystem, SpeakerApi } {
+        let model = QwenModel.open(qwen_test_path(), 0)?
+        defer model.close()
+        let e = QwenEncoderMetal.new(model, 0)?
+        defer e.close()
+        for frames in 97u64..100 {
+            let pcm = Vec.filled(frames * 160, 0.0f32)
+            let cold = qe_test_bytes(mut e, pcm, 13)?
+            assert qe_test_bytes(mut e, pcm, 13)? == cold
+            assert e.cache_stats() == (0, 2)
+            for key in e.cache_keys { assert !key.valid }
+            e.clear_chunk_cache()
+        }
+    } }
+}
+
+test "qwen_encoder_metal_failed_overwrite_publishes_neither_old_nor_new_key" {
+    provide { std.Unsafe, std.sys.Host } { provide { MetalSystem, SpeakerApi } {
+        let model = QwenModel.open(qwen_test_path(), 0)?
+        defer model.close()
+        let e = QwenEncoderMetal.new(model, 0)?
+        defer e.close()
+        let pcm = Vec.filled(16000, 0.0f32)
+        let cold = qe_test_bytes(mut e, pcm, 13)?
+        assert e.cache_keys[0].valid
+        // Force a binding error in start, after the replacement copy was committed.
+        pcm[8000] = 1.0f32
+        let length = e.positions.length
+        e.positions.length = 0
+        let .Err(code) = e.encode(pcm, 0) else { fail NotFound {} }
+        e.positions.length = length
+        assert code == 8 && e.cache_stats() == (0, 2)
+        assert !e.cache_keys[0].valid
+        pcm[8000] = 0.0f32
+        assert qe_test_bytes(mut e, pcm, 13)? == cold
+        assert e.cache_stats() == (0, 3)
     } }
 }
 
@@ -155,11 +251,15 @@ test "qwen_encoder_metal_respects_abort" {
         let pcm = Vec.filled(16160, 0.0f32)
         transcribe_set_abort(id, true)
         let .Err(code) = e.encode(pcm, id) else { fail NotFound {} }
-        assert code == TRANSCRIBE_ERR_ABORTED
+        assert code == TRANSCRIBE_ERR_ABORTED && e.cache_stats() == (0, 0)
         transcribe_set_abort(id, false)
         let .Ok(audio) = e.encode(pcm, id) else { fail NotFound {} }
         defer audio.embeddings.release()
         assert audio.t_enc == 14 && audio.embeddings.length == 14 * 2048 * 4
+        assert e.cache_stats() == (0, 2)
+        transcribe_set_abort(id, true)
+        let .Err(warm_code) = e.encode(pcm, id) else { fail NotFound {} }
+        assert warm_code == TRANSCRIBE_ERR_ABORTED && e.cache_stats() == (0, 2)
     } }
 }
 
