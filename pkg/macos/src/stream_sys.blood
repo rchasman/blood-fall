@@ -293,9 +293,13 @@ priv fn stream_release_images(images: Vec<u64>) needs { LibDl } {
     for image in images { capture_release_image(image) }
 }
 
-priv fn stream_observe(mut state: ScreenStreamState, fingerprint: u64) -> Vec<u64> {
+priv fn stream_observe(mut state: ScreenStreamState, fingerprint: u64, health: StreamHealth) -> Vec<u64> {
     if fingerprint == state.fingerprint { return [] }
+    let before = state.history.epoch
     let images = if state.live_canvas && state.fingerprint != 0 { stream_drop(mut state) } else { stream_clear_velocity(mut state) }
+    if health == .Ready || health == .Warming || health == .Stale {
+        state.soft_epochs += stream_epoch_delta(before, state.history.epoch)
+    }
     state.fingerprint = fingerprint
     images
 }
@@ -476,7 +480,7 @@ priv fn stream_now(rt: ObjcRt, display: u32, bounds: CgRect, width: u32, deadlin
         let active: Option<StreamKey> = if health == .Ready && stamp.generation == state.generation { state.key.clone() } else { .None }
         state.history_disabled = !history
         let fingerprint = if (history || state.live_canvas) && state.inputs == 0 && (health == .Ready || health == .Warming) { windows.fingerprint } else { 0u64 }
-        let removed = stream_observe(mut state, fingerprint)
+        let removed = stream_observe(mut state, fingerprint, health)
         let prior = state.vision_epoch
         vision_observe(mut state, scope, windows, mut removed)
         if prior == stamp.vision_epoch { stamp.vision_epoch = state.vision_epoch }
@@ -583,6 +587,9 @@ priv struct ScreenStreamState {
     scans: Vec<StreamScan> = []
     next_scan: u64 = 0
     history: fall.core.ScreenHistory = fall.core.ScreenHistory.new()
+    // Like the ring epoch, credits survive stream restarts. Unclassified purges revoke both views.
+    held_epochs: u64 = 0
+    soft_epochs: u64 = 0
     anchor: Option<HistoryAnchor> = .None
     sampled_ms: u64 = 0
 }
@@ -645,17 +652,19 @@ priv fn vision_purge(rt: ObjcRt, reason: str = "privacy") needs { LibDl, ObjcApi
 // Observe privacy independently of velocity tracking, including history-off
 // mode and polls which never deliver or publish a frame.
 priv fn vision_observe(mut state: ScreenStreamState, scope: StreamScope, windows: StreamWindows, mut removed: Vec<u64>) {
-    if state.live_canvas && state.fingerprint != 0 {
-        if state.fingerprint != windows.fingerprint || !windows.allowed || !windows.complete || windows.key.is_empty() ||
-            !(state.key is .Some(key) && stream_key_usable(key, scope, key.max_width, windows)) {
-            for image in stream_drop(mut state) { removed.push(image) }
-        }
+    let before = state.history.epoch
+    let usable = state.live_canvas && state.fingerprint != 0 && windows.allowed && windows.complete && !windows.key.is_empty() &&
+        (state.key is .Some(key) && stream_key_usable(key, scope, key.max_width, windows))
+    if state.live_canvas && state.fingerprint != 0 && (!usable || state.fingerprint != windows.fingerprint) {
+        for image in stream_drop(mut state) { removed.push(image) }
     }
-    let .Some(prior) = state.privacy else { return }
-    if prior.scope != scope { vision_clear(mut state, mut removed, "scope_changed") }
-    else if prior.window != windows.key { vision_clear(mut state, mut removed, "window_changed") }
-    else if !stream_motion_allowed(windows, prior.excluded) { vision_clear(mut state, mut removed, "window_privacy") }
-    else if prior.fingerprint != windows.fingerprint { vision_clear(mut state, mut removed, "geometry_changed") }
+    if state.privacy is .Some(prior) {
+        if prior.scope != scope { vision_clear(mut state, mut removed, "scope_changed"); return }
+        if prior.window != windows.key { vision_clear(mut state, mut removed, "window_changed"); return }
+        if !stream_motion_allowed(windows, prior.excluded) { vision_clear(mut state, mut removed, "window_privacy"); return }
+        if prior.fingerprint != windows.fingerprint { vision_clear(mut state, mut removed, "geometry_changed") }
+    }
+    if usable { state.soft_epochs += stream_epoch_delta(before, state.history.epoch) }
 }
 
 priv fn vision_access(rt: ObjcRt) -> bool needs { CaptureSystem } {
@@ -1035,7 +1044,24 @@ priv fn stream_history_enabled(rt: ObjcRt) -> bool needs { ObjcApi, std.Unsafe }
     rt.from_ns_string(rt.msg1(env, rt.sel("objectForKey:"), rt.ns_string("BLOODFALL_HISTORY"))) != "0"
 }
 
+priv fn stream_epoch_delta(before: u64, after: u64) -> u64 {
+    if after > before { after - before } else { 0 }
+}
+
+priv fn stream_history_epoch_in(state: ScreenStreamState) -> u64 { state.history.epoch - state.held_epochs }
+priv fn stream_privacy_epoch_in(state: ScreenStreamState) -> u64 { stream_history_epoch_in(state) - state.soft_epochs }
+
 pub fn stream_history_epoch() -> u64 needs { LibDl, ObjcApi, InputCgApi } {
+    let rt = ObjcRt.open()
+    rt.with_pool() { stream_with(rt) { mut state => stream_history_epoch_in(state) } }
+}
+
+pub fn stream_privacy_epoch() -> u64 needs { LibDl, ObjcApi, InputCgApi } {
+    let rt = ObjcRt.open()
+    rt.with_pool() { stream_with(rt) { mut state => stream_privacy_epoch_in(state) } }
+}
+
+pub fn stream_raw_history_epoch() -> u64 needs { LibDl, ObjcApi, InputCgApi } {
     let rt = ObjcRt.open()
     rt.with_pool() { stream_with(rt) { mut state => state.history.epoch } }
 }
@@ -1065,8 +1091,14 @@ priv fn stream_drop_history(rt: ObjcRt, disabled_clean: bool = false, incomplete
 // Incomplete is never a grant. Discard every temporal image, but do not
 // invalidate a separate, unexpired clean observation of the same canvas.
 priv fn stream_incomplete(mut state: ScreenStreamState, now: u64) -> Vec<u64> {
-    if !state.live_canvas || !stream_sense_allowed(state, now, state.fingerprint) { return stream_drop(mut state) }
+    let before = state.history.epoch
+    if !state.live_canvas || !stream_sense_allowed(state, now, state.fingerprint) {
+        let removed = stream_drop(mut state)
+        state.soft_epochs += stream_epoch_delta(before, state.history.epoch)
+        return removed
+    }
     state.history.purge()
+    state.held_epochs += stream_epoch_delta(before, state.history.epoch)
     state.anchor = .None
     state.sampled_ms = 0
     stream_clear_velocity(mut state, true)
