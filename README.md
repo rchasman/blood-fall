@@ -100,7 +100,7 @@ The default shortcut is **⌘⇧Space** (Command + Shift + Space). It requires *
 - **Push-to-Talk (Hold Shortcut):** Hold the shortcut while you speak. Release it to submit the request. The microphone stays ready and buffers a short lead-in. If Accessibility is unavailable, choose **Shortcut: Needs Accessibility** to open Permissions.
 - **Off:** Disable the global shortcut and return to Ambient mode.
 
-Click the menu bar icon for **Show / Hide HUD**, **Brain**, **Shortcut**, **Voiceprint**, **Memory**, **Recent Activity**, **Permissions…** and **Quit BloodFall**. The Voiceprint row shows learning progress, the active sample count or Unavailable if the speaker model cannot load. Choose **Reset Voiceprint** to delete the local profile. **Recent Activity** shows the last ten receipts, **Copy Last Reply** and **Clear Recent**.
+Click the menu bar icon for **Show / Hide HUD**, **Brain**, **Shortcut**, **Voice Models…**, **Voiceprint**, **Memory**, **Recent Activity**, **Permissions…** and **Quit BloodFall**. The Voiceprint row shows learning progress, the active sample count or Unavailable if the speaker model cannot load. Choose **Reset Voiceprint** to delete the local profile. **Recent Activity** shows the last ten receipts, **Copy Last Reply** and **Clear Recent**.
 
 ## Voice
 
@@ -259,6 +259,16 @@ blood-fall eval --live-omlx
 
 ## Quick Start
 
+### Option 1: Download the macOS App (Recommended)
+
+1. [Download the signed macOS app](https://blood-fall.vercel.app/download) for Apple Silicon Macs running macOS 15 or later. You can also get `BloodFall-arm64.dmg` from [GitHub Releases](https://github.com/rchasman/blood-fall/releases/latest).
+2. Open the disk image, drag `BloodFall.app` to **Applications**, then open it from there.
+3. In **System Settings > Privacy & Security**, grant **Accessibility** and **Screen Recording**. For voice, allow **Microphone** and, if prompted, **Speech Recognition**.
+4. Click the BloodFall menu bar icon and choose **Voice Models…** to download a local voice model (Standard, Lite or Tiny).
+5. Choose **Brain > Configure Brain…** to set up a provider. Press **⌘⇧Space** to speak or type.
+
+### Option 2: Build from Source
+
 Use an Apple Silicon Mac with macOS 15.0+, Xcode Command Line Tools (Apple Clang 17+) and Blood 0.0.30. For local vision with oMLX, start the server with a vision model.
 
 ```bash
@@ -280,6 +290,7 @@ In **System Settings > Privacy & Security**, grant **Accessibility** and **Scree
 
 ```bash
 blood-fall status
+blood-fall models
 blood-fall ax --max 40
 blood-fall run "open Safari" --mode dry-run
 blood-fall run "click this" --mode guide
