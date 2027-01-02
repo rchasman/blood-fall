@@ -14,7 +14,7 @@ priv fn agent_do_end(mut run: RunState, mut step: Step, timing: DoTiming, move s
     let p95 = canvas_p95_u64(move samples)
     step.trace.controller_ticks = ticks
     step.trace.tick_p95_ms = p95
-    step.trace.stop = if reason.starts_with("reached ") { "goal_done" } else { reason.clone() }
+    step.trace.stop = if reason.starts_with("reached ") { "goal_done" } else if reason == "stale_retry_gap" { "stale" } else { reason.clone() }
     let detail = if step.trace.controller == "route" { " pitch=$pitch completed=$completed" } else { "" }
     let receipt = canvas_format_receipt("do", reason, ticks, p95, step.trace.inputs, detail)
     receipt.push(diagnostic)
@@ -123,7 +123,7 @@ priv fn do_start(program: DoProgram, t: ObjectTracker, shown: ObjectSnapshot, ma
 // three program forms share the same admission, delivery and cancellation path.
 priv fn do_order(mut active: DoActive, mut states: Vec<DoGuardState>, program: DoProgram, t: ObjectTracker, shown: ObjectSnapshot, mapper: CoordinateMapper, now: u64, latency: u64) -> DoOrder needs {} {
     if t.epoch != shown.epoch || t.cut_recovering || t.view != shown.view { return .Stop("scene_cut") }
-    if now < t.observed_ms || now - t.observed_ms > 150 { return .Stop("stale") }
+    if now < t.observed_ms || now - t.observed_ms > 150 { return .Stop("stale_order") }
     let watch = do_watch(mut states, program.guards, t, shown, mapper, now, latency)
     if watch is .Emit { .. } && active is .Route(route) &&
         (do_current(t, route.me_id, now).is_none() || (route.rebinds_used > 0 && !route.armed)) { return .Stop("when_triggered") }
@@ -226,6 +226,25 @@ priv fn do_route_stop(mut run: RunState, active: DoActive, window_id: u64, reaso
     ""
 }
 
+priv fn standing_decline(run: RunState, step: Step, shown: ObjectSnapshot, history: u64, active: DoActive,
+    reached: bool, clean_ttl: bool) -> str needs { AgentExecutor, Desktop, Ui, Clock } {
+    if !reached && !clean_ttl { return "unclean_stop" }
+    let .Route(route) = active else { return "not_route" }
+    if !route.armed { return "unarmed" }
+    if run.mode != .Drive || !run.policy.unattended { return "disabled" }
+    if run.delegate.active { return "delegate" }
+    if agent_expired(run) { return "expired" }
+    if agent_cancelled(run.auth.epochs) { return "cancelled" }
+    if !AgentExecutor.tap_ready() { return "monitor_lost" }
+    let .Some(front) = Desktop.focused_context() else { return "focus_lost" }
+    let focus = wait_focus(step.snap, front)
+    if focus is .Fatal(_) { return "private" }
+    if !(focus is .Pending) || prompt_focus_key(front) != run.object_focus { return "focus_changed" }
+    if history != Desktop.history_epoch() { return "history_changed" }
+    if run.objects.epoch != shown.epoch || run.objects.cut_recovering { return "scene_cut" }
+    ""
+}
+
 priv fn agent_run_do(mut run: RunState, mut step: Step, src: str) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
     let timing = DoTiming { started: Clock.now_ms(), prior_exec_ms: step.event.exec_ms }
     step.trace.controller = "do"
@@ -245,23 +264,27 @@ priv fn agent_run_do(mut run: RunState, mut step: Step, src: str) -> StepOutcome
     let focus = run.object_focus.clone()
     let initial = canvas_fence(mut run, mut step, mut outcome, guard, focus)
     if !initial.is_empty() { return agent_do_end(mut run, mut step, timing, [], initial, 0.0, 0, move outcome) }
-    let bound_tick = agent_canvas_tick(mut run, shown.view, timing.started)
-    if !bound_tick {
-        // Brief fail-closed grace when a preceding key in the same batch invalidated the stream frame.
-        let grace_end = timing.started + do_sensor_grace(program, true, program.ttl_ms)
-        while !bound_tick && Clock.now_ms() + 15 <= grace_end {
-            if do_fence(run, timing, program.ttl_ms, guard) is .Some(why) {
-                return agent_do_end(mut run, mut step, timing, [], why, 0.0, 0, .Look)
-            }
-            Clock.sleep_ms(15)
-            bound_tick = agent_canvas_tick(mut run, shown.view, Clock.now_ms())
-        }
-    }
-    if !bound_tick { return agent_do_end(mut run, mut step, timing, [], "sensor_unavailable", 0.0, 0, .Look) }
+    // A slow first probe can age the frame before binding. Never classify
+    // an expired guard or actor as lost until the sensor has recovered.
+    let grace_end = timing.started + do_sensor_grace(program, true, program.ttl_ms)
     let mapper = frame.mapper()
-    let bind_start = Clock.now_ms()
+    let bound_tick = agent_canvas_tick(mut run, shown.view, Clock.now_ms())
+    let bind_ms = Clock.now_ms()
+    while !bound_tick || bind_ms < run.objects.observed_ms || bind_ms - run.objects.observed_ms > 150 {
+        if bind_ms + 15 > grace_end {
+            let why = if bound_tick { "stale_bind_gap" } else { "sensor_unavailable" }
+            return agent_do_end(mut run, mut step, timing, [], why, 0.0, 0, .Look)
+        }
+        if do_fence(run, timing, program.ttl_ms, guard) is .Some(why) {
+            return agent_do_end(mut run, mut step, timing, [], why, 0.0, 0, .Look)
+        }
+        Clock.sleep_ms(15)
+        bound_tick = agent_canvas_tick(mut run, shown.view, Clock.now_ms())
+        bind_ms = Clock.now_ms()
+    }
+    let bind_start = bind_ms
     let active = loop {
-        let detail = match move do_start(program, run.objects, shown, mapper, Clock.now_ms()) {
+        let detail = match move do_start(program, run.objects, shown, mapper, bind_ms) {
             .Ok(.Route(route)) => {
                 do_apply_calibration(mut route, run.route_cal, step.snap.window_id, run.objects)
                 break DoActive.Route(move route)
@@ -281,7 +304,10 @@ priv fn agent_run_do(mut run: RunState, mut step: Step, src: str) -> StepOutcome
             if do_fence(run, timing, program.ttl_ms, guard) is .Some(why) {
                 return agent_do_end(mut run, mut step, timing, [], why, 0.0, 0, .Look)
             }
-            if agent_canvas_tick(mut run, shown.view, Clock.now_ms()) && run.objects.prev_ms > capture && Clock.now_ms() <= bind_end {
+            if !agent_canvas_tick(mut run, shown.view, Clock.now_ms()) || run.objects.prev_ms <= capture { continue }
+            bind_ms = Clock.now_ms()
+            if bind_ms <= bind_end &&
+                bind_ms >= run.objects.observed_ms && bind_ms - run.objects.observed_ms <= 150 {
                 fresh = true
                 break
             }
@@ -297,32 +323,42 @@ priv fn agent_run_do(mut run: RunState, mut step: Step, src: str) -> StepOutcome
     let durations: Vec<u64> = []
     let retry_after: Option<u64> = .None
     let sensor_gap: Option<u64> = .None
+    let first: bool = true
     let reason = loop {
-        let start = if durations.is_empty() { timing.started } else { Clock.now_ms() }
+        let start = if first { timing.started } else { Clock.now_ms() }
         if start - timing.started >= program.ttl_ms || agent_expired(run) {
             clean_ttl = sensor_gap.is_none() && retry_after.is_none()
             break "ttl"
         }
-        if !durations.is_empty() {
+        let sensed = if first {
+            first = false
+            true
+        } else {
             let before = canvas_fence(mut run, mut step, mut outcome, guard, focus)
             if !before.is_empty() { break before }
-            if !agent_canvas_tick(mut run, shown.view, start) {
-                if retry_after.is_some() { break "stale" }
-                if do_fence(run, timing, program.ttl_ms, guard) is .Some(why) { break why }
-                let gap_start = sensor_gap ?? start
-                sensor_gap = .Some(gap_start)
-                let gap_end = gap_start + do_sensor_grace(program, false, program.ttl_ms - (gap_start - timing.started))
-                let now = Clock.now_ms()
-                if now >= gap_end { break "sensor_unavailable" }
-                Clock.sleep_ms(std.num.min(15u64, gap_end - now))
-                continue
-            }
-            sensor_gap = .None
+            agent_canvas_tick(mut run, shown.view, Clock.now_ms())
         }
+        let checked_ms = Clock.now_ms()
+        let fresh = sensed && checked_ms >= run.objects.observed_ms && checked_ms - run.objects.observed_ms <= 150
+        if !fresh {
+            if do_fence(run, timing, program.ttl_ms, guard) is .Some(why) { break why }
+            let gap_start = sensor_gap ?? checked_ms
+            sensor_gap = .Some(gap_start)
+            let gap_end = gap_start + do_sensor_grace(program, false, program.ttl_ms - (gap_start - timing.started))
+            let now = Clock.now_ms()
+            if now >= gap_end {
+                if sensed { break "stale_sensor_gap" }
+                if retry_after.is_some() { break "stale_retry_gap" }
+                break "sensor_unavailable"
+            }
+            Clock.sleep_ms(std.num.min(15u64, gap_end - now))
+            continue
+        }
+        sensor_gap = .None
         if retry_after.is_some() && (run.objects.epoch != shown.epoch || run.objects.cut_recovering) { break "scene_cut" }
         if retry_after is .Some(capture) && run.objects.prev_ms <= capture { policy_pace(run, start); continue }
         retry_after = .None
-        let order_ms = Clock.now_ms()
+        let order_ms = checked_ms
         let order = do_order(mut active, mut states, program, run.objects, shown, mapper, order_ms, run.object_latency_ms)
         durations.push(Clock.now_ms() - start)
         if order is .Done(reason) { reached = true; break reason.clone() }
@@ -369,10 +405,11 @@ priv fn agent_run_do(mut run: RunState, mut step: Step, src: str) -> StepOutcome
     do_trace_plans(active, reason)
     if reason == "me_lost" && active is .Route(route) { Trace.line("do loss ${route.loss_summary}") }
     let (pitch, completed) = if active is .Route(s) { (s.pitch, s.completed) } else { (0.0f64, 0u64) }
-    if (reached || clean_ttl) && active is .Route(route) && route.armed && run.mode == .Drive &&
-        run.policy.unattended && !run.delegate.active && !agent_expired(run) && !agent_cancelled(run.auth.epochs) &&
-        AgentExecutor.tap_ready() && Desktop.focused_context() is .Some(front) && wait_focus(step.snap, front) is .Pending &&
-        prompt_focus_key(front) == run.object_focus && history == Desktop.history_epoch() && run.objects.epoch == shown.epoch && !run.objects.cut_recovering {
+    // The parser defaults omitted counts to one. Only an explicit `times`
+    // ends the steering lease at that count, including `times 1`.
+    let decline = if reached && std.text.split_whitespace(src).contains("times") { "times_limit" }
+        else { standing_decline(run, step, shown, history, active, reached, clean_ttl) }
+    if decline.is_empty() && active is .Route(route) {
         let now = Clock.now_ms()
         let max_until_ms = if run.auth.budget_ms == 0 { std.u64.MAX } else { run.auth.started_ms + std.num.min(run.auth.budget_ms, std.u64.MAX - run.auth.started_ms) }
         let like: Option<VisualObject> = if program.driver is .Route(spec) {
@@ -384,8 +421,18 @@ priv fn agent_run_do(mut run: RunState, mut step: Step, src: str) -> StepOutcome
             states: move states, original_snap: step.snap.clone(), shown: shown.clone(), view: shown.view, mapper,
             lease_until_ms: std.num.min(now + 8_000, max_until_ms), max_until_ms, last_progress_ms: now, last_tick_ms: now,
             reacquiring, like })
+    } else if active is .Route(_) {
+        Trace.line("standing_do skipped reason=$decline stop=$reason")
     }
-    agent_do_end(mut run, mut step, timing, move durations, reason, pitch, completed, move outcome, diagnostic)
+    let result = agent_do_end(mut run, mut step, timing, move durations, reason, pitch, completed, move outcome, diagnostic)
+    if reached && decline.is_empty() && run.standing is .Some(lease) &&
+        lease.program.driver is .Route(spec) && spec.target is .Like(_) &&
+        !run.transcript.result.completed && goal_child(run.transcript.goals, 0, true).is_some() {
+        let unattended = run.policy.unattended
+        let next = standing_run_window(mut run, mut step, unattended, 2_000, true)
+        if !(next is .Continue) { return next }
+    }
+    result
 }
 
 priv struct StandingDo {
@@ -446,30 +493,36 @@ priv fn standing_invalid(run: RunState, s: StandingDo) -> str needs { Clock, Des
 // One cooperative sample. The owner is moved out for the tick; no reference
 // to a controller can outlive a poll, a replacement or an input approval.
 priv fn standing_do_tick(mut run: RunState, config: AgentConfig) -> StepOutcome needs { Desktop, AgentExecutor, Ui, Clock, Trace } {
+    standing_tick(mut run, config.run_policy.unattended)
+}
+
+priv fn standing_tick(mut run: RunState, unattended: bool) -> StepOutcome needs { Desktop, AgentExecutor, Ui, Clock, Trace } {
     let .Some(s) = move std.mem.replace(mut run.standing, .None) else { return .Continue }
     let outcome: StepOutcome = .Continue
     let why = loop {
         let invalid = standing_invalid(run, s)
         if !invalid.is_empty() { break invalid }
-        if !config.run_policy.unattended { break "disabled" }
+        if !unattended { break "disabled" }
         let start = Clock.now_ms()
         if start < s.last_tick_ms + 33 { break "" }
         s.last_tick_ms = start
         let sensed = agent_canvas_tick(mut run, s.view, start)
         let after = standing_invalid(run, s)
         if !after.is_empty() { break after }
-        if !sensed && s.sensor_gap_start is .Some(since) && Clock.now_ms() >= since + do_sensor_grace(s.program, false, s.lease_until_ms - since) { break "sensor_unavailable" }
-        if !sensed {
-            if s.retry_capture.is_some() { break "stale" }
-            if s.sensor_gap_start.is_none() { s.sensor_gap_start = .Some(start) }
+        let now = Clock.now_ms()
+        if now >= s.lease_until_ms { break "lease" }
+        let fresh = sensed && now >= run.objects.observed_ms && now - run.objects.observed_ms <= 150
+        if !fresh {
+            let since = s.sensor_gap_start ?? start
+            s.sensor_gap_start = .Some(since)
+            if now >= since + do_sensor_grace(s.program, false, s.lease_until_ms - since) {
+                break if sensed { "standing_stale_gap" } else { "standing_sensor_unavailable" }
+            }
             break ""
         }
         s.sensor_gap_start = .None
         if s.retry_capture is .Some(capture) && run.objects.prev_ms <= capture { break "" }
         s.retry_capture = .None
-        let now = Clock.now_ms()
-        if now >= s.lease_until_ms { break "lease" }
-        if now < run.objects.observed_ms || now - run.objects.observed_ms > 150 { break "stale" }
         s.ticks += 1
         // Guards still revoke authority, but a lease grants only steering keys.
         let guard = do_watch(mut s.states, s.program.guards, run.objects, s.shown, s.mapper, now, run.object_latency_ms)
@@ -515,15 +568,20 @@ priv fn standing_do_tick(mut run: RunState, config: AgentConfig) -> StepOutcome 
 }
 
 priv fn standing_run_for(mut run: RunState, mut step: Step, config: AgentConfig, ms: u64) -> StepOutcome needs { Desktop, AgentExecutor, Ui, Clock, Trace } {
+    standing_run_window(mut run, mut step, config.run_policy.unattended, ms, false)
+}
+
+priv fn standing_run_window(mut run: RunState, mut step: Step, unattended: bool, ms: u64, respawn: bool) -> StepOutcome needs { Desktop, AgentExecutor, Ui, Clock, Trace } {
     let start = Clock.now_ms()
     let end = start + agent_wait_budget(run, mut step, ms)
     defer { run.rollup.wait_ms += Clock.now_ms() - start }
     while run.standing.is_some() && Clock.now_ms() < end {
         let polled = agent_poll(mut run, mut step)
         if !(polled is .Continue) { standing_stop(mut run, "interrupted"); return polled }
-        let outcome = standing_do_tick(mut run, config)
+        let outcome = standing_tick(mut run, unattended)
         if !(outcome is .Continue) { return outcome }
-        if run.standing.is_none() { return .Look }
+        let .Some(s) = run.standing else { return .Look }
+        if respawn && s.reached_delta > 0 { return .Look }
         let now = Clock.now_ms()
         if now < end { Clock.sleep_ms(agent_remaining(run, std.num.min(15u64, end - now))) }
     }
