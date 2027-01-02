@@ -80,7 +80,7 @@ pub struct SkyCuaVisionMetal {
     priv gpu: MetalGpu, priv weights: SkyCuaPool, priv residency: u64, priv params: SkyCuaWeights
     priv pool: SkyCuaPool, priv state: OmniVisionState, priv capacity: u32, pub out_dim: u64
     priv pack: MetalPipe, priv linear: MetalPipe, priv position: MetalPipe, priv rope: MetalPipe
-    priv attention: MetalPipe, priv norm: MetalPipe
+    priv use_mpp: bool, priv cache: VisualCache, priv flash: MetalPipe, priv attention: MetalPipe, priv norm: MetalPipe
     priv pixels: MetalBuf, priv packed: MetalBuf, priv tmp: MetalBuf, priv hidden: MetalBuf
     priv q: MetalBuf, priv k: MetalBuf, priv v: MetalBuf, priv pre: MetalBuf, priv output: MetalBuf
 }
@@ -90,6 +90,28 @@ priv fn SkyCuaPool.skycua_pipe(mut p: SkyCuaPool, lib: MetalLib, name: str) -> M
     p.pipes.push(pipe)
     if pipe.info(0) < 128 || pipe.info(1) != 32 { fail MetalError { message: "Unsupported skycua workgroup: $name" } }
     pipe
+}
+
+// Metal does not guarantee the cooperative tensor element layout. If this
+// compiler/device differs, keep both RoPE and attention on the FP32 path.
+priv fn skycua_vit_layout(gpu: MetalGpu, flash: MetalPipe) -> bool needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    let input = gpu.buffer(64*80*2)?
+    defer input.release()
+    input.zero()?
+    let output = gpu.buffer(128*4)?
+    defer output.release()
+    let e = gpu.begin()?
+    e.pipeline(flash)
+    for i in 0u32..3 { e.buffer(i,input,0)? }
+    e.buffer(3,output,0)?
+    e.u32s(4,[0])?
+    e.dispatch(1,1,1,128,1,1)?
+    e.commit()
+    let _ = e.wait()?
+    let flags = Vec.filled(128,0.0f32)
+    output.read_f32(0,mut flags)?
+    for f in flags { if f != 1.0f32 { return false } }
+    true
 }
 
 priv fn skycua_build(gpu: MetalGpu, move weights: SkyCuaPool, move params: SkyCuaWeights, capacity: u32, out_dim: u64) -> SkyCuaVisionMetal needs { MetalSystem, std.Unsafe } fails { MetalError } {
@@ -102,10 +124,12 @@ priv fn skycua_build(gpu: MetalGpu, move weights: SkyCuaPool, move params: SkyCu
     let p = SkyCuaPool { gpu, buffers: [], pipes: [], lib4: .Some(lib) }
     errdefer p.sky_release()
     let row = n * 1152 * 4
+    let flash = p.skycua_pipe(lib, "skycua_vit_attn4")?
     SkyCuaVisionMetal {
         gpu, residency, capacity, out_dim, state: .Ready,
         pack: p.skycua_pipe(lib, "omni_vision_cast4")?, linear: p.skycua_pipe(lib, "skycua_linear4")?,
         position: p.skycua_pipe(lib, "skycua_position")?, rope: p.skycua_pipe(lib, "skycua_rope")?,
+        cache: VisualCache { frames: Vec.with_capacity<SkyCuaFrame>(SKYCUA_CACHE_FRAMES), tick: 0 }, flash, use_mpp: skycua_vit_layout(gpu,flash)?,
         attention: p.sky_base_pipe("omni_vision_attention", 128)?, norm: p.sky_base_pipe("omni_vision_norm", 128)?,
         pixels: p.sky_buffer(n*1536*4)?, packed: p.sky_buffer(n*4304*2)?,
         tmp: p.sky_buffer(row)?, hidden: p.sky_buffer(n*4304*4)?,
@@ -127,6 +151,11 @@ pub fn skycua_vision_open(model_dir: str, capacity: u32) -> SkyCuaVisionMetal ne
 }
 
 pub fn SkyCuaVisionMetal.purge_privacy(mut m: SkyCuaVisionMetal) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    m.clear_cache()
+    m.purge_turn_scratch()?
+}
+
+pub fn SkyCuaVisionMetal.purge_turn_scratch(mut m: SkyCuaVisionMetal) needs { MetalSystem, std.Unsafe } fails { MetalError } {
     if m.state == .Closed { fail MetalError { message: "SkyCUA vision closed" } }
     m.state = .PurgePending
     omni_gguf_purge_buffers(m.gpu, m.pool.buffers)?
@@ -190,6 +219,7 @@ priv fn skycua_project(m: SkyCuaVisionMetal, e: MetalEnc, src: MetalBuf, w: SkyC
 
 priv fn skycua_encode_commands(m: SkyCuaVisionMetal, e: MetalEnc, h: u32, w: u32) needs { MetalSystem } fails { MetalError } {
     let n = h * w
+    let packed_attention = m.use_mpp && n%64 == 0
     skycua_project(m, e, m.pixels, m.params.patch, m.pre, n, 1536, 1152, 0)?
     e.pipeline(m.position)
     e.buffer(0, m.pre, 0)?
@@ -205,10 +235,10 @@ priv fn skycua_encode_commands(m: SkyCuaVisionMetal, e: MetalEnc, h: u32, w: u32
         e.buffer(1, m.q, 0)?
         e.buffer(2, m.k, 0)?
         e.buffer(3, m.v, 0)?
-        e.u32s(4, [h, w])?
+        e.u32s(4, [h, w, if packed_attention { 1 } else { 0 }])?
         e.dispatch(n / 2 * 9, 1, 1, 128, 1, 1)?
         e.barrier()
-        e.pipeline(m.attention)
+        e.pipeline(if packed_attention { m.flash } else { m.attention })
         e.buffer(0, m.q, 0)?
         e.buffer(1, m.k, 0)?
         e.buffer(2, m.v, 0)?
@@ -230,11 +260,64 @@ priv fn skycua_encode_commands(m: SkyCuaVisionMetal, e: MetalEnc, h: u32, w: u32
 
 pub struct SkyCuaVisionOutput { pub pre_merger: Vec<f32>, pub merged: Vec<f32> }
 
-priv fn SkyCuaVisionMetal.encode_frame(mut m: SkyCuaVisionMetal, pixels: [f32], h: u32, w: u32, read_pre: bool) -> SkyCuaVisionOutput needs { MetalSystem, SkyCuaFileApi, std.Unsafe } fails { MetalError } {
+priv struct SkyCuaFrame {
+    key: Vec<u64>, last: u64, output: SkyCuaVisionOutput
+}
+// Four full 4160-patch frames occupy at most 161,873,920 bytes.
+priv const SKYCUA_CACHE_FRAMES: u64 = 4
+priv struct VisualCache { frames: Vec<SkyCuaFrame>, tick: u64 }
+
+priv fn skycua_wipe_frame(mut frame: SkyCuaFrame) {
+    std.mem.volatile_zero_slice(mut frame.output.pre_merger)
+    std.mem.volatile_zero_slice(mut frame.output.merged)
+    std.mem.volatile_zero_slice(mut frame.key)
+    frame.last = 0
+}
+
+pub fn SkyCuaVisionMetal.clear_cache(mut m: SkyCuaVisionMetal) {
+    for i in 0u64..m.cache.frames.len() { skycua_wipe_frame(mut m.cache.frames[i]) }
+    m.cache.frames.clear()
+    m.cache.tick = 0
+}
+
+/// The caller supplies a content key and owns the returned copies. A history
+/// entry without pre-merger rows is upgraded on demand for the current frame.
+pub fn SkyCuaVisionMetal.encode_cached(mut m: SkyCuaVisionMetal, key_lo: u64, key_hi: u64, pixels: [f32], h: u32, w: u32, read_pre: bool) -> SkyCuaVisionOutput needs { MetalSystem, SkyCuaFileApi, std.Unsafe } fails { MetalError } {
+    skycua_validate_frame(m,pixels,h,w)?
+    m.cache.tick += 1
+    let size = m.cache.frames.len()
+    let slot = if size < SKYCUA_CACHE_FRAMES { size } else { 0u64 }
+    for i in 0u64..size {
+        let f = m.cache.frames[i]
+        if f.key[0] == key_lo && f.key[1] == key_hi && f.key[2] == h.to_u64() && f.key[3] == w.to_u64() {
+            if read_pre && f.output.pre_merger.is_empty() { slot = i; break }
+            let result = SkyCuaVisionOutput { pre_merger: if read_pre { f.output.pre_merger.clone() } else { [] }, merged: f.output.merged.clone() }
+            m.cache.frames[i].last = m.cache.tick
+            return move result
+        }
+        if size == SKYCUA_CACHE_FRAMES && f.last < m.cache.frames[slot].last { slot = i }
+    }
+    let result = m.encode_frame(pixels,h,w,read_pre)?
+    let frame = SkyCuaFrame { key: [key_lo,key_hi,h.to_u64(),w.to_u64()], last: m.cache.tick,
+        output: SkyCuaVisionOutput { pre_merger: result.pre_merger.clone(), merged: result.merged.clone() } }
+    if slot == size { m.cache.frames.push(move frame) }
+    else {
+        skycua_wipe_frame(mut m.cache.frames[slot])
+        m.cache.frames[slot] = move frame
+    }
+    move result
+}
+
+priv fn skycua_validate_frame(m: SkyCuaVisionMetal, pixels: [f32], h: u32, w: u32) fails { MetalError } {
     let n = h.to_u64() * w.to_u64()
     if m.state != .Ready || n == 0 || n > m.capacity.to_u64() || h % 2 != 0 || w % 2 != 0 || pixels.len() != n * 1536 {
         fail MetalError { message: "Invalid SkyCUA frame or encoder state" }
     }
+}
+
+priv fn SkyCuaVisionMetal.encode_frame(mut m: SkyCuaVisionMetal, pixels: [f32], h: u32, w: u32, read_pre: bool) -> SkyCuaVisionOutput needs { MetalSystem, SkyCuaFileApi, std.Unsafe } fails { MetalError } {
+    let n = h.to_u64() * w.to_u64()
+    skycua_validate_frame(m,pixels,h,w)?
     m.state = .PurgePending
     let _ = SkyCuaFileApi.upload_float(m.pixels.memcpy_fn, m.pixels.contents, pixels, pixels.len() * 4)
     let e = m.gpu.begin()?
@@ -274,21 +357,52 @@ priv fn skycua_sample_axis(i: u64, src: u64, dst: u64) -> (u64, u64, f32) {
 /// Bilinear pixel-center resize into the nearest complete 2x2 patch grid.
 /// Each static RGB frame is packed as [block, inner_y, inner_x, C, T, Y, X].
 pub fn skycua_preprocess(rgb: [u8], width: u32, height: u32) -> Result<SkyCuaPixels, str> {
+    skycua_preprocess_channels(rgb,width,height,3)
+}
+
+/// Packed RGBA, ignoring alpha without allocating an intermediate RGB frame.
+pub fn skycua_preprocess_rgba(rgba: [u8], width: u32, height: u32) -> Result<SkyCuaPixels, str> {
+    skycua_preprocess_channels(rgba,width,height,4)
+}
+
+priv fn skycua_preprocess_exact(rgb: [u8], gw: u64, gh: u64, stride: u64, mut pixels: Vec<f32>) {
+    for t in 0u64..(gh*gw) {
+        let top = (t/4/(gw/2)*2+t/2%2)*16
+        let left = (t/4%(gw/2)*2+t%2)*16
+        for y in 0u64..16 {
+            let src = ((top+y)*gw*16+left)*stride
+            for c in 0u64..3 {
+                let dst = t*1536+c*512+y*16
+                for x in 0u64..16 {
+                    let value = rgb[src+x*stride+c].to_f32()/127.5f32-1.0f32
+                    pixels[dst+x] = value
+                    pixels[dst+x+256] = value
+                }
+            }
+        }
+    }
+}
+
+priv fn skycua_preprocess_channels(rgb: [u8], width: u32, height: u32, stride: u64) -> Result<SkyCuaPixels, str> {
     let w = width.to_u64()
     let h = height.to_u64()
-    if w == 0 || h == 0 || rgb.len()%3 != 0 || rgb.len()/3 != w*h { return .Err("Invalid RGB frame") }
+    if w == 0 || h == 0 || rgb.len()%stride != 0 || rgb.len()/stride != w*h { return .Err("Invalid RGB frame") }
     let gw = std.num.max(1u64, (w+16)/32)*2
     let gh = std.num.max(1u64, (h+16)/32)*2
     if gw*gh > 0xffffffffu64/4304 { return .Err("SkyCUA grid too large") }
     let pixels = Vec.filled(gw*gh*1536, 0.0f32)
+    if w == gw*16 && h == gh*16 {
+        skycua_preprocess_exact(rgb,gw,gh,stride,mut pixels)
+        return .Ok(SkyCuaPixels { grid_h: gh.to_u32(), grid_w: gw.to_u32(), pixels })
+    }
     for y in 0u64..(gh*16) {
         let (y0,y1,fy) = skycua_sample_axis(y,h,gh*16)
         for x in 0u64..(gw*16) {
             let (x0,x1,fx) = skycua_sample_axis(x,w,gw*16)
             let t = (y/32*(gw/2)+x/32)*4 + y/16%2*2 + x/16%2
             for c in 0u64..3 {
-                let top = (1.0f32-fx)*rgb[(y0*w+x0)*3+c].to_f32() + fx*rgb[(y0*w+x1)*3+c].to_f32()
-                let bottom = (1.0f32-fx)*rgb[(y1*w+x0)*3+c].to_f32() + fx*rgb[(y1*w+x1)*3+c].to_f32()
+                let top = (1.0f32-fx)*rgb[(y0*w+x0)*stride+c].to_f32() + fx*rgb[(y0*w+x1)*stride+c].to_f32()
+                let bottom = (1.0f32-fx)*rgb[(y1*w+x0)*stride+c].to_f32() + fx*rgb[(y1*w+x1)*stride+c].to_f32()
                 let value = ((1.0f32-fy)*top + fy*bottom)/127.5f32-1.0f32
                 let j = t*1536+c*512+y%16*16+x%16
                 pixels[j] = value

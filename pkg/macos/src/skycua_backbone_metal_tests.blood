@@ -142,6 +142,14 @@ test "skycua_backbone real fast prefix 64 layers router and Trade click" {
         let m = skycua_backbone_open(dir,1591,policy.heads.pointer) catch { MetalError { message } => { std.sys.Stdio.eprintln(message); fail MetalError { message } } }
         defer sky_bb_test_close(mut m)
         let load_ms = (std.perf.now_ns()-start).to_f64()/1e6
+        let gathered = m.embedding_rows(dir,[248045,8678,198,248045])?
+        assert gathered[0..text.len()].to_vec() == text
+        m.purge_turn_scratch()?
+        let repeated = m.embedding_rows(dir,[198,248045])?
+        assert repeated == gathered[10240..20480].to_vec()
+        assert m.embeddings.rows.len() == 3
+        m.purge_privacy()?
+        assert m.embeddings.rows.is_empty()
         std.sys.Stdio.eprintln("SkyCUA 64-layer load ms=$load_ms")
         m.forward(x,positions,span)?
         let action = sky_bb_similarity(m.output.h_action,target_action,false)
@@ -171,10 +179,34 @@ test "skycua_backbone real fast prefix 64 layers router and Trade click" {
         let pearson = sky_bb_similarity(m.output.maps,maps,true)
         let (l2, worst, mean) = skycua_metrics(m.output.visual,target_visual,5120)
         std.sys.Stdio.eprintln("SkyCUA M Pearson=$pearson; F rel_l2=$l2 min_row_cosine=$worst mean_row_cosine=$mean")
+        assert l2 <= 0.005 && worst >= 0.9995
         assert pearson >= 0.9995
         assert peak > 0.0 && peak.is_finite()
         assert command == "click 226,203"
         assert action >= 0.999 && visual >= 0.999
+        assert m.writer.is_none() && m.lm_head.is_none()
+        let start_retained = std.perf.now_ns()
+        m.forward(x,positions,span,true)?
+        let retained_ms = (std.perf.now_ns()-start_retained).to_f64()/1e6
+        assert sky_bb_similarity(m.output.h_action,target_action,false) >= 0.999
+        assert sky_bb_similarity(m.output.maps,maps,true) >= 0.9995
+        let vocab = std.sys.Fs.read_text("$dir/backbone/vocab.json")?
+        let merges = std.sys.Fs.read_text("$dir/backbone/merges.txt")?
+        let config = std.sys.Fs.read_text("$dir/backbone/tokenizer_config.json")?
+        let .Ok(tok) = fall.core.SkyCuaTok.from_vocab_and_merges(vocab,merges,config) else { assert false; return }
+        let opener = tok.encode("<tool_call>\n<function=Type>\n<parameter=content>\n")
+        assert opener[0] == 248058
+        let start_pos = 0u32
+        for p in positions { start_pos = std.num.max(start_pos,p+1) }
+        assert m.lm_head.is_none()
+        let load_head = std.perf.now_ns()
+        let first = m.writer_step(dir,opener,start_pos) catch { MetalError { message } => { std.sys.Stdio.eprintln(message); fail MetalError { message } } }
+        let opener_ms = (std.perf.now_ns()-load_head).to_f64()/1e6
+        let start_token = std.perf.now_ns()
+        let next = m.writer_step(dir,[first],start_pos+opener.len().to_u32())?
+        let token_ms = (std.perf.now_ns()-start_token).to_f64()/1e6
+        assert first < 248320 && next < 248320
+        std.sys.Stdio.eprintln("SkyCUA retained prefill ms=$retained_ms lazy head + XML opener ms=$opener_ms next token ms=$token_ms")
     }
 }
 
@@ -253,7 +285,7 @@ priv fn sky_bb_oracle_rope(x: [f32], positions: [u32], t: u64, shift: u64) -> Ve
     move row
 }
 
-priv fn sky_bb_oracle(x: [f32], positions: [u32]) -> (Vec<f32>,Vec<f32>) {
+priv fn sky_bb_oracle(x: [f32], positions: [u32], prefix: u64 = 5) -> (Vec<f32>,Vec<f32>) {
     let hidden = sky_bb_oracle_delta(x)
     let norm: Vec<f32> = []
     for t in 0u64..5 { for a in sky_bb_rms(hidden[t*64..(t+1)*64]) { norm.push(a) } }
@@ -265,7 +297,8 @@ priv fn sky_bb_oracle(x: [f32], positions: [u32]) -> (Vec<f32>,Vec<f32>) {
             let q = sky_bb_oracle_rope(norm,positions,t,h)
             let scores: Vec<f32> = []
             let mass = 0.0f32
-            for j in 0u64..5 {
+            let visible = std.num.max(prefix,t+1)
+            for j in 0u64..visible {
                 let k = sky_bb_oracle_rope(norm,positions,j,2*(h/6))
                 let dot = 0.0f32
                 for c in 0u64..256 { dot += q[c]*k[c] }
@@ -278,7 +311,7 @@ priv fn sky_bb_oracle(x: [f32], positions: [u32]) -> (Vec<f32>,Vec<f32>) {
                 let residual: Vec<f32> = []
                 for c in 0u64..64 {
                     let y = 0.0f32
-                    for j in 0u64..5 { y += scores[j]*norm[j*64+(c+1)%64]/mass }
+                    for j in 0u64..visible { y += scores[j]*norm[j*64+(c+1)%64]/mass }
                     residual.push(hidden[t*64+c]+y/(1.0f32+(-norm[t*64+(c+7)%64]).exp()))
                 }
                 for a in sky_bb_rms(sky_bb_ff(residual)) { out.push(a) }
@@ -313,5 +346,93 @@ test "skycua_backbone overflow scaling is per token and inverted after down proj
         w.peak.read_f32(0,mut peak)?
         assert scales[0] == 4.0 && scales[1] == 1.0 && peak[0] == 131072.0
         for i in 0u64..64 { assert output[i] == 131072.0 && output[i+64] == 128.0 }
+    }
+}
+
+// Use identity BF16 logits, exact synthetic embedding rows, and a scalar
+// five-token oracle. The first two tokens see each other; only continuation
+// rows use a triangular mask, including both rows of the opener.
+test "skycua_backbone retained writer causal opener recurrent continuity and purge" {
+    provide { std.sys.Host, std.Unsafe, MetalSystem, SkyCuaFileApi } {
+        let m = sky_bb_fixture()?
+        defer sky_bb_test_close(mut m)
+        let x = [((i*13+i/64*7+i%11*3)%97).to_f32()/32.0f32-1.5f32 for i in 0u64..320]
+        // Head 7 uses Q shift 7 and K shift 2. Align the next key with the
+        // first opener query so accidentally bidirectional attention dominates.
+        for c in 0u64..64 { x[192+c] = x[128+(c+5)%64] }
+        let pos = [0u32,1,2,3,4, 0,1,2,3,4, 0,1,2,3,4]
+        let (expected,_) = sky_bb_oracle(x,pos,2)
+        let span = SkyCuaSpan { n: 2, action: 1, image_start: 0, images: 2 }
+        let head = sky_bb_buffer(mut m.weights,64*64*2)?
+        head.zero()?
+        for i in 0u64..64 { head.write((i*64+i)*2,[128,63])? }
+        m.lm_head = .Some(head)
+        for privacy in [false,true] {
+            for i in 2u64..5 {
+                m.embeddings.rows.push(SkyCuaEmbedRow { id: i.to_u32(), last: 0, values: x[i*64..(i+1)*64].to_vec() })
+            }
+            m.forward(x[0..128],[0,1,0,1,0,1],span,true)?
+            let first = m.writer_step("",[2,3],2)?
+            let opener = Vec.filled(128,0.0f32)
+            m.work.x.read_f32(0,mut opener)?
+            assert sky_bb_similarity(opener,expected[128..256],false) > 0.99999
+            assert qwen4_backbone_argmax(opener[64..128]) == .Some(first)
+            let next = m.writer_step("",[4],4)?
+            let result = Vec.filled(64,0.0f32)
+            m.work.x.read_f32(0,mut result)?
+            assert sky_bb_similarity(result,expected[256..320],false) > 0.99999
+            assert qwen4_backbone_argmax(result) == .Some(next)
+            if privacy { m.purge_privacy()? } else { m.purge_turn_scratch()? }
+            let .Some(cache) = m.writer else { assert false; return }
+            for b in [cache.state,cache.tail,cache.k,cache.v,cache.logits] {
+                let bytes = Vec.filled(b.length,1u8)
+                b.read(0,mut bytes)?
+                for v in bytes { assert v == 0 }
+            }
+            // A click-only turn should not rewrite already clean writer
+            // allocations. Privacy purge must still visit every byte.
+            cache.tail.write(0,[42])?
+            m.forward(x[0..128],[0,1,0,1,0,1],span)?
+            m.purge_turn_scratch()?
+            let marker = Vec.filled(1,0u8)
+            cache.tail.read(0,mut marker)?
+            assert marker[0] == 42
+            m.purge_privacy()?
+            cache.tail.read(0,mut marker)?
+            assert marker[0] == 0
+            let invalid = m.writer_step("",[4],5) ?? std.u32.MAX
+            assert invalid == std.u32.MAX
+        }
+    }
+}
+
+test "skycua_backbone abort fences prefill readback and writer before loading head" {
+    provide { std.sys.Host, std.Unsafe, MetalSystem, SkyCuaFileApi } {
+        let m = sky_bb_fixture()?
+        defer sky_bb_test_close(mut m)
+        let x = Vec.filled(128,1.0f32)
+        let pos = [0u32,1,0,1,0,1]
+        let span = SkyCuaSpan { n: 2, action: 1, image_start: 0, images: 2 }
+        // Allow the first batch, then cancel at the completed-buffer boundary.
+        let permits = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move permits)
+        let sink = permits.sink()
+        defer std.sync.Sink.release(move sink)
+        assert sink.try_send(true).is_ok()
+        let stopped = try {
+            m.forward_checked(x,pos,span,true,{ => permits.try_recv().is_err() })?
+            false
+        } catch { MetalError { message } => message == "cancelled" }
+        assert stopped && m.written == 0 && m.writer_dirty && m.output.h_action.is_empty()
+        m.purge_turn_scratch()?
+        assert !m.writer_dirty
+        m.forward(x,pos,span,true)?
+        let interrupted = try {
+            let _ = m.writer_step_checked("",[2],2,{ => true })?
+            false
+        } catch { MetalError { message } => message == "cancelled" }
+        assert interrupted && m.written == 0 && m.lm_head.is_none()
+        m.purge_privacy()?
+        assert !m.writer_dirty
     }
 }

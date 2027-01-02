@@ -1,7 +1,7 @@
 namespace fall.macos
 
-// Weight and scratch registries have distinct lifetimes. No embedding table,
-// lm_head or source shard is ever made resident with the decoder.
+// Weight and scratch registries have distinct lifetimes. Embeddings stay on
+// disk. Only the first text continuation materializes the BF16 language head.
 priv struct SkyBbPool { gpu: MetalGpu, buffers: Vec<MetalBuf>, pipes: Vec<MetalPipe> }
 
 priv fn sky_bb_buffer(mut pool: SkyBbPool, bytes: u64) -> MetalBuf needs { MetalSystem } fails { MetalError } {
@@ -36,6 +36,7 @@ priv struct SkyBbPipes {
     mm: MetalPipe, norm: MetalPipe, conv: MetalPipe, l2: MetalPipe, gates: MetalPipe, delta: MetalPipe
     gated: MetalPipe, rope: MetalPipe, attention: MetalPipe, swiglu: MetalPipe, residual: MetalPipe
     finish: MetalPipe, keys: MetalPipe, convert: MetalPipe, merge: MetalPipe
+    mv: MetalPipe, tail: MetalPipe, kv: MetalPipe, logits: MetalPipe, greedy: MetalPipe
 }
 priv struct SkyBbWork {
     x: MetalBuf, packed: MetalBuf, first: MetalBuf, second: MetalBuf, z: MetalBuf, v: MetalBuf
@@ -46,11 +47,18 @@ pub struct SkyCuaBackboneOutput {
     pub h_action: Vec<f32>, pub visual: Vec<f32>, pub maps: Vec<f32>, pub pointer_keys: Vec<f32>, pub peak: f32
 }
 
+priv struct SkyCuaWriterState {
+    state: MetalBuf, tail: MetalBuf, k: MetalBuf, v: MetalBuf, logits: MetalBuf, stride: u32, scratch_count: u64
+}
+
 pub struct SkyCuaBackboneMetal {
+    priv writer_dirty: bool = false
+    priv writer: Option<SkyCuaWriterState>, priv written: u32, priv next_pos: u32
+    priv lm_head: Option<MetalBuf>, priv model_dir: str
     priv gpu: MetalGpu, priv lib: MetalLib, priv pipes: SkyBbPipes, priv pool: SkyBbPool, priv weights: SkyBbPool
     priv work: SkyBbWork, priv layers: Vec<SkyBbLayer>, priv final_weights: Option<SkyBbFinal>
     priv residency: Option<u64>, priv state: OmniVisionState, priv capacity: u32, priv d: u32, priv ff: u32
-    pub output: SkyCuaBackboneOutput
+    priv embeddings: SkyCuaEmbedCache, pub output: SkyCuaBackboneOutput
 }
 
 @derive(Copy)
@@ -77,6 +85,9 @@ priv fn sky_bb_create(capacity: u32, d: u32, ff: u32) -> SkyCuaBackboneMetal nee
         residual: sky_bb_pipe(mut p,lib,"sky_bb_residual")?, finish: sky_bb_pipe(mut p,lib,"sky_bb_finish")?,
         keys: sky_bb_pipe(mut p,lib,"sky_bb_keys")?, convert: sky_bb_pipe(mut p,lib,"sky_bb_convert")?,
         merge: sky_bb_pipe(mut p,lib,"sky_bb_merge")?,
+        mv: sky_bb_pipe(mut p,lib,"sky_bb_mv")?, tail: sky_bb_pipe(mut p,lib,"sky_bb_tail")?,
+        kv: sky_bb_pipe(mut p,lib,"sky_bb_kv")?, logits: sky_bb_pipe(mut p,lib,"sky_bb_logits")?,
+        greedy: sky_bb_pipe(mut p,lib,"sky_bb_greedy")?,
     }
     let n = sky_bb_pad(capacity).to_u64()
     let wide = n * std.num.max(12288u64, ff.to_u64())
@@ -90,8 +101,9 @@ priv fn sky_bb_create(capacity: u32, d: u32, ff: u32) -> SkyCuaBackboneMetal nee
     }
     SkyCuaBackboneMetal {
         gpu, lib, pipes, work, pool: move p, weights: SkyBbPool { gpu, buffers: [], pipes: [] },
+        writer: .None, written: 0, next_pos: 0, lm_head: .None, model_dir: "",
         layers: [], final_weights: .None, residency: .None, state: .Ready, capacity, d, ff,
-        output: SkyCuaBackboneOutput { h_action: [], visual: [], maps: [], pointer_keys: [], peak: 0.0 },
+        embeddings: sky_bb_embed_cache(), output: SkyCuaBackboneOutput { h_action: [], visual: [], maps: [], pointer_keys: [], peak: 0.0 },
     }
 }
 
@@ -104,10 +116,25 @@ priv fn sky_bb_wipe(mut out: SkyCuaBackboneOutput) {
 }
 
 pub fn SkyCuaBackboneMetal.purge_privacy(mut m: SkyCuaBackboneMetal) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    m.embeddings.clear_rows()
+    sky_bb_scrub(mut m,true)?
+}
+
+pub fn SkyCuaBackboneMetal.purge_turn_scratch(mut m: SkyCuaBackboneMetal) needs { MetalSystem, std.Unsafe } fails { MetalError } {
+    sky_bb_scrub(mut m,false)?
+}
+
+priv fn sky_bb_scrub(mut m: SkyCuaBackboneMetal, privacy: bool) needs { MetalSystem, std.Unsafe } fails { MetalError } {
     if m.state == .Closed { fail MetalError { message: "SkyCUA backbone closed" } }
     m.state = .PurgePending
+    m.written = 0
+    m.next_pos = 0
     sky_bb_wipe(mut m.output)
-    omni_gguf_purge_buffers(m.gpu, m.pool.buffers)?
+    // Writer allocations form the final contiguous suffix of the scratch
+    // registry. Keep the dirty bit set until the entire scrub succeeds.
+    let count = if !privacy && !m.writer_dirty && m.writer is .Some(cache) { cache.scratch_count } else { m.pool.buffers.len() }
+    omni_gguf_purge_buffers(m.gpu,m.pool.buffers[0..count])?
+    m.writer_dirty = false
     m.state = .Ready
 }
 
@@ -128,7 +155,7 @@ priv fn sky_bb_destroy(mut m: SkyCuaBackboneMetal) needs { MetalSystem } {
     m.gpu.close()
 }
 
-// Both loader dispatches and the four-layer batches enter here. MetalEnc
+// Both loader dispatches and the decoder batches enter here. MetalEnc
 // binding/dispatch methods own their error cleanup; only preflight failures
 // leave a live encoder for us to discard (metal_sys.blood:512,583).
 priv fn sky_bb_preflight(pipe: MetalPipe, buffers: [MetalBuf]) fails { MetalError } {
@@ -138,7 +165,7 @@ priv fn sky_bb_preflight(pipe: MetalPipe, buffers: [MetalBuf]) fails { MetalErro
     }
 }
 
-priv fn sky_bb_run(e: MetalEnc, pipe: MetalPipe, buffers: [MetalBuf], params: [u32], gx: u32, gy: u32, threads: u32) needs { MetalSystem } fails { MetalError } {
+priv fn sky_bb_run(e: MetalEnc, pipe: MetalPipe, buffers: [MetalBuf], params: [u32], gx: u32, gy: u32, threads: u32, barrier: bool = true) needs { MetalSystem } fails { MetalError } {
     sky_bb_preflight(pipe,buffers) catch {
         MetalError { message } => { e.discard(); fail MetalError { message } },
     }
@@ -146,15 +173,19 @@ priv fn sky_bb_run(e: MetalEnc, pipe: MetalPipe, buffers: [MetalBuf], params: [u
     for i in 0u64..buffers.len() { e.buffer(i.to_u32(), buffers[i], 0)? }
     e.u32s(buffers.len().to_u32(), params)?
     e.dispatch(gx, gy, 1, threads, 1, 1)?
-    e.barrier()
+    if barrier { e.barrier() }
 }
 
-priv fn sky_bb_mm(m: SkyCuaBackboneMetal, e: MetalEnc, w: MetalBuf, dst: MetalBuf, n: u32, inner: u32, cols: u32) needs { MetalSystem } fails { MetalError } {
+priv fn sky_bb_mm(m: SkyCuaBackboneMetal, e: MetalEnc, w: MetalBuf, dst: MetalBuf, n: u32, inner: u32, cols: u32, barrier: bool = true) needs { MetalSystem } fails { MetalError } {
+    if n == 1 {
+        sky_bb_run(e,m.pipes.mv,[m.work.packed,w,dst],[inner],cols,1,32,barrier)?
+        return
+    }
     let rows = sky_bb_pad(n)
-    sky_bb_run(e, m.pipes.mm, [m.work.packed,w,dst], [rows,inner,cols], if cols == 48 { 3 } else { cols/64 }, rows/64, 128)?
+    sky_bb_run(e, m.pipes.mm, [m.work.packed,w,dst], [rows,inner,cols], if cols == 48 { 3 } else { cols/64 }, rows/64, 128, barrier)?
 }
 
-priv fn sky_bb_layer(m: SkyCuaBackboneMetal, e: MetalEnc, layer: SkyBbLayer, span: SkyCuaSpan, full: u32) needs { MetalSystem } fails { MetalError } {
+priv fn sky_bb_layer(m: SkyCuaBackboneMetal, e: MetalEnc, layer: SkyBbLayer, span: SkyCuaSpan, full: u32, index: u32 = 0, retain: bool = false, past: u32 = 0) needs { MetalSystem } fails { MetalError } {
     let n = span.n
     let d = m.d
     let ff = m.ff
@@ -163,29 +194,42 @@ priv fn sky_bb_layer(m: SkyCuaBackboneMetal, e: MetalEnc, layer: SkyBbLayer, spa
     sky_bb_run(e,p.norm,[w.x,layer.input,w.packed],[d],n,1,32)?
     match layer.mixer {
         .Delta(g) => {
-            sky_bb_mm(m,e,g.qkv,w.first,n,d,10240)?
-            sky_bb_mm(m,e,g.z,w.z,n,d,6144)?
-            sky_bb_mm(m,e,g.a,w.a,n,d,48)?
+            sky_bb_mm(m,e,g.qkv,w.first,n,d,10240,false)?
+            sky_bb_mm(m,e,g.z,w.z,n,d,6144,false)?
+            sky_bb_mm(m,e,g.a,w.a,n,d,48,false)?
             sky_bb_mm(m,e,g.b,w.b,n,d,48)?
-            sky_bb_run(e,p.conv,[w.first,g.conv,w.second],[n],n*80,1,128)?
+            let delta = index-full
+            let tail = if m.writer is .Some(cache) { cache.tail } else { w.v }
+            let state = if m.writer is .Some(cache) { cache.state } else { w.first }
+            sky_bb_run(e,p.conv,[w.first,g.conv,w.second,tail],[n,past,delta],n*80,1,128)?
+            if retain { sky_bb_run(e,p.tail,[w.first,tail],[n,past,delta],80,1,128,false)? }
             sky_bb_run(e,p.l2,[w.second],[n],32,n,32)?
             sky_bb_run(e,p.gates,[w.a,w.b,g.neg,g.dt],[n*48],(n*48+127)/128,1,128)?
-            sky_bb_run(e,p.delta,[w.second,w.a,w.b,w.v],[n],32,48,32)?
+            sky_bb_run(e,p.delta,[w.second,w.a,w.b,w.v,state],[n,past,delta,if retain { 1 } else { 0 }],32,48,32)?
             sky_bb_run(e,p.gated,[w.v,g.norm,w.z,w.packed],[n],n*48,1,32)?
             sky_bb_mm(m,e,g.out,w.first,n,6144,d)?
         },
         .Full(a) => {
-            sky_bb_mm(m,e,a.q,w.first,n,d,12288)?
-            sky_bb_mm(m,e,a.k,w.second,n,d,1024)?
+            sky_bb_mm(m,e,a.q,w.first,n,d,12288,false)?
+            sky_bb_mm(m,e,a.k,w.second,n,d,1024,false)?
             sky_bb_mm(m,e,a.v,w.v,n,d,1024)?
             sky_bb_run(e,p.rope,[w.first,w.second,a.qnorm,a.knorm,w.pos],[n],28,n,32)?
-            sky_bb_run(e,p.attention,[w.first,w.second,w.v,w.packed,w.maps],[n,span.action,span.image_start,span.images,full],24,n,32)?
+            let k = w.second
+            let v = w.v
+            let offset = 0u32
+            if retain {
+                let .Some(cache) = m.writer else { e.discard(); fail MetalError { message: "Missing writer state" } }
+                let base = full*cache.stride
+                sky_bb_run(e,p.kv,[w.second,w.v,cache.k,cache.v],[base+past],n*2,1,128,past != 0)?
+                if past != 0 { k = cache.k; v = cache.v; offset = base }
+            }
+            sky_bb_run(e,p.attention,[w.first,k,v,w.packed,w.maps],[n,span.action,span.image_start,span.images,full,past,offset],24,(n+7)/8,32)?
             sky_bb_mm(m,e,a.out,w.first,n,6144,d)?
         },
     }
     sky_bb_run(e,p.residual,[w.x,w.first,w.scale],[n*d/4,d/4,0],(n*d+511)/512,1,128)?
     sky_bb_run(e,p.norm,[w.x,layer.post,w.packed],[d],n,1,32)?
-    sky_bb_mm(m,e,layer.gate,w.first,n,d,ff)?
+    sky_bb_mm(m,e,layer.gate,w.first,n,d,ff,false)?
     sky_bb_mm(m,e,layer.up,w.second,n,d,ff)?
     sky_bb_run(e,p.swiglu,[w.first,w.second,w.packed,w.scale,w.peak],[ff],n,1,128)?
     sky_bb_mm(m,e,layer.down,w.first,n,ff,d)?
@@ -194,7 +238,15 @@ priv fn sky_bb_layer(m: SkyCuaBackboneMetal, e: MetalEnc, layer: SkyBbLayer, spa
 
 /// Single unpadded fast prompt. Position IDs are three contiguous N-element
 /// axes. The caller owns the source embeddings; output belongs to the engine.
-pub fn SkyCuaBackboneMetal.forward(mut m: SkyCuaBackboneMetal, embeddings: [f32], positions: [u32], span: SkyCuaSpan) needs { MetalSystem, SkyCuaFileApi, std.Unsafe } fails { MetalError } {
+/// Set retain_writer before routing if the result may require text. A fresh
+/// forward invalidates any older continuation, even if the new prompt fails.
+pub fn SkyCuaBackboneMetal.forward(mut m: SkyCuaBackboneMetal, embeddings: [f32], positions: [u32], span: SkyCuaSpan, retain_writer: bool = false) needs { MetalSystem, SkyCuaFileApi, std.Unsafe } fails { MetalError } {
+    m.forward_checked(embeddings,positions,span,retain_writer,{ => false })?
+}
+
+pub fn SkyCuaBackboneMetal.forward_checked(mut m: SkyCuaBackboneMetal, embeddings: [f32], positions: [u32], span: SkyCuaSpan, retain_writer: bool, abort: () -> bool) needs { MetalSystem, SkyCuaFileApi, std.Unsafe } fails { MetalError } {
+    m.written = 0
+    m.next_pos = 0
     let n = span.n
     if m.state != .Ready || n == 0 || n > m.capacity || span.action >= n || span.images == 0 || span.images > n ||
        span.image_start > n-span.images || embeddings.len() != (n*m.d).to_u64() || positions.len() != (3*n).to_u64() {
@@ -203,20 +255,35 @@ pub fn SkyCuaBackboneMetal.forward(mut m: SkyCuaBackboneMetal, embeddings: [f32]
     let .Some(end) = m.final_weights else { fail MetalError { message: "Incomplete SkyCUA backbone" } }
     m.state = .PurgePending
     sky_bb_wipe(mut m.output)
+    if abort() { fail MetalError { message: "cancelled" } }
+    if retain_writer {
+        sky_bb_prepare_writer(mut m)?
+        m.writer_dirty = true
+    }
     let w = m.work
     let _ = SkyCuaFileApi.upload_float(w.x.memcpy_fn,w.x.contents,embeddings,embeddings.len()*4)
     let bytes = Vec.with_capacity<u8>(positions.len()*4)
-    for i in positions { bytes.push_u32_le(i) }
+    defer std.mem.volatile_zero_slice(mut bytes)
+    for i in positions {
+        bytes.push_u32_le(i)
+        if retain_writer { m.next_pos = std.num.max(m.next_pos,i) }
+    }
+    if retain_writer {
+        if m.next_pos >= 0x7fffffff { fail MetalError { message: "Invalid writer position" } }
+        m.next_pos += 1
+    }
     w.pos.write(0,bytes)?
-    std.mem.volatile_zero_slice(mut bytes)
     w.peak.zero()?
     let full = 0u32
+    // Bound GPU work per command buffer on long prompts. Parallel projections
+    // share one input and join at the barrier after their final dispatch.
+    let batch = std.num.max(1u64, 32768/n.to_u64())
     let first = 0u64
     while first < m.layers.len() {
-        let limit = std.num.min(first+4,m.layers.len())
+        let limit = std.num.min(first+batch,m.layers.len())
         let e = m.gpu.begin()?
         for i in first..limit {
-            sky_bb_layer(m,e,m.layers[i],span,full)?
+            sky_bb_layer(m,e,m.layers[i],span,full,i.to_u32(),retain_writer)?
             if m.layers[i].mixer is .Full(_) { full += 1 }
         }
         if limit == m.layers.len() {
@@ -226,6 +293,9 @@ pub fn SkyCuaBackboneMetal.forward(mut m: SkyCuaBackboneMetal, embeddings: [f32]
         }
         e.commit()
         let _ = e.wait()?
+        // Never unwind a live Metal command buffer. Stop before encoding
+        // another batch or exposing the final readback to the caller.
+        if abort() { fail MetalError { message: "cancelled" } }
         first = limit
     }
     let d = m.d.to_u64()
@@ -241,6 +311,7 @@ pub fn SkyCuaBackboneMetal.forward(mut m: SkyCuaBackboneMetal, embeddings: [f32]
     let peak = Vec.filled(1,0.0f32)
     w.peak.read_f32(0,mut peak)?
     m.output.peak = peak[0]
+    if retain_writer { m.written = n }
     m.state = .Ready
 }
 
@@ -317,6 +388,60 @@ priv fn sky_bb_half(mut pool: SkyBbPool, values: [f32]) -> MetalBuf needs { Meta
 /// Gather only requested text rows. Vision features and learned slots are
 /// spliced by the caller; the 2.54 GB embedding table stays on disk.
 pub fn skycua_embedding_rows(dir: str, ids: [u32]) -> Vec<f32> needs { SkyCuaFiles } fails { MetalError } {
+    let cache = sky_bb_embed_cache()
+    defer cache.clear_rows()
+    cache.gather(dir,ids)?
+}
+
+priv struct SkyCuaEmbedRow { id: u32, last: u64, values: Vec<f32> }
+priv struct SkyCuaEmbedCache { dir: str, rows: Vec<SkyCuaEmbedRow>, tick: u64 }
+
+priv fn sky_bb_embed_cache() -> SkyCuaEmbedCache {
+    SkyCuaEmbedCache { dir: "", rows: Vec.with_capacity<SkyCuaEmbedRow>(2048), tick: 0 }
+}
+
+priv fn SkyCuaEmbedCache.clear_rows(mut cache: SkyCuaEmbedCache) {
+    for i in 0u64..cache.rows.len() {
+        std.mem.volatile_zero_slice(mut cache.rows[i].values)
+        cache.rows[i].id = 0
+        cache.rows[i].last = 0
+    }
+    cache.rows.clear()
+    cache.tick = 0
+}
+
+/// Reuse static embedding rows within one model and privacy epoch. The
+/// caller owns and must wipe the returned prompt-ordered copy.
+pub fn SkyCuaBackboneMetal.embedding_rows(mut m: SkyCuaBackboneMetal, dir: str, ids: [u32]) -> Vec<f32> needs { SkyCuaFiles } fails { MetalError } {
+    if m.state != .Ready { fail MetalError { message: "SkyCUA backbone not ready" } }
+    m.embeddings.gather(dir,ids)?
+}
+
+priv fn SkyCuaEmbedCache.gather(mut cache: SkyCuaEmbedCache, dir: str, ids: [u32]) -> Vec<f32> needs { SkyCuaFiles } fails { MetalError } {
+    if cache.dir != dir {
+        cache.clear_rows()
+        cache.dir = dir.clone()
+    }
+    // Short writer requests often hit the prompt vocabulary. Avoid even the
+    // shard header read when all rows are already available.
+    if !ids.is_empty() && ids.len() <= 32 && !cache.rows.is_empty() {
+        let hits: Vec<u64> = []
+        defer std.mem.volatile_zero_slice(mut hits)
+        for id in ids {
+            for i in 0u64..cache.rows.len() {
+                if cache.rows[i].id == id { hits.push(i); break }
+            }
+        }
+        if hits.len() == ids.len() {
+            let values = Vec.with_capacity<f32>(ids.len()*cache.rows[hits[0]].values.len())
+            for i in hits {
+                cache.tick += 1
+                cache.rows[i].last = cache.tick
+                for v in cache.rows[i].values { values.push(v) }
+            }
+            return move values
+        }
+    }
     let path = "$dir/backbone/model-00003-of-00018.safetensors"
     let .Ok(header) = skycua_header(path) else { fail MetalError { message: "No embedding shard" } }
     let t = header.find("model.language_model.embed_tokens.weight") ?? fail MetalError { message: "Missing embeddings" }
@@ -329,9 +454,27 @@ pub fn skycua_embedding_rows(dir: str, ids: [u32]) -> Vec<f32> needs { SkyCuaFil
     errdefer std.mem.volatile_zero_slice(mut out)
     for id in ids {
         if id >= 248320 { fail MetalError { message: "Token outside vocabulary" } }
-        let offset = header.data_start + t.start + id.to_u64()*10240
-        let .Ok(row) = skycua_read_range(fd,length,offset,10240) else { fail MetalError { message: "Short embedding read" } }
-        for j in 0u64..5120 { out.push(fall.core.bf16_to_f32(std.bytes.load_u16_le(row,j*2))) }
+        cache.tick += 1
+        let size = cache.rows.len()
+        let slot = if size < 2048 { size } else { 0u64 }
+        for i in 0u64..size {
+            if cache.rows[i].id == id { slot = i; break }
+            if size == 2048 && cache.rows[i].last < cache.rows[slot].last { slot = i }
+        }
+        if slot == size || cache.rows[slot].id != id {
+            let offset = header.data_start + t.start + id.to_u64()*10240
+            let .Ok(row) = skycua_read_range(fd,length,offset,10240) else { fail MetalError { message: "Short embedding read" } }
+            defer std.mem.volatile_zero_slice(mut row)
+            let values = [fall.core.bf16_to_f32(std.bytes.load_u16_le(row,j*2)) for j in 0u64..5120]
+            let entry = SkyCuaEmbedRow { id, last: cache.tick, values }
+            if slot == size { cache.rows.push(move entry) }
+            else {
+                std.mem.volatile_zero_slice(mut cache.rows[slot].values)
+                cache.rows[slot] = move entry
+            }
+        }
+        cache.rows[slot].last = cache.tick
+        for v in cache.rows[slot].values { out.push(v) }
     }
     move out
 }
@@ -449,6 +592,7 @@ pub fn skycua_backbone_open(dir: str, capacity: u32, pointer: fall.core.SkyCuaPo
     }
     if skycua_validate_bundle(dir) is .Err(reason) { fail MetalError { message: move reason } }
     let m = sky_bb_create(capacity,5120,17408)?
+    m.model_dir = dir.clone()
     errdefer sky_bb_destroy(mut m)
     if m.gpu.info(1) < 50000000000 { fail MetalError { message: "Insufficient Metal working set for SkyCUA-27B" } }
     let f = sky_bb_policy_file(dir)?
@@ -467,4 +611,114 @@ pub fn skycua_backbone_open(dir: str, capacity: u32, pointer: fall.core.SkyCuaPo
     })
     m.residency = .Some(m.gpu.resident(m.weights.buffers)?)
     move m
+}
+
+// Enough room for the XML opener and 96 generated tokens beyond a full
+// prefix. All buffers are registered in the same purge pool as activations.
+priv fn sky_bb_prepare_writer(mut m: SkyCuaBackboneMetal) needs { MetalSystem } fails { MetalError } {
+    if m.writer.is_some() { return }
+    let full = 0u64
+    for layer in m.layers { if layer.mixer is .Full(_) { full += 1 } }
+    let delta = m.layers.len()-full
+    let stride = sky_bb_pad(m.capacity+128)
+    let bytes = full*stride.to_u64()*1024*4
+    // Gate the optional writer separately so click-only models still open.
+    // currentAllocatedSize already includes resident weights and scratch.
+    let head = if m.lm_head.is_some() { 0u64 } else { 248320*m.d.to_u64()*2 }
+    let extra = 2*bytes+delta*(48*128*128+3*10240)*4+248320*4+head
+    let budget = m.gpu.info(1)
+    if head > m.gpu.info(0) || extra > budget || m.gpu.info(2) > budget-extra {
+        fail MetalError { message: "Insufficient Metal working set for SkyCUA writer" }
+    }
+    let pool = SkyBbPool { gpu: m.gpu, buffers: [], pipes: [] }
+    errdefer sky_bb_release(pool)
+    let cache = SkyCuaWriterState {
+        state: sky_bb_buffer(mut pool,delta*48*128*128*4)?,
+        tail: sky_bb_buffer(mut pool,delta*3*10240*4)?,
+        k: sky_bb_buffer(mut pool,bytes)?, v: sky_bb_buffer(mut pool,bytes)?,
+        logits: sky_bb_buffer(mut pool,248320*4)?, stride, scratch_count: m.pool.buffers.len(),
+    }
+    m.pool.buffers.append_move(move pool.buffers)
+    m.writer = .Some(cache)
+}
+
+priv fn sky_bb_language_head(mut m: SkyCuaBackboneMetal, dir: str) -> MetalBuf needs { SkyCuaFiles } fails { MetalError } {
+    if m.lm_head is .Some(head) { return head }
+    let path = "$dir/backbone/model-00018-of-00018.safetensors"
+    let .Ok(header) = skycua_header(path) else { fail MetalError { message: "No language head shard" } }
+    let t = header.find("lm_head.weight") ?? fail MetalError { message: "Missing language head" }
+    if t.dtype != .BF16 || t.shape.len() != 2 || t.shape[0] != 248320 || t.shape[1] != m.d.to_u64() ||
+       t.end-t.start != 248320*m.d.to_u64()*2 {
+        fail MetalError { message: "Invalid language head" }
+    }
+    let (src,length) = m.gpu.map_file(path)?
+    defer src.release()
+    if header.data_start > length || t.end > length-header.data_start { fail MetalError { message: "Short language head" } }
+    let head = m.gpu.buffer(t.end-t.start)?
+    errdefer head.release()
+    src.copy_to(header.data_start+t.start,head,0,t.end-t.start)?
+    m.weights.buffers.push(head)
+    m.lm_head = .Some(head)
+    head
+}
+
+/// Append the complete opener or one or more continuation tokens. start_pos
+/// is max(prefix positions)+1 on the first call, then the next unused position.
+/// The returned token is not committed until supplied on the next call.
+pub fn SkyCuaBackboneMetal.writer_step(mut m: SkyCuaBackboneMetal, dir: str, token_ids: [u32], start_pos: u32) -> u32 needs { SkyCuaFiles, std.Unsafe } fails { MetalError } {
+    m.writer_step_checked(dir,token_ids,start_pos,{ => false })?
+}
+
+pub fn SkyCuaBackboneMetal.writer_step_checked(mut m: SkyCuaBackboneMetal, dir: str, token_ids: [u32], start_pos: u32, abort: () -> bool) -> u32 needs { SkyCuaFiles, std.Unsafe } fails { MetalError } {
+    let .Some(cache) = m.writer else { fail MetalError { message: "Writer requires retained prefill" } }
+    let .Some(end) = m.final_weights else { fail MetalError { message: "Incomplete SkyCUA backbone" } }
+    let past = m.written
+    if m.state != .Ready || past == 0 || dir != m.model_dir || token_ids.is_empty() || token_ids.len() > 32 ||
+       token_ids.len() > m.capacity.to_u64() || start_pos != m.next_pos || start_pos > 0x7fffffff-32 ||
+       past+token_ids.len().to_u32() > m.capacity+128 {
+        fail MetalError { message: "Invalid SkyCUA writer continuation" }
+    }
+    if abort() {
+        m.written = 0
+        m.state = .PurgePending
+        fail MetalError { message: "cancelled" }
+    }
+    m.writer_dirty = true
+    let n = token_ids.len().to_u32()
+    let embeddings = m.embedding_rows(dir,token_ids)?
+    defer std.mem.volatile_zero_slice(mut embeddings)
+    if embeddings.len() != token_ids.len()*m.d.to_u64() { fail MetalError { message: "Invalid writer embedding" } }
+    m.state = .PurgePending
+    m.written = 0
+    let head = sky_bb_language_head(mut m,dir)?
+    if abort() { fail MetalError { message: "cancelled" } }
+    let vocab = (head.length/(2*m.d.to_u64())).to_u32()
+    let w = m.work
+    let _ = SkyCuaFileApi.upload_float(w.x.memcpy_fn,w.x.contents,embeddings,embeddings.len()*4)
+    let pos = Vec.with_capacity<u8>(token_ids.len()*12)
+    defer std.mem.volatile_zero_slice(mut pos)
+    for _ in 0u32..3 { for i in 0u32..n { pos.push_u32_le(start_pos+i) } }
+    w.pos.write(0,pos)?
+    let e = m.gpu.begin()?
+    let full = 0u32
+    let span = SkyCuaSpan { n, action: 0, image_start: 0, images: 0 }
+    for i in 0u64..m.layers.len() {
+        sky_bb_layer(m,e,m.layers[i],span,full,i.to_u32(),true,past)?
+        if m.layers[i].mixer is .Full(_) { full += 1 }
+    }
+    sky_bb_run(e,m.pipes.finish,[w.x,end.norm],[m.d],n,1,32)?
+    sky_bb_run(e,m.pipes.logits,[w.x,head,cache.logits],[m.d/4,n-1],vocab,1,32)?
+    sky_bb_run(e,m.pipes.greedy,[cache.logits,w.a],[vocab],1,1,32)?
+    e.commit()
+    let _ = e.wait()?
+    if abort() { fail MetalError { message: "cancelled" } }
+    let bytes = Vec.filled(4,0u8)
+    defer std.mem.volatile_zero_slice(mut bytes)
+    w.a.read(0,mut bytes)?
+    let token = std.bytes.load_u32_le(bytes,0)
+    if token >= vocab { fail MetalError { message: "Invalid SkyCUA writer logits" } }
+    m.written = past+n
+    m.next_pos = start_pos+n
+    m.state = .Ready
+    token
 }

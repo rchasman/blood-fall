@@ -4,6 +4,8 @@ pub struct LivePlan {
     pub text: str
     pub focus_key: str
     pub created_turn: u64
+    priv history_epoch: u64 = 0
+    priv vision_epoch: u64 = 0
 }
 
 priv struct LiveTurn {
@@ -406,7 +408,11 @@ priv fn agent_object_prompt(step: Step, live: bool, unattended: bool, mut system
 
 priv fn agent_prompt_extra(mut run: RunState, step: Step, motion: bool, watchers: bool, mut messages: Vec<ModelMessage>) needs { Desktop } {
     let live_canvas = scene_is_live_canvas(run, step.snap)
-    if live_canvas && step.route == .Planner {
+    if step.route == .Planner && (run.turn.schedule == .Once(.DoneVerify) || run.turn.schedule == .Sustained(.DoneVerify)) {
+        messages[0].text.push("\n$FINISH_VERIFICATION")
+    } else if step.route == .Planner && (turn_stall_review(run.turn) || turn_sky_review(run.turn)) {
+        messages[0].text.push("\nPLAN_HANDOFF_V2: First emit one short strategy note without coordinates or IDs: note \"Remaining: ... | Subgoal: ... | Next: ... | Finish only when: ...\". Then act.")
+    } else if live_canvas && step.route == .Planner {
         messages[0].text.push("\nFirst line: one strategy note without coordinates or IDs. Then act.")
     }
     if live_canvas && !motion {
@@ -465,6 +471,13 @@ priv fn prompt_build(mut run: RunState, step: Step, command: Option<str>, attemp
         batch
     } else { agent_messages(mut run, step, config.enable_watchers, policies, config.enable_journal, config.enable_goals, native_motion, structured_canvas) }
     let current = messages.len() - 1
+    if !motion && sky_configured(config) && command.is_none() {
+        sky_attach_context(mut run, step, mut messages[current])
+    }
+    if command.is_some() && sky_configured(config) {
+        messages[current].skycua_task = sky_trusted_task(run)
+        messages[current].skycua_vision_epoch = step.vision_epoch
+    }
     let epoch = 0u64
     let mode = surface_mode_for(run, step.snap)
     let sparse_live = mode is .LiveCanvas { .. }
@@ -524,6 +537,13 @@ priv fn bypass_local_motion(turn: TurnState, config: AgentConfig) -> bool {
     }
 }
 
+priv fn sky_wipe_message(mut message: ModelMessage) {
+    sky_wipe_history(mut message.skycua_history)
+    message.skycua_suppressed = []
+    sky_wipe_text(std.mem.take(mut message.skycua_plan))
+    sky_wipe_text(std.mem.take(mut message.skycua_task))
+}
+
 priv fn prompt_send(move built: BuiltPrompt, config: AgentConfig, turn: TurnState, mut step: Step) -> u64 needs { Desktop, Model } fails { ModelError } {
     let current = built.messages.len() - 1
     if built.prior_from_desktop && Desktop.history_epoch() != built.prior_epoch { built.messages[current].prior = [] }
@@ -554,6 +574,13 @@ priv fn prompt_send(move built: BuiltPrompt, config: AgentConfig, turn: TurnStat
         .Some(.Venus) | .Some(.SkyCua) | .None => (),
     }
     step.event.model = if step.route == .Planner { request.planner_model.clone() } else { request.fast_model.clone() }
+    if local_model_parse(step.event.model) == .Some(.SkyCua) {
+        // start_stream borrows the batch. Scrub the prompt copy even when submission fails.
+        defer sky_wipe_message(mut built.messages[current])
+        if !sky_epochs_match(step) { fail ModelError { code: -1, message: "skycua:scope_changed" } }
+        return Model.start_stream(request, built.messages, step.route == .Planner)?
+    }
+    sky_wipe_message(mut built.messages[current])
     Model.start_stream(request, built.messages, step.route == .Planner)?
 }
 
@@ -575,10 +602,15 @@ priv fn agent_review_context(mut run: RunState, step: Step, mut text: str, live_
     }
 }
 
-priv fn agent_expire_plan(mut run: RunState, step: Step) {
+priv fn sky_clear_plan(mut run: RunState) {
+    if std.mem.take(mut run.transcript.live_plan) is .Some(plan) { sky_wipe_text(move plan.text) }
+}
+
+priv fn agent_expire_plan(mut run: RunState, step: Step) needs { Desktop } {
     if run.transcript.live_plan is .Some(plan) && (step.event.turn < plan.created_turn ||
-        step.event.turn - plan.created_turn > 8 || plan.focus_key != prompt_focus_key(step.snap)) {
-        run.transcript.live_plan = .None
+        step.event.turn - plan.created_turn > 8 || plan.focus_key != prompt_focus_key(step.snap) ||
+        plan.vision_epoch != step.vision_epoch || plan.history_epoch != step.history_epoch || !sky_epochs_match(step)) {
+        sky_clear_plan(mut run)
     }
 }
 
@@ -607,6 +639,23 @@ priv fn agent_motion_detail(mut run: RunState, step: Step, live: bool, mut curre
     if Desktop.crop_jpeg(f.jpeg, r.x, r.y, r.width, r.height) is .Some(bytes) && !bytes.is_empty() {
         current.crop_jpeg = move bytes
         current.crop_label = foveate_crop_label(r)
+    }
+}
+
+priv fn sky_trusted_task(run: RunState) -> str {
+    let task = run.prompt.clone()
+    for correction in run.transcript.result.steered { task.push("\nUser correction: $correction") }
+    task
+}
+
+priv fn sky_attach_context(mut run: RunState, step: Step, mut current: ModelMessage) needs { Desktop } {
+    current.skycua_task = sky_trusted_task(run)
+    current.skycua_vision_epoch = step.vision_epoch
+    if run.transcript.live_plan is .Some(plan) { current.skycua_plan = plan.text.clone() }
+    if motion_browser_bundle(step.snap.bundle_id) { current.skycua_domain = .Browser }
+    if !run.scene.sky.focus.is_empty() && sky_motion_scope(mut run.scene.sky, step) {
+        current.skycua_history = run.scene.sky.history.clone()
+        current.skycua_suppressed = run.scene.sky.ior.clone()
     }
 }
 
@@ -665,6 +714,7 @@ priv fn agent_motion_messages(mut run: RunState, step: Step, policies: bool = tr
     let jpeg = prompt_attach_frame(mut text, step)
     agent_review_context(mut run, step, mut text, live_direct)
     let current = agent_text_message("user", move text)
+    sky_attach_context(mut run, step, mut current)
     current.stable_len = stable_len
     current.jpeg = move jpeg
     if local_omni { agent_motion_detail(mut run, step, live, mut current) }
@@ -803,6 +853,18 @@ priv fn mission_clip(raw: str) -> str {
     trimmed
 }
 
+priv fn planner_hint(text: str) -> str {
+    if skycua_parse_checklist(text.replace(" | ", "\n")) is .Some(plan) {
+        let budget = if std.text.char_count(plan.render()) <= 512 { 512u64 } else { 116u64 }
+        let clean = SkyCuaPlanChecklist {
+            remaining: context_single_line(plan.remaining, budget, true), subgoal: context_single_line(plan.subgoal, budget, true),
+            next: context_single_line(plan.next, budget, true), finish_when: context_single_line(plan.finish_when, budget, true),
+        }
+        return clean.render().replace("[/", "(/").replace("<", "‹")
+    }
+    context_single_line(text, 240, true).replace("[/", "(/").replace("<", "‹")
+}
+
 priv fn agent_note(mut run: RunState, mut step: Step, action: Action) -> bool needs { Clock, Ui, Desktop } {
     let .Note(text) = action else { return false }
     let summary = mission_clip(text)
@@ -814,12 +876,12 @@ priv fn agent_note(mut run: RunState, mut step: Step, action: Action) -> bool ne
     } else {
         if step.route == .Planner {
             run.transcript.plan = text.clone()
-            run.transcript.live_plan = .None
+            sky_clear_plan(mut run)
             let focus_key = prompt_focus_key(step.snap)
             if Desktop.focused_context() is .Some(current) && prompt_focus_key(current) == focus_key {
-                let hint = context_single_line(text, 240, true).replace("[/", "(/")
+                let hint = planner_hint(text)
                 if !hint.is_empty() {
-                    run.transcript.live_plan = .Some(LivePlan { text: move hint, focus_key, created_turn: step.event.turn })
+                    run.transcript.live_plan = .Some(LivePlan { text: move hint, focus_key, created_turn: step.event.turn, history_epoch: step.history_epoch, vision_epoch: step.vision_epoch })
                 }
             }
         }

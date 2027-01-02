@@ -97,6 +97,19 @@ kernel void skycua_rope(device const float *src [[buffer(0)]], device float *q [
     float angle=float(c<18 ? hw.x : hw.y)/pow(10000.0f,float(c%18)/18.0f);
     float co=cos(angle), si=sin(angle);
     uint a=row*3456+head*72+c, b=row*1152+head*72+c;
+    if (grid[2]) {
+        uint j=(head*grid[0]*grid[1]+row)*80+c;
+        for (uint p=0; p<2; ++p) {
+            device half *dst=(device half *)(p ? k : q);
+            float l=src[a+p*1152], r=src[a+p*1152+36];
+            dst[j]=half(l*co-r*si); dst[j+36]=half(r*co+l*si);
+            if (c<8) dst[j+72]=0;
+        }
+        device half *value=(device half *)v;
+        value[j]=half(src[a+2304]); value[j+36]=half(src[a+2304+36]);
+        if (c<8) value[j+72]=0;
+        return;
+    }
     for (uint p=0; p<2; ++p) {
         device float *dst=p ? k : q;
         float l=src[a+p*1152], r=src[a+p*1152+36];
@@ -106,5 +119,80 @@ kernel void skycua_rope(device const float *src [[buffer(0)]], device float *q [
 }
 
 "#
-    "$common$kernels"
+    let vit = skycua_vit_attn4_msl()
+    "$common$kernels$vit"
+}
+
+priv fn skycua_vit_attn4_msl() -> str {
+    r#"
+// 64 queries share a 64-key tile. MPP uses half operands with a padded
+// leading dimension of 80, but the softmax scale still uses 72 channels.
+#define SKY_VIT_UNROLL _Pragma("clang loop unroll(full)")
+kernel void skycua_vit_attn4(device half *q [[buffer(0)]], device half *k [[buffer(1)]],
+    device half *v [[buffer(2)]], device float *out [[buffer(3)]], constant uint *p [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup half query[64*80], probs[64*64];
+    uint row=tg.x*64, head=tg.y*18, first=tg.y*p[0]*80;
+    for (uint i=tid;i<64*20;i+=128) ((threadgroup half4 *)query)[i]=((device half4 *)(q+first+row*80))[i];
+    auto Q=tensor(query+sg*16*80,extents<int,80,16>(),array<int,2>{1,80});
+    auto kb=tensor(k+first,dextents<int,2>(80,max(p[0],64u)),array<int,2>{1,80});
+    auto vb=tensor(v+first,dextents<int,2>(80,max(p[0],64u)),array<int,2>{1,80});
+    auto K=kb.slice<80,64>(0,0);
+    auto V=vb.slice<80,64>(0,0);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto P=tensor(probs+sg*16*64,extents<int,64,16>(),array<int,2>{1,64});
+    constexpr auto qk=matmul2d_descriptor(16,64,80,false,true);
+    constexpr auto pv=matmul2d_descriptor(16,80,64,false,false,false,matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<qk,execution_simdgroup> dot;
+    mpp::tensor_ops::matmul2d<pv,execution_simdgroup> weighted;
+    auto scores=dot.get_destination_cooperative_tensor<decltype(Q),decltype(K),float>();
+    auto acc=weighted.get_destination_cooperative_tensor<decltype(P),decltype(V),float>();
+    // Probe the actual compiled cooperative layout once at startup. The
+    // reduction below must never assume an undocumented lane assignment.
+    if (!p[0]) {
+        uint lane=tid%32, r=(lane/2)%4+lane/16*4;
+        bool valid=scores.get_capacity()==32 && acc.get_capacity()==40;
+        for (ushort i=0;i<scores.get_capacity();i++)
+            valid &= scores.is_valid_element(i) && scores.get_multidimensional_index(i)[1]==r+(i/4%2)*8;
+        for (ushort i=0;i<acc.get_capacity();i++)
+            valid &= acc.is_valid_element(i) && acc.get_multidimensional_index(i)[1]==r+(i/4%2)*8;
+        out[tid]=valid ? 1.0f : 0.0f;
+        return;
+    }
+    SKY_VIT_UNROLL for (ushort i=0;i<acc.get_capacity();i++) acc[i]=0;
+    float2 peak(-INFINITY),mass(0);
+    for (uint base=0;base<p[0];base+=64) {
+        auto kt=kb.slice<80,64>(0,base);
+        auto vt=vb.slice<80,64>(0,base);
+        dot.run(Q,kt,scores);
+        // Each lane owns four contiguous columns in two rows per 16x16 tile.
+        // Four lanes (xor 1 and 8) reduce a row, as in the SIMD matrix path.
+        float2 mx=peak;
+        SKY_VIT_UNROLL for (ushort i=0;i<scores.get_capacity();i++) {
+            scores[i]*=rsqrt(72.0f);
+            mx[i/4%2]=max(mx[i/4%2],scores[i]);
+        }
+        mx=max(mx,simd_shuffle_xor(mx,1)); mx=max(mx,simd_shuffle_xor(mx,8));
+        float2 scale=exp(peak-mx), z(0);
+        SKY_VIT_UNROLL for (ushort i=0;i<scores.get_capacity();i++) {
+            auto pos=scores.get_multidimensional_index(i);
+            float a=exp(scores[i]-mx[i/4%2]);
+            z[i/4%2]+=a;
+            probs[(sg*16+pos[1])*64+pos[0]]=half(a);
+        }
+        z+=simd_shuffle_xor(z,1); z+=simd_shuffle_xor(z,8);
+        mass=mass*scale+z; peak=mx;
+        SKY_VIT_UNROLL for (ushort i=0;i<acc.get_capacity();i++) acc[i]*=scale[i/4%2];
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        weighted.run(P,vt,acc);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    SKY_VIT_UNROLL for (ushort i=0;i<acc.get_capacity();i++) {
+        auto pos=acc.get_multidimensional_index(i);
+        if (pos[0]<72) out[(row+sg*16+pos[1])*1152+head*4+pos[0]]=acc[i]/mass[i/4%2];
+    }
+}
+#undef SKY_VIT_UNROLL
+"#
 }

@@ -74,6 +74,12 @@ priv struct StreamTypeGrant {
 }
 
 priv struct Step {
+    priv sky_binding: Option<(u64, u64)> = .None
+    priv vision_epoch: u64 = 0
+    priv history_epoch: u64 = 0
+    priv sky_ax: u64 = 0
+    priv sky_planner_output: bool = false
+    priv sky_fallback: bool = false
     priv typing: Option<StreamTypeGrant> = .None
     priv prompt_privacy_epoch: u64 = 0
     priv stream_type_blocked: bool = false
@@ -600,7 +606,7 @@ priv fn agent_dispatch(mut run: RunState, mut step: Step, batch: Vec<Action>, co
             }
         }
         if action is .Mark(pic) { return agent_mark_object(mut run, step, pic) }
-        step.object_bound = .None
+        step.object_bound = std.mem.take(mut step.sky_binding)
         let handle = agent_object_id(action)
         if handle is .Some(id) {
             action = match move agent_bind_objects(mut run, mut step, action, id) {
@@ -608,6 +614,7 @@ priv fn agent_dispatch(mut run: RunState, mut step: Step, batch: Vec<Action>, co
                 .Err(reason) => return agent_look_receipt(mut run, reason),
             }
         }
+        if sky_motion_loop(mut run, step, action) { return .Look }
         step.failed_action = action.describe()
         match turn_admit(run, step, action) {
             .Allow => {},
@@ -804,6 +811,7 @@ priv fn agent_act(mut run: RunState, mut step: Step, action: Action, config: Age
     if out.object_expired { return agent_look_receipt(mut run, out.message) }
     let pre_ms = out.duration_ms
     let guard = agent_expect(mut out, action, step, config, run)
+    let rebound = run.auth.live_click
     let status = agent_log_action(mut run, action, out)
     if out.script is .Some(report) {
         run.transcript.receipt_ax = .None
@@ -864,6 +872,12 @@ priv fn agent_act(mut run: RunState, mut step: Step, action: Action, config: Age
         let failed = agent_failed_action(action, step.actions)
         run.transcript.receipt = "Last action: ${action_log_label(failed)} -> FAIL (${out.message})"
         return agent_fault(run, out, status)
+    }
+    if (step.sky_fallback || (step.route != .Planner && (step.event.model == "skycua" || sky_configured(config)))) &&
+        (out.delivery == .Confirmed || action is .Wait(_)) && !run.transcript.events.is_empty() &&
+        run.transcript.events[run.transcript.events.len()-1] is .Acted { at_ms, .. } {
+        let executed = if rebound is .Some((_, p)) { Action.Click(.Point(p)) } else { action.clone() }
+        sky_motion_record(mut run.scene.sky, step, executed, std.num.max(at_ms, step.last_act_ms))
     }
     agent_record_write(mut run, step.snap, action)
     if out.ui_changed {
@@ -1023,7 +1037,45 @@ priv fn agent_acknowledge_news(mut news: NewsLog, step: Step, outcome: StepOutco
     }
 }
 
+priv fn sky_frame_matches(guard: SkyCandidateScope, frame: Frame) -> bool {
+    agent_canvas_frame_ok(frame) && frame.mapper() == guard.mapper && !frame.tiles.is_empty() &&
+        frame.tiles.len() == guard.tiles.len() && frame.chroma_tiles.len() == guard.chroma.len() &&
+        !agent_tiles_moved(guard.tiles, frame.tiles) && !agent_tiles_moved(guard.chroma, frame.chroma_tiles)
+}
+
+priv fn sky_candidate_live(guard: SkyCandidateScope, step: Step) -> bool needs { Desktop, Clock } {
+    let now = Clock.now_ms()
+    if now < guard.captured_ms || now - guard.captured_ms > 15000 { return false }
+    let .Some(live) = Desktop.focused_context() else { return false }
+    agent_target_surface(step.snap, live) && prompt_focus_key(live) == guard.focus && Desktop.history_epoch() == guard.privacy &&
+        Desktop.vision_epoch() == guard.vision && Desktop.ax_change_count() == guard.ax
+}
+
+// A planner note, even without an action, may be a veto. Never replay after
+// any non-whitespace output, attempted dispatch, or change of observation.
+priv fn sky_try_fallback(mut run: RunState, mut step: Step, config: AgentConfig, scope: Option<SkyCandidateScope>, dsl: str) -> Option<StepOutcome>
+        needs { AgentExecutor, Desktop, Model, Clock, Ui, Trace } {
+    let guard = scope?
+    if step.route != .Planner || step.event.turn != guard.turn || step.sky_planner_output || step.reply_parsed || !step.actions.is_empty() ||
+        step.previewed || step.delivered_input || step.typing.is_some() || step.focus_interrupt || run.auth.safety_stop ||
+        run.standing.is_some() || run.delegate.active || agent_cancelled(run.auth.epochs) || agent_expired(run) ||
+        prompt_focus_key(step.snap) != guard.focus || step.history_epoch != guard.privacy || step.vision_epoch != guard.vision { return .None }
+    let .Some(frame) = step.frame else { return .None }
+    if !sky_frame_matches(guard, frame) || !sky_fallback_allowed(dsl) || !skycua_valid_command(dsl, frame.width.to_u64(), frame.height.to_u64()) { return .None }
+    let action = parse_dsl_line(dsl)?
+    if skycua_repeated_action(run.scene.sky.unchanged, sky_action_key(action)) || !sky_candidate_live(guard, step) { return .None }
+    let started = Clock.now_ms()
+    let fresh = Desktop.capture_frame_clean(guard.mapper.image_width, config.jpeg_quality) ?? return .None
+    if fresh.captured_ms < started || !sky_frame_matches(guard, fresh) || !sky_candidate_live(guard, step) { return .None }
+    step.frame = .Some(move fresh)
+    step.sky_fallback = true
+    .Some(agent_dispatch(mut run, mut step, [move action], config, true))
+}
+
 priv fn agent_stream_messages(mut run: RunState, mut step: Step, config: AgentConfig, command: Option<str>) -> StepOutcome needs { AgentExecutor, Desktop, Model, Clock, Ui, Trace } {
+    let candidate = std.mem.take(mut run.turn.skycua_fallback_dsl)
+    let scope = std.mem.take(mut run.turn.skycua_scope)
+    if !turn_sky_review(run.turn) || step.route != .Planner || command.is_some() { scope = .None }
     let attempt: u64 = 0
     let interrupts = 0u64
     let watch = agent_watch_deliberation(run, command)
@@ -1052,16 +1104,21 @@ priv fn agent_stream_messages(mut run: RunState, mut step: Step, config: AgentCo
         }
         if route_is_motion(step.route) && bypass_local_motion(run.turn, config) { bypassed = true }
         let retry = false
+        let sky_review = step.route == .Planner && turn_sky_review(run.turn)
         let outcome = agent_stream_attempt(mut run, mut step, config, move built, watch && interrupts < 2) catch {
             ModelError { code, message } => {
                 standing_stop(mut run, "stream_error")
                 if run.delegate.active { delegate_stop(mut run, "stream_error") }
                 Trace.line("model error: ${scrub_model_error(message, config)}")
                 if agent_stopped(run.auth.epochs) { return .Interrupted }
+                let kind = classify_model_error(code, message)
+                if (kind == .Offline || kind == .Timeout || kind == .ServerError) &&
+                    sky_try_fallback(mut run, mut step, config, scope, candidate) is .Some(result) { return result }
+                scope = .None
                 let fast = local_model_parse(config.fast_model)
                 let model = local_model_parse(step.event.model)
                 match model {
-                    .Some(.SkyCua) => return local_motion_failure(mut run, local_model_classify(.SkyCua, message), .SkyCua),
+                    .Some(.SkyCua) => return skycua_motion_failure(mut run, message, code),
                     .Some(.Venus) => {
                         let bypass = route_is_motion(step.route) && fast != .Some(.Venus)
                         return local_motion_failure(mut run, local_model_classify(.Venus, message), if bypass { .Bypass } else { .Strict })
@@ -1074,11 +1131,10 @@ priv fn agent_stream_messages(mut run: RunState, mut step: Step, config: AgentCo
                 if live_planner { agent_ledger_entry(mut run, "Planner: ${present_model_error(code, message)}") }
                 if fast == .Some(.Omni) { return local_motion_failure(mut run, event, .Strict) }
                 if route_is_motion(step.route) && model == .Some(.Omni) { return local_motion_failure(mut run, event, .Bypass) }
-                if live_planner { return .Look }
-                let emitted = !step.actions.is_empty() || step.previewed
+                if live_planner && !sky_review { return .Look }
+                let emitted = !step.actions.is_empty() || step.previewed || (sky_review && step.sky_planner_output)
                 if emitted { return .Continue }
                 run.transcript.events.push(.Fault { kind: present_model_error(code, message), at_ms: Clock.now_ms() })
-                let kind = classify_model_error(code, message)
                 let .Retry(delay) = retry_decision(kind, attempt, emitted, parse_retry_after_ms(message)) else {
                     if retry_decision(kind, 0, false, .None) is .Retry(_) {
                         if run.policy.unattended { return agent_transient(mut run, .Transient(present_model_error(code, message))) }
@@ -1090,15 +1146,20 @@ priv fn agent_stream_messages(mut run: RunState, mut step: Step, config: AgentCo
                 agent_backoff(run.auth.epochs, agent_remaining(run, delay))
                 if agent_expired(run) { return turn_fault(run, .Expired) }
                 if agent_cancelled(run.auth.epochs) { return .Interrupted }
+                if sky_review { turn_plan(mut run.turn, .SkyCuaEscalate, true) }
                 attempt += 1
                 retry = true
                 StepOutcome.Look
             },
         }
+        if (outcome is .Retry("No actions returned") || outcome is .Retry("Stream ended abnormally")) &&
+            sky_try_fallback(mut run, mut step, config, scope, candidate) is .Some(result) { return result }
+        scope = .None
         // Only the transition to disabled gets a fresh plain attempt. Re-observe
         // through the normal retry fence rather than replaying the old frame.
         if typed_attempt && run.typed_canvas_disabled { retry = true }
         if step.focus_interrupt {
+            sky_wipe_memory(mut run.scene.sky)
             interrupts += 1
             run.auth.grants.revoke_all()
             agent_regime_cancel(mut run.scene.regime)
@@ -1340,10 +1401,10 @@ priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentCon
     step.prompt_privacy_epoch = if built.prior_from_desktop { built.prior_epoch } else { Desktop.history_epoch() }
     let live_planner = planner && scene_is_live_canvas(run, step.snap)
     let initial = run.policy.unattended && run.turn.schedule == .Once(.Initial)
-    let forced_plan = planner && (initial || run.turn.force_explore_plan || live_planner)
+    let forced_plan = planner && (turn_sky_review(run.turn) || run.turn.schedule == .Once(.DoneVerify) || initial || run.turn.force_explore_plan || live_planner)
     // Consume the one-shot handoff before I/O, even if start_stream fails.
-    if live_planner {
-        run.transcript.live_plan = .None
+    if live_planner || (planner && turn_sky_review(run.turn)) {
+        sky_clear_plan(mut run)
         turn_clear_exploration(mut run.turn)
         run.turn.pending_review = ""
         run.turn.no_progress = 0
@@ -1351,6 +1412,9 @@ priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentCon
         agent_fast(mut run)
     }
     let structured = built.structured_canvas
+    if sky_configured(config) {
+        step.sky_ax = step.observed_ax ?? Desktop.ax_change_count()
+    }
     let id = prompt_send(move built, config, run.turn, mut step) catch {
         ModelError { code, message } => {
             if structured && code == 400 && step.actions.is_empty() { return agent_canvas_fallback(mut run) }
@@ -1369,6 +1433,8 @@ priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentCon
     }
     let sent_motion = route_is_motion(step.route)
     let sent_local = agent_native_stream(step.event.model)
+    let sky = local_model_parse(step.event.model) == .Some(.SkyCua)
+    let sky_command_text = ""
     let lean = route_is_lean(step.route)
     let next_focus = started + 180u64
     let next_probe = started + (if sent_motion { 250u64 } else { 100u64 })
@@ -1445,6 +1511,7 @@ priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentCon
         }
         match poll {
             .Delta(chunk) => {
+                if planner && !chunk.trim().is_empty() { step.sky_planner_output = true }
                 if chunk.is_empty() {
                     agent_sample_news(mut run, step, mut sample, now, config.ax_max_elements)
                     continue
@@ -1458,6 +1525,13 @@ priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentCon
                     first_delta = false
                     run.transcript.annotations_seen = std.num.max(run.transcript.annotations_seen, run.transcript.annotations_offered)
                     step.event.ttft_ms = (Clock.now_ms() - started).to_f64()
+                }
+                // Match skycua_valid_command's byte limit across all deltas.
+                // Wait for the matching field before dispatching the command.
+                if sky {
+                    if sky_command_text.len() + chunk.len() > 4096 { return agent_abort(id, .Look) }
+                    sky_command_text.push(chunk)
+                    continue
                 }
                 let acted = agent_stream_delta_timed(mut run, mut step, mut parser, chunk, config, mut dispatch_ms)
                 if step.reply_parsed { sample.dispatched = true }
@@ -1477,7 +1551,28 @@ priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentCon
                 }
             },
             .Done(res) => {
-                if sent_local || local_model_parse(step.event.model) is .Some(.SkyCua) { run.turn.local_motion.reset_faults() }
+                if planner && !res.full_text.trim().is_empty() { step.sky_planner_output = true }
+                if sent_local || sky { run.turn.local_motion.reset_faults() }
+                if sky {
+                    let attention = Model.take_skycua_attention(id)
+                    if !res.normal_stop { return .Look }
+                    let .Some(frame) = step.frame else { return .Look }
+                    if !sky_epochs_match(step) {
+                        agent_scope_changed(mut run)
+                        return .Look
+                    }
+                    let text = if sky_command_text.is_empty() { res.full_text.trim() } else { sky_command_text.trim() }
+                    if !skycua_valid_command(text, frame.width.to_u64(), frame.height.to_u64()) { return .Look }
+                    let .Some(action) = parse_dsl_line(text) else { return .Look }
+                    let refined = if action is .Click(.Point(p)) {
+                        match sky_refine_click(run, mut step, attention, p, now) {
+                            .Stale => return .Look,
+                            .Unbound => action.clone(),
+                            .Bound(bound) => bound.clone(),
+                        }
+                    } else { action.clone() }
+                    return agent_drain(mut run, mut step, res, [move refined], config)
+                }
                 if !res.normal_stop { standing_stop(mut run, "stream_error") }
                 delegate_overlap(mut run.delegate)
                 let tail = parser.finish(res.normal_stop)
@@ -1494,7 +1589,11 @@ priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentCon
                 }
                 if local_model_parse(step.event.model) is .Some(.SkyCua) {
                     if run.delegate.active { delegate_stop(mut run,"stream_error") }
-                    return skycua_motion_failure(mut run,message)
+                    let outcome = skycua_motion_failure(mut run, message)
+                    if outcome is .Look && sky_candidate_reason(message) {
+                        sky_retain_candidate(mut run.turn, step, Model.take_skycua_fallback(id))
+                    }
+                    return outcome
                 }
                 if step.typing.is_some() && !sent_local { return agent_abort(id, .Look) }
                 fail ModelError { code: 0, message: message.clone() }
@@ -1549,6 +1648,8 @@ priv fn agent_step(mut run: RunState, config: AgentConfig) -> StepOutcome needs 
     let step = match move agent_observe_fenced(mut run, config) {
         .Ok(observed) => observed,
         .Err(fault) => {
+            sky_clear_candidate(mut run.turn)
+            sky_wipe_memory(mut run.scene.sky)
             standing_stop(mut run, "observation")
             Ui.error(fault_message(fault))
             let event = agent_event(run.transcript.result.turns.len() + 1, "ax", 0.0, turn_is_planner(run.turn))
@@ -1636,7 +1737,7 @@ priv fn agent_step(mut run: RunState, config: AgentConfig) -> StepOutcome needs 
             turn_plan(mut run.turn, .StallReview, true)
         }
     }
-    if run.scene.motion_fails >= 2 {
+    if run.scene.motion_fails >= 2 && !turn_sky_review(run.turn) {
         run.scene.motion_fails = 0
         run.scene.motion_cooldown = MOTION_COOLDOWN_TURNS
         agent_fast(mut run)
@@ -1669,6 +1770,7 @@ priv fn agent_next(mut run: RunState, config: AgentConfig) -> StepOutcome needs 
 }
 
 priv fn agent_run(prompt: str, mode: Mode, config: AgentConfig, thread: AgentThread, start: u64) -> RunResult needs { AgentExecutor, Desktop, Model, Clock, Ui, Trace } {
+    defer Model.purge_skycua_caches()
     defer Desktop.set_live_canvas(false)
     defer Desktop.set_last_click_marker(.None)
     Trace.line("run start mode=${mode.name()} prompt=${redact_utterance(prompt)}")
@@ -1703,5 +1805,7 @@ priv fn agent_run(prompt: str, mode: Mode, config: AgentConfig, thread: AgentThr
     agent_regime_cancel(mut run.scene.regime)
     supervisor_cancel(mut run.supervisor)
     if scope_lease is .Some(tok) { Desktop.release_capture_scope(tok) }
+    sky_wipe_memory(mut run.scene.sky)
+    sky_clear_plan(mut run)
     agent_finish(move run)
 }
