@@ -2,19 +2,8 @@ namespace fall.macos
 
 priv fn skycua_backbone_msl() -> str {
     let shared = skycua_vision_msl()
+    let gemm = sky_bb_gemm_msl()
     let text = r#"
-// Column-first traversal. All token counts are padded to 64; a and b are
-// the only 48-wide projections. No bias resource is bound for text GEMMs.
-kernel void sky_bb_mm(device half *x [[buffer(0)]], device half *w [[buffer(1)]],
-    device float *y [[buffer(2)]], constant uint *p [[buffer(3)]],
-    uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]) {
-    if (p[2]==48) {
-        skycua_tile<16>(x,w,nullptr,y,p[0],p[1],48,8,tg.y*64+sg*16,tg.x*16);
-    } else {
-        skycua_tile<32>(x,w,nullptr,y,p[0],p[1],p[2],8,tg.y*64+(sg/2)*32,tg.x*64+(sg%2)*32);
-    }
-}
-
 // Convert in place: one lane owns one contiguous vector of original BF16
 // words. Accumulate rank-64 BA in float, never requantize the merged W to BF16.
 kernel void sky_bb_convert(device ushort4 *w [[buffer(0)]], constant uint &count [[buffer(1)]],
@@ -22,13 +11,16 @@ kernel void sky_bb_convert(device ushort4 *w [[buffer(0)]], constant uint &count
     if (i<count) w[i]=as_type<ushort4>(half4(as_type<float4>(uint4(w[i])<<16)));
 }
 kernel void sky_bb_merge(device ushort4 *w [[buffer(0)]], device const float4 *a [[buffer(1)]],
-    device const float *b [[buffer(2)]], constant uint *p [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    device const float *b [[buffer(2)]], device float4 *merged [[buffer(3)]],
+    constant uint *p [[buffer(4)]], uint i [[thread_position_in_grid]]) {
     if (i>=p[0]) return;
     uint stride=p[1]/4, row=i/stride, col=i%stride;
     float4 delta=0;
     for (uint k=0;k<64;k++) delta+=b[row*64+k]*a[k*stride+col];
     float4 base=as_type<float4>(uint4(w[i])<<16);
-    w[i]=as_type<ushort4>(half4(base+2.0f*delta));
+    float4 z=base+2.0f*delta;
+    if (p[2]) merged[i]=z;
+    if (!p[2] || !row) w[i]=as_type<ushort4>(half4(z));
 }
 static inline float sky_sigmoid(float x) { return 1.0f/(1.0f+exp(-x)); }
 static inline float sky_silu(float x) { return x*sky_sigmoid(x); }
@@ -128,7 +120,7 @@ kernel void sky_bb_gated(device const float4 *x [[buffer(0)]], device const floa
     let rest = sky_bb_attention_msl()
     let flash = skycua_flash_msl()
     let writer = sky_bb_writer_msl()
-    "$shared$text$flash$rest$writer"
+    "$shared$gemm$text$flash$rest$writer"
 }
 
 priv fn sky_bb_attention_msl() -> str {
@@ -161,7 +153,7 @@ kernel void sky_bb_attention(device const float *q [[buffer(0)]], device const f
     sky_flash(q,k,v,dst,maps,p,tg.x,tg.y*8,lane,ramp);
 }
 
-kernel void sky_bb_swiglu(device float *gate [[buffer(0)]], device const float *up [[buffer(1)]],
+kernel void sky_bb_swiglu(device const float *gate [[buffer(0)]], device const float *up [[buffer(1)]],
     device half *out [[buffer(2)]], device float *scale [[buffer(3)]], device atomic_uint *peak [[buffer(4)]],
     constant uint &ff [[buffer(5)]], uint t [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
@@ -170,7 +162,7 @@ kernel void sky_bb_swiglu(device float *gate [[buffer(0)]], device const float *
     float mx=0;
     for (uint i=tid;i<ff;i+=128) {
         float z=sky_silu(gate[base+i])*up[base+i];
-        gate[base+i]=z; mx=max(mx,abs(z));
+        out[base+i]=half(z); mx=max(mx,abs(z));
     }
     mx=simd_max(mx);
     if (!lane) peaks[sg]=mx;
@@ -178,7 +170,9 @@ kernel void sky_bb_swiglu(device float *gate [[buffer(0)]], device const float *
     mx=max(max(peaks[0],peaks[1]),max(peaks[2],peaks[3]));
     float s=mx>32768.0f ? exp2(ceil(log2(mx/32768.0f))) : 1.0f;
     if (!tid) { scale[t]=s; atomic_fetch_max_explicit(peak,as_type<uint>(mx),memory_order_relaxed); }
-    for (uint i=tid;i<ff;i+=128) out[base+i]=half(gate[base+i]/s);
+    if (mx>32768.0f) {
+        for (uint i=tid;i<ff;i+=128) out[base+i]=half(sky_silu(gate[base+i])*up[base+i]/s);
+    }
 }
 kernel void sky_bb_residual(device float4 *x [[buffer(0)]], device const float4 *delta [[buffer(1)]],
     device const float *scale [[buffer(2)]], constant uint *p [[buffer(3)]], uint i [[thread_position_in_grid]]) {

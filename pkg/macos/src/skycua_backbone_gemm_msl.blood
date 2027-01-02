@@ -1,0 +1,126 @@
+namespace fall.macos
+
+priv fn sky_bb_gemm_msl() -> str {
+    r#"
+// One threadgroup owns a row. Reduce invalidity independently of the maximum:
+// max(NaN, finite) and integer saturation must never conceal a poisoned row.
+template<typename T>
+static inline void sky_bb_pack(device const T *src, device int8_t *dst, device float *scales,
+        constant uint *p, uint t, uint tid, uint lane, uint sg, threadgroup float *peaks) {
+    uint k=p[1], base=t*k;
+    float mx=0;
+    if (t<p[0]) {
+        for (uint i=tid;i<k;i+=128) {
+            float v=float(src[base+i]);
+            mx=isfinite(v) ? max(mx,abs(v)) : INFINITY;
+        }
+    }
+    mx=simd_max(mx);
+    if (!lane) peaks[sg]=mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    mx=max(max(peaks[0],peaks[1]),max(peaks[2],peaks[3]));
+    float s=isfinite(mx) ? mx/127.0f : NAN;
+    if (!tid) scales[t]=s;
+    for (uint i=tid;i<k;i+=128) {
+        dst[base+i]=s>0 ? int8_t(clamp(rint(float(src[base+i])/s),-127.0f,127.0f)) : 0;
+    }
+}
+
+kernel void sky_bb_quant(device const half *x [[buffer(0)]], device int8_t *q [[buffer(1)]],
+    device float *xs [[buffer(2)]], constant uint *p [[buffer(3)]], uint t [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float peaks[4];
+    sky_bb_pack(x,q,xs,p,t,tid,lane,sg,peaks);
+}
+kernel void sky_bb_quant_w(device const float *w [[buffer(0)]], device int8_t *q [[buffer(1)]],
+    device float *ws [[buffer(2)]], constant uint *p [[buffer(3)]], uint t [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float peaks[4];
+    sky_bb_pack(w,q,ws,p,t,tid,lane,sg,peaks);
+}
+kernel void sky_bb_expand(device const ushort4 *w [[buffer(0)]], device float4 *out [[buffer(1)]],
+    constant uint &count [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i<count) out[i]=as_type<float4>(uint4(w[i])<<16);
+}
+
+template<int M,typename X,typename W,typename D>
+static inline void sky_bb_tile(device X *x, device W *w, device float *y, constant uint *p, uint row, uint col,
+        device const float *xs, device const float *ws) {
+    uint inner=p[1];
+    uint groups=is_same_v<X,int8_t> ? p[3] : 1;
+    uint k=inner/groups;
+    float acc[M/2]={};
+    for (uint group=0;group<groups;group++) {
+        uint offset=group*k;
+        auto A=tensor(x+offset,dextents<int,2>(k,p[0]),array<int,2>{1,int(inner)});
+        auto B=tensor(w+offset,dextents<int,2>(k,p[2]),array<int,2>{1,int(inner)});
+        constexpr auto desc=matmul2d_descriptor(M,64,int(dynamic_extent),false,true);
+        mpp::tensor_ops::matmul2d<desc,execution_simdgroups<4>> op;
+        auto left=A.template slice<dynamic_extent,M>(0,row);
+        auto right=B.template slice<dynamic_extent,64>(0,col);
+        auto tile=op.template get_destination_cooperative_tensor<decltype(left),decltype(right),D>();
+        op.run(left,right,tile);
+        #pragma clang loop unroll(full)
+        for (ushort i=0;i<tile.get_capacity();++i) {
+            if (tile.is_valid_element(i)) {
+                auto pos=tile.get_multidimensional_index(i);
+                uint r=row+pos[1], c=col+pos[0];
+                float value=float(tile[i]);
+                if constexpr (is_same_v<X,int8_t>) {
+                    // get_capacity is not constexpr in the Metal SDK. Poison
+                    // the whole tile if a new layout exceeds the lane budget.
+                    if (tile.get_capacity()>M/2) { y[r*p[2]+c]=NAN; continue; }
+                    acc[i]+=value*xs[r*groups+group];
+                    if (group+1<groups) continue;
+                    value=acc[i];
+                }
+                if constexpr (is_same_v<W,int8_t>) value*=ws[c];
+                y[r*p[2]+c]=value;
+            }
+        }
+    }
+}
+
+// Adjacent groups share a weight slab. Rows are padded to 64, not 128.
+template<typename X,typename W,typename D>
+static inline void sky_bb_gemm(device X *x, device W *w, device float *y, constant uint *p,
+        uint2 tg, device const float *xs, device const float *ws) {
+    uint row=tg.x*128, col=tg.y*64;
+    if (row+128<=p[0]) sky_bb_tile<128,X,W,D>(x,w,y,p,row,col,xs,ws);
+    else sky_bb_tile<64,X,W,D>(x,w,y,p,row,col,xs,ws);
+}
+kernel void sky_bb_mm(device half *x [[buffer(0)]], device half *w [[buffer(1)]],
+    device float *y [[buffer(2)]], constant uint *p [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (p[2]==48) skycua_tile<16>(x,w,nullptr,y,p[0],p[1],48,8,tg.x*64+sg*16,tg.y*16);
+    else sky_bb_gemm<half,half,float>(x,w,y,p,tg,nullptr,nullptr);
+}
+kernel void sky_bb_mm_i8(device int8_t *x [[buffer(0)]], device int8_t *w [[buffer(1)]],
+    device float *y [[buffer(2)]], device const float *xs [[buffer(3)]], device const float *ws [[buffer(4)]],
+    constant uint *p [[buffer(5)]], uint2 tg [[threadgroup_position_in_grid]]) {
+    sky_bb_gemm<int8_t,int8_t,int32_t>(x,w,y,p,tg,xs,ws);
+}
+kernel void sky_bb_mm_w8a16(device half *x [[buffer(0)]], device int8_t *w [[buffer(1)]],
+    device float *y [[buffer(2)]], device const float *ws [[buffer(3)]],
+    constant uint *p [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]]) {
+    sky_bb_tile<64,half,int8_t,float>(x,w,y,p,tg.y*64,tg.x*64,nullptr,ws);
+}
+
+// Four rows per SIMD group reuse a single vector load of the FP16 activation.
+kernel void sky_bb_mv_i8(device const half4 *x [[buffer(0)]], device const char4 *w [[buffer(1)]],
+    device float *y [[buffer(2)]], device const float *ws [[buffer(3)]], constant uint &inner [[buffer(4)]],
+    uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    uint r=tg*16+sg*4, k=inner/4;
+    float4 sums=0;
+    for (uint i=lane*4;i<k;i+=128) {
+        float4 a=float4(x[i]), b=float4(x[i+1]), c=float4(x[i+2]), d=float4(x[i+3]);
+        for (uint j=0;j<4;j++) {
+            device const char4 *v=w+(r+j)*k+i;
+            sums[j]+=dot(a,float4(v[0]))+dot(b,float4(v[1]))+dot(c,float4(v[2]))+dot(d,float4(v[3]));
+        }
+    }
+    sums=simd_sum(sums);
+    if (!lane) for (uint j=0;j<4;j++) y[r+j]=sums[j]*ws[r+j];
+}
+"#
+}
