@@ -40,22 +40,195 @@ priv fn fence_session_status() -> i32 needs { LibDl, ObjcApi, InputCgApi } {
     }
 }
 
-priv fn fence_windows(windows: Vec<fall.core.WindowInfo>, pid: i32, wid: u64) -> Option<(u64, fall.core.Rect)> {
-    let sig = 14695981039346656037u64
-    let bounds: Option<fall.core.Rect> = .None
-    for win in windows {
-        if win.pid != pid || !win.visible { continue }
-        let r = win.frame
-        sig = fall.core.fnv1a_bytes(sig, "${win.number}:${r.x}:${r.y}:${r.width}:${r.height};")
-        if win.number.to_u64() == wid { bounds = .Some(r) }
-    }
-    .Some((sig, bounds?))
+// The normal window roster excludes nonzero layers, agents and small panels.
+// Use on-screen CG order directly, without titles or the roster's 16-window cap.
+priv struct FenceWindow {
+    pid: i32
+    number: u64
+    layer: i32
+    frame: fall.core.Rect
+    owner: str = ""
+    own: bool = false
 }
 
-priv fn fence_shadow_enabled() -> bool needs { std.sys.Env } { std.sys.Env.var("BLOODFALL_FENCE_SHADOW") == .Some("1") }
+priv fn fence_window_list() -> Vec<FenceWindow> needs { AxSystem, std.Unsafe } {
+    let rt = ObjcRt.open()
+    rt.with_pool() {
+        let list = InputCgApi.window_info(sys_sym("CGWindowListCopyWindowInfo"), 17, 0)
+        defer rt.cf_release_safe(list)
+        let zero = rt.msg1_i32(rt.cls("NSNumber"), rt.sel("numberWithInt:"), 0)
+        let decode = sys_sym("CGRectMakeWithDictionaryRepresentation")
+        let own_pid = AxApi.process(sys_sym("getpid"))
+        let windows: Vec<FenceWindow> = []
+        for i in 0..rt.msg0(list, rt.sel("count")) {
+            let info = rt.msg1(list, rt.sel("objectAtIndex:"), i)
+            if rt.msg1(window_value(rt, info, "kCGWindowAlpha"), rt.sel("compare:"), zero) != 1 { continue }
+            let bounds = window_value(rt, info, "kCGWindowBounds")
+            let rect = CgRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+            if bounds == 0 || AxApi.bounds(decode, bounds, mut rect) == 0 || rect.w <= 0.0 || rect.h <= 0.0 { continue }
+            let pid = rt.msg0_i32(window_value(rt, info, "kCGWindowOwnerPID"), rt.sel("intValue"))
+            windows.push(FenceWindow {
+                pid, own: pid == own_pid,
+                number: rt.msg0_u32(window_value(rt, info, "kCGWindowNumber"), rt.sel("unsignedIntValue")).to_u64(),
+                layer: rt.msg0_i32(window_value(rt, info, "kCGWindowLayer"), rt.sel("intValue")),
+                owner: rt.from_ns_string(window_value(rt, info, "kCGWindowOwnerName")),
+                frame: fall.core.Rect { x: rect.x, y: rect.y, width: rect.w, height: rect.h },
+            })
+        }
+        move windows
+    }
+}
 
-priv fn release_fence(move fence: std.sync.Shared<std.sync.Mutex<fall.core.FenceLeaseTracker>>) {
-    std.sync.Shared.release_mutex(move fence)
+priv fn fence_foreign_occluder(target: FenceWindow, other: FenceWindow, earlier: bool) -> bool needs {} {
+    let a = target.frame
+    let b = other.frame
+    if other.own || other.pid == target.pid || b.width <= 0.0 || b.height <= 0.0 || (!earlier && other.layer <= target.layer) { return false }
+    if other.layer != 0 && (other.owner == "Dock" || other.owner == "MenuBarAgent" || other.owner == "Window Server" ||
+        (other.owner == "Control Center" && (other.layer == 24 || other.layer == 25))) { return false }
+    if a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height { return true }
+    other.owner == "SecurityAgent" || other.owner == "Spotlight" || other.owner == "Touch ID" || other.owner == "TouchID"
+}
+
+priv fn fence_windows(windows: Vec<FenceWindow>, pid: i32, wid: u64) -> Option<(u64, fall.core.Rect)> needs {} {
+    let sig = 14695981039346656037u64
+    let index: Option<u64> = .None
+    for i in 0..windows.len() {
+        let win = windows[i]
+        if win.pid != pid { continue }
+        let r = win.frame
+        sig = fall.core.fnv1a_bytes(sig, "${win.number}:${r.x}:${r.y}:${r.width}:${r.height};")
+        if win.number == wid { index = .Some(i) }
+    }
+    let at = index?
+    for i in 0..windows.len() {
+        if fence_foreign_occluder(windows[at], windows[i], i < at) { return .None }
+    }
+    .Some((sig, windows[at].frame))
+}
+
+priv struct FenceState {
+    enabled: bool = false
+    configured: bool = false
+    tracker: fall.core.FenceLeaseTracker = fall.core.FenceLeaseTracker {}
+    commit_ms: u64 = 0
+}
+
+// Desktop.Live and Input.Live have separate lifetimes. Serialize their shared
+// process binding on a dedicated monitor. No pumping, AX or input inside work.
+priv fn fence_with<R>(work: (mut FenceState) -> R) -> R needs { LibDl, ObjcApi, InputCgApi } {
+    let rt = ObjcRt.open()
+    let owner = rt.cls("NSLock")
+    let key = rt.sel("bf_shadow_fence")
+    let _ = rt.sync_enter(owner)
+    defer rt.sync_exit(owner)
+    let id = rt.with_pool() {
+        let number = InputCgApi.associated(sys_sym("objc_getAssociatedObject"), owner, key)
+        if number != 0 { rt.msg0(number, rt.sel("unsignedLongLongValue")) } else {
+            let slot = std.hot.box_new_shared(FenceState {})
+            let value = rt.msg1(rt.cls("NSNumber"), rt.sel("numberWithUnsignedLongLong:"), slot)
+            InputCgApi.associate(sys_sym("objc_setAssociatedObject"), owner, key, value, 1)
+            slot
+        }
+    }
+    let state = std.hot.box_take<FenceState>(id)
+    defer std.hot.box_put(id, move state)
+    work(mut state)
+}
+
+priv fn fence_set_config(mut state: FenceState, enabled: bool) needs {} {
+    state.configured = true
+    state.enabled = enabled
+}
+
+pub fn fence_shadow_configure(enabled: bool) needs { LibDl, ObjcApi, InputCgApi } {
+    fence_with() { mut state => fence_set_config(mut state, enabled) }
+    ax_focus_shadow_set(enabled)
+}
+
+priv fn fence_cached_config(mut state: FenceState, fallback: () -> bool) -> (bool, bool) {
+    if state.configured { return (state.enabled, false) }
+    fence_set_config(mut state, fallback())
+    (state.enabled, true)
+}
+
+priv fn fence_shadow_enabled() -> bool needs { LibDl, ObjcApi, InputCgApi, std.sys.Env } {
+    let (enabled, initialized) = fence_with() { mut state =>
+        fence_cached_config(mut state) { => std.sys.Env.var("BLOODFALL_FENCE_SHADOW") == .Some("1") }
+    }
+    if initialized { ax_focus_shadow_set(enabled) }
+    enabled
+}
+
+priv fn fence_delivered_commit(action: fall.core.Action, delivery: fall.core.Delivery) -> bool needs {} {
+    delivery != .NotSent && fall.core.fence_is_commit_action(action)
+}
+
+priv fn fence_finish_commit(action: fall.core.Action, delivery: fall.core.Delivery) needs { LibDl, ObjcApi, InputCgApi, std.sys.Env } {
+    if !fence_delivered_commit(action, delivery) || !fence_shadow_enabled() { return }
+    let now = fence_now_ms()
+    fence_with() { mut state => state.commit_ms = std.num.max(state.commit_ms, now) }
+}
+
+priv fn fence_key(snap: fall.core.Snapshot) -> str needs {} {
+    "${snap.bundle_id}:${snap.pid}:${snap.window_id}:${snap.modal_id}"
+}
+
+priv fn fence_publish(mut state: FenceState, probe: Option<fall.core.FenceLease>, epoch: u64) -> bool needs {} {
+    // A transient AX failure supplies no evidence. Age the previous lease normally.
+    if probe is .Some(lease) { return state.tracker.publish(lease, epoch) }
+    false
+}
+
+priv fn fence_probe(before: AxFocusState) -> (Option<fall.core.Snapshot>, AxFocusState, Option<fall.core.FenceLease>, bool) needs { AxSystem, std.Unsafe } {
+    let start = fence_now_ms()
+    let windows = fence_window_list()
+    let snapshot = ax_focused_context()
+    let after = ax_focus_state()
+    let probe: Option<fall.core.FenceLease> = .None
+    if start != 0 && snapshot is .Some(snap) && fence_windows(windows, snap.pid, snap.window_id) is .Some(pair) {
+        let (sig, bounds) = pair
+        probe = .Some(fall.core.FenceLease { revoke_epoch: before.epoch, focus_key: fence_key(snap), bounds, window_sig: sig, probe_start_ms: start })
+    }
+    let clear = probe.is_some()
+    let published = snapshot is .Some(snap) && before.pid == snap.pid && fence_with() { mut state => fence_publish(mut state, probe, after.epoch) }
+    (move snapshot, after, if published { move probe } else { .None }, clear)
+}
+
+priv struct FenceReading {
+    verdict: fall.core.FenceVerdict = .Hold
+    reason: str
+    age_ms: u64 = 0
+    bump: Option<u64> = .None
+}
+
+priv fn fence_decision(mut state: FenceState, bound: fall.core.FenceLease, fast: fall.core.FenceFast, before: AxFocusState) -> FenceReading needs {} {
+    if !before.armed { return FenceReading { reason: "unarmed" } }
+    if !before.drained { return FenceReading { reason: "undrained" } }
+    let age_ms = if state.tracker.live is .Some(lease) && fast.now_ms >= lease.probe_start_ms { fast.now_ms - lease.probe_start_ms } else { 0u64 }
+    let (verdict, reason) = state.tracker.decide_reason(bound, fast, .Some(state.commit_ms))
+    FenceReading { verdict, reason, age_ms, bump: state.tracker.should_bump_epoch() }
+}
+
+priv fn fence_shadow_read(expected: fall.core.FocusIdentity, before: AxFocusState) -> FenceReading needs { AxSystem, std.Unsafe } {
+    let windows = fence_windows(fence_window_list(), expected.pid, expected.window_id)
+    let sig = if windows is .Some(pair) { let (value, _) = pair; value } else { 0u64 }
+    let identity_ok = before.pid == expected.pid && expected.pid > 0 && windows.is_some() && ax_front_pid() == expected.pid
+    let session_ok = fence_session_status() == 0
+    let now = fence_now_ms()
+    let fast = fall.core.FenceFast { now_ms: now, revoke_epoch: before.epoch, window_sig: sig, identity_ok, session_ok: session_ok && now != 0 }
+    let reading = fence_with() { mut state => fence_decision(mut state, expected.bound, fast, before) }
+    if reading.verdict == .Revoked && reading.bump is .Some(epoch) { let _ = ax_focus_bump_if_eq(epoch) }
+    move reading
+}
+
+priv fn fence_compare_reading(expected: fall.core.FocusIdentity, before: AxFocusState, reading: FenceReading,
+    snapshot: Option<fall.core.Snapshot>, after: AxFocusState, clear: bool, session_ok: bool, is_commit: bool) -> fall.core.FenceShadowSample needs {} {
+    let sync_ok: Option<bool> = .None
+    if snapshot is .Some(snap) {
+        sync_ok = .Some(session_ok && clear && snap.pid == expected.pid && snap.window_id == expected.window_id && fence_key(snap) == expected.bound.focus_key)
+    }
+    fall.core.fence_shadow_classify(reading.verdict, sync_ok, before.armed, before.drained && after.drained,
+        before.epoch, after.epoch, reading.age_ms, is_commit, reading.reason)
 }
 
 priv fn release_marker(move marker: std.sync.Shared<std.sync.Mutex<Option<fall.core.Point>>>) {
@@ -65,10 +238,6 @@ priv fn release_marker(move marker: std.sync.Shared<std.sync.Mutex<Option<fall.c
 pub layer Desktop.Live: fall.core.Desktop needs { PrefsIdentity, std.os.Libc, InputFeedback, UiApi, AxSystem, FocusRangeApi, CaptureApi, CaptureHooks, StreamApi, StreamHooks, std.Unsafe, std.sys.Fs, std.sys.Env } {
     let marker: std.sync.Shared<std.sync.Mutex<Option<fall.core.Point>>> = std.sync.Shared.new_mutex<Option<fall.core.Point>>(.None)
     defer release_marker(move marker)
-    let shadow: bool = fence_shadow_enabled()
-    let fence: std.sync.Shared<std.sync.Mutex<fall.core.FenceLeaseTracker>> = std.sync.Shared.new_mutex<fall.core.FenceLeaseTracker>(fall.core.FenceLeaseTracker {})
-    defer release_fence(move fence)
-
     fn target_window() -> Option<fall.core.TargetWindow> { .None }
     fn crop_jpeg(jpeg: [u8], x: u32, y: u32, width: u32, height: u32) -> Option<Vec<u8>> {
         capture_crop_jpeg(jpeg, x, y, width, height)
@@ -88,35 +257,27 @@ pub layer Desktop.Live: fall.core.Desktop needs { PrefsIdentity, std.os.Libc, In
     fn surface_key() -> Option<str> { ax_surface_key() }
     fn full_element_value(handle: u64) -> Option<str> { ax_full_value(handle) }
     fn focused_context() -> Option<fall.core.Snapshot> {
-        if !shadow { return ax_focused_context() }
-        let epoch = ax_change_count()
-        let windows = window_list_live()
-        let start = fence_now_ms()
-        let snapshot = ax_focused_context()
-        let probe: Option<fall.core.FenceLease> = .None
-        if start != 0 && snapshot is .Some(snap) && fence_windows(windows, snap.pid, snap.window_id) is .Some(pair) {
-            let (sig, bounds) = pair
-            probe = .Some(fall.core.FenceLease { revoke_epoch: epoch, focus_key: "${snap.bundle_id}:${snap.pid}:${snap.window_id}:${snap.modal_id}",
-                bounds, window_sig: sig, probe_start_ms: start })
-        }
-        let current = ax_change_count()
-        std.sync.Shared.with_mutex(fence) { mut tracker =>
-            if epoch == current {
-                if probe is .Some(lease) { let _ = tracker.publish(lease, current) }
-                else { tracker.revoke(current) }
-            }
-        }
+        if !fence_shadow_enabled() { return ax_focused_context() }
+        let (snapshot, _, _, _) = fence_probe(ax_focus_state())
         move snapshot
     }
-    fn fence_lease_shadow(expected: fall.core.FocusIdentity) -> Option<fall.core.FenceVerdict> {
-        if !shadow { return .None }
-        let windows = fence_windows(window_list_live(), expected.pid, expected.window_id)
-        let sig = if windows is .Some(pair) { let (value, _) = pair; value } else { 0u64 }
-        let identity_ok = windows.is_some() && expected.pid > 0 && ax_front_pid() == expected.pid
-        let session_ok = fence_session_status() == 0
-        let now = fence_now_ms()
-        let fast = fall.core.FenceFast { now_ms: now, revoke_epoch: ax_change_count(), window_sig: sig, identity_ok, session_ok: session_ok && now != 0 }
-        .Some(std.sync.Shared.with_mutex(fence) { mut tracker => tracker.decide(expected.bound, fast, .None) })
+    fn fence_lease_bind(pid: i32, window_id: u64) -> Option<fall.core.FocusIdentity> {
+        if !fence_shadow_enabled() || pid <= 0 || window_id == 0 { return .None }
+        let (snapshot, _, published, _) = fence_probe(ax_focus_state())
+        let snap = snapshot?
+        if snap.pid != pid || snap.window_id != window_id { return .None }
+        .Some(fall.core.FocusIdentity { pid, window_id, bound: published? })
+    }
+    fn fence_lease_shadow(expected: fall.core.FocusIdentity, _is_commit: bool) -> Option<fall.core.FenceVerdict> {
+        if !fence_shadow_enabled() { return .None }
+        .Some(fence_shadow_read(expected, ax_focus_state()).verdict)
+    }
+    fn fence_shadow_compare(expected: fall.core.FocusIdentity, is_commit: bool) -> Option<fall.core.FenceShadowSample> {
+        if !fence_shadow_enabled() { return .None }
+        let before = ax_focus_state()
+        let reading = fence_shadow_read(expected, before)
+        let (snapshot, after, _, clear) = fence_probe(before)
+        .Some(fence_compare_reading(expected, before, reading, snapshot, after, clear, fence_session_status() == 0, is_commit))
     }
     fn revalidate(snapshot_id: u64, element_id: u64) -> Option<fall.core.Element> { ax_revalidate(snapshot_id, element_id) }
     fn hit_test(pt: fall.core.Point) -> Option<fall.core.Element> { ax_hit_test(pt) }
@@ -443,7 +604,7 @@ priv fn pinned_perform(tw: fall.core.TargetWindow, action: fall.core.Action, pt:
         .Click(_) => bg_click_report(pid, wid, pt.x, pt.y, 0, 1, epoch, handle),
         .DoubleClick(_) => bg_click_report(pid, wid, pt.x, pt.y, 0, 2, epoch),
         .RightClick(_) => bg_click_report(pid, wid, pt.x, pt.y, 1, 1, epoch),
-        .Move(_) => input_result(0, false),
+        .Move(_) => InputReport { code: 0, delivery: .NotSent },
         .Scroll { dx, dy, at } => bg_scroll_report(pid, wid, dx, dy, pt.x, pt.y, at.is_some(), epoch),
         .Drag { .. } => bg_drag_report(pid, wid, pt, end, epoch),
         .Set { text, .. } => bg_set_field_report(pid, wid, pt.x, pt.y, text, epoch, handle),
@@ -505,17 +666,32 @@ priv fn perform_key_action(action: fall.core.Action, epoch: u64, expected: (i32,
 priv fn perform_permit(permit: fall.core.Permit, live_fingerprint: str, rx: f64, ry: f64, rx2: f64, ry2: f64, handle: u64, background_only: bool) -> bool
     needs { std.sys.Clock, InputFeedback, UiApi, CaptureSystem, FocusRangeApi, std.Unsafe, std.sys.Fs, std.sys.Env, fall.core.Clock }
     fails { fall.core.ApprovalError, fall.core.InputError } {
+    let report = perform_report(permit, live_fingerprint, rx, ry, rx2, ry2, handle, background_only) catch {
+        fall.core.InputError { code, message, delivery } => {
+            fence_finish_commit(permit.action, delivery)
+            fail fall.core.InputError { code, message: message.clone(), delivery }
+        },
+        fall.core.ApprovalError.Denied => fail fall.core.ApprovalError.Denied,
+        fall.core.ApprovalError.Stale => fail fall.core.ApprovalError.Stale,
+        fall.core.ApprovalError.Blocked(reason) => fail fall.core.ApprovalError.Blocked(reason.clone()),
+    }
+    fence_finish_commit(permit.action, report.delivery)
+    finish_input(report, permit.action)?
+}
+
+priv fn perform_report(permit: fall.core.Permit, live_fingerprint: str, rx: f64, ry: f64, rx2: f64, ry2: f64, handle: u64, background_only: bool) -> InputReport
+    needs { std.sys.Clock, InputFeedback, UiApi, CaptureSystem, FocusRangeApi, std.Unsafe, std.sys.Fs, std.sys.Env, fall.core.Clock }
+    fails { fall.core.ApprovalError, fall.core.InputError } {
     let epoch = permit.epoch
     let pt = fall.core.Point { x: rx, y: ry }
     if permit.target is .Some(tw) {
         let end = fall.core.Point { x: rx2, y: ry2 }
-        let pinned = pinned_perform(tw, permit.action, pt, end, handle, epoch)?
-        return finish_input(pinned, permit.action)?
+        return pinned_perform(tw, permit.action, pt, end, handle, epoch)?
     }
     let expected = fall.core.foreground_binding(live_fingerprint)
     stream_input(true)
     defer stream_input(false)
-    let report = match permit.action {
+    match permit.action {
         .Menu(name) => {
             let status = ax_invoke_menu(name, epoch)
             let _ = needs_pointer_fallback(status, true)?
@@ -545,7 +721,6 @@ priv fn perform_permit(permit: fall.core.Permit, live_fingerprint: str, rx: f64,
         .Key(_) | .HoldKey { .. } | .Combo(_) | .Hotkey(_) => perform_key_action(permit.action, epoch, expected),
         _ => fail fall.core.InputError { code: -1, message: "Expected an input action", delivery: .NotSent },
     }
-    finish_input(report, permit.action)?
 }
 
 pub layer Confirm.Live: fall.core.Confirm needs { InputFeedback, UiSystem, std.Unsafe, std.sys.Fs, std.sys.Env } {
@@ -1307,6 +1482,7 @@ priv struct DecideMeta {
 
 priv struct Streams {
     priv decisions: Map<u64, DecideMeta>
+    priv advisory_decisions: Map<u64, DecideMeta>
     priv active: Map<u64, StreamState>
 }
 
@@ -1329,6 +1505,26 @@ priv fn begin_poll(mut streams: Streams, id: u64, now: u64) -> Option<fall.core.
     streams.active.insert(id, move s)
     if busy { return .Some(.Failed("Concurrent poll")) }
     .None
+}
+
+priv fn store_decision(mut streams: Streams, id: u64, req: fall.core.DecideRequest) {
+    let meta = DecideMeta { route: req.route, questions: req.questions.clone() }
+    if req.advisory { streams.advisory_decisions.insert(id, move meta) }
+    else { streams.decisions.insert(id, move meta) }
+}
+
+priv fn remove_decision(mut streams: Streams, id: u64) -> Option<DecideMeta> {
+    let .Some(meta) = streams.decisions.remove(id) else { return streams.advisory_decisions.remove(id) }
+    .Some(move meta)
+}
+
+priv fn cancel_decisions(state: std.sync.Shared<std.sync.Mutex<Streams>>, cancel: (u64) -> ()) {
+    let (regular, advisory) = std.sync.Shared.with_mutex(state) { mut streams =>
+        (std.mem.replace(mut streams.decisions, Map.new<u64, DecideMeta>()),
+            std.mem.replace(mut streams.advisory_decisions, Map.new<u64, DecideMeta>()))
+    }
+    for id in regular.keys_view() { cancel(id) }
+    for id in advisory.keys_view() { cancel(id) }
 }
 
 priv fn has_pending_decision(streams: Streams) -> bool {
@@ -1419,20 +1615,26 @@ priv fn process_live_chunk(state: std.sync.Shared<std.sync.Mutex<Streams>>, id: 
 priv fn new_streams() -> Streams {
     Streams {
         decisions: Map.new(),
+        advisory_decisions: Map.new(),
         active: Map.new(),
     }
 }
 
+priv fn release_model_streams(move state: std.sync.Shared<std.sync.Mutex<Streams>>) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, DeciderNet } {
+    cancel_decisions(state) { id => DeciderNet.cancel(id) }
+    release_streams(move state)
+}
+
 pub layer Model.Live: fall.core.Model needs { PrefsFiles, std.sys.Process, UiSystem, fall.core.Clock, std.sys.Fs, std.sys.Env, std.Unsafe, std.sys.Clock, std.sys.Stdio, NetWorker, DeciderNet } {
     let state: std.sync.Shared<std.sync.Mutex<Streams>> = std.sync.Shared.new_mutex(new_streams())
-    defer release_streams(move state)
+    defer release_model_streams(move state)
     fn start_decide(req: fall.core.DecideRequest) -> u64 {
         let .Ok(body) = fall.core.encode_decide_request(req) else { return 0 }
         let id = DeciderNet.start(DecideJobSpec { route: req.route, url: req.endpoint.clone(),
             api_key: req.api_key.clone(), body, timeout_ms: req.timeout_ms })
         if id == 0 { return 0 }
         std.sync.Shared.with_mutex(state) { mut streams =>
-            streams.decisions.insert(id, DecideMeta { route: req.route, questions: req.questions.clone() })
+            store_decision(mut streams, id, req)
         }
         id
     }
@@ -1440,12 +1642,12 @@ pub layer Model.Live: fall.core.Model needs { PrefsFiles, std.sys.Process, UiSys
         let (body, latency_ms) = match DeciderNet.poll(id) {
             .Pending => return .Pending,
             .Failed(err) => {
-                std.sync.Shared.with_mutex(state) { mut streams => let _ = streams.decisions.remove(id) }
+                std.sync.Shared.with_mutex(state) { mut streams => let _ = remove_decision(mut streams, id) }
                 return .Failed(err)
             },
             .Done { body, latency_ms } => (body, latency_ms),
         }
-        let request = std.sync.Shared.with_mutex(state) { mut streams => streams.decisions.remove(id) }
+        let request = std.sync.Shared.with_mutex(state) { mut streams => remove_decision(mut streams, id) }
         let .Some(meta) = request else { return .Failed("Inactive Decider request") }
         match fall.core.decode_decide_response(meta.route, meta.questions, body, latency_ms) {
             .Ok(resp) => .Done(resp),
@@ -1453,7 +1655,7 @@ pub layer Model.Live: fall.core.Model needs { PrefsFiles, std.sys.Process, UiSys
         }
     }
     fn cancel_decide(id: u64) {
-        std.sync.Shared.with_mutex(state) { mut streams => let _ = streams.decisions.remove(id) }
+        std.sync.Shared.with_mutex(state) { mut streams => let _ = remove_decision(mut streams, id) }
         DeciderNet.cancel(id)
     }
     fn start_stream(config: fall.core.AgentConfig, messages: Vec<fall.core.ModelMessage>, use_planner: bool) -> u64 fails { fall.core.ModelError } {
