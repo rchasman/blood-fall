@@ -193,23 +193,70 @@ priv fn local_asr_close(move engine: LocalAsrEngine) needs { MetalSystem } {
 }
 
 priv fn local_asr_run(mut engine: LocalAsrEngine, pcm: Vec<f32>, prompt: str) -> Result<str, i32> needs { LocalAsrSystem, std.Unsafe } {
+    let (text, tokens) = local_asr_run_with_draft(mut engine, pcm, prompt, [])?
+    std.mem.volatile_zero_slice(mut tokens)
+    .Ok(move text)
+}
+
+priv fn local_asr_run_with_draft(mut engine: LocalAsrEngine, pcm: Vec<f32>, prompt: str, draft: [u32]) -> Result<(str, Vec<u32>), i32> needs { LocalAsrSystem, std.Unsafe } {
+    if transcribe_is_aborted(local_asr_abort_id(engine)) { return .Err(TRANSCRIBE_ERR_ABORTED) }
+    if !fall.core.audio_is_audible(pcm.view_of()) { return .Ok(("", [])) }
+    let lifted = fall.core.audio_lift_quiet(pcm.view_of())
+    defer std.mem.volatile_zero_slice(mut lifted)
+    if !lifted.is_empty() { return local_asr_infer(mut engine, lifted, prompt, draft) }
+    local_asr_infer(mut engine, pcm, prompt, draft)
+}
+
+priv fn local_asr_infer(mut engine: LocalAsrEngine, pcm: Vec<f32>, prompt: str, draft: [u32]) -> Result<(str, Vec<u32>), i32> needs { LocalAsrSystem, std.Unsafe } {
     match move engine {
         .Qwen3(qwen) => {
             let language = qwen.language.clone()
-            let result = qwen.run(pcm, language, prompt)
+            let result = qwen.run_with_draft(pcm, language, prompt, draft)
             engine = .Qwen3(move qwen)
             result
         },
         .WhisperLite(whisper) => {
             let result = whisper.run(pcm)
             engine = .WhisperLite(move whisper)
-            result
+            .Ok((result?, []))
         },
         .TinyAsr(tiny) => {
             let result = tiny.run(pcm)
             engine = .TinyAsr(move tiny)
-            result
+            .Ok((result?, []))
         },
+    }
+}
+
+priv fn local_asr_tag_and_lang(engine: LocalAsrEngine) -> (u8, str) {
+    match engine {
+        .Qwen3(qwen) => (1, qwen.language.clone()),
+        .WhisperLite(_) => (2, ""),
+        .TinyAsr(_) => (3, ""),
+    }
+}
+
+priv fn local_asr_residency_active(engine: LocalAsrEngine) -> bool {
+    match engine {
+        .Qwen3(qwen) => qwen.residency_active(),
+        .WhisperLite(whisper) => whisper.residency_active(),
+        .TinyAsr(tiny) => tiny.residency_active(),
+    }
+}
+
+priv fn local_asr_suspend_residency(mut engine: LocalAsrEngine) needs { MetalSystem } {
+    match move engine {
+        .Qwen3(qwen) => { qwen.suspend_residency(); engine = .Qwen3(move qwen) },
+        .WhisperLite(whisper) => { whisper.suspend_residency(); engine = .WhisperLite(move whisper) },
+        .TinyAsr(tiny) => { tiny.suspend_residency(); engine = .TinyAsr(move tiny) },
+    }
+}
+
+priv fn local_asr_resume_residency(mut engine: LocalAsrEngine) needs { MetalSystem } {
+    match move engine {
+        .Qwen3(qwen) => { qwen.resume_residency(); engine = .Qwen3(move qwen) },
+        .WhisperLite(whisper) => { whisper.resume_residency(); engine = .WhisperLite(move whisper) },
+        .TinyAsr(tiny) => { tiny.resume_residency(); engine = .TinyAsr(move tiny) },
     }
 }
 
@@ -233,12 +280,42 @@ priv fn local_asr_purge(mut engine: LocalAsrEngine) -> bool needs { MetalSystem 
     }
 }
 
-priv fn asr_decode(mut engine: LocalAsrEngine, mut job: fall.core.AsrJob) -> fall.core.AsrResult needs { LocalAsrSystem, std.Unsafe, std.sys.Clock } {
+priv fn asr_decode(mut engine: LocalAsrEngine, mut memo: fall.core.AsrMemo, mut job: fall.core.AsrJob) -> fall.core.AsrResult needs { LocalAsrSystem, std.Unsafe, std.sys.Clock } {
     if std.sys.Clock.now() / 1_000_000 > job.deadline_ms { return fall.core.AsrResult { status: TRANSCRIBE_ERR_ABORTED, aborted: true } }
+    let (tag, lang) = local_asr_tag_and_lang(engine)
+    if memo.lookup_exact(job.pcm.view_of(), job.prompt, lang, job.privacy_epoch, tag) is .Some(text) {
+        if !job.is_partial { memo.purge() }
+        return fall.core.AsrResult { text }
+    }
+    let draft = if tag == 1 { memo.lookup_draft(job.pcm.view_of(), job.prompt, lang, job.privacy_epoch, tag) } else { [] }
+    defer std.mem.volatile_zero_slice(mut draft)
+    let raw_for_memo = if job.is_partial { job.pcm.clone() } else { [] }
+    defer std.mem.volatile_zero_slice(mut raw_for_memo)
     if job.pcm.len() >= 1000 { let _ = fall.core.declick(mut job.pcm, 16_000, .Gentle) }
-    match local_asr_run(mut engine, job.pcm, job.prompt) {
-        .Ok(text) => fall.core.AsrResult { text },
+    match local_asr_run_with_draft(mut engine, job.pcm, job.prompt, draft.view_of()) {
+        .Ok((text, tokens)) => {
+            if job.is_partial {
+                memo.store(raw_for_memo.view_of(), job.prompt, lang, job.privacy_epoch, tag, text, tokens.view_of())
+            } else { memo.purge() }
+            std.mem.volatile_zero_slice(mut tokens)
+            fall.core.AsrResult { text }
+        },
         .Err(status) => fall.core.AsrResult { status, aborted: status == TRANSCRIBE_ERR_ABORTED },
+    }
+}
+
+priv const ASR_IDLE_SUSPEND_SECS: u64 = 120
+
+// Recheck the queue after suspension. Once inactive, only a signal or closure wakes us.
+priv fn asr_wait_idle(mut engine: LocalAsrEngine, wake: std.sync.Channel<bool>, timeout_ns: u64) -> bool needs { MetalSystem } {
+    if !local_asr_residency_active(engine) { return wake.recv() ?? false }
+    match wake.recv_timeout(timeout_ns) {
+        .Ok(_) => true,
+        .Err(.Closed) => false,
+        .Err(.Timeout) => {
+            ObjcRt.open().with_pool() { local_asr_suspend_residency(mut engine) }
+            true
+        },
     }
 }
 
@@ -263,6 +340,8 @@ priv fn asr_loop(wake: std.sync.Channel<bool>) needs { LocalAsrSystem, std.Unsaf
         },
     }
     defer local_asr_close(move engine)
+    let memo = fall.core.AsrMemo.new()
+    defer memo.purge()
     with_asr() { mut r =>
         if !r.q.closed { r.abort_id = local_asr_abort_id(engine); r.state = .Ready }
     }
@@ -280,6 +359,7 @@ priv fn asr_loop(wake: std.sync.Channel<bool>) needs { LocalAsrSystem, std.Unsaf
         }
         if purge is .Some(epoch) {
             // Drain outside the queue lock. The claimed epoch still blocks dispatch.
+            memo.purge()
             let ok = rt.with_pool() { local_asr_purge(mut engine) }
             with_asr() { mut r =>
                 if !ok {
@@ -296,17 +376,18 @@ priv fn asr_loop(wake: std.sync.Channel<bool>) needs { LocalAsrSystem, std.Unsaf
         }
         if closed { break }
         if move next is .Some(job) {
-            let result = rt.with_pool() { asr_decode(mut engine, mut job) }
+            let result = rt.with_pool() {
+                local_asr_resume_residency(mut engine)
+                asr_decode(mut engine, mut memo, mut job)
+            }
             result.privacy_epoch = job.privacy_epoch
             with_asr() { mut r => r.q.finish(job.ticket, result) }
-        } else {
-            let _ = wake.recv() ?? {
-                with_asr() { mut r =>
-                    r.abort_id = 0
-                    if !r.q.closed { r.state = .Failed }
-                }
-                break
+        } else if !asr_wait_idle(mut engine, wake, ASR_IDLE_SUSPEND_SECS * 1_000_000_000) {
+            with_asr() { mut r =>
+                r.abort_id = 0
+                if !r.q.closed { r.state = .Failed }
             }
+            break
         }
     }
 }
