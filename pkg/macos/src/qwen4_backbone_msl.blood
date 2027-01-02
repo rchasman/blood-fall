@@ -1,9 +1,8 @@
 namespace fall.macos
 
 priv fn qwen4_backbone_msl() -> str {
-    r#"
-#include <metal_stdlib>
-using namespace metal;
+    let ops = metal_moe_msl()
+    let kernels = r#"
 
 inline float sigmoid4(float x) { return 1.0f / (1.0f + precise::exp(-x)); }
 inline float silu4(float x) { return x * sigmoid4(x); }
@@ -100,11 +99,8 @@ inline uint high_pair(device const K5 &w, uint l) { return w.high[l%8]>>(2*(l/8)
 
 template<typename Block> inline void unpack_pair(device const Block &b, uint lane, uint g, uint2 shift,
     thread float4 &low, thread float4 &high) {
-    uint4 h=b.header;
-    float2 dm=float2(as_type<half2>(h.x));
-    uint2 a=uint2(h.y)>>shift, m=uint2(h.z)>>shift, z=uint2(h.w)>>shift;
-    float2 scale=dm.x*float2(g<2 ? a&63u : (z&15u)|((a&192u)>>2));
-    float2 bias=dm.y*float2(g<2 ? m&63u : ((z>>4)&15u)|((m&192u)>>2));
+    KHeader h = k_header(b.header, g, shift);
+    float2 scale = h.dm.x*h.sc, bias = h.dm.y*h.mn;
     uint pair=high_pair(b,lane), bits=b.q[lane];
     uint lo=(bits&0x0f0f0f0fu)|((pair&0x01010101u)<<4);
     uint hi=((bits>>4)&0x0f0f0f0fu)|((pair&0x02020202u)<<3);
@@ -280,11 +276,6 @@ kernel void embed(device const Q8 *table [[buffer(0)]], device const uint *ids [
     uint i=g.x%512;
     res[g.y*2048+g.x]=(ids[g.y]&0x80000000u) ? vision[(ids[g.y]&0x7fffffffu)*512+i] : read4(table,ids[g.y]*512+i);
 }
-inline float norm2(device const float *x, uint d, uint lane) {
-    float sum=0;
-    for (uint i=lane;i<d;i+=32) sum+=x[i]*x[i];
-    return simd_sum(sum);
-}
 // Keep eight values live per thread across the RMS reduction, including
 // during decode where there are only four independent stream groups.
 kernel void grouped(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]], device float *y [[buffer(2)]],
@@ -352,13 +343,11 @@ kernel void prepare(device const float *conv [[buffer(0)]], device const float *
     uint h=tg.x,t=tg.y,base=(t*16+h%16)*128;
     if(h<16) {
         device const float *x=conv+t*8192+h*128;
-        float qi=rsqrt(norm2(x,128,l)+1e-6f)*rsqrt(128.0f), ki=rsqrt(norm2(x+2048,128,l)+1e-6f);
-        for(uint i=l;i<128;i+=32) { q[base+i]=x[i]*qi; k[base+i]=x[2048+i]*ki; }
+        normalize_qk(x,x+2048,q+base,k+base,128,l);
     }
     if(!l) {
-        float dt=ba[t*64+h+32]+bias[h], tail=precise::exp(-abs(dt));
-        float sp=max(dt,0.0f)+(tail<1e-4f?tail:precise::log(1+tail));
-        rates[t*32+h]=float2(precise::exp(a[h]*sp),sigmoid4(ba[t*64+h]));
+        float dt=ba[t*64+h+32]+bias[h];
+        rates[t*32+h]=float2(gdn_decay(a[h],dt),sigmoid4(ba[t*64+h]));
     }
 }
 kernel void delta(device float4 *state [[buffer(0)]], device const float4 *q [[buffer(1)]], device const float4 *k [[buffer(2)]],
@@ -380,7 +369,7 @@ kernel void delta(device float4 *state [[buffer(0)]], device const float4 *q [[b
 kernel void z_norm(device float *y [[buffer(0)]], device const float *z [[buffer(1)]], device const float *w [[buffer(2)]],
     constant uint &use_silu [[buffer(3)]], uint h [[threadgroup_position_in_grid]], uint l [[thread_index_in_simdgroup]]) {
     y+=h*128; z+=(h/32)*12288+8192+(h%32)*128;
-    float inv=rsqrt(norm2(y,128,l)/128.0f+1e-6f);
+    float inv=inv_rms(y,128,l,1e-6f);
     for(uint i=l;i<128;i+=32) y[i]=y[i]*inv*w[i]*(use_silu ? silu4(z[i]) : sigmoid4(z[i]));
 }
 
@@ -392,7 +381,7 @@ kernel void rope(device const float *packed [[buffer(0)]], device const float *k
     uint t=tg.y, h=query?tg.x:tg.x-16, base=(t*(query?16:2)+h)*256;
     device const float *x=query?packed+2*base:k+base, *w=query?qn:kn;
     device float *dst=query?q+base:keys+committed*512+base;
-    float inv=rsqrt(norm2(x,256,l)/256.0f+1e-6f);
+    float inv=inv_rms(x,256,l,1e-6f);
     // 32 interleaved pairs: 11 time, 11 height, 10 width.
     float angle=float(pos[3*t+l%3])*pow(1e7f,-float(l)/32.0f);
     float c,s=precise::sincos(angle,c);
@@ -404,115 +393,34 @@ kernel void rope(device const float *packed [[buffer(0)]], device const float *k
     }
 }
 
-// Eight independent online softmax scans, merged in the common peak frame.
-struct QwenScan {
-    float peaks[8], totals[8];
-    float4 values[8*64];
-};
-static inline float3 scan256(device const float4 *q, device const float4 *keys,
-    device const float4 *vals, uint kv, uint heads, uint begin, uint end,
-    threadgroup QwenScan &s, uint tid, uint lane, uint sg) {
-    float4 q0 = q[lane], q1 = q[lane+32], a = 0, b = 0;
-    float peak = -1.0e30f, total = 0;
-    for (uint t = begin+sg; t < end; t += 8) {
-        ulong i = (ulong(t)*heads+kv)*64+lane;
-        float score = simd_sum(dot(q0,float4(keys[i])) + dot(q1,float4(keys[i+32])))/16.0f;
-        float next = max(peak,score);
-        float old = precise::exp(peak-next), prob = precise::exp(score-next);
-        total = total*old + prob;
-        a = a*old + prob*float4(vals[i]);
-        b = b*old + prob*float4(vals[i+32]);
-        peak = next;
-    }
-    if (!lane) { s.peaks[sg] = peak; s.totals[sg] = total; }
-    s.values[sg*64+lane] = a;
-    s.values[sg*64+lane+32] = b;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float high = simd_max(lane < 8 ? s.peaks[lane] : -1.0e30f);
-    float scale = lane < 8 && s.totals[lane] > 0 ? precise::exp(s.peaks[lane]-high) : 0;
-    float denom = simd_sum(lane < 8 ? s.totals[lane]*scale : 0.0f);
-    float out = 0;
-    #pragma clang loop unroll(full)
-    for (uint r = 0; r < 8; ++r) out += s.values[r*64+tid/4][tid%4]*simd_broadcast(scale,r);
-    return float3(high,denom,out);
-}
 kernel void attend(device const float4 *q [[buffer(0)]],
     device const float *gate [[buffer(1)]], device const float4 *keys [[buffer(2)]],
     device const float4 *vals [[buffer(3)]], device float *y [[buffer(4)]],
     constant uint &committed [[buffer(5)]], uint2 tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
-    threadgroup QwenScan s;
+    threadgroup MoeScan s;
     uint h = tg.y*16+tg.x, kv = tg.x/(16/2);
     float3 v = scan256(q+h*64,keys,vals,kv,2,0,committed+tg.y+1,s,tid,lane,sg);
     uint i = h*256+tid;
     y[i] = v.z/v.y*sigmoid4(gate[i]);
 }
-// Each SIMD group contributes its eight best experts. Only these 64
-// candidates can affect the global result. Lower ID breaks every tie.
 kernel void route(device const float *logits [[buffer(0)]],
     device uint *ids [[buffer(1)]], device float *probs [[buffer(2)]],
     uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float scores[64];
     threadgroup uint experts[64];
-    ids+=8*t; probs+=8*t;
-    float z = logits[t*256+tid];
-    if ((as_type<uint>(z) & 0x7f800000u) == 0x7f800000u) z = -FLT_MAX;
-    uint id = tid;
-    #pragma clang loop unroll(full)
-    for (uint r = 0; r < 8; ++r) {
-        float peak = simd_max(z);
-        uint best = simd_min(z == peak ? id : UINT_MAX);
-        if (!lane) { scores[sg*8+r] = peak; experts[sg*8+r] = best; }
-        if (id == best) { z = -FLT_MAX; id = UINT_MAX; }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (!sg) {
-        float a = scores[lane], b = scores[32+lane];
-        uint ia = experts[lane], ib = experts[32+lane];
-        float first = 0, chosen = 0;
-        uint index = 0;
-        #pragma clang loop unroll(full)
-        for (uint r = 0; r < 8; ++r) {
-            float peak = simd_max(max(a,b));
-            uint best = simd_min(min(a == peak ? ia : UINT_MAX, b == peak ? ib : UINT_MAX));
-            if (!r) first = peak;
-            if (lane == r) { chosen = peak; index = best; }
-            if (ia == best) { a = -FLT_MAX; ia = UINT_MAX; }
-            if (ib == best) { b = -FLT_MAX; ib = UINT_MAX; }
-        }
-        float prob = lane < 8 ? precise::exp(chosen-first) : 0.0f;
-        float total = 0;
-        #pragma clang loop unroll(full)
-        for (uint r = 0; r < 8; ++r) total += simd_broadcast(prob, r);
-        if (lane < 8) { ids[lane] = index; probs[lane] = prob/total; }
-    }
+    top8_256(logits[t*256+tid],ids+8*t,probs+8*t,scores,experts,tid,lane,sg);
 }
 
-// One 256-thread group. Scan both route and tile counts so each expert
-// owns two disjoint ranges. The second pass preserves input rank order.
 kernel void group_routes(device const uint *ids [[buffer(0)]],
     device uint *perm [[buffer(1)]], device uint4 *tiles [[buffer(2)]],
     constant uint &routes [[buffer(3)]], uint e [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup uint local[2048];
     threadgroup uint2 totals[8];
-    for (uint i = e; i < routes; i += 256) local[i] = ids[i];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint n = 0;
-    for (uint i = 0; i < routes; ++i) n += local[i] == e;
-    uint2 mine = uint2(n,(n+7)/8);
-    uint2 at = simd_prefix_exclusive_sum(mine);
-    if (lane == 31) totals[sg] = at+mine;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint2 block = lane < 8 ? totals[lane] : uint2(0);
-    uint2 prefix = simd_prefix_exclusive_sum(block);
-    at += simd_broadcast(prefix,sg);
-    uint used = simd_broadcast(prefix.y,8);
-    uint dst = at.x;
-    if (n) for (uint i = 0; i < routes; ++i) if (local[i] == e) perm[dst++] = i;
-    for (uint j = 0; j < mine.y; ++j) tiles[1+at.y+j] = uint4(e,at.x+8*j,min(8u,n-8*j),0);
+    uint used = group_tiles(ids,perm,tiles+1,routes,local,totals,e,lane,sg);
     if (!e) tiles[0] = uint4(used,0,0,0);
 }
 kernel void reduce_moe(device const float *down [[buffer(0)]], device const float *prob [[buffer(1)]], device const float *shared [[buffer(2)]],
@@ -522,22 +430,6 @@ kernel void reduce_moe(device const float *down [[buffer(0)]], device const floa
     for(uint j=0;j<8;++j) sum+=down[(t*8+j)*2048+g.x]*prob[t*8+j];
     out[i]=sum+sigmoid4(router[t])*shared[i];
 }
-
-static inline ulong venus_key(float z, uint id) {
-    uint u = as_type<uint>(z);
-    if ((u & 0x7f800000u) == 0x7f800000u) return ULONG_MAX;
-    if ((u << 1) == 0) u = 0;
-    uint o = u ^ (uint(int(u) >> 31) | 0x80000000u);
-    return (ulong(o) << 32) | ulong(~id);
-}
-
-// Reduce the two words separately: SIMD max only needs 32-bit integers.
-static inline ulong venus_max_key(ulong key) {
-    uint hi = simd_max(uint(key >> 32));
-    return (ulong(hi) << 32) | simd_max(uint(key >> 32) == hi ? uint(key) : 0u);
-}
-
-static inline uint venus_winner(ulong key) { return key == ULONG_MAX ? UINT_MAX : ~uint(key); }
 
 // The projection emits the usual device logits for optional inspection and
 // one ordered (logit, inverse ID) key per threadgroup. No host logits copy.
@@ -551,12 +443,12 @@ kernel void greedy(device const Q8 *w [[buffer(0)]], device const float4 *x [[bu
         float acc=0;
         for (uint i=lane;i<512;i+=32) acc+=dot(read4(w,row*512+i),x[i]);
         float sum=simd_sum(acc);
-        if (!lane) { logits[row]=sum; winner=max(winner,venus_key(sum,row)); }
+        if (!lane) { logits[row]=sum; winner=max(winner,moe_key(sum,row)); }
     }
     if (!lane) keys[sg]=winner;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (!sg) {
-        ulong key=venus_max_key(lane<8 ? keys[lane] : 0ul);
+        ulong key=moe_max_key(lane<8 ? keys[lane] : 0ul);
         if (!lane) parts[group]=key;
     }
 }
@@ -564,8 +456,9 @@ kernel void best(device const ulong *parts [[buffer(0)]], device uint *result [[
     uint lane [[thread_index_in_simdgroup]]) {
     ulong winner=0;
     for (uint i=lane;i<256;i+=32) winner=max(winner,parts[i]);
-    ulong key=venus_max_key(winner);
-    if (!lane) result[0]=venus_winner(key);
+    ulong key=moe_max_key(winner);
+    if (!lane) result[0]=moe_winner(key);
 }
 "#
+    "$ops$kernels"
 }
