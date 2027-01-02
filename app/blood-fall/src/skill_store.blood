@@ -1,0 +1,162 @@
+namespace fall.app
+
+// A character device has no useful file length. Bound each read and reject
+// short EOF rather than falling back to an identifier derived from user data.
+priv fn skill_random_hex(size: u64) -> Option<str> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open("/dev/urandom", .ReadNonBlockNoFollow) ?? return .None
+    defer std.sys.Fs.close(move fd) ?? ()
+    let bytes = std.bytes.Bytes.new()
+    let left = size
+    while left > 0 {
+        let count = std.sys.Fs.read_some_max(fd, mut bytes, left) ?? return .None
+        if count == 0 || count > left { return .None }
+        left -= count
+    }
+    .Some(std.enc.hex_str(bytes.view_of()))
+}
+
+pub fn generate_run_cache_key() -> str needs { std.sys.Fs } {
+    let nonce = skill_random_hex(16) ?? return ""
+    "bf-run-$nonce"
+}
+
+priv const SKILL_STORE_MAX: u64 = 65_536
+priv const SKILL_BACKUPS: u64 = 8
+
+// Reserve one sibling lock across atomic replacements of both files. In
+// particular, two first launches must not publish different installation keys.
+priv fn skill_store_prepare(dir: str) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() { return false }
+    std.sys.Fs.make_dir_all(dir) ?? return false
+    let info = std.sys.Fs.lstat(dir) ?? return false
+    info.kind == .Dir && (info.mode & 0o022) == 0
+}
+
+priv fn skill_store_key_load_or_create(dir: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if !skill_store_prepare(dir) { return .None }
+    let lock = std.sys.Fs.lock_path("$dir/skill_memory.json") ?? return .None
+    defer std.sys.Fs.Lock.release(move lock)
+    skill_key_unlocked(dir, true)
+}
+
+// Caller holds the library lock. Late updates must never mint a replacement key.
+priv fn skill_key_unlocked(dir: str, create: bool) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let path = "$dir/skill_key.hex"
+    let fd = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch {
+        e => {
+            if !create || e.kind != .NotFound { return .None }
+            let hex = skill_random_hex(32)?
+            if !skill_remove("$dir/skill_memory.json") { return .None }
+            write_private(path, hex) ?? return .None
+            return .Some(std.enc.hex_decode_vec(hex) ?? return .None)
+        },
+    }
+    defer std.sys.Fs.close(move fd) ?? ()
+    let info = std.sys.Fs.stat_fd(fd) ?? return .None
+    if info.kind != .File || info.len != 64 || (info.mode & 0o777) != 0o600 { return .None }
+    let bytes = std.sys.Fs.read_exact_at(fd, 0, 64) ?? return .None
+    let hex = std.text.from_utf8_slice(bytes.view_of()) ?? return .None
+    let key = std.enc.hex_decode_vec(hex) ?? return .None
+    if key.len() != 32 || std.enc.hex_str(key) != hex { return .None }
+    .Some(move key)
+}
+
+// None means the path could not safely be read or quarantined. Never overwrite
+// that path during an update. Missing and quarantined files start empty.
+priv fn skill_store_read(path: str) -> Option<fall.core.SkillLibrary> needs { std.sys.Fs, std.os.Libc } {
+    let fd = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch {
+        e => {
+            if e.kind == .NotFound { return .Some(fall.core.SkillLibrary {}) }
+            return .None
+        },
+    }
+    defer std.sys.Fs.close(move fd) ?? ()
+    let info = std.sys.Fs.stat_fd(fd) ?? return .None
+    if info.kind != .File { return .None }
+    // Repair the opened inode, not a path that might now refer elsewhere. This
+    // also protects malformed and oversized files before moving them aside.
+    if (info.mode & 0o777) != 0o600 {
+        if std.sys.Fs.native_fd(fd).is_none() { return .None }
+        std.os.fchmod(fd.borrow().raw_fd(), 0o600) ?? return .None
+    }
+    if info.len <= SKILL_STORE_MAX {
+        let bytes = std.sys.Fs.read_exact_at(fd, 0, info.len) ?? return .None
+        let extra = std.bytes.Bytes.new()
+        if (std.sys.Fs.read_at(fd, info.len, 1, mut extra) ?? return .None) != 0 { return .None }
+        if (try std.text.from_utf8_slice(bytes.view_of())) is .Ok(text) {
+            if fall.core.skill_library_decode(text) is .Ok(lib) { return .Some(move lib) }
+        }
+    }
+    let slot = 0u64
+    while slot < SKILL_BACKUPS && (std.sys.Fs.exists("${path}.corrupt.$slot") ?? return .None) { slot += 1 }
+    if slot == SKILL_BACKUPS {
+        for i in 1..SKILL_BACKUPS {
+            std.sys.Fs.rename("${path}.corrupt.$i", "${path}.corrupt.${i - 1}") ?? return .None
+        }
+        slot -= 1
+    }
+    std.sys.Fs.rename(path, "${path}.corrupt.$slot") ?? return .None
+    .Some(fall.core.SkillLibrary {})
+}
+
+priv fn skill_store_load(dir: str) -> fall.core.SkillLibrary needs { std.sys.Fs, std.os.Libc } {
+    let empty = fall.core.SkillLibrary {}
+    if dir.is_empty() || !(std.sys.Fs.exists(dir) ?? false) || !skill_store_prepare(dir) { return empty }
+    let path = "$dir/skill_memory.json"
+    let lock = std.sys.Fs.lock_path(path) ?? return empty
+    defer std.sys.Fs.Lock.release(move lock)
+    skill_store_read(path) ?? empty
+}
+
+priv enum SkillUpdate {
+    Learn(fall.core.SkillRecord)
+    Quarantine(fall.core.SkillKey)
+}
+
+// All writers, including clear, use this same sibling lock. Always recheck the
+// install generation and merge into the current file, never a caller snapshot.
+priv fn skill_store_update(dir: str, key: [u8], update: SkillUpdate, now_ms: u64) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if key.len() != 32 || !skill_store_prepare(dir) { return false }
+    let path = "$dir/skill_memory.json"
+    let lock = std.sys.Fs.lock_path(path) ?? return false
+    defer std.sys.Fs.Lock.release(move lock)
+    let current = skill_key_unlocked(dir, false) ?? return false
+    if !std.crypto.ct_eq(current, key) { return false }
+    let lib = skill_store_read(path) ?? return false
+    match update {
+        .Learn(win) => lib.record_win(win, .Some(now_ms)),
+        .Quarantine(skill_key) => lib.quarantine(skill_key, now_ms),
+    }
+    let .Ok(json) = fall.core.skill_library_encode(lib) else { return false }
+    write_private(path, json) ?? return false
+    true
+}
+
+priv fn skill_store_learn(dir: str, key: [u8], win: fall.core.SkillRecord, now_ms: u64) -> bool needs { std.sys.Fs, std.os.Libc } {
+    skill_store_update(dir, key, .Learn(win.clone()), now_ms)
+}
+
+priv fn skill_store_quarantine(dir: str, key: [u8], skill_key: fall.core.SkillKey, now_ms: u64) -> bool needs { std.sys.Fs, std.os.Libc } {
+    skill_store_update(dir, key, .Quarantine(skill_key.clone()), now_ms)
+}
+
+priv fn skill_remove(path: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.remove(path)) is .Err(e) { return e.kind == .NotFound }
+    true
+}
+
+pub fn skill_store_clear(dir: str) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() { return false }
+    if !(std.sys.Fs.exists(dir) ?? return false) { return true }
+    if !skill_store_prepare(dir) { return false }
+    let path = "$dir/skill_memory.json"
+    let lock = std.sys.Fs.lock_path(path) ?? return false
+    defer std.sys.Fs.Lock.release(move lock)
+    let removed = skill_remove("$dir/skill_key.hex")
+    if !skill_remove(path) { removed = false }
+    if !skill_remove("${path}.corrupt") { removed = false }
+    for i in 0..SKILL_BACKUPS {
+        if !skill_remove("${path}.corrupt.$i") { removed = false }
+    }
+    removed
+}
