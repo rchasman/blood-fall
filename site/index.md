@@ -18,6 +18,16 @@ Use local speech recognition and an on-device planner for offline work after set
 4. Click the BloodFall menu bar icon and choose **Voice Models…** to download a local voice model (Standard, Lite or Tiny).
 5. Choose **Brain > Configure Brain…** to set up a provider. Press **⌘⇧Space** to speak or type.
 
+### Install with Homebrew
+
+The Homebrew cask installs both `BloodFall.app` and the `blood-fall` CLI.
+
+```sh
+brew install --cask rchasman/tap/bloodfall
+```
+
+Open `BloodFall.app` and follow steps 3 to 5 above.
+
 ### Build from source
 
 On an Apple Silicon Mac running macOS 15 or later, install Xcode Command Line Tools and Blood first.

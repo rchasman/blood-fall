@@ -267,7 +267,17 @@ blood-fall eval --live-omlx
 4. Click the BloodFall menu bar icon and choose **Voice Models…** to download a local voice model (Standard, Lite or Tiny).
 5. Choose **Brain > Configure Brain…** to set up a provider. Press **⌘⇧Space** to speak or type.
 
-### Option 2: Build from Source
+### Option 2: Install with Homebrew
+
+The Homebrew cask installs both `BloodFall.app` and the `blood-fall` CLI.
+
+```sh
+brew install --cask rchasman/tap/bloodfall
+```
+
+Open `BloodFall.app` and follow steps 3 to 5 above.
+
+### Option 3: Build from Source
 
 Use an Apple Silicon Mac with macOS 15.0+, Xcode Command Line Tools (Apple Clang 17+) and Blood 0.0.30. For local vision with oMLX, start the server with a vision model.
 
