@@ -872,10 +872,10 @@ function initPage(messages = {}) {
       {
         zone: 'intelligence',
         pillar: 'II · INTELLIGENCE // ROUTING',
-        stat: '33.8 ns reflex · ~300 ms Jev · DoRoute / DoAlign',
+        stat: 'Pure Blood ControlLaw · 60 Hz · 0.88 - 15.2 µs/tick',
         title: 'Fast router & live servo',
-        desc: 'Matches the execution tier to the budget: Jev System-One classifies .Work, .Live, and .Reflex regimes, SurfaceMode tracks app vs live canvas, and the closed-loop do controller steers real-time canvases.',
-        files: ['pkg/core/src/reflex.blood', 'pkg/core/src/regime.blood', 'pkg/core/src/agent_do.blood', 'pkg/core/src/do_route.blood'],
+        desc: 'The router hands live canvases to five strongly typed, deterministic solvers: GridPath, BounceAim, Intercept, ColumnDrop and PotentialField. TagSource (Colors/Track/Like/Mover) binds targets, Drive + AxisPlant calibrate online and a typed WakeRule hands control back. All capability-free (caps: []).',
+        files: ['pkg/core/src/regime.blood', 'pkg/core/src/agent_law.blood', 'pkg/core/src/control_law.blood', 'pkg/sim/src/sim_control_law.blood'],
       },
       {
         zone: 'intelligence',
@@ -898,8 +898,8 @@ function initPage(messages = {}) {
         pillar: 'II · INTELLIGENCE // JUDGEMENT',
         stat: '132.5 tok/s Pure Blood 35B · 211 ms --local turn · or Hybrid / BYOB',
         title: 'Local Metal brain & planners',
-        desc: 'Runs 100% offline inside a default-deny Seatbelt sandbox on our Pure Blood Metal 35B MoE engine (12/12 interleaved wins over llama-bench, 127.6 tok/s at 4K Split-KV, physical GPU zeroing on private apps), or via oMLX/Ollama/Claude/Gemini/GPT.',
-        files: ['pkg/macos/src/hybrid_moe_backbone.blood', 'pkg/macos/src/local_omni_model.blood', 'pkg/core/src/agent_turn.blood', 'pkg/core/src/trigger.blood'],
+        desc: 'Run the 35B MoE offline or pick SkyCUA-27B on Apple M5 Max. Pure Blood Metal 4.1 NAX Mixed INT8 (128x64, 4 simdgroups) uses 26.5 GB (-46% vs FP16). The 524k → 1.06M px cascade hit a 2.23 s Web E2E median. The single-prefill KV+GDN writer typed “hello” in 2.86 s. A sandboxed zero-pass repoint took 5.86 ms.',
+        files: ['pkg/macos/src/hybrid_moe_backbone.blood', 'pkg/macos/src/local_omni_model.blood', 'pkg/macos/src/skycua_model.blood', 'pkg/macos/src/skycua_backbone_metal.blood', 'pkg/core/src/agent_turn.blood', 'pkg/core/src/trigger.blood'],
       },
       {
         zone: 'abilities',
