@@ -26,7 +26,13 @@ Run `blood-fall connect all --dry-run` to preview client changes. Run `blood-fal
 
 ## Verified Benchmarks
 
-Bloodfall ranked #1 on Realtime-Bench 1.5 with 66.7% Pass@1 (30/45 across three runs), 100% Work, 93.3% Web and 53.3% Pass^3. On an Apple M5 Max, local Pure Blood Metal measurements include 132.5 tok/s on a 35B MoE backbone (12/12 interleaved wins vs. `llama-bench` with zero external server), 19.7 ms Metal 4 27-layer vision (35.9 TFLOPS), 211 ms offline `--local` multimodal turns, 6.1x real-time 24 kHz neural speech, 36 ms screen capture, 41.6 ms warm Qwen3-ASR transcription, a 33.8 ns reflex match, an 88 µs Metal HUD update, and 2,515 native tests.
+Bloodfall ranked #1 on Realtime-Bench 1.5 with 66.7% Pass@1 (30/45 across three runs), 100% Work, 93.3% Web and 53.3% Pass^3. On an Apple M5 Max, local Pure Blood Metal measurements include 132.5 tok/s on a 35B MoE backbone (12/12 interleaved wins vs. `llama-bench` with zero external server), 19.7 ms Metal 4 27-layer vision (35.9 TFLOPS), 211 ms offline `--local` multimodal turns, 6.1x real-time 24 kHz neural speech, 36 ms screen capture, 41.6 ms warm Qwen3-ASR transcription, a 33.8 ns reflex match and an 88 µs Metal HUD update.
+
+- [Pure Blood SkyCUA-27B](https://github.com/rchasman/blood-fall/pull/150) on Apple M5 Max: Metal 4.1 NAX Mixed INT8 (`128x64`, 4 simdgroups), 26.5 GB Metal allocation (-46% vs FP16). The adaptive cascade (524k → 1.06M px on uncertainty) hit a 2.23 s Web E2E median. The single-prefill local KV+GDN writer typed “hello” in 2.86 s. A [sandboxed zero-pass control repoint](https://github.com/rchasman/blood-fall/pull/156) took 5.86 ms.
+- Pure Blood `ControlLaw` at 60 Hz: five strongly typed, deterministic solvers (`GridPath`, `BounceAim`, `Intercept`, `ColumnDrop`, `PotentialField`) clocked 0.88 - 15.2 µs/tick (release medians, [#162](https://github.com/rchasman/blood-fall/pull/162) and [#174](https://github.com/rchasman/blood-fall/pull/174)). `TagSource` (`Colors`/`Track`/`Like`/`Mover`) binds targets, `Drive` + `AxisPlant` calibrate online and a typed `WakeRule` hands control back. All capability-free (`caps: []`).
+- Local voice: Silero VAD v6.2 with Pure Blood `CodeVad` fallback + MusicGate
+
+3,000+ native tests · 24/24 eval sims
 
 ## Supported Languages (30)
 

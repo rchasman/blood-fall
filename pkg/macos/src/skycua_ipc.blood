@@ -1,0 +1,551 @@
+namespace fall.macos
+
+// One private socket, one outstanding request. The child owns all Metal and
+// ImageIO capabilities. The parent thread only needs bounded socket I/O.
+pub const SKYCUA_BUILD_INT8: str = "skycua-v5-int8"
+pub const SKYCUA_BUILD_FP16: str = "skycua-v5-fp16"
+pub const SKYCUA_BUILD: str = SKYCUA_BUILD_INT8
+
+pub fn skycua_is_build(build: str) -> bool { build == SKYCUA_BUILD_INT8 || build == SKYCUA_BUILD_FP16 }
+
+priv fn skycua_precision(value: str) -> Result<bool,str> {
+    match value {
+        "" | "int8" => .Ok(true),
+        "fp16" => .Ok(false),
+        _ => .Err("Invalid BLOODFALL_SKYCUA_PRECISION: expected int8 or fp16"),
+    }
+}
+
+priv fn skycua_configured_precision() -> Result<bool,str> needs { std.sys.Env } {
+    skycua_precision(std.sys.Env.var("BLOODFALL_SKYCUA_PRECISION") ?? "")
+}
+
+priv fn skycua_worker_build(int8: bool) -> str { if int8 { SKYCUA_BUILD_INT8 } else { SKYCUA_BUILD_FP16 } }
+
+// The sandbox has a clean environment. On data frames only, bit 1 opts
+// into the cascade; control frames keep the original purge/close encoding.
+priv const SKYCUA_CASCADE_FLAG: u32 = 2
+
+priv const OP_REPOINT: u32 = 4
+priv const SKYCUA_REPOINT_MS: u64 = 1000
+priv const SKYCUA_REPOINT_IO_NS: u64 = SKYCUA_REPOINT_MS*1000000+SKYCUA_ABORT_NS
+
+priv fn skycua_direction(code: u8) -> Option<fall.core.SkyCuaRepointDir> {
+    match code { 1 => .Some(.Left), 2 => .Some(.Right), 3 => .Some(.Up), 4 => .Some(.Down), 5 => .Some(.Other), _ => .None }
+}
+
+priv const SKYCUA_MAX_JPEG: u64 = 16777216
+
+priv const SKYCUA_FIELD_MAX: u64 = 12 + 4*(64+2*2048)
+priv const SKYCUA_TELEMETRY_MAX: u64 = 8+4*16
+
+priv fn skycua_metrics_ok(cosine: f32, progress: f32) -> bool {
+    cosine >= -1.0 && cosine <= 1.0 && progress >= 0.0 && progress <= 2.0
+}
+
+priv fn skycua_point_ok(mass: f32, entropy: f32) -> bool {
+    mass >= 0.0 && mass <= 1.0 && entropy >= 0.0 && entropy <= 1.0
+}
+
+// Length determines the point count. JPEG coordinates fit in a u32.
+priv fn skycua_encode_telemetry(t: fall.core.SkyCuaLatentTelemetry) -> Option<Vec<u8>> {
+    if t.burst.len() > 4 || !skycua_metrics_ok(t.semantic_loop_cos,t.semantic_progress) { return .None }
+    let data = Vec.with_capacity<u8>(8+16*t.burst.len())
+    data.push_u32_le(t.semantic_loop_cos.to_bits())
+    data.push_u32_le(t.semantic_progress.to_bits())
+    for point in t.burst {
+        if point.x >= 65536 || point.y >= 65536 || !skycua_point_ok(point.mass,point.spatial_entropy) { return .None }
+        data.push_u32_le(point.x.to_u32())
+        data.push_u32_le(point.y.to_u32())
+        data.push_u32_le(point.mass.to_bits())
+        data.push_u32_le(point.spatial_entropy.to_bits())
+    }
+    .Some(move data)
+}
+
+priv fn skycua_read_telemetry(data: [u8], width: u64, height: u64) -> Option<fall.core.SkyCuaLatentTelemetry> {
+    if data.len() < 8 || data.len() > SKYCUA_TELEMETRY_MAX || (data.len()-8)%16 != 0 { return .None }
+    let semantic_loop_cos = std.f32.from_bits(std.bytes.load_u32_le(data,0))
+    let semantic_progress = std.f32.from_bits(std.bytes.load_u32_le(data,4))
+    if !skycua_metrics_ok(semantic_loop_cos,semantic_progress) { return .None }
+    let burst: Vec<fall.core.SkyCuaBurstPoint> = []
+    for i in 0u64..((data.len()-8)/16) {
+        let at = 8+16*i
+        let x = std.bytes.load_u32_le(data,at).to_u64()
+        let y = std.bytes.load_u32_le(data,at+4).to_u64()
+        let mass = std.f32.from_bits(std.bytes.load_u32_le(data,at+8))
+        let spatial_entropy = std.f32.from_bits(std.bytes.load_u32_le(data,at+12))
+        if x >= width || y >= height || !skycua_point_ok(mass,spatial_entropy) { return .None }
+        burst.push(fall.core.SkyCuaBurstPoint { x, y, mass, spatial_entropy })
+    }
+    .Some(fall.core.SkyCuaLatentTelemetry { burst, semantic_loop_cos, semantic_progress })
+}
+
+// Independent little-endian binary section. Dimensions in source pixels are
+// supplied by the parent SOF parser, never by the untrusted worker.
+priv fn skycua_encode_attention(field: fall.core.SkyCuaAttention) -> Vec<u8> {
+    if field.grid.rows > 2048 || field.grid.cols > 2048 { return [] }
+    let n = field.grid.rows*field.grid.cols
+    if n > 2048 || field.top_patch >= n || field.offset_probs.len() != 64 || field.patch_probs.len() != n ||
+       (!field.distractor_probs.is_empty() && (field.distractor_probs.len() != n || !skycua_finite(field.distractor_probs))) { return [] }
+    let data: Vec<u8> = []
+    data.push_u32_le(field.grid.rows.to_u32())
+    data.push_u32_le(field.grid.cols.to_u32())
+    data.push_u32_le(field.top_patch.to_u32())
+    for p in field.offset_probs { data.push_u32_le(p.to_bits()) }
+    for p in field.patch_probs { data.push_u32_le(p.to_bits()) }
+    for p in field.distractor_probs { data.push_u32_le(p.to_bits()) }
+    move data
+}
+
+priv fn skycua_read_probs(data: [u8], start: u64, count: u64) -> Option<Vec<f32>> {
+    let out = Vec.with_capacity<f32>(count)
+    let sum = 0.0f64
+    for i in 0..count {
+        let p = std.f32.from_bits(std.bytes.load_u32_le(data,start+4*i))
+        if !p.is_finite() || p < 0.0 || p > 1.0 { return .None }
+        sum += p.to_f64()
+        out.push(p)
+    }
+    if (sum-1.0).abs() > 0.01 { return .None }
+    .Some(move out)
+}
+
+priv fn skycua_read_attention(data: [u8], width: u64, height: u64) -> Option<fall.core.SkyCuaAttention> {
+    if data.len() < 12 || width == 0 || height == 0 { return .None }
+    let rows = std.bytes.load_u32_le(data,0).to_u64()
+    let cols = std.bytes.load_u32_le(data,4).to_u64()
+    let top_patch = std.bytes.load_u32_le(data,8).to_u64()
+    let n = rows*cols
+    if n > 2048 || top_patch >= n { return .None }
+    let base = 12+4*(64+n)
+    if data.len() != base && data.len() != base+4*n { return .None }
+    let distractor_probs = if data.len() == base { [] } else { skycua_read_probs(data,base,n)? }
+    let offset_probs = skycua_read_probs(data,12,64)?
+    let patch_probs = skycua_read_probs(data,12+4*64,n)?
+    for p in patch_probs { if p > patch_probs[top_patch] { return .None } }
+    let grid = fall.core.SkyCuaGrid { rows, cols, width, height }
+    .Some(fall.core.SkyCuaAttention { grid, top_patch, offset_probs, patch_probs, distractor_probs })
+}
+
+// v5 keeps the common 12-byte (size, flags, cap) control envelope. The
+// bounded body contains epoch, domain, counts and length-prefixed byte fields.
+priv const SKYCUA_BODY_MAX: u64 = 3*SKYCUA_MAX_JPEG+65536
+
+priv fn skycua_rect_ok(r: fall.core.SkyCuaSuppressRect, w: u64, h: u64) -> bool {
+    r.x0 >= 0.0 && r.y0 >= 0.0 && r.x0 < r.x1 && r.y0 < r.y1 && r.x1 <= w.to_f32() && r.y1 <= h.to_f32()
+}
+
+priv fn skycua_put(mut data: Vec<u8>, bytes: [u8]) {
+    data.push_u32_le(bytes.len().to_u32())
+    data.push_bytes(bytes)
+}
+
+priv fn skycua_pack(msg: fall.core.ModelMessage, epoch: u64) -> Option<Vec<u8>> {
+    if msg.text.is_empty() || msg.text.len() > 16384 || msg.jpeg.is_empty() || msg.jpeg.len() > SKYCUA_MAX_JPEG ||
+       msg.skycua_plan.len() > 16384 || msg.skycua_history.len() > 2 || msg.skycua_suppressed.len() > 2 { return .None }
+    let size = 32+msg.text.len()+msg.skycua_plan.len()+msg.jpeg.len()+16*msg.skycua_suppressed.len()
+    for turn in msg.skycua_history {
+        if turn.action.is_empty() || turn.action.len() > 4096 || turn.jpeg.len() > SKYCUA_MAX_JPEG { return .None }
+        size += 12+turn.action.len()+turn.jpeg.len()
+    }
+    let (w,h) = skycua_jpeg_dimensions(msg.jpeg) ?? (0u64,0u64)
+    for r in msg.skycua_suppressed { if !skycua_rect_ok(r,w,h) { return .None } }
+    let data = Vec.with_capacity<u8>(size)
+    data.push_u64_le(epoch)
+    data.push_u32_le(match msg.skycua_domain { .Desktop => 0, .Browser => 1, .Mobile => 2 })
+    data.push_u32_le(msg.skycua_history.len().to_u32())
+    data.push_u32_le(msg.skycua_suppressed.len().to_u32())
+    skycua_put(mut data,msg.text)
+    skycua_put(mut data,msg.jpeg)
+    skycua_put(mut data,msg.skycua_plan)
+    for turn in msg.skycua_history {
+        data.push_u32_le(match turn.receipt { .None => 0, .Some(.Changed) => 1, .Some(.Unchanged) => 2 })
+        skycua_put(mut data,turn.action)
+        skycua_put(mut data,turn.jpeg)
+    }
+    for r in msg.skycua_suppressed {
+        for value in [r.x0,r.y0,r.x1,r.y1] { data.push_u32_le(value.to_bits()) }
+    }
+    .Some(move data)
+}
+
+priv fn skycua_wipe_context(mut msg: fall.core.ModelMessage) {
+    local_model_wipe_text(std.mem.take(mut msg.skycua_plan))
+    for i in 0u64..msg.skycua_history.len() {
+        local_model_wipe_text(std.mem.take(mut msg.skycua_history[i].action))
+        std.mem.volatile_zero_slice(mut msg.skycua_history[i].jpeg)
+    }
+    msg.skycua_history.clear()
+    msg.skycua_suppressed.clear()
+}
+
+priv fn skycua_wipe_request(mut msg: fall.core.ModelMessage) {
+    skycua_wipe_context(mut msg)
+    local_model_wipe_text(std.mem.take(mut msg.text))
+    std.mem.volatile_zero_slice(mut msg.jpeg)
+}
+
+priv fn skycua_unpack(data: [u8]) -> Option<(fall.core.ModelMessage,u64)> {
+    if data.len() < 32 || data.len() > SKYCUA_BODY_MAX { return .None }
+    let epoch = std.bytes.load_u64_le(data,0)
+    let at = 8u64
+    let domain: fall.core.SkyCuaDomain = match local_venus_word(data,mut at)? {
+        0 => .Desktop, 1 => .Browser, 2 => .Mobile, _ => return .None,
+    }
+    let count = local_venus_word(data,mut at)?
+    let regions = local_venus_word(data,mut at)?
+    if count > 2 || regions > 2 { return .None }
+    let msg = fall.core.ModelMessage { role: "user", text: "", jpeg: [], crop_jpeg: [], crop_label: "", skycua_domain: domain }
+    defer skycua_wipe_request(mut msg)
+    msg.text = std.text.from_utf8_slice(local_venus_part(data,mut at,16384)?) ?? return .None
+    if msg.text.is_empty() { return .None }
+    msg.jpeg = local_venus_part(data,mut at,SKYCUA_MAX_JPEG)?.to_vec()
+    let (w,h) = skycua_jpeg_dimensions(msg.jpeg)?
+    msg.skycua_plan = std.text.from_utf8_slice(local_venus_part(data,mut at,16384)?) ?? return .None
+    for _ in 0u64..count {
+        let receipt: Option<fall.core.SkyCuaReceipt> = match local_venus_word(data,mut at)? {
+            0 => .None, 1 => .Some(.Changed), 2 => .Some(.Unchanged), _ => return .None,
+        }
+        let action = std.text.from_utf8_slice(local_venus_part(data,mut at,4096)?) ?? return .None
+        if action.is_empty() { return .None }
+        let jpeg = local_venus_part(data,mut at,SKYCUA_MAX_JPEG)?.to_vec()
+        msg.skycua_history.push(fall.core.SkyCuaMessageTurn { jpeg, action, receipt })
+    }
+    if data.len()-at != regions*16 { return .None }
+    for _ in 0u64..regions {
+        let r = fall.core.SkyCuaSuppressRect { x0: std.f32.from_bits(std.bytes.load_u32_le(data,at)), y0: std.f32.from_bits(std.bytes.load_u32_le(data,at+4)),
+            x1: std.f32.from_bits(std.bytes.load_u32_le(data,at+8)), y1: std.f32.from_bits(std.bytes.load_u32_le(data,at+12)) }
+        if !skycua_rect_ok(r,w,h) { return .None }
+        msg.skycua_suppressed.push(r)
+        at += 16
+    }
+    let decoded = fall.core.ModelMessage { role: "user", text: std.mem.take(mut msg.text), jpeg: std.mem.take(mut msg.jpeg), crop_jpeg: [], crop_label: "",
+        skycua_plan: std.mem.take(mut msg.skycua_plan), skycua_history: std.mem.take(mut msg.skycua_history),
+        skycua_suppressed: std.mem.take(mut msg.skycua_suppressed), skycua_domain: domain }
+    .Some((move decoded,epoch))
+}
+
+// Read the original SOF dimensions in the parent. Never trust dimensions
+// returned by the child and never mistake EXIF thumbnails for the frame.
+priv fn skycua_jpeg_dimensions(jpeg: [u8]) -> Option<(u64,u64)> {
+    if jpeg.len() < 4 || jpeg[0] != 255 || jpeg[1] != 216 { return .None }
+    let i = 2u64
+    while i < jpeg.len() {
+        if jpeg[i] != 255 { return .None }
+        while i < jpeg.len() && jpeg[i] == 255 { i += 1 }
+        if jpeg.len()-i < 3 { return .None }
+        let marker = jpeg[i]
+        i += 1
+        if marker == 218 || marker == 217 { return .None }
+        let size = jpeg[i].to_u64()*256+jpeg[i+1].to_u64()
+        if size < 2 || size > jpeg.len()-i { return .None }
+        if marker == 192 || marker == 193 || marker == 194 {
+            if size < 11 { return .None }
+            let h = jpeg[i+3].to_u64()*256+jpeg[i+4].to_u64()
+            let w = jpeg[i+5].to_u64()*256+jpeg[i+6].to_u64()
+            if w == 0 || h == 0 || w*h > 33554432 { return .None }
+            return .Some((w,h))
+        }
+        i += size
+    }
+    .None
+}
+
+priv fn skycua_dsl(move decision: Result<fall.core.SkyCuaDecision,str>) -> Result<str,str> {
+    match decision {
+        .Ok(.Act { dsl, h_op, h_spatial, .. }) => {
+            if dsl.is_empty() || !h_op.is_finite() || !h_spatial.is_finite() { return .Err("non_finite") }
+            .Ok(move dsl)
+        },
+        .Ok(.Escalate { reason, .. }) => .Err(move reason),
+        .Err(message) => .Err(move message),
+    }
+}
+
+// Only retained, nonzero epochs need a timer. A purged child blocks on its
+// next header indefinitely, with no periodic wakeups or background polling.
+priv fn skycua_idle_deadline(now: u64, epoch: u64) -> u64 {
+    if epoch == 0 { 0 } else { now+10000000000 }
+}
+
+@derive(Copy)
+priv enum SkyCuaIdle { Ready, Purged, Failed }
+
+priv fn skycua_wait_idle(fd: i32, deadline: u64, purge: () -> bool) -> SkyCuaIdle needs { std.os.Libc, std.sys.Clock } {
+    if deadline == 0 || local_model_ipc_ready(fd,std.os.POLLIN,deadline) { return .Ready }
+    if std.sys.Clock.now() < deadline || !purge() { return .Failed }
+    .Purged
+}
+
+priv fn skycua_child_loop(fd: i32, mut engine: SkyCuaEngine, build: str) -> bool needs { DuplexWorkerSystem, SkyCuaFiles, CaptureSystem, std.Unsafe, std.sys.Clock } {
+    if !duplex_worker_accept(fd,build) || !local_model_socket_setup(fd) { return false }
+    loop {
+        let idle = skycua_idle_deadline(std.sys.Clock.now(),engine.last_vision_epoch)
+        match skycua_wait_idle(fd,idle,{ => skycua_scrub(mut engine,true) }) {
+            .Purged => continue,
+            .Failed => return false,
+            .Ready => {},
+        }
+        let header = Vec.filled(12,0u8)
+        if !local_model_ipc_transfer(fd,mut header,false,idle) { return false }
+        let size = std.bytes.load_u32_le(header,0).to_u64()
+        let flags = std.bytes.load_u32_le(header,4)
+        let cap = std.bytes.load_u32_le(header,8).to_u64()
+        if size == 0 && cap == 0 {
+            if flags == 0 { return true }
+            if flags != 1 || !skycua_scrub(mut engine,true) || !duplex_worker_write(fd,[1],sys_now_ms()+500) { return false }
+            continue
+        }
+        if flags == OP_REPOINT && size == 9 && cap == 0 {
+            let body = Vec.filled(9,0u8)
+            let deadline = std.sys.Clock.now()+SKYCUA_REPOINT_IO_NS
+            if !local_model_ipc_transfer(fd,mut body,false,deadline) { return false }
+            let dir = skycua_direction(body[0]) ?? return false
+            let field: Option<fall.core.SkyCuaAttention> = .None
+            defer skycua_wipe_attention(mut field)
+            let response = engine.repoint(dir,std.bytes.load_u64_le(body,1),mut field)
+            let reply: Vec<u8> = [0]
+            if response is .Ok(.Act { dsl, .. }) && dsl.len() <= 32 && skycua_click(dsl).is_some() {
+                reply[0] = dsl.len().to_u8()
+                reply.push_bytes(dsl)
+            } else if response is .Err(_) && !engine.purge_privacy() { return false }
+            if !local_model_ipc_transfer(fd,mut reply,true,deadline) { return false }
+            continue
+        }
+        if (flags != 0 && flags != SKYCUA_CASCADE_FLAG) || size < 32 || size > SKYCUA_BODY_MAX || cap < 1024 || cap > SKYCUA_PIXELS { return false }
+        let frame = Vec.filled(size,0u8)
+        defer std.mem.volatile_zero_slice(mut frame)
+        if !local_model_ipc_transfer(fd,mut frame,false,std.sys.Clock.now()+30000000000) { return false }
+        let (msg,epoch) = skycua_unpack(frame) ?? return false
+        defer skycua_wipe_request(mut msg)
+        let field: Option<fall.core.SkyCuaAttention> = .None
+        defer skycua_wipe_attention(mut field)
+        // Leave any control bytes unread: the next loop iteration must
+        // acknowledge the purge only after the interrupted reply is drained.
+        let limit = std.sys.Clock.now()+50000000000
+        engine.cascade = flags == SKYCUA_CASCADE_FLAG
+        let decision = skycua_decide_checked(mut engine,msg.jpeg,msg.text,msg.skycua_domain,cap,mut field,epoch,msg.skycua_history,msg.skycua_plan,
+            msg.skycua_suppressed,0.65,0.60,false,{ => std.sys.Clock.now() >= limit || local_venus_abort(fd) })
+        if decision is .Err("privacy_purge") { return false }
+        if decision is .Err("cancelled") && std.sys.Clock.now() >= limit { decision = .Err("timeout") }
+        let fallback = if decision is .Ok(.Escalate { fallback_dsl, .. }) { fallback_dsl.clone() } else { "" }
+        defer local_model_wipe_text(move fallback)
+        let (ok,text) = match skycua_dsl(move decision) {
+            .Ok(dsl) => (1u8,move dsl),
+            .Err(reason) => (0u8,move reason),
+        }
+        defer local_model_wipe_text(move text)
+        if text.is_empty() || text.len() > 4096 || fallback.len() > 4096 { return false }
+        // The auxiliary section is mutually exclusive: telemetry on success,
+        // validated fallback text on escalation. Neither contains latent rows.
+        let metrics: Vec<u8> = []
+        if ok == 1 && engine.telemetry is .Some(t) { metrics = skycua_encode_telemetry(t) ?? return false }
+        defer std.mem.volatile_zero_slice(mut metrics)
+        let reply = Vec.with_capacity<u8>(13+text.len()+fallback.len()+metrics.len()+SKYCUA_FIELD_MAX)
+        defer std.mem.volatile_zero_slice(mut reply)
+        reply.push_u32_le(text.len().to_u32())
+        reply.push(ok)
+        let payload: Vec<u8> = []
+        if ok == 1 && field is .Some(attention) {
+            payload = skycua_encode_attention(attention)
+            if payload.is_empty() { return false }
+        }
+        reply.push_u32_le(payload.len().to_u32())
+        reply.push_u32_le((fallback.len()+metrics.len()).to_u32())
+        reply.push_bytes(text)
+        reply.push_bytes(fallback)
+        reply.push_bytes(metrics)
+        reply.append_move(move payload)
+        if !local_model_ipc_transfer(fd,mut reply,true,std.sys.Clock.now()+5000000000) { return false }
+    }
+}
+
+// Only confidence gates may carry a fallback. Never allow the child to turn
+// an arbitrary error into a candidate or synthesize a second command.
+priv fn skycua_fallback_ok(reason: str, dsl: str, width: u64, height: u64) -> bool {
+    if dsl.is_empty() { return true }
+    skycua_confidence_gate(reason) &&
+        !dsl.starts_with("type ") && fall.core.skycua_valid_command(dsl,width,height)
+}
+
+priv const SKYCUA_ABORT_NS: u64 = 5000000000
+
+// The owner joins this pump before waitpid, so a positive PID cannot be
+// reused here. Only a missed purge deadline warrants a forced stop.
+priv fn skycua_abort_expired(input: SkyAttentionPump, deadline: u64) needs { DuplexWorkerApi, std.sys.Clock } {
+    if input.pid > 0 && std.sys.Clock.now() >= deadline {
+        let _ = DuplexWorkerApi.signal(input.kill_fn,input.pid,9)
+    }
+}
+
+priv fn skycua_exchange_repoint(input: SkyAttentionPump, job: LocalModelJob, scope: SkyCuaScope, mut purged: u64) -> bool needs { std.os.Libc, std.sys.Clock, DuplexWorkerApi } {
+    let p = input.pump
+    let (source,width,height) = std.sync.Shared.with_mutex(input.slots.telemetry) { mut slot => (slot.scope,slot.width,slot.height) }
+    if width == 0 || height == 0 || source.vision != scope.vision || source.stop != scope.stop || source.generation != scope.generation {
+        local_model_publish(p.handle,job.id,.Failed("repoint_unavailable"))
+        return true
+    }
+    let deadline = std.sys.Clock.now()+SKYCUA_REPOINT_IO_NS
+    // A caller timeout retires the stream and advances the purge generation.
+    // Drain even a partial reply before sending purge, sharing a single
+    // recovery deadline with its acknowledgement.
+    let complete = false
+    defer { if !complete { skycua_abort_expired(input,deadline) } }
+    let frame = Vec.with_capacity<u8>(21)
+    frame.push_u32_le(9)
+    frame.push_u32_le(OP_REPOINT)
+    frame.push_u32_le(0)
+    frame.push(job.budget.to_u8())
+    frame.push_u64_le(scope.vision)
+    let header = Vec.filled(1,0u8)
+    if !local_model_ipc_transfer(p.fd,mut frame,true,deadline) || !local_model_ipc_transfer(p.fd,mut header,false,deadline) || header[0] > 32 { return false }
+    let body = Vec.filled(header[0].to_u64(),0u8)
+    defer std.mem.volatile_zero_slice(mut body)
+    if !local_model_ipc_transfer(p.fd,mut body,false,deadline) { return false }
+    let dsl = std.text.from_utf8_slice(body) ?? return false
+    if !dsl.is_empty() && (!dsl.starts_with("click ") || !fall.core.skycua_valid_command(dsl,width,height)) { return false }
+    let generation = std.sync.Shared.with_mutex(p.handle.box) { mut state => state.purge_requested_epoch }
+    if generation != scope.generation {
+        skycua_store_slots(input.slots,SkyCuaScope {},.None,"")
+        if !local_venus_send_purge(p.fd,deadline) || !local_venus_ack(p.fd,deadline) { return false }
+        purged = generation
+        local_model_publish(p.handle,job.id,.Failed("repoint_unavailable"))
+    } else if dsl.is_empty() {
+        local_model_publish(p.handle,job.id,.Failed("repoint_unavailable"))
+    } else { skycua_publish(p.handle,job.id,.Ok(move dsl),0.0,width,height) }
+    complete = true
+    true
+}
+
+priv fn skycua_exchange(input: SkyAttentionPump, job: LocalModelJob, scope: SkyCuaScope, mut purged: u64) -> bool needs { std.os.Libc, std.sys.Clock, DuplexWorkerApi } {
+    let p = input.pump
+    let slots = input.slots
+    if job.messages.is_empty() { return skycua_exchange_repoint(input,job,scope,mut purged) }
+    if job.messages.len() != 1 { return false }
+    let msg = job.messages[0]
+    let (width,height) = skycua_jpeg_dimensions(msg.jpeg) ?? (0u64,0u64)
+    let .Some(frame) = skycua_pack(msg,msg.skycua_vision_epoch) else {
+        std.sync.Shared.with_mutex(p.handle.box) { mut state =>
+            state.purge_requested_epoch += 1
+            let _ = state.wake.try_send(true)
+        }
+        local_model_publish(p.handle,job.id,.Failed("skycua:escalate:invalid_request"))
+        return true
+    }
+    defer std.mem.volatile_zero_slice(mut frame)
+    let start = std.sys.Clock.now()
+    let deadline = start+60000000000
+    let header = Vec.with_capacity<u8>(12)
+    header.push_u32_le(frame.len().to_u32())
+    header.push_u32_le(if input.cascade { SKYCUA_CASCADE_FLAG } else { 0 })
+    header.push_u32_le(p.cap.to_u32())
+    if !local_model_ipc_transfer(p.fd,mut header,true,deadline) || !local_model_ipc_transfer(p.fd,mut frame,true,deadline) { return false }
+    // The private parent pump is the sole socket writer. Drain late output
+    // before reading the purge acknowledgement on a cancelled request.
+    let wait = local_venus_wait(p,job.id,deadline,mut purged)
+    let timeout = wait.is_none() && std.sys.Clock.now() >= deadline
+    let cancelled = timeout || wait == .Some(true)
+    let end = if cancelled { std.sys.Clock.now()+SKYCUA_ABORT_NS } else { deadline }
+    let acked = false
+    defer { if cancelled && !acked { skycua_abort_expired(input,end) } }
+    if timeout {
+        if !local_venus_send_purge(p.fd,end) { return false }
+    } else if wait.is_none() { return false }
+    let reply = Vec.filled(13,0u8)
+    if !local_model_ipc_transfer(p.fd,mut reply,false,end) { return false }
+    let len = std.bytes.load_u32_le(reply,0).to_u64()
+    let binary = std.bytes.load_u32_le(reply,5).to_u64()
+    let extra = std.bytes.load_u32_le(reply,9).to_u64()
+    if len == 0 || len > 4096 || reply[4] > 1 || binary > SKYCUA_FIELD_MAX || extra > 4096 ||
+       (reply[4] == 0 && binary != 0) || (reply[4] == 1 && extra > SKYCUA_TELEMETRY_MAX) { return false }
+    let body = Vec.filled(len+extra+binary,0u8)
+    defer std.mem.volatile_zero_slice(mut body)
+    if !local_model_ipc_transfer(p.fd,mut body,false,end) { return false }
+    if cancelled {
+        skycua_store_slots(slots,SkyCuaScope {},.None,"")
+        acked = local_venus_ack(p.fd,end)
+        if timeout && acked { local_model_publish(p.handle,job.id,.Failed("skycua:escalate:timeout")) }
+        return acked
+    }
+    let text = std.text.from_utf8_slice(body[0..len]) ?? return false
+    let fallback = if reply[4] == 0 { std.text.from_utf8_slice(body[len..len+extra]) ?? return false } else { "" }
+    let telemetry: Option<fall.core.SkyCuaLatentTelemetry> = .None
+    if reply[4] == 1 && extra != 0 {
+        if msg.skycua_vision_epoch == 0 || msg.skycua_vision_epoch != scope.vision { return false }
+        let sample = skycua_read_telemetry(body[len..len+extra],width,height) ?? return false
+        if !sample.burst.is_empty() {
+            let first = sample.burst[0]
+            if text != "click ${first.x},${first.y}" { return false }
+        }
+        telemetry = .Some(move sample)
+    }
+    if !skycua_fallback_ok(text,fallback,width,height) { return false }
+    let field: Option<fall.core.SkyCuaAttention> = .None
+    if binary != 0 { field = .Some(skycua_read_attention(body[len+extra..body.len()],width,height) ?? return false) }
+    let result: Result<str,str> = if reply[4] == 1 {
+        if !fall.core.skycua_valid_command(text,width,height) { return false }
+        .Ok(move text)
+    } else { .Err(move text) }
+    std.sync.Shared.with_mutex(p.handle.box) { mut state =>
+        if state.streams.contains(job.id) && skycua_scope(state,job.id) == scope && !state.dead && !state.stopped {
+            skycua_store_slots(slots,scope,move field,move fallback,move telemetry)
+        }
+    }
+    skycua_publish(p.handle,job.id,move result,(std.sys.Clock.now()-start).to_f64()/1e6,width,height)
+    true
+}
+
+priv struct SkyAttentionPump {
+    cascade: bool
+    pid: i32, kill_fn: u64
+    pump: LocalModelPump
+    slots: SkyCuaSlots
+}
+
+priv fn skycua_release_attention_pump(move input: SkyAttentionPump) {
+    skycua_release_slots(move input.slots)
+    local_model_release_pump(move input.pump)
+}
+
+priv fn skycua_pump(move input: SkyAttentionPump) needs { std.os.Libc, std.sys.Clock, DuplexWorkerApi } {
+    defer skycua_release_attention_pump(move input)
+    let p = input.pump
+    // A malformed reply or I/O failure must not leave an idle child holding
+    // the last epoch's cached frames until the application shuts down.
+    defer {
+        if (std.sync.Shared.with_mutex(p.handle.box) { mut state => state.dead }) {
+            let _ = std.os.Libc.shutdown(p.fd,2) ?? -1
+        }
+    }
+    let purged = 0u64
+    let used = false
+    loop {
+        let _ = p.wake.recv() ?? break
+        let (stop,next,scope) = std.sync.Shared.with_mutex(p.handle.box) { mut state =>
+            (state.stopped,std.mem.take(mut state.pending),skycua_scope(state,0))
+        }
+        defer { if move next is .Some(job) { for i in 0u64..job.messages.len() { skycua_wipe_request(mut job.messages[i]) } } }
+        if stop { break }
+        if !used { purged = scope.generation }
+        if scope.generation != purged {
+            skycua_store_slots(input.slots,SkyCuaScope {},.None,"")
+            let deadline = std.sys.Clock.now()+SKYCUA_ABORT_NS
+            if !local_venus_send_purge(p.fd,deadline) || !local_venus_ack(p.fd,deadline) {
+                skycua_abort_expired(input,deadline)
+                skycua_worker_failed(p.handle)
+                break
+            }
+            purged = scope.generation
+        }
+        if next is .Some(job) && local_model_active(p.handle,job.id) {
+            scope.id = job.id
+            used = true
+            if !skycua_exchange(input,job,scope,mut purged) {
+                skycua_worker_failed(p.handle)
+                break
+            }
+            if (std.sync.Shared.with_mutex(p.handle.box) { mut state => state.dead }) { break }
+        }
+    }
+}
