@@ -175,6 +175,11 @@ priv struct RunState {
     priv form_place: str = ""
     priv last_held_commit: Option<(str, str)> = .None
     priv supervisor: Supervisor = Supervisor {}
+    priv glancer: Glancer = Glancer {}
+    priv glance_actions: u64 = 0
+    priv fence_shadow: bool = false
+    priv fence_bound: Option<FocusIdentity> = .None
+    priv fence_shadow_tick: u64 = 0
     priv auth: Authority
     priv scene: Scene
     priv turn: TurnState
@@ -312,8 +317,38 @@ priv fn agent_start(prompt: str, mode: Mode, thread: AgentThread, start: u64, ep
     }
 }
 
-// Sample before delivery so even an immediate AX reaction counts, but only for this action.
-priv fn agent_execute_timed(mut run: RunState, mut step: Step, action: Action, origin: Origin) -> ExecOutcome needs { AgentExecutor, Desktop, Ui, Clock } {
+priv fn fence_shadow_class_name(kind: FenceShadowClass) -> str needs {} {
+    match kind {
+        .Agree => "agree", .FalseLive => "false_live", .FalseLiveRaced => "false_live_raced",
+        .FalseRevoke => "false_revoke", .HoldCost => "hold_cost", .Unarmed => "unarmed", .Undrained => "undrained",
+        .Unknown => "unknown",
+    }
+}
+
+priv fn agent_fence_rebind(mut run: RunState, pid: i32, window_id: u64) needs { Desktop } {
+    run.fence_bound = Desktop.fence_lease_bind(pid, window_id)
+}
+
+// Telemetry only. This path cannot grant, reject, or replace a live approval.
+priv fn agent_fence_shadow(mut run: RunState, pid: i32, window_id: u64, commit: bool) needs { Desktop, Trace } {
+    if run.fence_bound is .Some(bound) && bound.pid == pid && bound.window_id == window_id {
+        if Desktop.fence_shadow_compare(bound, commit) is .Some(s) {
+            if s.revoked { run.fence_bound = .None }
+            Trace.line("fence_shadow class=${fence_shadow_class_name(s.class)} reason=${s.reason} age_ms=${s.age_ms} commit=$commit")
+        }
+        return
+    }
+    Trace.line("fence_shadow class=unbound reason=no_binding age_ms=0 commit=$commit")
+}
+
+priv fn agent_execute_timed(mut run: RunState, mut step: Step, action: Action, origin: Origin) -> ExecOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
+    // Read the older lease before the synchronous foreground probe can refresh it.
+    if run.fence_shadow && fence_is_commit_action(action) {
+        let deadline = step.order_deadline_ms
+        if deadline != 0 && deadline - std.num.min(deadline, Clock.now_ms()) < 120u64 {
+            Trace.line("fence_shadow class=skipped_deadline reason=deadline_reserve age_ms=0 commit=true")
+        } else { agent_fence_shadow(mut run, step.snap.pid, step.snap.window_id, true) }
+    }
     if run.foreground_window is .Some(identity) {
         let (bundle, pid, id) = identity
         let .Some(live) = Desktop.focused_context() else { return agent_error("Focus unavailable") }
@@ -321,8 +356,10 @@ priv fn agent_execute_timed(mut run: RunState, mut step: Step, action: Action, o
             return agent_error("Stay in the current window")
         }
     }
+    // Sample before delivery so even an immediate AX reaction counts, but only for this action.
     let before_ax = Desktop.ax_change_count()
     let out = agent_execute(mut run, mut step, action, origin)
+    if run.glancer.mode != .Off && out.delivery == .Confirmed && action.causes_ui_change() { run.glance_actions += 1 }
     step.sky_click_confirmed = out.ok && !out.snapped && out.delivery == .Confirmed && action is .Click(.Point(_)) && run.auth.live_click.is_none()
     if out.delivery != .NotSent { step.trace.inputs += 1 }
     if origin == .Agent && out.ok && out.delivery == .Confirmed && agent_native_stream(step.event.model) {
@@ -424,6 +461,7 @@ priv fn agent_unattended_scroll_point(snap: Snapshot, frame: Frame) -> Point nee
 priv fn agent_observe_fenced(mut run: RunState, config: AgentConfig) -> Result<Step, Fault> needs { Desktop, Clock, Ui } {
     let revision = Desktop.ax_change_count()
     let step = agent_observe(mut run, config)?
+    if run.fence_shadow { agent_fence_rebind(mut run, step.snap.pid, step.snap.window_id) }
     step.observed_ax = .Some(revision)
     .Ok(move step)
 }
@@ -1249,7 +1287,7 @@ priv fn stream_type_open(run: RunState, step: Step, prefix: str) -> Option<Strea
     .Some(move grant)
 }
 
-priv fn stream_type_send(mut run: RunState, mut step: Step, mut grant: StreamTypeGrant, full: str) -> ExecOutcome needs { Desktop, AgentExecutor, Ui, Clock } {
+priv fn stream_type_send(mut run: RunState, mut step: Step, mut grant: StreamTypeGrant, full: str) -> ExecOutcome needs { Desktop, AgentExecutor, Ui, Clock, Trace } {
     let start = grant.emitted_prefix.len()
     if full.len() > grant.max_bytes || full.len() <= start || !full.starts_with(grant.emitted_prefix) { return agent_error("Type prefix changed") }
     let suffix = full[start..full.len()]
@@ -1708,11 +1746,60 @@ priv fn agent_finish_reply(mut run: RunState, mut step: Step, config: AgentConfi
     .Finished(if run.transcript.result.reply.is_empty() { "Replied" } else { run.transcript.result.reply.clone() })
 }
 
+priv fn agent_launch_supervisor(mut run: RunState, step: Step, config: AgentConfig, early: bool) -> bool needs { Model, Clock, Trace } {
+    let jpeg = if step.frame is .Some(f) && f.privacy_complete { f.jpeg.clone() } else { [] }
+    let digest = std.text.join(run.transcript.digest, "\n")
+    let goals = goal_render(run.transcript.goals, false)
+    if !goals.is_empty() { digest.push("\n$goals") }
+    if !run.transcript.last_journal_summary.is_empty() { digest.push("\n${run.transcript.last_journal_summary}") }
+    let messages = supervisor_prompt_messages(std.text.join(run.transcript.heard, "\n"), step.ui,
+        digest, run.turn.recent_ui_actions, jpeg)
+    supervisor_launch(mut run.supervisor, config, messages, run.transcript.result.turns.len(), run.auth.request_id, supervisor_focus_key(step.snap), early)
+}
+
+priv fn agent_glance_key(run: RunState, step: Step) -> GlanceKey {
+    let frame_id = if step.frame is .Some(frame) { frame.id } else if step.snap.id != 0 { step.snap.id } else { step.observation_start_ms }
+    let goal = 0u64
+    while goal_child(run.transcript.goals, goal, true) is .Some(child) { goal = child }
+    GlanceKey { request_id: run.auth.request_id, turn: step.event.turn, goal,
+        frame_id, focus: supervisor_focus_key(step.snap) }
+}
+
+priv fn agent_glance_poll(mut run: RunState, step: Step, config: AgentConfig) needs { Model, Clock, Trace } {
+    let key = agent_glance_key(run, step)
+    let _ = glance_poll(mut run.glancer, key)
+    if run.glancer.pending_wrong && config.glance_mode == .Gate && config.async_supervisor &&
+        supervisor_can_launch(run.supervisor, run.transcript.result.turns.len(), true) &&
+        agent_launch_supervisor(mut run, step, config, true) {
+        run.glancer.pending_wrong = false
+    }
+}
+
+priv fn agent_glance_launch(mut run: RunState, step: Step, config: AgentConfig) needs { Desktop, Model, Clock, Trace } {
+    let key = agent_glance_key(run, step)
+    if !glance_can_launch(run.glancer, key, Clock.now_ms(), true) || Desktop.history_epoch() != step.prompt_privacy_epoch { return }
+    if glance_local_name(step.event.model) && !glance_endpoint_is_loopback(config.jev_base_url) { return }
+    let live_canvas = scene_is_live_canvas(run, step.snap)
+    let steered = run.transcript.result.steered
+    let task = if steered.is_empty() { context_sanitize_line(run.prompt, 320) }
+        else { context_sanitize_line(steered[steered.len() - 1], 320) }
+    if goal_index(run.transcript.goals, key.goal) is .Some(index) {
+        task.push(" | Current goal: ${context_sanitize_line(run.transcript.goals.items[index].text, 160)}")
+    }
+    let request = if step.frame is .Some(f) && f.privacy_complete {
+        glance_build_request(config, task, step.snap, f.jpeg, live_canvas)
+    } else { glance_build_request(config, task, step.snap, [], live_canvas) }
+    if request is .Some(req) { let _ = glance_launch(mut run.glancer, req, key, true, run.glance_actions) }
+}
+
 priv fn agent_step(mut run: RunState, config: AgentConfig) -> StepOutcome needs { AgentExecutor, Desktop, Model, Clock, Ui, Trace } {
     run.transcript.last_journal_summary = ""
+    run.glancer.mode = config.glance_mode
+    run.fence_shadow = config.fence_shadow
     let request_id = run.auth.request_id
     defer {
         if run.auth.request_id != request_id || run.auth.safety_stop {
+            if config.glance_mode != .Off { glance_cancel(mut run.glancer) }
             supervisor_cancel(mut run.supervisor)
             run.supervisor.guidance = .None
         }
@@ -1748,7 +1835,13 @@ priv fn agent_step(mut run: RunState, config: AgentConfig) -> StepOutcome needs 
         }
     }
     agent_prepare_model_live(mut run, mut step, config)
+    if config.glance_mode != .Off { agent_glance_poll(mut run, step, config) }
+    let prior_actions = run.glance_actions
     let streamed = agent_stream_messages(mut run, mut step, config, .None)
+    if config.glance_mode != .Off && run.auth.request_id == request_id && !run.auth.safety_stop && !agent_cancelled(run.auth.epochs) {
+        agent_glance_poll(mut run, step, config)
+        if run.glance_actions > prior_actions { agent_glance_launch(mut run, step, config) }
+    }
     if step.route == .Planner {
         run.turn.force_explore_plan = false
         run.turn.explore_streak = 0
@@ -1798,14 +1891,7 @@ priv fn agent_step(mut run: RunState, config: AgentConfig) -> StepOutcome needs 
     let reviewed = turn_review(mut run, step, move outcome, Clock.now_ms(), config.async_supervisor, config.enable_done_verifier)
     if run.turn.launch_supervisor {
         run.turn.launch_supervisor = false
-        let jpeg = if step.frame is .Some(f) && f.privacy_complete { f.jpeg.clone() } else { [] }
-        let digest = std.text.join(run.transcript.digest, "\n")
-        let goals = goal_render(run.transcript.goals, false)
-        if !goals.is_empty() { digest.push("\n$goals") }
-        if !run.transcript.last_journal_summary.is_empty() { digest.push("\n${run.transcript.last_journal_summary}") }
-        let messages = supervisor_prompt_messages(std.text.join(run.transcript.heard, "\n"), step.ui,
-            digest, run.turn.recent_ui_actions, jpeg)
-        if supervisor_launch(mut run.supervisor, config, messages, run.transcript.result.turns.len(), run.auth.request_id, supervisor_focus_key(step.snap)) {
+        if agent_launch_supervisor(mut run, step, config, false) {
             stall_after_plan(mut run.turn.stall)
         } else {
             turn_plan(mut run.turn, .StallReview, true)
@@ -1851,6 +1937,7 @@ priv fn agent_run(prompt: str, mode: Mode, config: AgentConfig, thread: AgentThr
     let run = agent_start(prompt, mode, thread, start, agent_epochs())
     run.transcript.annotations_seen = Ui.annotation_state().removal_version
     run.policy = config.run_policy
+    run.fence_shadow = config.fence_shadow
     let confined = run.policy.stay_in_window && Desktop.target_window().is_none()
     let scope_lease: Option<ScopeLeaseToken> = .None
     if confined && Desktop.focused_context() is .Some(front) && front.pid > 0 {
@@ -1867,6 +1954,8 @@ priv fn agent_run(prompt: str, mode: Mode, config: AgentConfig, thread: AgentThr
         agent_advance(mut run, reviewed)
     } else { true }
     if running {
+        defer supervisor_cancel(mut run.supervisor)
+        defer { if config.glance_mode != .Off { glance_cancel(mut run.glancer) } }
         defer standing_stop(mut run, "exit")
         defer { if run.delegate.active { delegate_stop(mut run, "exit") } }
         while running {
@@ -1877,7 +1966,6 @@ priv fn agent_run(prompt: str, mode: Mode, config: AgentConfig, thread: AgentThr
         }
     }
     agent_regime_cancel(mut run.scene.regime)
-    supervisor_cancel(mut run.supervisor)
     if scope_lease is .Some(tok) { Desktop.release_capture_scope(tok) }
     sky_wipe_memory(mut run.scene.sky)
     sky_clear_plan(mut run)
