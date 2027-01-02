@@ -1,0 +1,199 @@
+namespace fall.core
+
+// Receipts contain only stable categories, never source or sampled colors.
+priv fn agent_law_end(mut run: RunState, mut step: Step, move samples: Vec<u64>, inputs: u64,
+    reason: str, move outcome: StepOutcome) -> StepOutcome needs { Trace } {
+    samples.sort_by(|a, b| if a < b { .Less } else if a > b { .Greater } else { .Equal })
+    let ticks = samples.len()
+    let p95 = if ticks == 0 { 0u64 } else { samples[(ticks * 95 - 1) / 100] }
+    step.trace.controller = "law"
+    step.trace.controller_ticks = ticks
+    step.trace.tick_p95_ms = p95
+    step.trace.stop = reason.clone()
+    step.trace.cause = reason.clone()
+    let receipt = "law stop reason=$reason ticks=$ticks p95_ms=$p95 inputs=$inputs"
+    Trace.line(receipt)
+    step.actions.push(.Note(receipt.clone()))
+    if !(outcome is .Steered || outcome is .Merged) {
+        let _ = agent_look_receipt(mut run, receipt)
+    }
+    if reason == "private" || reason == "privacy_changed" { return turn_fatal(mut run,.Private) }
+    if inputs == 0 && reason != "breaker" && reason != "mode" && reason != "cancelled" && reason != "interrupted" {
+        run.scene.policy_zero_fails += 1
+    }
+    outcome
+}
+
+priv fn agent_law_reject(mut run: RunState, mut step: Step, reason: str) -> StepOutcome needs { Trace } {
+    agent_law_end(mut run, mut step, [], 0, reason, .Look)
+}
+
+// Snapshot carries the CG window number, not geometry. Bind it to its PID
+// in the captured window list and revalidate the same rectangle on both fences.
+priv fn agent_law_bounds(snap: Snapshot, windows: Vec<WindowInfo>) -> Option<Rect> {
+    if snap.window_id == 0 { return .None }
+    for window in windows {
+        if window.number.to_u64() == snap.window_id && window.pid == snap.pid && !window.frame.is_empty() {
+            return .Some(window.frame)
+        }
+    }
+    .None
+}
+
+priv fn agent_law_secure(snap: Snapshot) -> bool {
+    for el in snap.elements {
+        if el.focused && (el.role == "AXSecureTextField" || el.subrole == "AXSecureTextField") { return true }
+    }
+    false
+}
+
+priv fn agent_law_private_epoch(step: Step) -> bool needs { Desktop } {
+    !sky_epochs_match(step) || Desktop.history_epoch() != step.prompt_privacy_epoch
+}
+
+// policy_ready owns barge-in, cancellation, monitor and focus transitions. Also
+// require exact identity and reject a new protected surface under the same ID.
+priv fn agent_law_fence(mut run: RunState, mut step: Step, mut outcome: StepOutcome, bounds: Option<Rect>) -> str needs { Desktop, AgentExecutor, Clock, Ui, Trace } {
+    let ready = policy_ready(mut run, mut step)
+    let allowed = ready is .Continue
+    if !allowed {
+        outcome = move ready
+        if outcome is .Interrupted { return "cancelled" }
+        if !AgentExecutor.tap_ready() { return "monitor_lost" }
+        if run.auth.safety_stop { return "private" }
+        if agent_expired(run) { return "timeout" }
+        if !(outcome is .Look) { return "interrupted" }
+    }
+    let .Some(live) = Desktop.focused_context() else { return "focus_changed" }
+    if live.modal_id != step.snap.modal_id { return "modal_opened" }
+    if !allowed || !agent_target_surface(step.snap, live) { return "focus_changed" }
+    if agent_law_secure(live) { return "private" }
+    if agent_law_bounds(live,Desktop.window_list()) != bounds { return "window_moved" }
+    if classify_action(.ControlLaw(""), .Some(move live), .None, .None, .None, .Agent) != .Auto { return "private" }
+    if agent_law_private_epoch(step) { return "privacy_changed" }
+    ""
+}
+
+priv fn agent_law_action(act: PolicyAct, v: PolicyView) -> Option<Action> {
+    match act {
+        .Press(key) => .Some(.Key(key.clone())),
+        .Hold { key, ms } => .Some(.HoldKey { key: key.clone(), ms }),
+        .Click { col, row } => {
+            if !col.is_finite() || !row.is_finite() || col < 0.0 || row < 0.0 || col + 0.5 >= v.cols.to_f64() || row + 0.5 >= v.rows.to_f64() { return .None }
+            .Some(.Click(.Point(Point { x: v.x + (col + 0.5) * v.w / v.cols.to_f64(), y: v.y + (row + 0.5) * v.h / v.rows.to_f64() })))
+        },
+        .Stop(_) | .Idle => .None,
+    }
+}
+
+priv fn agent_run_control_law(mut run: RunState, mut step: Step, src: str) -> StepOutcome needs { Desktop, AgentExecutor, Clock, Ui, Trace } {
+    let parsed = if src.trim().starts_with("{") { control_law_parse_json(src) } else { control_law_parse(src) }
+    let .Ok(program) = move parsed else { return agent_law_reject(mut run, mut step, "parse") }
+    if run.mode != .Drive { return agent_law_reject(mut run, mut step, "mode") }
+    if agent_law_secure(step.snap) || classify_action(.ControlLaw(""), .Some(step.snap.clone()), .None, .None, .None, .Agent) != .Auto {
+        return agent_law_reject(mut run, mut step, "private")
+    }
+    let .Some(frame) = step.frame else { return agent_law_reject(mut run, mut step, "no_frame") }
+    if !agent_canvas_frame_ok(frame) { return agent_law_reject(mut run, mut step, "private") }
+    let v = program.view()
+    // Never clip the view: it would shift sampled tag colors and grid coordinates.
+    if v.x < 0.0 || v.y < 0.0 || v.x + v.w > frame.width.to_f64() || v.y + v.h > frame.height.to_f64() {
+        return agent_law_reject(mut run, mut step, "view_oob")
+    }
+    let mapper = frame.mapper()
+    let a = mapper.picture_to_screen(Point { x: v.x, y: v.y })
+    let b = mapper.picture_to_screen(Point { x: v.x + v.w, y: v.y + v.h })
+    let rect = Rect { x: a.x, y: a.y, width: b.x - a.x, height: b.y - a.y }
+    if rect.is_empty() || !rect.x.is_finite() || !rect.y.is_finite() || !rect.width.is_finite() || !rect.height.is_finite() { return agent_law_reject(mut run, mut step, "view_oob") }
+    let bounds = agent_law_bounds(step.snap,run.scene.windows)
+    if bounds is .None { bounds = agent_law_bounds(step.snap, Desktop.window_list()) }
+    if bounds is .Some(win) && !(rect.x >= win.x && rect.y >= win.y &&
+        rect.x + rect.width <= win.x + win.width && rect.y + rect.height <= win.y + win.height) {
+        return agent_law_reject(mut run, mut step, "view_oob")
+    }
+    let rt = ControlLawRuntime.new(program)
+    let stalled = 0u64
+    let samples: Vec<u64> = []
+    let inputs = 0u64
+    let outcome: StepOutcome = .Look
+    let started = Clock.now_ms()
+    let deadline = started + program.ttl_ms
+    let prior_exec = step.event.exec_ms
+    let next = started
+    run.turn.acted_or_waited = true
+    let reason = loop {
+        let now = Clock.now_ms()
+        if now < next { Clock.sleep_ms(agent_remaining(run, next - now)) }
+        let tick = Clock.now_ms()
+        let before = agent_law_fence(mut run, mut step, mut outcome, bounds)
+        if !before.is_empty() { break before }
+        let start = Clock.now_ms()
+        if start >= deadline { break "ttl" }
+        let reading = Desktop.sense(rect, v.cols, v.rows)
+        let index = samples.len()
+        samples.push(0)
+        // 16, 17, 17 ms without chasing a backlog after slow input delivery.
+        next = std.num.min(deadline, tick + (if index % 3 == 0 { 16u64 } else { 17u64 }))
+        let after = agent_law_fence(mut run, mut step, mut outcome, bounds)
+        let sensed = Clock.now_ms()
+        samples[index] = sensed - tick
+        if !after.is_empty() { break after }
+        let .Some(grid) = move reading else { break "sensor_unavailable" }
+        if sensed >= deadline { break "ttl" }
+        let observed = if grid.observed_ms == 0 { grid.captured_ms } else { grid.observed_ms }
+        // Observation time measures sensor freshness. Capture time establishes
+        // velocity and whether the pixels could show the preceding input.
+        let stale = observed > sensed || sensed - observed > 150 || grid.captured_ms > sensed
+        let duplicate = rt.frame is .Some(id) && (grid.frame_id <= id || grid.captured_ms <= rt.state.captured)
+        let before_receipt = step.delivered_input && (start <= step.last_act_ms || observed <= step.last_act_ms || grid.captured_ms <= step.last_act_ms)
+        if stale || duplicate || before_receipt {
+            stalled += 1
+            if stalled >= 12 { break "sensor_stalled" }
+            continue
+        }
+        stalled = 0
+        let order = rt.step(grid, sensed)
+        samples[index] = Clock.now_ms() - tick
+        let act = match move order {
+            .Idle => continue,
+            .Stop(why) => break why,
+            .Act(value) => value,
+        }
+        let .Some(action) = agent_law_action(act, v) else { break "invalid_action" }
+        if !(turn_admit(run, step, action) is .Allow) { break "not_admitted" }
+        // Carry the privacy epoch and observation deadline all the way through
+        // the gate, including the last check before consuming the Approval.
+        let history = std.mem.replace(mut step.standing_history, .Some(step.history_epoch))
+        step.order_deadline_ms = std.num.min(deadline, observed + 151)
+        let out = agent_execute_timed(mut run, mut step, action, .Agent)
+        step.order_deadline_ms = 0
+        step.standing_history = history
+        let status = agent_log_action(mut run, action, out)
+        samples[index] = Clock.now_ms() - tick
+        if out.ok && out.delivery == .Confirmed {
+            agent_applied(mut run, action)
+            inputs += 1
+            run.scene.policy_zero_fails = 0
+            regime_note_ui_action(mut run.scene.regime)
+        }
+        // A held key can outlive the last observation or consume the final
+        // action budget. Revocation during delivery always wins over that budget.
+        if status == .Private { break "private" }
+        if agent_law_private_epoch(step) { break "privacy_changed" }
+        if agent_cancelled(run.auth.epochs) { outcome = .Interrupted; break "cancelled" }
+        if !out.ok {
+            if status == .MonitorLost {
+                outcome = turn_fatal(mut run, .MonitorLost)
+            } else { outcome = agent_fault(run, out, status) }
+            if status == .MonitorLost { break "monitor_lost" }
+            if status == .Timeout { break "timeout" }
+            break "fault"
+        }
+        if out.delivery != .Confirmed { break "delivery_unknown" }
+        if inputs >= program.max_actions { break "max_actions" }
+    }
+    let elapsed = Clock.now_ms() - started
+    step.event.exec_ms = std.num.max(step.event.exec_ms, prior_exec + elapsed.to_f64())
+    run.rollup.control_ms += elapsed
+    agent_law_end(mut run, mut step, move samples, inputs, reason, move outcome)
+}
