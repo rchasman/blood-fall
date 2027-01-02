@@ -80,6 +80,9 @@ priv struct Step {
     priv sky_ax: u64 = 0
     priv sky_planner_output: bool = false
     priv sky_fallback: bool = false
+    priv sky_raw_click: Option<Point> = .None
+    priv sky_click_confirmed: bool = false
+    priv sky_burst_followup: bool = false
     priv typing: Option<StreamTypeGrant> = .None
     priv prompt_privacy_epoch: u64 = 0
     priv stream_type_blocked: bool = false
@@ -147,6 +150,7 @@ priv struct Step {
 }
 
 priv struct RunState {
+    priv last_skycua_repoint_steered_len: u64 = 0
     priv typed_canvas_disabled: bool = false
     priv skycua_fast_disabled: bool = false
     priv consecutive_canvas_waits: u64 = 0
@@ -318,6 +322,7 @@ priv fn agent_execute_timed(mut run: RunState, mut step: Step, action: Action, o
     }
     let before_ax = Desktop.ax_change_count()
     let out = agent_execute(mut run, mut step, action, origin)
+    step.sky_click_confirmed = out.ok && !out.snapped && out.delivery == .Confirmed && action is .Click(.Point(_)) && run.auth.live_click.is_none()
     if out.delivery != .NotSent { step.trace.inputs += 1 }
     if origin == .Agent && out.ok && out.delivery == .Confirmed && agent_native_stream(step.event.model) {
         run.turn.local_motion.reset_faults()
@@ -802,6 +807,7 @@ priv fn agent_act(mut run: RunState, mut step: Step, action: Action, config: Age
     if action is .AwaitText { .. } || action is .AwaitValue { .. } || action is .AwaitNews { .. } {
         return agent_await_condition(mut run, mut step, action, config.ax_max_elements)
     }
+    if step.sky_burst_followup && (!sky_live_scope(run, step) || step.observed_ax != .Some(Desktop.ax_change_count())) { return .Look }
     let reverted = agent_record_toggle(mut run, step.snap, action)
     let out = if action is .Type(full) && step.typing.is_some() {
         let .Some(grant) = std.mem.replace(mut step.typing, .None) else { return .Look }
@@ -1428,6 +1434,27 @@ priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentCon
     if sky_configured(config) {
         step.sky_ax = step.observed_ax ?? Desktop.ax_change_count()
     }
+    // Consume the prior streak up front. A planner, interruption, failed stream,
+    // missing telemetry or a changed scope must not bridge two SkyCUA samples.
+    let streak = std.mem.replace(mut run.scene.sky.skycua_semantic_loop_streak, 0)
+    let steered = run.transcript.result.steered.len()
+    if steered > run.last_skycua_repoint_steered_len {
+        let single = steered == run.last_skycua_repoint_steered_len + 1
+        run.last_skycua_repoint_steered_len = steered
+        if single && sky_repoint_route(step.route, built.canvas, run.turn, config) && skycua_parse_repoint(run.transcript.result.steered[steered-1]) is .Some(dir) &&
+            sky_repoint_action(run, step, dir) is .Some(click) {
+            // Consume the old anchor before dispatch. Only a confirmed, unchanged
+            // point below may establish the next one.
+            sky_clear_anchor(mut run.scene.sky)
+            if click is .Click(.Point(pic)) { step.sky_raw_click = .Some(pic) }
+            sky_wipe_message(mut built.messages[built.messages.len()-1])
+            if !sky_live_scope(run, step) || Desktop.ax_change_count() != step.sky_ax { return .Look }
+            step.event.model = "skycua"
+            return agent_dispatch(mut run, mut step, [click.clone()], config, true)
+        }
+    }
+    if planner { sky_clear_anchor(mut run.scene.sky) }
+    let unsuppressed = built.messages[built.messages.len()-1].skycua_suppressed.is_empty()
     let id = prompt_send(move built, config, run.turn, mut step) catch {
         ModelError { code, message } => {
             if structured && code == 400 && step.actions.is_empty() { return agent_canvas_fallback(mut run) }
@@ -1571,6 +1598,7 @@ priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentCon
                 if planner && !res.full_text.trim().is_empty() { step.sky_planner_output = true }
                 if sent_local || (sky && sent_motion) { run.turn.local_motion.reset_faults() }
                 if sky {
+                    sky_clear_anchor(mut run.scene.sky)
                     let attention = Model.take_skycua_attention(id)
                     if !res.normal_stop { return .Look }
                     let .Some(frame) = step.frame else { return .Look }
@@ -1589,7 +1617,23 @@ priv fn agent_stream_attempt(mut run: RunState, mut step: Step, config: AgentCon
                             .Bound(bound) => bound.clone(),
                         }
                     } else { action.clone() }
-                    return agent_drain(mut run, mut step, res, [move refined], config)
+                    if action is .Click(.Point(raw)) && refined == action && step.sky_binding.is_none() {
+                        step.sky_raw_click = .Some(raw)
+                    }
+                    let burst_allowed = config.skycua_burst && unsuppressed && step.sky_raw_click.is_some() &&
+                        sent_motion && !step.motion_ended && scene_is_live_canvas(run, step.snap) &&
+                        step.snap.modal_id == 0 && sky_auto_point(step.snap, frame, refined)
+                    // Dispatch clears verification for the preceding action.
+                    let progressed = step.moved || step.pixel_changed || step.verified_ax.is_some()
+                    let outcome = agent_drain(mut run, mut step, res, [move refined], config)
+                    let telemetry = Model.take_skycua_telemetry(id)
+                    if !planner && telemetry is .Some(sample) && !agent_cancelled(run.auth.epochs) && sky_motion_scope(mut run.scene.sky, step) {
+                        sky_semantic_loop(mut run, action, progressed, streak, sample.semantic_loop_cos)
+                        if burst_allowed && outcome is .Continue && step.sky_click_confirmed && !turn_sky_review(run.turn) && sample.burst.len() > 1 {
+                            return sky_dispatch_burst(mut run, mut step, config, sample.burst, attention)
+                        }
+                    }
+                    return outcome
                 }
                 if !res.normal_stop { standing_stop(mut run, "stream_error") }
                 delegate_overlap(mut run.delegate)
@@ -1828,4 +1872,54 @@ priv fn agent_run(prompt: str, mode: Mode, config: AgentConfig, thread: AgentThr
     sky_wipe_memory(mut run.scene.sky)
     sky_clear_plan(mut run)
     agent_finish(move run)
+}
+
+priv fn sky_burst_stop(run: RunState) -> StepOutcome needs { AgentExecutor, Ui } {
+    if agent_cancelled(run.auth.epochs) { .Interrupted } else { .Look }
+}
+
+priv fn sky_dispatch_burst(mut run: RunState, mut step: Step, config: AgentConfig, burst: [SkyCuaBurstPoint], attention: Option<SkyCuaAttention>) -> StepOutcome
+        needs { Desktop, AgentExecutor, Ui, Model, Clock, Trace } {
+    let .Some(frame) = step.frame else { return .Look }
+    if !sky_complete_tiles(frame) || !agent_canvas_frame_ok(frame) ||
+        step.sky_raw_click != .Some(Point { x: burst[0].x.to_f64(), y: burst[0].y.to_f64() }) { return .Look }
+    let limit = std.num.min(burst.len(),4)
+    for k in 0..limit {
+        if !sky_burst_clear(step, frame, attention, burst[k]) { limit = k; break }
+    }
+    if limit < 2 { return .Look }
+    let baseline = frame.tiles.clone()
+    let chroma = frame.chroma_tiles.clone()
+    defer std.mem.volatile_zero_slice(mut baseline)
+    defer std.mem.volatile_zero_slice(mut chroma)
+    for k in 1..limit {
+        if !sky_live_scope(run, step) { return sky_burst_stop(run) }
+        let pt = burst[k]
+        // Receipt and observation sometimes share one clock tick. Wait only for
+        // that fence, never for an arbitrary screen-settle interval.
+        if Clock.now_ms() == step.last_act_ms { Clock.sleep_ms(1) }
+        let started = Clock.now_ms()
+        let .Some((snap, fresh, revision)) = sky_burst_frame(step, config, baseline, chroma, pt, started) else { return sky_burst_stop(run) }
+        if !sky_live_scope(run, step) || !scene_is_live_canvas(run, snap) { return sky_burst_stop(run) }
+        let action = Action.Click(.Point(Point { x: pt.x.to_f64(), y: pt.y.to_f64() }))
+        if !sky_auto_point(snap, fresh, action) { return .Look }
+        step.snap = move snap
+        step.frame = .Some(move fresh)
+        step.shown_objects = .None
+        step.objects_snap = .None
+        step.observed_ax = .Some(revision)
+        step.sky_click_confirmed = false
+        step.sky_burst_followup = true
+        // The gate rechecks history and refuses any late approval challenge.
+        let prior_history = std.mem.replace(mut step.standing_history, .Some(step.history_epoch))
+        step.order_deadline_ms = Clock.now_ms() + 151
+        let outcome = agent_dispatch(mut run, mut step, [move action], config, true)
+        step.order_deadline_ms = 0
+        step.standing_history = prior_history
+        step.sky_burst_followup = false
+        if run.auth.safety_stop || outcome is .Interrupted || outcome is .Steered || outcome is .Merged ||
+            outcome is .Yielded || outcome is .HumanActed { return outcome }
+        if !(outcome is .Continue) || !step.sky_click_confirmed { return sky_burst_stop(run) }
+    }
+    if limit < std.num.min(burst.len(),4) { .Look } else { .Continue }
 }
