@@ -232,7 +232,7 @@ priv fn standing_decline(run: RunState, step: Step, shown: ObjectSnapshot, histo
     let .Route(route) = active else { return "not_route" }
     if !route.armed { return "unarmed" }
     if run.mode != .Drive || !run.policy.unattended { return "disabled" }
-    if run.delegate.active { return "delegate" }
+    if run.control is .Delegate(_) { return "delegate" }
     if agent_expired(run) { return "expired" }
     if agent_cancelled(run.auth.epochs) { return "cancelled" }
     if !AgentExecutor.tap_ready() { return "monitor_lost" }
@@ -245,7 +245,7 @@ priv fn standing_decline(run: RunState, step: Step, shown: ObjectSnapshot, histo
     ""
 }
 
-priv fn agent_run_do(mut run: RunState, mut step: Step, src: str) -> StepOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
+priv fn agent_run_do(mut run: RunState, mut step: Step, src: str) -> StepOutcome needs { Model, AgentExecutor, Desktop, Ui, Clock, Trace } {
     let timing = DoTiming { started: Clock.now_ms(), prior_exec_ms: step.event.exec_ms }
     step.trace.controller = "do"
     let .Ok(program) = do_parse(src) else { return agent_do_end(mut run, mut step, timing, [], "parse", 0.0, 0, .Look) }
@@ -270,7 +270,15 @@ priv fn agent_run_do(mut run: RunState, mut step: Step, src: str) -> StepOutcome
     let mapper = frame.mapper()
     let bound_tick = agent_canvas_tick(mut run, shown.view, Clock.now_ms())
     let bind_ms = Clock.now_ms()
+    let stale_actor: Option<str> = .None
     while !bound_tick || bind_ms < run.objects.observed_ms || bind_ms - run.objects.observed_ms > 150 {
+        // A stale actor on an alignment grid belongs to the actor rebind window.
+        // Carry only the diagnostic forward, never a binding from stale pixels.
+        if bound_tick && program.driver is .Align(spec) && do_bind_actor(run.objects, shown, spec.me, bind_ms) is .Err(detail) &&
+            detail.starts_with("me_lost:stale") {
+            stale_actor = .Some(detail.clone())
+            break
+        }
         if bind_ms + 15 > grace_end {
             let why = if bound_tick { "stale_bind_gap" } else { "sensor_unavailable" }
             return agent_do_end(mut run, mut step, timing, [], why, 0.0, 0, .Look)
@@ -284,7 +292,9 @@ priv fn agent_run_do(mut run: RunState, mut step: Step, src: str) -> StepOutcome
     }
     let bind_start = bind_ms
     let active = loop {
-        let detail = match move do_start(program, run.objects, shown, mapper, bind_ms) {
+        let attempt: Result<DoActive, str> = if std.mem.take(mut stale_actor) is .Some(reason) { .Err(reason.clone()) }
+            else { do_start(program, run.objects, shown, mapper, bind_ms) }
+        let detail = match move attempt {
             .Ok(.Route(route)) => {
                 do_apply_calibration(mut route, run.route_cal, step.snap.window_id, run.objects)
                 break DoActive.Route(move route)
@@ -423,7 +433,7 @@ priv fn agent_run_do(mut run: RunState, mut step: Step, src: str) -> StepOutcome
         } else { .None }
         let reacquiring = reached || route.missing_since.is_some()
         run.delegate.control_e += 1
-        run.standing = .Some(StandingDo { generation: run.delegate.control_e, history, active: move active, program: move program,
+        run.control = .Standing(StandingDo { generation: run.delegate.control_e, history, active: move active, program: move program,
             states: move states, original_snap: step.snap.clone(), shown: shown.clone(), view: shown.view, mapper,
             lease_until_ms: std.num.min(now + 8_000, max_until_ms), max_until_ms, last_progress_ms: now, last_tick_ms: now,
             reacquiring, like })
@@ -431,7 +441,7 @@ priv fn agent_run_do(mut run: RunState, mut step: Step, src: str) -> StepOutcome
         Trace.line("standing_do skipped reason=$decline stop=$reason")
     }
     let result = agent_do_end(mut run, mut step, timing, move durations, reason, pitch, completed, move outcome, diagnostic)
-    if reached && decline.is_empty() && run.standing is .Some(lease) &&
+    if reached && decline.is_empty() && run.control is .Standing(lease) &&
         lease.program.driver is .Route(spec) && spec.target is .Like(_) &&
         !run.transcript.result.completed && goal_child(run.transcript.goals, 0, true).is_some() {
         let unattended = run.policy.unattended
@@ -471,9 +481,7 @@ priv fn standing_receipt(mut run: RunState) {
     }
 }
 
-priv fn standing_stop(mut run: RunState, reason: str) needs { Trace } {
-    let .Some(s) = move std.mem.replace(mut run.standing, .None) else { return }
-    if !run.delegate.active { run.delegate.control_e += 1 }
+priv fn standing_finish(mut run: RunState, s: StandingDo, reason: str) needs { Trace } {
     let diagnostic = do_route_stop(mut run, s.active, s.original_snap.window_id, reason, s.inputs)
     run.standing_summary = "standing_do stop reason=$reason ticks=${s.ticks} inputs=${s.inputs} reached_delta=${s.reached_delta}$diagnostic"
     do_trace_plans(s.active, reason)
@@ -483,7 +491,7 @@ priv fn standing_stop(mut run: RunState, reason: str) needs { Trace } {
 }
 
 priv fn standing_invalid(run: RunState, s: StandingDo) -> str needs { Clock, Desktop, AgentExecutor, Ui } {
-    if run.delegate.active || s.generation != run.delegate.control_e { return "generation" }
+    if s.generation != run.delegate.control_e { return "generation" }
     if agent_cancelled(run.auth.epochs) { return "cancelled" }
     if !AgentExecutor.tap_ready() { return "monitor_lost" }
     if Clock.now_ms() >= s.lease_until_ms || agent_expired(run) { return "lease" }
@@ -498,12 +506,16 @@ priv fn standing_invalid(run: RunState, s: StandingDo) -> str needs { Clock, Des
 
 // One cooperative sample. The owner is moved out for the tick; no reference
 // to a controller can outlive a poll, a replacement or an input approval.
-priv fn standing_do_tick(mut run: RunState, config: AgentConfig) -> StepOutcome needs { Desktop, AgentExecutor, Ui, Clock, Trace } {
+priv fn standing_do_tick(mut run: RunState, config: AgentConfig) -> StepOutcome needs { Model, Desktop, AgentExecutor, Ui, Clock, Trace } {
     standing_tick(mut run, config.run_policy.unattended)
 }
 
-priv fn standing_tick(mut run: RunState, unattended: bool) -> StepOutcome needs { Desktop, AgentExecutor, Ui, Clock, Trace } {
-    let .Some(s) = move std.mem.replace(mut run.standing, .None) else { return .Continue }
+priv fn standing_tick(mut run: RunState, unattended: bool) -> StepOutcome needs { Model, Desktop, AgentExecutor, Ui, Clock, Trace } {
+    let s = match move std.mem.replace(mut run.control, .Idle) {
+        .Standing(owner) => owner,
+        .Delegate(lease) => { run.control = .Delegate(move lease); return .Continue },
+        .Idle => return .Continue,
+    }
     let outcome: StepOutcome = .Continue
     let why = loop {
         let invalid = standing_invalid(run, s)
@@ -563,8 +575,8 @@ priv fn standing_tick(mut run: RunState, unattended: bool) -> StepOutcome needs 
         do_delivered(mut s.active, feedback, out)
         break ""
     }
-    run.standing = .Some(move s)
-    if !why.is_empty() { standing_stop(mut run, why) }
+    run.control = .Standing(move s)
+    if !why.is_empty() { control_release(mut run, why) }
     if why == "history_changed" { return .Look }
     if why == "private" { return turn_fatal(mut run, .Private) }
     if why == "monitor_lost" { return turn_fatal(mut run, .MonitorLost) }
@@ -573,20 +585,20 @@ priv fn standing_tick(mut run: RunState, unattended: bool) -> StepOutcome needs 
     outcome
 }
 
-priv fn standing_run_for(mut run: RunState, mut step: Step, config: AgentConfig, ms: u64) -> StepOutcome needs { Desktop, AgentExecutor, Ui, Clock, Trace } {
+priv fn standing_run_for(mut run: RunState, mut step: Step, config: AgentConfig, ms: u64) -> StepOutcome needs { Model, Desktop, AgentExecutor, Ui, Clock, Trace } {
     standing_run_window(mut run, mut step, config.run_policy.unattended, ms, false)
 }
 
-priv fn standing_run_window(mut run: RunState, mut step: Step, unattended: bool, ms: u64, respawn: bool) -> StepOutcome needs { Desktop, AgentExecutor, Ui, Clock, Trace } {
+priv fn standing_run_window(mut run: RunState, mut step: Step, unattended: bool, ms: u64, respawn: bool) -> StepOutcome needs { Model, Desktop, AgentExecutor, Ui, Clock, Trace } {
     let start = Clock.now_ms()
     let end = start + agent_wait_budget(run, mut step, ms)
     defer { run.rollup.wait_ms += Clock.now_ms() - start }
-    while run.standing.is_some() && Clock.now_ms() < end {
+    while run.control is .Standing(_) && Clock.now_ms() < end {
         let polled = agent_poll(mut run, mut step)
-        if !(polled is .Continue) { standing_stop(mut run, "interrupted"); return polled }
+        if !(polled is .Continue) { control_release(mut run, "interrupted"); return polled }
         let outcome = standing_tick(mut run, unattended)
         if !(outcome is .Continue) { return outcome }
-        let .Some(s) = run.standing else { return .Look }
+        let .Standing(s) = run.control else { return .Look }
         if respawn && s.reached_delta > 0 { return .Look }
         let now = Clock.now_ms()
         if now < end { Clock.sleep_ms(agent_remaining(run, std.num.min(15u64, end - now))) }

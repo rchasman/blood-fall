@@ -83,20 +83,29 @@ priv struct DelegateInFlight {
     priv offered: Vec<u64>
 }
 
+priv enum ControlOwner {
+    Idle
+    Standing(StandingDo)
+    Delegate(ActiveDelegate)
+}
+
+priv struct ActiveDelegate {
+    priv started_ms: u64
+    priv focus_key: str
+    priv history_epoch: u64
+}
+
+// Generation, cooldowns and final receipts outlive the active lease.
 priv struct DelegateState {
     priv intent: DelegateIntent = DelegateIntent {}
     priv flight: Option<DelegateInFlight> = .None
     priv control_e: u64 = 0
     priv intent_k: u64 = 0
-    priv active: bool = false
-    priv started_ms: u64 = 0
     priv next_ms: u64 = 0
     priv misses: u64 = 0
     priv prev_clean: Option<PriorFrame> = .None
     priv summary_pending: bool = false
-    priv focus_key: str = ""
     priv object_epoch: u64 = 0
-    priv history_epoch: u64 = 0
     priv last_action_ms: u64 = 0
     priv action_cooldown_ms: u64 = 500
     priv clicks: Vec<(u64, u64)> = []
@@ -125,18 +134,20 @@ priv fn delegate_overlap(mut s: DelegateState) needs { Clock } {
     }
 }
 
-priv fn delegate_stop(mut run: RunState, reason: str) needs { Model, Trace, Clock, Desktop } {
-    if run.delegate.active { Desktop.set_delegate_active(false) }
+priv fn control_release(mut run: RunState, reason: str) needs { Model, Trace, Clock, Desktop } {
+    if run.control is .Idle { return }
     run.delegate.control_e += 1
+    let owner = move std.mem.replace(mut run.control, .Idle)
+    if owner is .Standing(s) { standing_finish(mut run, s, reason); return }
+    Desktop.set_delegate_active(false)
     delegate_overlap(mut run.delegate)
     if run.delegate.flight is .Some(f) {
         Model.cancel_decide(f.decide_id)
         run.delegate.stale_discarded += 1
         run.delegate.flight = .None
     }
-    run.delegate.summary_pending = run.delegate.active || run.delegate.summary_pending
+    run.delegate.summary_pending = true
     run.delegate.prev_clean = .None
-    run.delegate.active = false
     if run.delegate.confirmed_wake.is_none() { run.delegate.last_status = reason.clone() }
     let s = run.delegate
     Trace.line("delegate stop reason=$reason sent=${s.decisions_sent} accepted=${s.decisions_accepted} acts=${s.actions_executed} stale=${s.stale_discarded} stream_overlap_ms=${s.active_during_stream_ms}")
@@ -149,7 +160,7 @@ priv fn delegate_miss(mut run: RunState, reason: str) needs { Model, Trace, Cloc
     run.delegate.misses += 1
     run.delegate.last_status = "working"
     Trace.line("delegate miss reason=$reason misses=${run.delegate.misses}")
-    if run.delegate.misses >= 3 { delegate_stop(mut run, reason) }
+    if run.delegate.misses >= 3 { control_release(mut run, reason) }
 }
 
 priv fn delegate_build_request(config: AgentConfig, s: DelegateState, frame: Frame, prior: Vec<PriorFrame>, snap: ObjectSnapshot, mut offered: Vec<u64>) -> Option<DecideRequest> needs {} {
@@ -186,17 +197,19 @@ priv fn delegate_build_request(config: AgentConfig, s: DelegateState, frame: Fra
 }
 
 priv fn delegate_valid(run: RunState, step: Step) -> bool needs { Desktop, AgentExecutor, Ui, Clock } {
+    let .Delegate(lease) = run.control else { return false }
     let s = run.delegate
-    if !s.active || agent_cancelled(run.auth.epochs) || agent_expired(run) || !AgentExecutor.tap_ready() || Clock.now_ms() >= s.started_ms + s.intent.ttl_ms { return false }
-    if run.objects.cut_recovering || run.objects.epoch != s.object_epoch || Desktop.history_epoch() != s.history_epoch { return false }
-    if run.rich_focus == s.focus_key || regime_vetoed(run.scene.regime) || prompt_focus_key(step.snap) != s.focus_key { return false }
+    if agent_cancelled(run.auth.epochs) || agent_expired(run) || !AgentExecutor.tap_ready() || Clock.now_ms() >= lease.started_ms + s.intent.ttl_ms { return false }
+    if run.objects.cut_recovering || run.objects.epoch != s.object_epoch || Desktop.history_epoch() != lease.history_epoch { return false }
+    if run.rich_focus == lease.focus_key || regime_vetoed(run.scene.regime) || prompt_focus_key(step.snap) != lease.focus_key { return false }
     let .Some(front) = Desktop.focused_context() else { return false }
-    prompt_focus_key(front) == s.focus_key
+    prompt_focus_key(front) == lease.focus_key
 }
 
 priv fn delegate_accept(run: RunState, step: Step, f: DelegateInFlight) -> bool needs { Desktop, AgentExecutor, Ui, Clock } {
+    let .Delegate(lease) = run.control else { return false }
     let s = run.delegate
-    s.control_e == f.control_e && s.intent_k == f.intent_k && s.focus_key == f.focus_key && s.history_epoch == f.history_epoch &&
+    s.control_e == f.control_e && s.intent_k == f.intent_k && lease.focus_key == f.focus_key && lease.history_epoch == f.history_epoch &&
         s.object_epoch == f.object_epoch && delegate_valid(run, step)
 }
 
@@ -220,8 +233,8 @@ priv fn delegate_action(run: RunState, step: Step, f: DelegateInFlight, name: st
 }
 
 priv fn delegate_result(mut run: RunState, mut step: Step, f: DelegateInFlight, resp: DecideResponse) -> StepOutcome needs { Model, Desktop, Clock, AgentExecutor, Ui, Trace } {
-    let .Some((status, confidence)) = decide_answer_choice(resp, "status") else { delegate_stop(mut run, "invalid"); return .Continue }
-    if status != "working" && status != "done" && status != "help" { delegate_stop(mut run, "invalid"); return .Continue }
+    let .Some((status, confidence)) = decide_answer_choice(resp, "status") else { control_release(mut run, "invalid"); return .Continue }
+    if status != "working" && status != "done" && status != "help" { control_release(mut run, "invalid"); return .Continue }
     run.delegate.decisions_accepted += 1
     run.delegate.misses = 0
     if status != "working" && !(confidence >= 0.60) {
@@ -234,31 +247,31 @@ priv fn delegate_result(mut run: RunState, mut step: Step, f: DelegateInFlight, 
     if status != "working" {
         if confirmed {
             run.delegate.confirmed_wake = .Some(status.clone())
-            delegate_stop(mut run, status)
+            control_release(mut run, status)
         }
         return .Continue
     }
     let .Some((name, score)) = decide_answer_choice(resp, "action") else { return .Continue }
     let now = Clock.now_ms()
     let .Some((action, id)) = delegate_action(run, step, f, name, score, now) else { return .Continue }
-    if !(turn_admit(run, step, action) is .Allow) { delegate_stop(mut run, "not_admitted"); return .Continue }
-    let deadline = std.num.min(f.captured_ms + 601, run.delegate.started_ms + run.delegate.intent.ttl_ms)
+    if !(turn_admit(run, step, action) is .Allow) { control_release(mut run, "not_admitted"); return .Continue }
+    let .Delegate(lease) = run.control else { return .Continue }
+    let deadline = std.num.min(f.captured_ms + 601, lease.started_ms + run.delegate.intent.ttl_ms)
     if id != 0 {
         step.object_bound = .Some((id, now))
         deadline = std.num.min(deadline, run.objects.prev_ms + 151)
     }
-    step.order_deadline_ms = std.num.min(deadline, now + agent_remaining(run, 601))
-    if !delegate_accept(run, step, f) { delegate_stop(mut run, "invalidated"); return .Continue }
+    let outer = push_order_deadline(mut step, std.num.min(deadline, now + agent_remaining(run, 601)))
+    defer { step.order_deadline_ms = outer; step.object_bound = .None }
+    if !delegate_accept(run, step, f) { control_release(mut run, "invalidated"); return .Continue }
     let out = agent_execute_timed(mut run, mut step, action, .Agent)
-    step.object_bound = .None
-    step.order_deadline_ms = 0
     if out.object_expired && out.delivery == .NotSent && !out.prompted && !out.denied {
         delegate_miss(mut run, "object_expired")
         return .Continue
     }
     let result = agent_log_action(mut run, action, out)
     if result != .Ok || out.prompted || out.delivery != .Confirmed {
-        delegate_stop(mut run, "denied")
+        control_release(mut run, "denied")
         if result == .Private || result == .MonitorLost { return turn_fatal(mut run, if result == .Private { .Private } else { .MonitorLost }) }
         return .Continue
     }
@@ -280,9 +293,9 @@ priv fn delegate_result(mut run: RunState, mut step: Step, f: DelegateInFlight, 
 }
 
 priv fn delegate_tick(mut run: RunState, mut step: Step, config: AgentConfig) -> StepOutcome needs { Model, Desktop, Clock, AgentExecutor, Ui, Trace } {
-    if !run.delegate.active { return .Continue }
-    if !config.enable_delegate || !run.policy.unattended || run.mode != .Drive { delegate_stop(mut run, "disabled"); return .Continue }
-    if Clock.now_ms() >= run.delegate.started_ms + run.delegate.intent.ttl_ms { delegate_stop(mut run, "ttl"); return .Continue }
+    let .Delegate(lease) = run.control else { return .Continue }
+    if !config.enable_delegate || !run.policy.unattended || run.mode != .Drive { control_release(mut run, "disabled"); return .Continue }
+    if Clock.now_ms() >= lease.started_ms + run.delegate.intent.ttl_ms { control_release(mut run, "ttl"); return .Continue }
     let view = run.objects.view
     // Keep object IDs alive during check/wait even between decisions. A new
     // capture gets its own sample *after* encoding instead of reusing this one.
@@ -291,10 +304,10 @@ priv fn delegate_tick(mut run: RunState, mut step: Step, config: AgentConfig) ->
         let _ = agent_canvas_tick(mut run, view, sensed)
     }
     if run.delegate.flight is .Some(f) {
-        if !delegate_accept(run, step, f) { delegate_stop(mut run, "invalidated"); return .Continue }
+        if !delegate_accept(run, step, f) { control_release(mut run, "invalidated"); return .Continue }
         if Clock.now_ms() > f.captured_ms + 600 { delegate_miss(mut run, "stale"); return .Continue }
         let poll = Model.poll_decide(f.decide_id)
-        if !delegate_accept(run, step, f) { delegate_stop(mut run, "invalidated"); return .Continue }
+        if !delegate_accept(run, step, f) { control_release(mut run, "invalidated"); return .Continue }
         if Clock.now_ms() > f.captured_ms + 600 { delegate_miss(mut run, "stale"); return .Continue }
         match poll {
             .Pending => return .Continue,
@@ -307,16 +320,16 @@ priv fn delegate_tick(mut run: RunState, mut step: Step, config: AgentConfig) ->
             },
         }
     }
-    if !delegate_valid(run, step) { delegate_stop(mut run, "invalidated"); return .Continue }
+    if !delegate_valid(run, step) { control_release(mut run, "invalidated"); return .Continue }
     let now = Clock.now_ms()
     if now < run.delegate.next_ms || (run.delegate.last_action_ms != 0 && now <= run.delegate.last_action_ms + 30) { return .Continue }
     run.delegate.next_ms = now + 250
     let captured: Option<Frame> = try Desktop.capture_frame_clean(config.capture_max_width, config.jpeg_quality)
     let observed_ms = Clock.now_ms()
     if !view.is_empty() { let _ = agent_canvas_tick(mut run, view, observed_ms) }
-    if !delegate_valid(run, step) { delegate_stop(mut run, "invalidated"); return .Continue }
+    if !delegate_valid(run, step) { control_release(mut run, "invalidated"); return .Continue }
     let .Some(frame) = captured else { delegate_miss(mut run, "capture"); return .Continue }
-    if !frame.privacy_complete || frame.redacted_count != 0 { delegate_stop(mut run, "private"); return .Continue }
+    if !frame.privacy_complete || frame.redacted_count != 0 { control_release(mut run, "private"); return .Continue }
     if frame.jpeg.is_empty() || frame.width == 0 || frame.height == 0 { delegate_miss(mut run, "capture"); return .Continue }
     if run.delegate.last_action_ms != 0 && frame.captured_ms <= run.delegate.last_action_ms + 30 {
         run.delegate.next_ms = Clock.now_ms() + 33
@@ -325,9 +338,9 @@ priv fn delegate_tick(mut run: RunState, mut step: Step, config: AgentConfig) ->
     let offered: Vec<u64> = []
     let prior: Vec<PriorFrame> = if run.delegate.prev_clean is .Some(p) { [p.clone()] } else { Desktop.recent_frames(2) }
     let .Some(req) = delegate_build_request(config, run.delegate, frame, prior, objects_snapshot(run.objects), mut offered) else {
-        delegate_stop(mut run, "no_frame"); return .Continue
+        control_release(mut run, "no_frame"); return .Continue
     }
-    if !delegate_valid(run, step) { delegate_stop(mut run, "invalidated"); return .Continue }
+    if !delegate_valid(run, step) { control_release(mut run, "invalidated"); return .Continue }
     if frame.captured_ms > observed_ms || Clock.now_ms() > frame.captured_ms + 600 { delegate_miss(mut run, "stale"); return .Continue }
     if run.delegate.intent.keys.is_empty() && offered.is_empty() {
         run.delegate.next_ms = Clock.now_ms() + 33
@@ -339,27 +352,27 @@ priv fn delegate_tick(mut run: RunState, mut step: Step, config: AgentConfig) ->
     run.delegate.prev_clean = .Some(PriorFrame { jpeg: frame.jpeg.clone(), captured_ms: frame.captured_ms, width: frame.width, height: frame.height })
     run.delegate.decisions_sent += 1
     run.delegate.flight = .Some(DelegateInFlight { decide_id: id, control_e: run.delegate.control_e, intent_k: run.delegate.intent_k,
-        observed_ms, captured_ms: frame.captured_ms, focus_key: run.delegate.focus_key.clone(), history_epoch: run.delegate.history_epoch, object_epoch: run.objects.epoch, offered })
+        observed_ms, captured_ms: frame.captured_ms, focus_key: lease.focus_key.clone(), history_epoch: lease.history_epoch, object_epoch: run.objects.epoch, offered })
     .Continue
 }
 
 priv fn delegate_run_for(mut run: RunState, mut step: Step, config: AgentConfig, ms: u64) -> StepOutcome needs { Model, Desktop, Clock, AgentExecutor, Ui, Trace } {
     let end = Clock.now_ms() + std.num.min(ms, 15000u64)
-    while run.delegate.active && Clock.now_ms() < end {
+    while run.control is .Delegate(_) && Clock.now_ms() < end {
         let ready = policy_ready(mut run, mut step)
-        if !(ready is .Continue) { delegate_stop(mut run, "interrupted"); return ready }
+        if !(ready is .Continue) { control_release(mut run, "interrupted"); return ready }
         let outcome = delegate_tick(mut run, mut step, config)
         if !(outcome is .Continue) { return outcome }
-        if !run.delegate.active { break }
+        if !(run.control is .Delegate(_)) { break }
         let t = Clock.now_ms()
         if t < end { Clock.sleep_ms(agent_remaining(run, std.num.min(15u64, end - t))) }
     }
-    if run.delegate.active { .Continue } else { agent_look_receipt(mut run, delegate_summary(run.delegate)) }
+    if run.control is .Delegate(_) { .Continue } else { agent_look_receipt(mut run, delegate_summary(run.delegate)) }
 }
 
 priv fn delegate_command(mut run: RunState, mut step: Step, action: Action, config: AgentConfig) -> StepOutcome needs { Model, Desktop, Clock, AgentExecutor, Ui, Trace } {
-    if action is .PauseDelegate && (run.delegate.active || (config.enable_delegate && run.policy.unattended && run.mode == .Drive)) {
-        delegate_stop(mut run, "paused")
+    if action is .PauseDelegate && (run.control is .Delegate(_) || (config.enable_delegate && run.policy.unattended && run.mode == .Drive)) {
+        control_release(mut run, "paused")
         step.actions.push(action.clone())
         return .Continue
     }
@@ -368,7 +381,7 @@ priv fn delegate_command(mut run: RunState, mut step: Step, action: Action, conf
     }
     if action is .CheckDelegate(ms) {
         step.actions.push(action.clone())
-        if !run.delegate.active { return agent_look_receipt(mut run, "No active delegate") }
+        if !(run.control is .Delegate(_)) { return agent_look_receipt(mut run, "No active delegate") }
         let outcome = delegate_run_for(mut run, mut step, config, ms)
         if !(outcome is .Continue) { return outcome }
         return agent_look_receipt(mut run, delegate_summary(run.delegate))
@@ -387,12 +400,13 @@ priv fn delegate_command(mut run: RunState, mut step: Step, action: Action, conf
             let .Some(obj) = do_shown(shown, id) else { return agent_look_receipt(mut run, "Unknown object") }
             if intent.like { intent.prototype = .Some(obj.clone()) }
         }
-        if run.delegate.active { delegate_stop(mut run, "replaced") }
+        control_release(mut run, "replaced")
         agent_regime_cancel(mut run.scene.regime)
         Desktop.set_delegate_active(true)
-        run.delegate = DelegateState { active: true, started_ms: Clock.now_ms(), intent, intent_k: run.delegate.intent_k + 1,
-            control_e: run.delegate.control_e + 1, focus_key: prompt_focus_key(step.snap), object_epoch: run.objects.epoch, history_epoch: Desktop.history_epoch(),
-            last_action_ms: std.num.max(run.delegate.last_action_ms, step.last_act_ms), clicks: run.delegate.clicks.clone() }
+        run.control = .Delegate(ActiveDelegate { started_ms: Clock.now_ms(), focus_key: prompt_focus_key(step.snap), history_epoch: Desktop.history_epoch() })
+        run.delegate = DelegateState { intent, intent_k: run.delegate.intent_k + 1,
+            control_e: run.delegate.control_e + 1, object_epoch: run.objects.epoch,
+            last_action_ms: std.num.max(run.delegate.last_action_ms, step.settlement.at_ms), clicks: run.delegate.clicks.clone() }
     }
     step.actions.push(action.clone())
     .Continue
