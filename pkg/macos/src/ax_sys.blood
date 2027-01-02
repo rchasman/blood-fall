@@ -78,7 +78,54 @@ priv struct AxJournal {
     structural: bool = false
 }
 
+@derive(Copy)
+pub struct AxFocusState {
+    pub epoch: u64
+    pub armed: bool
+    pub pid: i32
+    pub drained: bool
+}
+
+priv fn ax_notification_names() -> Vec<str> needs {} {
+    [
+        "AXApplicationActivated", "AXApplicationDeactivated", "AXFocusedUIElementChanged", "AXFocusedWindowChanged",
+        "AXMainWindowChanged", "AXWindowCreated", "AXWindowMoved", "AXWindowResized", "AXSheetCreated",
+        "AXCreated", "AXSelectedTextChanged", "AXMenuOpened", "AXMenuClosed", "AXValueChanged", "AXTitleChanged", "AXLayoutChanged",
+        "AXRowCountChanged", "AXSelectedRowsChanged", "AXSelectedChildrenChanged", "AXLoadComplete", "AXUIElementDestroyed",
+    ]
+}
+
+pub fn ax_focus_is_focus_notification(name: str) -> bool needs {} {
+    match name {
+        "AXApplicationActivated" | "AXApplicationDeactivated" | "AXFocusedUIElementChanged" | "AXFocusedWindowChanged" |
+        "AXMainWindowChanged" | "AXSheetCreated" | "AXMenuOpened" | "AXMenuClosed" => true,
+        _ => false,
+    }
+}
+
+@derive(Copy)
+priv struct AxFocusSubscriptions {
+    deactivated: bool = false
+    window: bool = false
+    element: bool = false
+}
+
+priv fn ax_focus_record_subscription(mut sub: AxFocusSubscriptions, name: str, status: i32) needs {} {
+    if name == "AXApplicationDeactivated" { sub.deactivated = status == 0 }
+    if name == "AXFocusedWindowChanged" { sub.window = status == 0 }
+    if name == "AXFocusedUIElementChanged" { sub.element = status == 0 }
+}
+
+priv fn ax_focus_armed(sub: AxFocusSubscriptions) -> bool needs {} {
+    sub.deactivated && sub.window && sub.element
+}
+
 priv struct AxEvents {
+    focus_shadow: bool = false
+    focus_epoch: u64 = 0
+    focus_names: Vec<u64> = []
+    focus_armed: bool = false
+    focus_pid: i32 = 0
     observer: u64 = 0
     count: u64 = 0
     last: u64 = 0
@@ -89,7 +136,38 @@ priv struct AxEvents {
     journal: AxJournal = AxJournal {}
 }
 
+priv fn ax_focus_shadow_enabled(events: AxEvents) -> bool needs {} { events.focus_shadow }
+
+priv fn ax_focus_names(rt: ObjcRt, mut events: AxEvents) needs { LibDl, ObjcApi } {
+    if !ax_focus_shadow_enabled(events) { return }
+    for name in ax_notification_names() {
+        if ax_focus_is_focus_notification(name) { events.focus_names.push(rt.cf_string(name)) }
+    }
+}
+
+priv fn ax_release_focus_names(mut events: AxEvents) needs { LibDl } {
+    for name in events.focus_names { if name != 0 { LibDl.call_ptr_void(events.release, name) } }
+    events.focus_names = []
+}
+
+priv fn ax_focus_switch(rt: ObjcRt, mut events: AxEvents, enabled: bool) needs { LibDl, ObjcApi } {
+    if events.focus_shadow == enabled { return }
+    events.focus_shadow = enabled
+    if events.observer == 0 { return }
+    events.focus_epoch += 1
+    ax_release_focus_names(mut events)
+    ax_focus_names(rt, mut events)
+}
+
+priv fn ax_focus_shadow_set(enabled: bool) needs { LibDl, ObjcApi, InputCgApi } {
+    ax_with_state() { rt, mut state =>
+        ax_events(state.events) { mut events => ax_focus_switch(rt, mut events, enabled) }
+    }
+}
+
 priv fn ax_start_events(rt: ObjcRt, s: AxSyms, mut events: AxEvents, observer: u64) needs { LibDl, ObjcApi } {
+    events.focus_epoch += 1
+    ax_focus_names(rt, mut events)
     events.observer = observer
     events.equal = s.equal
     events.retain = s.retain
@@ -104,6 +182,10 @@ priv fn ax_release_events(release: u64, journal: AxJournal) needs { LibDl } {
 }
 
 priv fn ax_stop_events(mut events: AxEvents) needs { LibDl } {
+    events.focus_epoch += 1
+    events.focus_armed = false
+    events.focus_pid = 0
+    ax_release_focus_names(mut events)
     events.observer = 0
     ax_release_events(events.release, events.journal)
     events.journal = AxJournal {}
@@ -281,6 +363,8 @@ priv struct AxLeafMap {
 
 priv struct AxState {
     syms: AxSyms
+    clipboard_seen: Option<ClipboardSeen> = .None
+    repo_cache: Vec<(str, str, u64)> = []
     secret_miss: str = ""
     quarantine: Vec<AxQuarantine> = []
     hidden: Vec<AxWindowQuarantine> = []
@@ -313,6 +397,9 @@ priv fn ax_registry(rt: ObjcRt) -> u64 needs { LibDl, ObjcApi, InputCgApi } {
     let existing = InputCgApi.associated(sys_sym("objc_getAssociatedObject"), owner, key)
     if existing != 0 { return rt.msg0(existing, rt.sel("unsignedLongLongValue")) }
     let events = std.hot.box_new_shared(AxEvents {})
+    // Expose only the process-lifetime event box for lock-free lookup after a revoke.
+    let event_number = rt.msg1(rt.cls("NSNumber"), rt.sel("numberWithUnsignedLongLong:"), events)
+    InputCgApi.associate(sys_sym("objc_setAssociatedObject"), owner, rt.sel("bf_ax_events"), event_number, 1)
     let slot = std.hot.box_new_shared(AxState { events, syms: ax_syms(rt) })
     let number = rt.msg1(rt.cls("NSNumber"), rt.sel("numberWithUnsignedLongLong:"), slot)
     InputCgApi.associate(sys_sym("objc_setAssociatedObject"), owner, key, number, 1)
@@ -381,6 +468,15 @@ pub fn bf_ax_observer_cb(observer: u64, el: u64, note: u64, context: u64) {
             let now = sys_now_ms()
             ax_events(context) { mut events =>
                 if observer != 0 && observer == events.observer {
+                    // A structural journal still receives focus invalidations.
+                    if note != 0 {
+                        for name in events.focus_names {
+                            if name != 0 && AxApi.equal(events.equal, note, name) != 0 {
+                                events.focus_epoch += 1
+                                break
+                            }
+                        }
+                    }
                     ax_record_event(mut events, el, note)
                     events.count += 1
                     events.last = now
@@ -575,12 +671,8 @@ priv fn ax_track(rt: ObjcRt, mut state: AxState, front: u64) needs { AxSystem, s
     if AxApi.observe(s.observe, pid, std.ffi.CFn.raw(AxCallbacks.observer()), mut observer) != 0 || observer == 0 { return }
     let active = false
     let patchable = true
-    for name in [
-        "AXApplicationActivated", "AXApplicationDeactivated", "AXFocusedUIElementChanged", "AXFocusedWindowChanged",
-        "AXMainWindowChanged", "AXWindowCreated", "AXWindowMoved", "AXWindowResized", "AXSheetCreated",
-        "AXCreated", "AXSelectedTextChanged", "AXMenuOpened", "AXMenuClosed", "AXValueChanged", "AXTitleChanged", "AXLayoutChanged",
-        "AXRowCountChanged", "AXSelectedRowsChanged", "AXSelectedChildrenChanged", "AXLoadComplete", "AXUIElementDestroyed",
-    ] {
+    let subscriptions = AxFocusSubscriptions {}
+    for name in ax_notification_names() {
         let key = rt.cf_string(name)
         defer rt.cf_release_safe(key)
         let status = AxApi.subscribe(s.subscribe, observer, app, key, state.events)
@@ -590,13 +682,18 @@ priv fn ax_track(rt: ObjcRt, mut state: AxState, front: u64) needs { AxSystem, s
             rt.cf_release_safe(observer)
             return
         }
+        ax_focus_record_subscription(mut subscriptions, name, status)
         if status == 0 { active = true }
         else if ax_required_subscription(name) { patchable = false }
     }
     if !active { rt.cf_release_safe(observer); return }
     state.observer = observer
     state.patchable = patchable
-    ax_events(state.events) { mut events => ax_start_events(rt, s, mut events, observer) }
+    ax_events(state.events) { mut events =>
+        ax_start_events(rt, s, mut events, observer)
+        events.focus_pid = pid
+        events.focus_armed = ax_focus_armed(subscriptions)
+    }
     ax_source(s, observer, s.add_source)
 }
 
@@ -618,6 +715,47 @@ priv fn ax_drain_sources(deadline: u64, pump: () -> i32) -> bool needs { LibDl, 
         if result != 4 { return result == 1 || result == 3 }
     }
     false
+}
+
+pub fn ax_focus_drain_ok(on_main: bool, drain_result: i32) -> bool needs {} {
+    on_main && drain_result == 3
+}
+
+pub fn ax_focus_state() -> AxFocusState needs { AxSystem, std.Unsafe } {
+    let main = ax_with_state() { _rt, mut state => state.syms.main_loop }
+    let on_main = main != 0 && LibDl.call_void_ptr(sys_sym("CFRunLoopGetCurrent")) == main
+    let drained = false
+    if on_main {
+        let run = sys_sym("CFRunLoopRunInMode")
+        let mode = core_constant("kCFRunLoopDefaultMode")
+        let last = 0i32
+        let idle = ax_drain_sources(sys_now_ms() + 2) { =>
+            last = ObjcApi.cf_run_loop_pump(run, mode, 0.0, 1)
+            last
+        }
+        drained = idle && ax_focus_drain_ok(on_main, last)
+    }
+    // Reconcile the foreground after callbacks, not before a potentially reentrant drain.
+    ax_with() { rt, mut state =>
+        ax_track(rt, mut state, ax_front(rt))
+        ax_events(state.events) { mut events =>
+            AxFocusState { epoch: events.focus_epoch, armed: events.focus_armed, pid: events.focus_pid, drained }
+        }
+    }
+}
+
+priv fn ax_bump_events_if_eq(id: u64, expected: u64) -> u64 {
+    ax_events(id) { mut events =>
+        if events.focus_epoch == expected { events.focus_epoch += 1 }
+        events.focus_epoch
+    }
+}
+
+pub fn ax_focus_bump_if_eq(expected: u64) -> u64 needs { LibDl, ObjcApi, InputCgApi } {
+    let rt = ObjcRt.open()
+    let number = InputCgApi.associated(sys_sym("objc_getAssociatedObject"), rt.cls("NSWorkspace"), rt.sel("bf_ax_events"))
+    if number == 0 { return 0 }
+    ax_bump_events_if_eq(rt.msg0(number, rt.sel("unsignedLongLongValue")), expected)
 }
 
 priv fn ax_revision(state: AxState) -> (u64, u64) {
