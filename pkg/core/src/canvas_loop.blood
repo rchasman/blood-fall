@@ -29,10 +29,22 @@ priv fn canvas_secure(snap: Snapshot) -> bool {
     false
 }
 
-priv fn canvas_epoch_stop(guard: CanvasLoopGuard) -> str needs { Desktop } {
-    if Desktop.privacy_epoch() != guard.privacy || Desktop.vision_epoch() != guard.vision { return "privacy_changed" }
-    if Desktop.history_epoch() != guard.history { return "evidence_lost" }
+priv fn canvas_epoch_check(guard: CanvasLoopGuard, report: (str) -> ()) -> str needs { Desktop } {
+    let vision = Desktop.vision_epoch()
+    let history = Desktop.history_epoch()
+    // Read privacy last so a concurrent hard purge wins over evidence loss.
+    if Desktop.privacy_epoch() != guard.privacy { report("privacy"); return "privacy_changed" }
+    if vision != guard.vision { report("vision"); return "evidence_lost" }
+    if history != guard.history { report("history"); return "evidence_lost" }
     ""
+}
+
+priv fn canvas_epoch_stop(guard: CanvasLoopGuard) -> str needs { Desktop } {
+    canvas_epoch_check(guard) { _ => }
+}
+
+priv fn canvas_epoch_trace(guard: CanvasLoopGuard) -> str needs { Desktop, Trace } {
+    canvas_epoch_check(guard) { field => Trace.line("canvas epoch_changed field=$field") }
 }
 
 priv fn canvas_window_rect(snap: Snapshot) -> Option<Rect> needs { Desktop } {
@@ -40,17 +52,24 @@ priv fn canvas_window_rect(snap: Snapshot) -> Option<Rect> needs { Desktop } {
     canvas_find_window(snap, Desktop.window_list())
 }
 
-priv fn canvas_guard(mut step: Step, windows: Vec<WindowInfo>) -> CanvasLoopGuard needs { Desktop } {
-    let live_history = Desktop.history_epoch()
-    let live_privacy = Desktop.privacy_epoch()
+priv fn canvas_guard(mut step: Step, windows: Vec<WindowInfo>, shown_current: bool = true) -> CanvasLoopGuard needs { Desktop } {
     let expected_privacy = step.privacy_epoch ?? step.prompt_privacy_epoch
-    // Older coupled streams can refresh both epochs before the prompt is sent.
-    // Never replace an independent history baseline with the privacy counter.
-    if live_history == step.prompt_privacy_epoch && live_privacy == expected_privacy && step.history_epoch != live_history {
-        step.history_epoch = live_history
-        step.vision_epoch = Desktop.vision_epoch()
-    }
     let bounds = canvas_find_window(step.snap, windows)
+    let history = Desktop.history_epoch()
+    let vision = Desktop.vision_epoch()
+    // Legacy coupled prompts can lack a captured window list. Only when the
+    // prompt itself recorded this history refresh, bracket focus with two reads.
+    if bounds.is_none() && step.privacy_epoch.is_none() && history == step.prompt_privacy_epoch && history != step.history_epoch {
+        bounds = canvas_window_rect(step.snap)
+    }
+    if shown_current && bounds.is_some() && step.snap.pid > 0 && (history != step.history_epoch || vision != step.vision_epoch) &&
+        Desktop.privacy_epoch() == expected_privacy && !canvas_secure(step.snap) && Desktop.focused_context() is .Some(live) &&
+        agent_target_surface(step.snap,live) && !canvas_secure(live) && prompt_focus_key(step.snap) == prompt_focus_key(live) &&
+        canvas_window_rect(live) == bounds && Desktop.history_epoch() == history && Desktop.vision_epoch() == vision &&
+        Desktop.privacy_epoch() == expected_privacy {
+        step.history_epoch = history
+        step.vision_epoch = vision
+    }
     if bounds.is_none() { bounds = canvas_window_rect(step.snap) }
     CanvasLoopGuard { bounds, history: step.history_epoch, privacy: expected_privacy, vision: step.vision_epoch }
 }
@@ -61,47 +80,63 @@ priv fn canvas_rect_contains(outer: Option<Rect>, inner: Rect) -> bool {
     inner.x >= win.x && inner.y >= win.y && inner.x + inner.width <= win.x + win.width && inner.y + inner.height <= win.y + win.height
 }
 
-priv fn policy_ready(mut run: RunState, mut step: Step) -> StepOutcome needs { Desktop, AgentExecutor, Clock, Ui, Trace } {
-    let polled = agent_poll(mut run, mut step)
-    if !(polled is .Continue) { return polled }
-    if !AgentExecutor.tap_ready() {
-        return turn_fatal(mut run, .MonitorLost)
+priv struct CanvasReady { outcome: StepOutcome, live: Option<Snapshot> = .None, why: str }
+
+priv fn canvas_ready(mut run: RunState, mut step: Step, focus: str) -> CanvasReady needs { Desktop, AgentExecutor, Clock, Ui, Trace } {
+    let polled = agent_poll(mut run,mut step)
+    if !(polled is .Continue) { return CanvasReady { outcome: move polled, why: "poll" } }
+    let attempt = 0u64
+    loop {
+        if !AgentExecutor.tap_ready() { return CanvasReady { outcome: turn_fatal(mut run,.MonitorLost), why: "monitor" } }
+        if agent_cancelled(run.auth.epochs) { return CanvasReady { outcome: .Interrupted, why: "cancel" } }
+        if agent_expired(run) { return CanvasReady { outcome: turn_fault(run,.Expired), why: "expired" } }
+        if Desktop.focused_context() is .Some(live) {
+            if canvas_secure(live) { return CanvasReady { outcome: turn_fatal(mut run,.Private), why: "secure" } }
+            let locked = wait_focus(step.snap,live)
+            let identity = if live.modal_id != step.snap.modal_id { "modal_id" } else if live.bundle_id != step.snap.bundle_id { "bundle" }
+                else if live.pid != step.snap.pid { "pid" } else if live.window_id != step.snap.window_id { "window_id" } else { "" }
+            let why = if !identity.is_empty() { identity } else if !(locked is .Pending) { "wait_focus" }
+                else if !agent_target_surface(step.snap,live) { "surface" } else if !focus.is_empty() && prompt_focus_key(live) != focus { "focus_key" } else { "" }
+            if why.is_empty() { return CanvasReady { outcome: .Continue, live: .Some(move live), why } }
+            if !identity.is_empty() || locked is .Fatal(_) || why == "focus_key" || attempt == 2 {
+                let wake: Wake = if locked is .Pending { .FocusChanged } else { move locked }
+                return CanvasReady { outcome: wait_interruption(mut run,mut step,wake), why }
+            }
+        } else if attempt == 2 {
+            return CanvasReady { outcome: agent_look_receipt(mut run,"Controller lost window focus"), why: "none" }
+        }
+        if agent_cancelled(run.auth.epochs) { return CanvasReady { outcome: .Interrupted, why: "cancel" } }
+        if !AgentExecutor.tap_ready() { return CanvasReady { outcome: turn_fatal(mut run,.MonitorLost), why: "monitor" } }
+        if agent_remaining(run,12) < 12 { return CanvasReady { outcome: turn_fault(run,.Expired), why: "expired" } }
+        Clock.sleep_ms(12)
+        attempt += 1
     }
-    let .Some(live) = Desktop.focused_context() else { return agent_look_receipt(mut run, "Controller lost window focus") }
-    let locked = wait_focus(step.snap, live)
-    if !(locked is .Pending) { return wait_interruption(mut run, mut step, locked) }
-    if !agent_target_surface(step.snap, live) { return wait_interruption(mut run, mut step, .FocusChanged) }
-    if canvas_secure(live) { return turn_fatal(mut run, .Private) }
-    .Continue
 }
 
-// policy_ready owns barge-in, cancellation, monitor and focus transitions. Also
-// require exact identity and reject a new protected surface under the same ID.
+priv fn policy_ready(mut run: RunState, mut step: Step) -> StepOutcome needs { Desktop, AgentExecutor, Clock, Ui, Trace } {
+    let ready = canvas_ready(mut run,mut step,"")
+    move ready.outcome
+}
+
 priv fn canvas_fence(mut run: RunState, mut step: Step, mut outcome: StepOutcome, guard: CanvasLoopGuard, focus: str = "") -> str needs { Desktop, AgentExecutor, Clock, Ui, Trace } {
-    let initial = canvas_epoch_stop(guard)
+    let initial = canvas_epoch_trace(guard)
     if !initial.is_empty() { return initial }
-    let ready = policy_ready(mut run, mut step)
-    let allowed = ready is .Continue
-    if !allowed {
-        outcome = move ready
+    let ready = canvas_ready(mut run,mut step,focus)
+    let .Some(live) = move ready.live else {
+        Trace.line("canvas stop field=${ready.why}")
+        outcome = move ready.outcome
+        if Desktop.privacy_epoch() != guard.privacy { Trace.line("canvas epoch_changed field=privacy"); return "privacy_changed" }
         if outcome is .Interrupted { return "cancelled" }
-        if !AgentExecutor.tap_ready() { return "monitor_lost" }
+        if ready.why == "monitor" || !AgentExecutor.tap_ready() { return "monitor_lost" }
         if run.auth.safety_stop { return "private" }
-        if agent_expired(run) { return "timeout" }
+        if ready.why == "expired" || agent_expired(run) { return "timeout" }
         if !(outcome is .Look) { return "interrupted" }
-    }
-    let .Some(live) = Desktop.focused_context() else { Trace.line("canvas focus_changed field=context"); return "focus_changed" }
-    if !allowed || !agent_target_surface(step.snap, live) || (!focus.is_empty() && prompt_focus_key(live) != focus) {
-        if live.modal_id != step.snap.modal_id { return "modal_opened" }
-        let field = if live.bundle_id != step.snap.bundle_id { "bundle" } else if live.pid != step.snap.pid { "pid" }
-            else if live.window_id != step.snap.window_id { "window_id" } else if !allowed { "allowed" } else { "focus_key" }
-        Trace.line("canvas focus_changed field=$field")
+        if ready.why == "modal_id" { return "modal_opened" }
         return "focus_changed"
     }
-    if canvas_secure(live) { return "private" }
     if canvas_window_rect(live) != guard.bounds { return "window_moved" }
     if classify_action(.ControlLaw(""), .Some(move live), .None, .None, .None, .Agent) != .Auto { return "private" }
-    let stop = canvas_epoch_stop(guard)
+    let stop = canvas_epoch_trace(guard)
     if !stop.is_empty() { return stop }
     if agent_cancelled(run.auth.epochs) { outcome = .Interrupted; return "cancelled" }
     ""
@@ -121,7 +156,7 @@ priv fn canvas_fence_shadow_sample(mut run: RunState, pid: i32, window_id: u64) 
 // A standing history token forbids interactive approval. Only laws and leases
 // install one. Ordinary do guards must still allow a person to confirm a click.
 priv fn canvas_execute(mut run: RunState, mut step: Step, action: Action, deadline: u64, history: Option<u64>, guard: CanvasLoopGuard) -> ExecOutcome needs { AgentExecutor, Desktop, Ui, Clock, Trace } {
-    let stop = canvas_epoch_stop(guard)
+    let stop = canvas_epoch_trace(guard)
     if !stop.is_empty() { return agent_error(stop) }
     let prior = std.mem.replace(mut step.standing_history, history)
     let outer = push_order_deadline(mut step, deadline)
