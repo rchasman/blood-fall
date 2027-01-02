@@ -483,18 +483,38 @@ priv fn agent_observe(mut run: RunState, config: AgentConfig) -> Result<Step, Fa
     run.transcript.result.place = "${snap.app_name}: ${snap.window_title}"
     let wants = agent_wants_motion(run, lean, snap, config)
     let step = agent_step_new(move event, move snap)
-    step.route = turn_route(wants, lean, run.turn.schedule, turn_force_plan(run, step.snap))
+    step.route = agent_route(run, step.snap, config, wants, lean)
     if !route_is_motion(step.route) { step.surface = Desktop.surface_key() }
     step.observation_start_ms = start
     .Ok(move step)
 }
 
-priv fn agent_capture(mut step: Step, config: AgentConfig, after_ms: u64) -> Option<Vec<u8>> needs { Desktop } {
+priv fn sky_fast_selected(run: RunState, snap: Snapshot, config: AgentConfig) -> bool {
+    local_model_parse(config.fast_model) == .Some(.SkyCua) &&
+        (config.canvas_model.is_empty() || !run.policy.unattended || !scene_is_live_canvas(run, snap))
+}
+
+priv fn agent_route(run: RunState, snap: Snapshot, config: AgentConfig, motion: bool, lean: bool) -> TurnRoute {
+    let route = turn_route(motion, lean, run.turn.schedule, turn_force_plan(run, snap))
+    if route == .Fast && run.skycua_fast_disabled && sky_fast_selected(run, snap, config) { return .Planner }
+    route
+}
+
+priv fn agent_capture_frame(route: TurnRoute, config: AgentConfig, clean: bool) -> Frame needs { Desktop } fails { DesktopError } {
+    if clean {
+        return Desktop.capture_frame_clean(config.capture_max_width, config.jpeg_quality)?
+    }
+    if route_is_motion(route) {
+        return Desktop.capture_frame(std.num.max(config.capture_max_width, motion_capture_width()), motion_capture_quality())?
+    }
+    Desktop.capture_frame(config.capture_max_width, config.jpeg_quality)?
+}
+
+priv fn agent_capture(mut step: Step, config: AgentConfig, after_ms: u64, clean: bool = false) -> Option<Vec<u8>> needs { Desktop } {
     step.frame = .None
     step.vision_epoch = Desktop.vision_epoch()
     step.history_epoch = Desktop.history_epoch()
-    let frame = Desktop.capture_frame(if route_is_motion(step.route) { std.num.max(config.capture_max_width, motion_capture_width()) } else { config.capture_max_width },
-        if route_is_motion(step.route) { motion_capture_quality() } else { config.jpeg_quality }) catch {
+    let frame = agent_capture_frame(step.route, config, clean) catch {
         DesktopError { message, .. } => { step.capture_error = message.clone(); return .None },
     }
     if !sky_epochs_match(step) {
@@ -552,7 +572,8 @@ priv fn agent_wants_motion(run: RunState, lean: bool, snap: Snapshot, config: Ag
 
 priv fn agent_prepare_model(mut run: RunState, mut step: Step, config: AgentConfig) needs { Desktop, Ui, Clock } {
     step.ui = step.snap.compact_prompt(config.ax_max_elements)
-    let inline_luma = agent_capture(mut step, config, run.transcript.priors_after_ms)
+    let clean = step.route == .Fast && sky_fast_selected(run, step.snap, config)
+    let inline_luma = agent_capture(mut step, config, run.transcript.priors_after_ms, clean)
     if run.policy.unattended {
         let timers = timer_tokens(step.ui)
         step.countdown = timer_decrease(run.scene.last_timers, timers)
@@ -603,7 +624,7 @@ priv fn agent_prepare_model(mut run: RunState, mut step: Step, config: AgentConf
     let motion = agent_wants_motion(run, lean, step.snap, config)
     let recovered = !run.turn.force_explore_plan && run.turn.schedule is .Sustained(_) && run.turn.progress >= 2
     if recovered { agent_fast(mut run) }
-    step.route = turn_route(motion, lean, run.turn.schedule, turn_force_plan(run, step.snap))
+    step.route = agent_route(run, step.snap, config, motion, lean)
     run.turn.last_route = step.route
     let route_ok = resolve_decider_route(config, "", config.jev_base_url) != .Off
     if route_ok && !regime_disabled(run.scene.regime) && run.scene.regime.in_flight_id == 0 {
@@ -626,11 +647,12 @@ priv fn agent_prepare_model(mut run: RunState, mut step: Step, config: AgentConf
             snapshot: step.snap.clone(), remaining: regime_lease_turns(run.scene.regime, route_ok),
         })
     }
-    // A full frame works on motion entry. Only upgrade a small frame on exit.
-    if was_motion && !motion {
+    // A probe can change the route. Recapture on motion exit or a change of capture mode.
+    let need_clean = step.route == .Fast && sky_fast_selected(run, step.snap, config)
+    if (was_motion && !motion) || clean != need_clean {
         if step.surface.is_none() { step.surface = Desktop.surface_key() }
         step.capture_error = ""
-        let _ = agent_capture(mut step, config, run.transcript.priors_after_ms)
+        let _ = agent_capture(mut step, config, run.transcript.priors_after_ms, need_clean)
     }
     if route_is_motion(step.route) { run.scene.windows = [] } else { agent_ambient(mut run, mut step) }
     agent_canvas_warm(mut run, mut step, config)
@@ -644,7 +666,12 @@ priv fn agent_prepare_model(mut run: RunState, mut step: Step, config: AgentConf
         run.scene.last_chroma = []
     }
     Ui.signal(.Sealed(step.frame is .Some(frame) && !frame.privacy_complete && frame.jpeg.is_empty()))
-    if recovered || route_is_motion(step.route) {
+    if step.route == .Planner && run.skycua_fast_disabled && !turn_is_planner(run.turn) {
+        step.event.model = config.planner_model.clone()
+        step.event.escalated = true
+        step.event.tier = .Tier3Planner
+        step.event.escalation_reason = plan_reason_label(.SkyCuaEscalate)
+    } else if recovered || route_is_motion(step.route) {
         step.event.escalated = false
         step.event.tier = .Tier2Fast
         step.event.model = if route_is_motion(step.route) && !bypass_local_motion(run.turn, config) { config.motion_model.clone() } else { config.fast_model.clone() }
@@ -971,7 +998,8 @@ priv fn agent_canvas_warm(mut run: RunState, mut step: Step, config: AgentConfig
         if now - start > budget || !agent_canvas_tick(mut run, view, now) { break }
     }
     if run.objects.prev_ms > frame.captured_ms {
-        let _ = agent_capture(mut step, config, run.transcript.priors_after_ms)
+        let clean = step.route == .Fast && sky_fast_selected(run, step.snap, config)
+        let _ = agent_capture(mut step, config, run.transcript.priors_after_ms, clean)
     }
 }
 
