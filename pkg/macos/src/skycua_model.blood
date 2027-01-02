@@ -2,6 +2,10 @@ namespace fall.macos
 
 pub const SKYCUA_MODEL: str = "skycua"
 priv const SKYCUA_PIXELS: u64 = 1064960
+priv const SKYCUA_FAST_PIXELS: u64 = 524288
+// The sandbox has a clean environment. On data frames only, bit 1 opts
+// into the cascade; control frames keep the original purge/close encoding.
+priv const SKYCUA_CASCADE_FLAG: u32 = 2
 priv const SKYCUA_CAPACITY: u32 = 2304
 
 pub fn skycua_resolve_dir(cli_path: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
@@ -13,13 +17,27 @@ pub fn skycua_resolve_dir(cli_path: str) -> Result<str, str> needs { std.sys.Env
     .Ok(move path)
 }
 
+priv fn skycua_pixel_budget(raw: str) -> Result<u64,str> {
+    let cap = std.num.parse_u64(raw) ?? return .Err("Invalid BLOODFALL_SKYCUA_MAX_PIXELS")
+    .Ok(std.num.max(65536u64,std.num.min(cap,SKYCUA_PIXELS)))
+}
+
+priv fn skycua_resolution() -> Result<(u64,bool),str> needs { std.sys.Env } {
+    let cap = skycua_pixel_budget(std.sys.Env.var("BLOODFALL_SKYCUA_MAX_PIXELS") ?? "1064960")?
+    let cascade = std.sys.Env.var("BLOODFALL_SKYCUA_CASCADE") ?? "1"
+    if cascade != "0" && cascade != "1" { return .Err("Invalid BLOODFALL_SKYCUA_CASCADE") }
+    .Ok((cap,cascade == "1"))
+}
+
 pub struct SkyCuaEngine {
+    priv cap: u64, priv cascade: bool
     priv last_vision_epoch: u64 = 0
     priv dir: str, priv tok: fall.core.SkyCuaTok, priv policy: fall.core.SkyCuaPolicyWeights
     priv vision: SkyCuaVisionMetal, priv backbone: SkyCuaBackboneMetal, priv closed: bool = false
 }
 
-pub fn skycua_engine_open(dir: str) -> Result<SkyCuaEngine,str> needs { SkyCuaFiles, std.Unsafe } {
+pub fn skycua_engine_open(dir: str, int8: bool = true) -> Result<SkyCuaEngine,str> needs { SkyCuaFiles, std.Unsafe, std.sys.Env } {
+    let (cap,cascade) = skycua_resolution()?
     let vocab = std.sys.Fs.read_text("$dir/backbone/vocab.json") ?? return .Err("Cannot read SkyCUA vocabulary")
     let merges = std.sys.Fs.read_text("$dir/backbone/merges.txt") ?? return .Err("Cannot read SkyCUA merges")
     let config = std.sys.Fs.read_text("$dir/backbone/tokenizer_config.json") ?? return .Err("Cannot read SkyCUA tokenizer config")
@@ -27,13 +45,13 @@ pub fn skycua_engine_open(dir: str) -> Result<SkyCuaEngine,str> needs { SkyCuaFi
     let policy = skycua_load_policy(dir) catch { MetalError { message } => return .Err(move message) }
     let vision = skycua_vision_open(dir,4160) catch { MetalError { message } => return .Err(move message) }
     // Backbone open validates the entire index, all shard headers and policy pairs.
-    let backbone = skycua_backbone_open(dir,SKYCUA_CAPACITY,policy.heads.pointer) catch {
+    let backbone = skycua_backbone_open(dir,SKYCUA_CAPACITY,policy.heads.pointer,int8) catch {
         MetalError { message } => {
             vision.close() catch { MetalError { message: reason } => return .Err(move reason) }
             return .Err(move message)
         },
     }
-    .Ok(SkyCuaEngine { dir: dir.clone(), tok, policy, vision, backbone })
+    .Ok(SkyCuaEngine { dir: dir.clone(), tok, policy, vision, backbone, cap, cascade })
 }
 
 pub fn SkyCuaEngine.close(mut engine: SkyCuaEngine) -> Result<(),str> needs { MetalSystem, std.Unsafe } {
@@ -176,11 +194,29 @@ priv fn skycua_finite(values: [f32]) -> bool {
     true
 }
 
-// Retention is opt-in: ordinary clicks never allocate writer state. Reuse
-// prepared embeddings and positions only when the operation head requests it.
+// Reserve the writer suffix before forward enters PurgePending. Only the
+// budget refusal permits a click-only pass; other Metal errors fail closed.
+priv fn skycua_route_prefill(mut backbone: SkyCuaBackboneMetal, inputs: [f32], positions: [u32], span: SkyCuaSpan,
+        abort: () -> bool) needs { SkyCuaFiles, std.Unsafe } fails { MetalError } {
+    if abort() { fail MetalError { message: "cancelled" } }
+    let retain = true
+    sky_bb_prepare_writer(mut backbone) catch {
+        MetalError { message: "Insufficient Metal working set for SkyCUA writer" } => { retain = false },
+        MetalError { message } => fail MetalError { message },
+    }
+    backbone.forward_checked(inputs,positions,span,retain,abort)?
+}
+
+// Called immediately after routing this prompt. Every forward invalidates any
+// older continuation, and written is nonzero only after a retained success.
+priv fn skycua_type_prefill(mut backbone: SkyCuaBackboneMetal, inputs: [f32], positions: [u32], span: SkyCuaSpan,
+        abort: () -> bool) needs { SkyCuaFiles, std.Unsafe } fails { MetalError } {
+    if backbone.written == 0 { backbone.forward_checked(inputs,positions,span,true,abort)? }
+}
+
 priv fn skycua_write_type(mut engine: SkyCuaEngine, inputs: [f32], positions: [u32], span: SkyCuaSpan, width: u64, height: u64,
         abort: () -> bool) -> Option<str> needs { SkyCuaFiles, std.Unsafe } fails { MetalError } {
-    engine.backbone.forward_checked(inputs,positions,span,true,abort)?
+    skycua_type_prefill(mut engine.backbone,inputs,positions,span,abort)?
     let pos = 0u32
     for p in positions { pos = std.num.max(pos,p+1) }
     let opener = fall.core.skycua_writer_opener(engine.tok,false)
@@ -238,7 +274,7 @@ priv fn skycua_turn_multi(mut engine: SkyCuaEngine, jpeg: [u8], task: str, domai
     for p in prompt.pos_w { positions.push(p) }
     defer std.mem.volatile_zero_slice(mut positions)
     let span = SkyCuaSpan { n: prompt.input_ids.len().to_u32(), action: prompt.action_pos.to_u32(), image_start: prompt.image_start.to_u32(), images: prompt.image_count.to_u32() }
-    engine.backbone.forward_checked(inputs,positions,span,false,abort) catch {
+    skycua_route_prefill(mut engine.backbone,inputs,positions,span,abort) catch {
         MetalError { message } => return .Err(if message == "cancelled" { "cancelled" } else { "backbone" }),
     }
     let result = engine.backbone.output
@@ -282,6 +318,22 @@ priv fn skycua_scrub(mut engine: SkyCuaEngine, privacy: bool) -> bool needs { Me
     clean
 }
 
+priv fn skycua_first_cap(cap: u64, cascade: bool, coarse: bool) -> u64 {
+    if cascade && !coarse { std.num.min(cap,SKYCUA_FAST_PIXELS) } else { cap }
+}
+
+priv fn skycua_confidence_gate(reason: str) -> bool {
+    reason == "high_op_entropy" || reason == "high_spatial_entropy" || reason == "high_uncertainty"
+}
+
+priv fn skycua_retry_full(result: Result<fall.core.SkyCuaDecision,str>, first: u64, cap: u64, jpeg: [u8]) -> bool {
+    if first >= cap { return false }
+    let .Ok(.Escalate { reason, .. }) = result else { return false }
+    if !skycua_confidence_gate(reason) { return false }
+    let (w,h) = skycua_jpeg_dimensions(jpeg) ?? return false
+    skycua_target(w,h,first) != skycua_target(w,h,cap)
+}
+
 /// A nonzero epoch permits reuse only within that epoch. Always invalidate
 /// old rows before looking up a new frame, never after serving a cache hit.
 pub fn SkyCuaEngine.decide_multi(mut engine: SkyCuaEngine, jpeg: [u8], task: str, domain: fall.core.SkyCuaDomain, max_pixels: u64,
@@ -298,7 +350,21 @@ priv fn SkyCuaEngine.decide_checked(mut engine: SkyCuaEngine, jpeg: [u8], task: 
     field = .None
     if engine.closed { return .Err("closed") }
     if engine.last_vision_epoch != vision_epoch && !skycua_scrub(mut engine,true) { return .Err("privacy_purge") }
-    let result = skycua_turn_multi(mut engine,jpeg,task,domain,max_pixels,history,plan_hint,max_op_entropy,max_spatial_entropy,suppressed,mut field,coarse,abort)
+    // Preserve request validation: an invalid caller cap must not be made
+    // valid by either the environment override or the fast pass.
+    let cap = if max_pixels > SKYCUA_PIXELS { max_pixels } else { std.num.min(engine.cap,max_pixels) }
+    let first = skycua_first_cap(cap,engine.cascade && cap <= SKYCUA_PIXELS,coarse)
+    let result = skycua_turn_multi(mut engine,jpeg,task,domain,first,history,plan_hint,max_op_entropy,max_spatial_entropy,suppressed,mut field,coarse,abort)
+    if skycua_retry_full(result,first,cap,jpeg) {
+        if move result is .Ok(.Escalate { fallback_dsl, .. }) { local_model_wipe_text(move fallback_dsl) }
+        if move field is .Some(old) {
+            std.mem.volatile_zero_slice(mut old.patch_probs)
+            std.mem.volatile_zero_slice(mut old.offset_probs)
+        }
+        field = .None
+        if !skycua_scrub(mut engine,false) { return .Err("privacy_purge") }
+        result = skycua_turn_multi(mut engine,jpeg,task,domain,cap,history,plan_hint,max_op_entropy,max_spatial_entropy,suppressed,mut field,false,abort)
+    }
     if abort() {
         field = .None
         if !skycua_scrub(mut engine,true) { return .Err("privacy_purge") }
@@ -582,7 +648,25 @@ pub layer Model.SkyCua(handle: view SkyCuaHandle, strict_local: bool): fall.core
 
 // One private socket, one outstanding request. The child owns all Metal and
 // ImageIO capabilities. The parent thread only needs bounded socket I/O.
-pub const SKYCUA_BUILD: str = "skycua-v3"
+pub const SKYCUA_BUILD_INT8: str = "skycua-v4-int8"
+pub const SKYCUA_BUILD_FP16: str = "skycua-v4-fp16"
+pub const SKYCUA_BUILD: str = SKYCUA_BUILD_INT8
+
+pub fn skycua_is_build(build: str) -> bool { build == SKYCUA_BUILD_INT8 || build == SKYCUA_BUILD_FP16 }
+
+priv fn skycua_precision(value: str) -> Result<bool,str> {
+    match value {
+        "" | "int8" => .Ok(true),
+        "fp16" => .Ok(false),
+        _ => .Err("Invalid BLOODFALL_SKYCUA_PRECISION: expected int8 or fp16"),
+    }
+}
+
+priv fn skycua_configured_precision() -> Result<bool,str> needs { std.sys.Env } {
+    skycua_precision(std.sys.Env.var("BLOODFALL_SKYCUA_PRECISION") ?? "")
+}
+
+priv fn skycua_worker_build(int8: bool) -> str { if int8 { SKYCUA_BUILD_INT8 } else { SKYCUA_BUILD_FP16 } }
 priv const SKYCUA_MAX_JPEG: u64 = 16777216
 
 priv const SKYCUA_FIELD_MAX: u64 = 12 + 4*(64+2048)
@@ -626,7 +710,7 @@ priv fn skycua_read_attention(data: [u8], width: u64, height: u64) -> Option<fal
     .Some(fall.core.SkyCuaAttention { grid, top_patch, offset_probs, patch_probs })
 }
 
-// v3 keeps the common 12-byte (size, flags, cap) control envelope. The
+// v4 keeps the common 12-byte (size, flags, cap) control envelope. The
 // bounded body contains epoch, domain, counts and length-prefixed byte fields.
 priv const SKYCUA_BODY_MAX: u64 = 3*SKYCUA_MAX_JPEG+65536
 
@@ -739,8 +823,8 @@ priv fn skycua_wait_idle(fd: i32, deadline: u64, purge: () -> bool) -> SkyCuaIdl
     .Purged
 }
 
-priv fn skycua_child_loop(fd: i32, mut engine: SkyCuaEngine) -> bool needs { DuplexWorkerSystem, SkyCuaFiles, CaptureSystem, std.Unsafe, std.sys.Clock } {
-    if !duplex_worker_accept(fd,SKYCUA_BUILD) || !local_model_socket_setup(fd) { return false }
+priv fn skycua_child_loop(fd: i32, mut engine: SkyCuaEngine, build: str) -> bool needs { DuplexWorkerSystem, SkyCuaFiles, CaptureSystem, std.Unsafe, std.sys.Clock } {
+    if !duplex_worker_accept(fd,build) || !local_model_socket_setup(fd) { return false }
     loop {
         let idle = skycua_idle_deadline(std.sys.Clock.now(),engine.last_vision_epoch)
         match skycua_wait_idle(fd,idle,{ => skycua_scrub(mut engine,true) }) {
@@ -758,7 +842,7 @@ priv fn skycua_child_loop(fd: i32, mut engine: SkyCuaEngine) -> bool needs { Dup
             if flags != 1 || !skycua_scrub(mut engine,true) || !duplex_worker_write(fd,[1],sys_now_ms()+500) { return false }
             continue
         }
-        if flags != 0 || size < 32 || size > SKYCUA_BODY_MAX || cap < 1024 || cap > SKYCUA_PIXELS { return false }
+        if (flags != 0 && flags != SKYCUA_CASCADE_FLAG) || size < 32 || size > SKYCUA_BODY_MAX || cap < 1024 || cap > SKYCUA_PIXELS { return false }
         let frame = Vec.filled(size,0u8)
         defer std.mem.volatile_zero_slice(mut frame)
         if !local_model_ipc_transfer(fd,mut frame,false,std.sys.Clock.now()+30000000000) { return false }
@@ -768,6 +852,7 @@ priv fn skycua_child_loop(fd: i32, mut engine: SkyCuaEngine) -> bool needs { Dup
         // Leave any control bytes unread: the next loop iteration must
         // acknowledge the purge only after the interrupted reply is drained.
         let limit = std.sys.Clock.now()+50000000000
+        engine.cascade = flags == SKYCUA_CASCADE_FLAG
         let decision = engine.decide_checked(msg.jpeg,msg.text,msg.skycua_domain,cap,mut field,epoch,msg.skycua_history,msg.skycua_plan,
             msg.skycua_suppressed,0.65,0.60,false,{ => std.sys.Clock.now() >= limit || local_venus_abort(fd) })
         if decision is .Err("privacy_purge") { return false }
@@ -798,16 +883,16 @@ priv fn skycua_child_loop(fd: i32, mut engine: SkyCuaEngine) -> bool needs { Dup
 // Run before any UI, network clients or desktop permissions are initialized.
 // Load the fixed bundle before confinement, then grant only the embedding
 // and lazy language-head shards. Do not accept a handshake until hardened.
-pub fn skycua_child_main(fd: i32, dir: str) needs { DuplexWorkerSystem, std.os.KqueueSys, std.sys.Threads, std.sys.Env, std.sys.Fs, std.Unsafe, SkyCuaFileApi, std.sys.Clock } {
-    if fd != DUPLEX_WORKER_IPC_FD || std.sys.Env.var("BLOODFALL_DUPLEX_CHILD") != .Some("1") { return }
+pub fn skycua_child_main(fd: i32, dir: str, build: str = SKYCUA_BUILD_INT8) needs { DuplexWorkerSystem, std.os.KqueueSys, std.sys.Threads, std.sys.Env, std.sys.Fs, std.Unsafe, SkyCuaFileApi, std.sys.Clock } {
+    if !skycua_is_build(build) || fd != DUPLEX_WORKER_IPC_FD || std.sys.Env.var("BLOODFALL_DUPLEX_CHILD") != .Some("1") { return }
     let exit = sys_sym("_exit")
     provide { MetalSystem } { provide { CaptureSystem } {
         let canonical = agent_realpath(dir) ?? return
-        let .Ok(engine) = skycua_engine_open(canonical) else { return }
+        let .Ok(engine) = skycua_engine_open(canonical,build == SKYCUA_BUILD_INT8) else { return }
         let requested = DuplexWorkerPaths { backbone: "$canonical/backbone/model-00003-of-00018.safetensors",
             vision: "$canonical/backbone/model-00018-of-00018.safetensors" }
         let .Some((watch,_)) = duplex_worker_harden_child(requested) else { let _ = engine.close(); return }
-        let done = skycua_child_loop(fd,mut engine)
+        let done = skycua_child_loop(fd,mut engine,build)
         let closed = engine.close().is_ok()
         if done && closed { let _ = duplex_worker_write(fd,[1],sys_now_ms()+250) }
         DuplexWorkerApi.exit_now(exit,if done && closed { 0 } else { 1 })
@@ -819,7 +904,7 @@ pub fn skycua_child_main(fd: i32, dir: str) needs { DuplexWorkerSystem, std.os.K
 // an arbitrary error into a candidate or synthesize a second command.
 priv fn skycua_fallback_ok(reason: str, dsl: str, width: u64, height: u64) -> bool {
     if dsl.is_empty() { return true }
-    (reason == "high_op_entropy" || reason == "high_spatial_entropy" || reason == "high_uncertainty") &&
+    skycua_confidence_gate(reason) &&
         !dsl.starts_with("type ") && fall.core.skycua_valid_command(dsl,width,height)
 }
 
@@ -852,7 +937,7 @@ priv fn skycua_exchange(input: SkyAttentionPump, job: LocalModelJob, scope: SkyC
     let deadline = start+60000000000
     let header = Vec.with_capacity<u8>(12)
     header.push_u32_le(frame.len().to_u32())
-    header.push_u32_le(0)
+    header.push_u32_le(if input.cascade { SKYCUA_CASCADE_FLAG } else { 0 })
     header.push_u32_le(p.cap.to_u32())
     if !local_model_ipc_transfer(p.fd,mut header,true,deadline) || !local_model_ipc_transfer(p.fd,mut frame,true,deadline) { return false }
     // The private parent pump is the sole socket writer. Drain late output
@@ -901,6 +986,7 @@ priv fn skycua_exchange(input: SkyAttentionPump, job: LocalModelJob, scope: SkyC
 }
 
 priv struct SkyAttentionPump {
+    cascade: bool
     pid: i32, kill_fn: u64
     pump: LocalModelPump
     slots: SkyCuaSlots
@@ -960,30 +1046,30 @@ pub fn SkyCuaHost.close(move host: SkyCuaHost) needs { DuplexWorkerSystem } {
 }
 
 pub fn skycua_open(dir: str) -> Result<SkyCuaHost,str> needs { DuplexWorkerSystem, std.sys.Threads, std.sys.Env, std.sys.Clock } {
-    let cap = std.num.parse_u64(std.sys.Env.var("BLOODFALL_SKYCUA_MAX_PIXELS") ?? "1064960") ?? return .Err("Invalid BLOODFALL_SKYCUA_MAX_PIXELS")
-    if cap < 1024 || cap > SKYCUA_PIXELS { return .Err("SkyCUA pixel budget out of range") }
+    let build = skycua_worker_build(skycua_configured_precision()?)
+    let (cap,cascade) = skycua_resolution()?
     let exe = duplex_worker_executable() ?? return .Err("Cannot resolve SkyCUA worker executable")
-    let args = duplex_worker_argv(exe,SKYCUA_BUILD,dir) ?? return .Err("Invalid SkyCUA model path")
+    let args = duplex_worker_argv(exe,build,dir) ?? return .Err("Invalid SkyCUA model path")
     let worker = duplex_worker_new(120000,30000)
     if !duplex_worker_spawn_args(mut worker,args,"","") {
         let _ = duplex_worker_close(move worker)
         return .Err("Cannot spawn SkyCUA worker")
     }
-    skycua_attach(move worker,cap)
+    skycua_attach(move worker,cap,cascade,build)
 }
 
-priv fn skycua_attach(move worker: DuplexWorker, cap: u64) -> Result<SkyCuaHost,str> needs { DuplexWorkerSystem, std.sys.Threads, std.sys.Clock } {
-    if !local_model_socket_setup(worker.fd) || !duplex_worker_handshake(mut worker,SKYCUA_BUILD) {
+priv fn skycua_attach(move worker: DuplexWorker, cap: u64, cascade: bool = false, build: str = SKYCUA_BUILD_INT8) -> Result<SkyCuaHost,str> needs { DuplexWorkerSystem, std.sys.Threads, std.sys.Clock } {
+    if !local_model_socket_setup(worker.fd) || !duplex_worker_handshake(mut worker,build) {
         let _ = duplex_worker_close(move worker)
         return .Err("Cannot start SkyCUA worker or load bundle")
     }
-    skycua_start_pump(move worker,cap)
+    skycua_start_pump(move worker,cap,cascade)
 }
 
-priv fn skycua_start_pump(move worker: DuplexWorker, cap: u64) -> Result<SkyCuaHost,str> needs { DuplexWorkerSystem, std.sys.Threads, std.sys.Clock } {
+priv fn skycua_start_pump(move worker: DuplexWorker, cap: u64, cascade: bool = false) -> Result<SkyCuaHost,str> needs { DuplexWorkerSystem, std.sys.Threads, std.sys.Clock } {
     let (h, finished, pump) = local_model_pump(worker.fd, cap)
     let slots = skycua_slots()
-    let input = SkyAttentionPump { pid: worker.pid, kill_fn: sys_sym("kill"), pump, slots: SkyCuaSlots { attention: slots.attention.share(), fallback: slots.fallback.share() } }
+    let input = SkyAttentionPump { cascade, pid: worker.pid, kill_fn: sys_sym("kill"), pump, slots: SkyCuaSlots { attention: slots.attention.share(), fallback: slots.fallback.share() } }
     match std.sys.Thread.spawn(move input,{ move arg => skycua_pump(move arg) }) {
         .Ok(thread) => .Ok(SkyCuaHost { slots: move slots, owner: LocalModelChildHost { handle: move h, worker, pump: move thread, finished } }),
         .Err(err) => {

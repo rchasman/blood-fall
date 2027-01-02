@@ -12,6 +12,78 @@ test "skycua_model rejects invalid paths and honors explicit absolute model dire
     }
 }
 
+test "skycua_model retains one prefill for type and scrubs the writer on clicks" {
+    provide { std.sys.Host, std.Unsafe, MetalSystem, SkyCuaFileApi } {
+        let m = sky_bb_fixture()?
+        defer sky_bb_test_close(mut m)
+        let x = Vec.filled(128,1.0f32)
+        let pos = [0u32,1,0,1,0,1]
+        let span = SkyCuaSpan { n: 2, action: 1, image_start: 0, images: 2 }
+        skycua_route_prefill(mut m,x,pos,span,{ => false })?
+        assert m.writer_dirty && m.written == 2 && m.lm_head.is_none()
+        // A second forward would consult abort and invalidate the continuation.
+        skycua_type_prefill(mut m,x,pos,span,{ => true })?
+        assert m.written == 2 && m.next_pos == 2
+        let .Some(cache) = m.writer else { assert false; return }
+        cache.tail.write(0,[42])?
+        m.purge_turn_scratch()?
+        let marker = Vec.filled(1,1u8)
+        cache.tail.read(0,mut marker)?
+        assert marker[0] == 0 && !m.writer_dirty && m.written == 0
+        // Simulate the non-retaining route used on a tight working set.
+        m.forward(x,pos,span,false)?
+        skycua_type_prefill(mut m,x,pos,span,{ => false })?
+        assert m.writer_dirty && m.written == 2 && m.lm_head.is_none()
+    }
+}
+
+test "skycua_model clamps configured pixels and respects explicit smaller requests" {
+    assert skycua_pixel_budget("0") is .Ok(65536)
+    assert skycua_pixel_budget("65535") is .Ok(65536)
+    assert skycua_pixel_budget("262144") is .Ok(262144)
+    assert skycua_pixel_budget("2000000") is .Ok(1064960)
+    assert skycua_pixel_budget("junk") is .Err(_)
+    assert skycua_first_cap(262144,true,false) == 262144
+    assert skycua_first_cap(1064960,true,true) == 1064960
+    assert skycua_first_cap(1064960,false,false) == 1064960
+    assert skycua_first_cap(1064960,true,false) == 524288
+}
+
+test "skycua_model cascade retries only confidence escalations at higher resolution" {
+    let jpeg = [255u8,216,255,192,0,11,8,3,67,5,0,1,1,17,0]
+    for reason in ["high_op_entropy","high_spatial_entropy","high_uncertainty"] {
+        let response: Result<fall.core.SkyCuaDecision,str> = .Ok(.Escalate { reason: reason.clone(), h_op: 0.9, h_spatial: 0.9 })
+        assert skycua_retry_full(response,524288,1064960,jpeg)
+        assert !skycua_retry_full(response,524288,524288,jpeg)
+    }
+    for reason in ["done_unverified","refusal","unsupported_op","cancelled","needs_text_writer"] {
+        assert !skycua_retry_full(.Ok(.Escalate { reason: reason.clone(), h_op: 0.9, h_spatial: 0.9 }),524288,1064960,jpeg)
+    }
+    assert !skycua_retry_full(.Err("cancelled"),524288,1064960,jpeg)
+    assert !skycua_retry_full(.Ok(.Act { dsl: "click 10,10", op: "click", h_op: 0.1, h_spatial: 0.2 }),524288,1064960,jpeg)
+}
+
+test "skycua_model skips a second cascade pass for an unchanged 800x600 grid" {
+    let jpeg = [255u8,216,255,192,0,11,8,2,88,3,32,1,1,17,0]
+    assert skycua_jpeg_dimensions(jpeg) == .Some((800u64,600u64))
+    let response: Result<fall.core.SkyCuaDecision,str> = .Ok(.Escalate { reason: "high_uncertainty", h_op: 0.1, h_spatial: 0.8 })
+    assert !skycua_retry_full(response,524288,1064960,jpeg)
+}
+
+test "skycua_model precision selects only matching v4 worker builds" {
+    for (value,expected) in [("","skycua-v4-int8"),("int8","skycua-v4-int8"),("fp16","skycua-v4-fp16")] {
+        let .Ok(int8) = skycua_precision(value) else { assert false; return }
+        let build = skycua_worker_build(int8)
+        assert build == expected && skycua_is_build(build)
+        let .Some(args) = duplex_worker_argv("/bin/worker",build,"/private/tmp/model") else { assert false; return }
+        assert args[4] == "--build-id" && args[5] == expected
+    }
+    assert SKYCUA_BUILD == SKYCUA_BUILD_INT8 && !skycua_is_build("skycua-v3") && !skycua_is_build("skycua-v4")
+    for value in ["INT8","bogus"," fp16","fp16 "] {
+        assert skycua_precision(value) is .Err("Invalid BLOODFALL_SKYCUA_PRECISION: expected int8 or fp16")
+    }
+}
+
 priv struct SkyEvalCase { task: str, jpg: str, label: str, prompt: str, width: u64, height: u64, x: u64, y: u64 }
 
 // Match eval_skycua.py: the first two distinct labels per Web task, then
@@ -69,34 +141,42 @@ test "skycua_model real end-to-end Web and Play" {
         if dir.is_empty() || dataset.is_empty() { std.r#test.skip("Set BLOODFALL_SKYCUA_DIR and BLOODFALL_SKYCUA_DATASET"); return }
         let cases = sky_eval_cases(std.sys.Fs.read_text(dataset)?)?
         assert cases.len() == 10
-        let engine = match skycua_engine_open(dir) {
+        let .Ok(int8) = skycua_configured_precision() else { fail NotFound {} }
+        let engine = match skycua_engine_open(dir,int8) {
             .Err(reason) => { std.sys.Stdio.eprintln(reason); assert false; return },
             .Ok(model) => move model,
         }
         defer sky_eval_close(mut engine)
+        let cap = engine.cap
+        let first = skycua_first_cap(cap,engine.cascade,false)
         let hits = 0u64
+        let times: Vec<u64> = []
         for i in 0u64..cases.len() {
             let c = cases[i]
             let jpeg = std.sys.Fs.read(c.jpg)?
-            for cap in [1064960u64,262144u64] {
-                if i < 6 && cap != 1064960 { continue }
-                let start = std.perf.now_ns()
-                let response = engine.decide_jpeg(jpeg,c.prompt,.Browser,cap)
-                let ms = (std.perf.now_ns()-start).to_f64()/1e6
-                let result = match response {
-                    .Ok(.Act { dsl, .. }) => move dsl,
-                    .Ok(.Escalate { reason, .. }) => "Escalate:$reason",
-                    .Err(reason) => { std.sys.Stdio.eprintln(reason); assert false; return },
-                }
-                let label = c.label
-                let name = c.task
-                if i < 6 {
-                    let error = sky_eval_error(c,result)
-                    if error >= 0.0 && error <= 55.0 { hits += 1 }
-                    std.sys.Stdio.eprintln("SkyCUA Web $name $label: $result error_px=$error ms=$ms")
-                } else { std.sys.Stdio.eprintln("SkyCUA Play $name max_pixels=$cap: $result ms=$ms") }
+            let start = std.perf.now_ns()
+            let response = engine.decide_jpeg(jpeg,c.prompt,.Browser,cap)
+            let elapsed_ns = std.perf.now_ns()-start
+            if i < 6 { times.push(elapsed_ns) }
+            let ms = elapsed_ns.to_f64()/1e6
+            let result = match response {
+                .Ok(.Act { dsl, .. }) => move dsl,
+                .Ok(.Escalate { reason, .. }) => "Escalate:$reason",
+                .Err(reason) => { std.sys.Stdio.eprintln(reason); assert false; return },
             }
+            let label = c.label
+            let name = c.task
+            if i < 6 {
+                let error = sky_eval_error(c,result)
+                if error >= 0.0 && error <= 55.0 { hits += 1 }
+                std.sys.Stdio.eprintln("SkyCUA Web $name $label: $result error_px=$error ms=$ms")
+            } else { std.sys.Stdio.eprintln("SkyCUA Play $name max_pixels=$cap: $result ms=$ms") }
         }
+        times.sort_by(|a,b| a.cmp(b))
+        let median = (times[2]+times[3]).to_f64()/2e6
+        std.sys.Stdio.eprintln("SkyCUA Web max_pixels=$cap first=$first hits=$hits/6 median_ms=$median")
+        if cap >= SKYCUA_FAST_PIXELS { assert hits == 6 }
+        if cap != SKYCUA_PIXELS { return }
         // The same scope must retain both cache entries and their LRU clock;
         // switching epochs starts a genuinely new cache even for the same JPEG.
         let jpeg = std.sys.Fs.read(cases[0].jpg)?
@@ -106,22 +186,29 @@ test "skycua_model real end-to-end Web and Play" {
             let begin = std.perf.now_ns()
             let response = engine.decide_multi(jpeg,cases[0].prompt,.Browser,SKYCUA_PIXELS,mut field,epoch,[],"")
             let elapsed = (std.perf.now_ns()-begin).to_f64()/1e6
-            assert response is .Ok(.Act { dsl: "click 226,203", .. })
+            if first == SKYCUA_FAST_PIXELS { assert response is .Ok(.Act { dsl: "click 226,200", .. }) }
+            else { assert response is .Ok(.Act { dsl: "click 226,203", .. }) }
             assert engine.last_vision_epoch == epoch && engine.vision.cache.frames.len() == 1
             assert engine.vision.cache.tick == (if previous == epoch { 2u64 } else { 1u64 })
             assert engine.backbone.written == 0 && engine.backbone.output.peak == 0.0
             std.sys.Stdio.eprintln("SkyCUA multi epoch=$epoch previous=$previous turn_ms=$elapsed")
         }
         let start_hit = std.perf.now_ns()
-        let .Ok(hit) = skycua_encode_jpeg(mut engine,jpeg,SKYCUA_PIXELS,false,true) else { fail NotFound {} }
+        let .Ok(hit) = skycua_encode_jpeg(mut engine,jpeg,first,false,true) else { fail NotFound {} }
         let hit_ms = (std.perf.now_ns()-start_hit).to_f64()/1e6
         std.mem.volatile_zero_slice(mut hit.pre_merger)
         std.mem.volatile_zero_slice(mut hit.merged)
         std.sys.Stdio.eprintln("SkyCUA same-epoch JPEG preprocess + cache readback ms=$hit_ms")
         assert engine.decide_multi([],cases[0].prompt,.Browser,SKYCUA_PIXELS,mut field,12,[],"") is .Err("invalid_jpeg")
         assert engine.last_vision_epoch == 0 && engine.vision.cache.frames.is_empty() && engine.backbone.embeddings.rows.is_empty()
+        if engine.cascade {
+            // Force the fast Trade click below the spatial confidence gate.
+            // Only a real retry can return a full grid and full-size fallback.
+            let retry = engine.decide_field(jpeg,cases[0].prompt,.Browser,SKYCUA_PIXELS,mut field,0.65,0.0)
+            assert retry is .Ok(.Escalate { reason: "high_spatial_entropy", fallback_dsl: "click 226,203", .. })
+            assert field is .Some(attention) && attention.patch_probs.len() == 1040
+        }
         assert engine.close() is .Ok(_)
-        assert hits == 6
     } }
 }
 
@@ -140,13 +227,17 @@ test "skycua_model isolated host smoke" {
         let args = std.os.args()
         assert args.len() == 1 && cases.len() == 10
         let binary = duplex_worker_executable() ?? fail NotFound {}
+        let .Ok((cap,cascade)) = skycua_resolution() else { fail NotFound {} }
+        let first = skycua_first_cap(cap,cascade,false)
+        let (rows,cols) = fall.core.skycua_history_grid(cases[0].width,cases[0].height,first)
         let worker = duplex_worker_new(120000,30000)
         assert duplex_worker_spawn_args(mut worker,[binary,args[0].clone()],"",dir)
-        let host = match skycua_attach(move worker,1064960) {
+        let host = match skycua_attach(move worker,cap,cascade,SKYCUA_BUILD_INT8) {
             .Ok(value) => move value,
             .Err(reason) => { std.sys.Stdio.eprintln(reason); fail NotFound {} },
         }
         defer host.close()
+        std.sys.Stdio.eprintln("SkyCUA IPC handshake $SKYCUA_BUILD_INT8")
         let msg = local_omni_message("user","untrusted AX text")
         msg.skycua_task = cases[0].prompt.clone()
         msg.skycua_vision_epoch = 5
@@ -162,9 +253,13 @@ test "skycua_model isolated host smoke" {
                 assert sys_now_ms() < deadline
                 match fall.core.Model.poll_stream(id) {
                     .Delta("") => continue,
-                    .Delta(text) => { std.sys.Stdio.eprintln(text); assert text == "click 226,203"
+                    .Delta(text) => {
+                        std.sys.Stdio.eprintln(text)
+                        if first == SKYCUA_PIXELS { assert text == "click 226,203" }
+                        else if first == SKYCUA_FAST_PIXELS { assert text == "click 226,200" }
+                        else { let error = sky_eval_error(cases[0],text); assert error >= 0.0 && error <= 55.0 }
                         let .Some(attention) = host.take_attention(id) else { fail NotFound {} }
-                        assert attention.patch_probs.len() == 1040 && attention.offset_probs.len() == 64 && host.take_attention(id).is_none()
+                        assert attention.patch_probs.len() == rows*cols && attention.offset_probs.len() == 64 && host.take_attention(id).is_none()
                         received = true },
                     .Failed(reason) => { std.sys.Stdio.eprintln(reason); assert false; break },
                     .Done(result) => { std.sys.Stdio.eprintln("SkyCUA IPC single ms=${result.total_ms}"); assert received && result.normal_stop; break },
@@ -579,7 +674,8 @@ test "skycua_model offline saccade Web six" {
         }
         let cases = sky_eval_cases(std.sys.Fs.read_text(dataset)?)?
         assert cases.len() >= 6
-        let .Ok(engine) = skycua_engine_open(dir) else { fail NotFound {} }
+        let .Ok(int8) = skycua_configured_precision() else { fail NotFound {} }
+        let .Ok(engine) = skycua_engine_open(dir,int8) else { fail NotFound {} }
         defer sky_eval_close(mut engine)
         let baseline: Vec<u64> = []
         let elapsed: Vec<u64> = []
