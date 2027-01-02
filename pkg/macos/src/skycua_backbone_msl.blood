@@ -64,11 +64,15 @@ kernel void sky_bb_keys(device const float *x [[buffer(0)]], device const float 
 }
 
 kernel void sky_bb_conv(device const float *raw [[buffer(0)]], device const float *w [[buffer(1)]],
-    device float *out [[buffer(2)]], constant uint &n [[buffer(3)]], uint i [[thread_position_in_grid]]) {
-    uint t=i/10240,c=i%10240;
+    device float *out [[buffer(2)]], device const float *tail [[buffer(3)]],
+    constant uint *p [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    uint t=i/10240,c=i%10240,n=p[0];
     if (t>=n) return;
     float v=0;
-    for (uint j=0;j<4;j++) if (t+j>=3) v+=raw[(t+j-3)*10240+c]*w[c*4+j];
+    for (uint j=0;j<4;j++) {
+        if (t+j>=3) v+=raw[(t+j-3)*10240+c]*w[c*4+j];
+        else if (p[1]) v+=tail[(p[2]*3+t+j)*10240+c]*w[c*4+j];
+    }
     out[i]=sky_silu(v);
 }
 kernel void sky_bb_l2(device float4 *qkv [[buffer(0)]], constant uint &n [[buffer(1)]],
@@ -86,12 +90,17 @@ kernel void sky_bb_gates(device float *a [[buffer(0)]], device float *b [[buffer
     b[i]=sky_sigmoid(b[i]);
 }
 // One SIMD group per four value channels. Each lane owns four key columns
-// of each row of state, and never spills the recurrent state to global memory.
+// of each row of state, saving state only at the end of a retained pass.
 kernel void sky_bb_delta(device const float4 *qkv [[buffer(0)]], device const float *decay [[buffer(1)]],
-    device const float *beta [[buffer(2)]], device float4 *dst [[buffer(3)]], constant uint &n [[buffer(4)]],
+    device const float *beta [[buffer(2)]], device float4 *dst [[buffer(3)]], device float4 *state [[buffer(4)]], constant uint *p [[buffer(5)]],
     uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    uint h=tg.y, r=h*32+tg.x;
+    uint h=tg.y, r=h*32+tg.x, n=p[0];
+    uint offset=(p[2]*48*128+r*4)*32+lane;
     float4 s0=0,s1=0,s2=0,s3=0;
+    if (p[1]) {
+        s0=state[offset]; s1=state[offset+32];
+        s2=state[offset+64]; s3=state[offset+96];
+    }
     for (uint t=0;t<n;t++) {
         uint base=t*2560+(h/3)*32+lane;
         float4 q=qkv[base], k=qkv[base+512], v=qkv[t*2560+1024+r];
@@ -103,6 +112,10 @@ kernel void sky_bb_delta(device const float4 *qkv [[buffer(0)]], device const fl
         float4 y=simd_sum(float4(dot(s0,q),dot(s1,q),dot(s2,q),dot(s3,q)));
         if (!lane) dst[t*1536+r]=y;
     }
+    if (p[3]) {
+        state[offset]=s0; state[offset+32]=s1;
+        state[offset+64]=s2; state[offset+96]=s3;
+    }
 }
 kernel void sky_bb_gated(device const float4 *x [[buffer(0)]], device const float4 *w [[buffer(1)]],
     device const float4 *z [[buffer(2)]], device half4 *out [[buffer(3)]], constant uint &n [[buffer(4)]],
@@ -113,7 +126,9 @@ kernel void sky_bb_gated(device const float4 *x [[buffer(0)]], device const floa
 }
 "#
     let rest = sky_bb_attention_msl()
-    "$shared$text$rest"
+    let flash = skycua_flash_msl()
+    let writer = sky_bb_writer_msl()
+    "$shared$text$flash$rest$writer"
 }
 
 priv fn sky_bb_attention_msl() -> str {
@@ -143,7 +158,7 @@ kernel void sky_bb_attention(device const float *q [[buffer(0)]], device const f
     device const float *v [[buffer(2)]], device half *dst [[buffer(3)]], device float *maps [[buffer(4)]],
     constant uint *p [[buffer(5)]], uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float ramp[64];
-    sky_flash<256,1>(q,k,v,dst,maps,p,tg.x,tg.y*8,lane,ramp,lane);
+    sky_flash(q,k,v,dst,maps,p,tg.x,tg.y*8,lane,ramp);
 }
 
 kernel void sky_bb_swiglu(device float *gate [[buffer(0)]], device const float *up [[buffer(1)]],
@@ -168,6 +183,169 @@ kernel void sky_bb_swiglu(device float *gate [[buffer(0)]], device const float *
 kernel void sky_bb_residual(device float4 *x [[buffer(0)]], device const float4 *delta [[buffer(1)]],
     device const float *scale [[buffer(2)]], constant uint *p [[buffer(3)]], uint i [[thread_position_in_grid]]) {
     if (i<p[0]) x[i]+=delta[i]*(p[2] ? scale[i/p[1]] : 1.0f);
+}
+"#
+}
+
+priv fn skycua_flash_msl() -> str {
+    r#"
+#define SKY_UNROLL _Pragma("clang loop unroll(full)")
+static inline float2 sky_pair(simdgroup_float8x8 a) {
+    return reinterpret_cast<thread float2 &>(a.thread_elements());
+}
+static inline simdgroup_float8x8 sky_matrix(float2 pair) {
+    simdgroup_float8x8 a;
+    reinterpret_cast<thread float2 &>(a.thread_elements()) = pair;
+    return a;
+}
+
+static inline void sky_flash(device const float *q, device const float *k, device const float *v,
+        device half *out, device float *maps, constant uint *p, uint h, uint row, uint lane,
+        threadgroup float *ramp) {
+    constexpr uint D=256, Q=1;
+    constexpr uint qs=12288, kvs=1024;
+    constexpr uint os=6144;
+    uint n=p[0], qh=h*512, kh=h/6*D, past=p[5];
+    k+=p[6]*kvs; v+=p[6]*kvs;
+    ramp[lane]=float(lane); ramp[lane+32]=float(lane+32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_float8x8 layout;
+    simdgroup_load(layout,ramp,8);
+    uint2 coords = uint2(sky_pair(layout));
+    uint r = coords.x/8;
+    uint2 cols = coords%8;
+    // Discover the other lanes sharing this row rather than assuming a
+    // particular Apple GPU lane permutation.
+    uint peers = 0;
+    SKY_UNROLL for (uint i=0;i<32;i++) if (simd_shuffle(r,i)==r && i!=lane) peers |= 1u<<(i^lane);
+    ushort xa=ctz(peers), xb=ctz(peers & (peers-1));
+    simdgroup_float8x8 query[Q][D/8], acc[Q][D/8];
+    float peak[Q], mass[Q];
+    SKY_UNROLL for (uint i=0;i<Q;i++) {
+        peak[i]=-INFINITY; mass[i]=0;
+        SKY_UNROLL for (uint c=0;c<D/8;c++) {
+            simdgroup_load(query[i][c],q+(row+8*i)*qs+qh+8*c,qs);
+            acc[i][c]=make_filled_simdgroup_matrix<float,8,8>(0.0f);
+        }
+    }
+    for (uint base=0;base<past+n;base+=32) {
+        simdgroup_float8x8 scores[Q][4];
+        SKY_UNROLL for (uint j=0;j<4;j++) {
+            SKY_UNROLL for (uint i=0;i<Q;i++) scores[i][j]=make_filled_simdgroup_matrix<float,8,8>(0.0f);
+            SKY_UNROLL for (uint c=0;c<D/8;c++) {
+                simdgroup_float8x8 key;
+                simdgroup_load(key,k+(base+8*j)*kvs+kh+8*c,kvs,ulong2(0),true);
+                SKY_UNROLL for (uint i=0;i<Q;i++) simdgroup_multiply_accumulate(scores[i][j],query[i][c],key,scores[i][j]);
+            }
+        }
+        SKY_UNROLL for (uint i=0;i<Q;i++) {
+            float2 logits[4];
+            float mx=peak[i];
+            SKY_UNROLL for (uint j=0;j<4;j++) {
+                float2 s=sky_pair(scores[i][j])*rsqrt(float(D));
+                {
+                    uint2 idx=base+j*8+cols;
+                    // Prefill is bidirectional. Appended rows see the retained
+                    // prefix and their own opener up to and including this row.
+                    uint visible=past ? past+row+8*i+r+1 : n;
+                    s=select(float2(-INFINITY),s,idx<visible);
+                    if (!past && row+8*i+r==p[1]) {
+                        SKY_UNROLL for (uint t=0;t<2;t++) if (idx[t]>=p[2] && idx[t]<p[2]+p[3])
+                            maps[(p[4]*24+h)*p[3]+idx[t]-p[2]]=s[t];
+                    }
+                }
+                logits[j]=s;
+                mx=max(mx,max(s.x,s.y));
+            }
+            mx=max(mx,simd_shuffle_xor(mx,xa)); mx=max(mx,simd_shuffle_xor(mx,xb));
+            float scale=exp(peak[i]-mx), sum=0;
+            SKY_UNROLL for (uint j=0;j<4;j++) {
+                float2 prob=exp(logits[j]-mx);
+                sum+=prob.x+prob.y;
+                scores[i][j]=sky_matrix(prob);
+            }
+            sum+=simd_shuffle_xor(sum,xa); sum+=simd_shuffle_xor(sum,xb);
+            mass[i]=mass[i]*scale+sum; peak[i]=mx;
+            SKY_UNROLL for (uint c=0;c<D/8;c++) acc[i][c]=sky_matrix(sky_pair(acc[i][c])*scale);
+        }
+        SKY_UNROLL for (uint j=0;j<4;j++) {
+            SKY_UNROLL for (uint c=0;c<D/8;c++) {
+                simdgroup_float8x8 val;
+                simdgroup_load(val,v+(base+8*j)*kvs+kh+8*c,kvs);
+                if (base+8*j+r>=past+n) val=sky_matrix(float2(0));
+                SKY_UNROLL for (uint i=0;i<Q;i++) simdgroup_multiply_accumulate(acc[i][c],scores[i][j],val,acc[i][c]);
+            }
+        }
+    }
+    SKY_UNROLL for (uint i=0;i<Q;i++) {
+        uint t=row+8*i+r;
+        SKY_UNROLL for (uint c=0;c<D/8;c++) {
+            float2 y=sky_pair(acc[i][c])/mass[i];
+            SKY_UNROLL for (uint j=0;j<2;j++) {
+                uint col=8*c+cols[j];
+                y[j]/=1.0f+exp(-q[t*qs+qh+D+col]);
+                if (t<n) out[t*os+h*D+col]=half(y[j]);
+            }
+        }
+    }
+}
+#undef SKY_UNROLL
+"#
+}
+
+priv fn sky_bb_writer_msl() -> str {
+    r#"
+// Shift one channel at a time after convolution consumed all old rows.
+kernel void sky_bb_tail(device const float *raw [[buffer(0)]], device float *tail [[buffer(1)]],
+    constant uint *p [[buffer(2)]], uint c [[thread_position_in_grid]]) {
+    tail+=p[2]*3*10240;
+    for (uint i=0;i<3;i++) {
+        uint j=p[0]+i;
+        tail[i*10240+c]=j>=3 ? raw[(j-3)*10240+c] : (p[1] ? tail[j*10240+c] : 0.0f);
+    }
+}
+kernel void sky_bb_kv(device const float4 *k [[buffer(0)]], device const float4 *v [[buffer(1)]],
+    device float4 *keys [[buffer(2)]], device float4 *values [[buffer(3)]],
+    constant uint &offset [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    keys[offset*256+i]=k[i]; values[offset*256+i]=v[i];
+}
+// One SIMD group per output channel. Single-token generation does not
+// round the activation up to 64 rows or execute a padded GEMM.
+kernel void sky_bb_mv(device const half4 *x [[buffer(0)]], device const half4 *w [[buffer(1)]],
+    device float *y [[buffer(2)]], constant uint &inner [[buffer(3)]],
+    uint r [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    float4 acc=0;
+    for (uint i=lane;i<inner/4;i+=32) acc=fma(float4(x[i]),float4(w[r*(inner/4)+i]),acc);
+    float value=simd_sum(acc.x+acc.y+acc.z+acc.w);
+    if (!lane) y[r]=value;
+}
+// Read the original BF16 language head directly. No CPU logits or converted
+// duplicate of the 2.54 GB table. Invalid scores poison the final reduction.
+kernel void sky_bb_logits(device const float4 *x [[buffer(0)]], device const ushort4 *w [[buffer(1)]],
+    device float *scores [[buffer(2)]], constant uint *p [[buffer(3)]],
+    uint r [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    float4 acc=0;
+    for (uint i=lane;i<p[0];i+=32) {
+        float4 weight=as_type<float4>(uint4(w[r*p[0]+i])<<16);
+        acc=fma(x[p[1]*p[0]+i],weight,acc);
+    }
+    float score=simd_sum(acc.x+acc.y+acc.z+acc.w);
+    if (!lane) scores[r]=score;
+}
+kernel void sky_bb_greedy(device const float *scores [[buffer(0)]], device uint *result [[buffer(1)]],
+    constant uint &n [[buffer(2)]], uint lane [[thread_index_in_simdgroup]]) {
+    float best=-INFINITY;
+    uint id=UINT_MAX;
+    bool bad=false;
+    for (uint i=lane;i<n;i+=32) {
+        float s=scores[i];
+        bad|=!isfinite(s);
+        if (s>best) { best=s; id=i; }
+    }
+    float top=simd_max(best);
+    uint winner=simd_min(best==top ? id : UINT_MAX);
+    bool invalid=simd_any(bad);
+    if (!lane) result[0]=invalid ? UINT_MAX : winner;
 }
 "#
 }
