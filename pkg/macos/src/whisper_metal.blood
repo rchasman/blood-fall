@@ -713,7 +713,7 @@ priv fn whisper_mel(g: MetalGpu, m: WhisperModel, samples: [f32], audio: Whisper
     let n = n_samples / 160
     let n_ext = ((samples.len() + 199) / 160 + 1).to_u32()
     let logmel = g.buffer(n_ext.to_u64() * 80 * 4)?
-    errdefer logmel.release()
+    errdefer { logmel.zero() ?? (); logmel.release() }
     let energy = g.buffer(n_ext.to_u64() * 8)?
     defer energy.release()
     let fmax = g.buffer(n_ext.to_u64() * 4)?
@@ -834,22 +834,24 @@ pub fn WhisperMetalEngine.open(model_path: str, abort_id: u64) -> Option<Whisper
     .Some(whisper_open(model_path, abort_id) ?? return .None)
 }
 
-priv fn WhisperEncoder.purge_scratch(en: WhisperEncoder) needs { MetalSystem } fails { MetalError } {
+priv fn WhisperEncoder.purge_scratch(en: WhisperEncoder, mut first_error: Option<str>) needs { MetalSystem } {
     for buf in [en.kc, en.vc, en.x1, en.conv, en.y, en.ck, en.cv, en.h1, en.x2,
-                en.h, en.q, en.k, en.v, en.a, en.o, en.g] { buf.zero()? }
+                en.h, en.q, en.k, en.v, en.a, en.o, en.g] { buf.zero_best_effort(mut first_error) }
 }
 
-priv fn WhisperDecoder.purge_scratch(dc: WhisperDecoder) needs { MetalSystem } fails { MetalError } {
+priv fn WhisperDecoder.purge_scratch(dc: WhisperDecoder, mut first_error: Option<str>) needs { MetalSystem } {
     for buf in [dc.logits, dc.ks, dc.vs, dc.a, dc.b, dc.h, dc.y, dc.q, dc.k, dc.v, dc.att, dc.o, dc.g,
-                dc.tok, dc.pos, dc.slots, dc.lens, dc.full, dc.out] { buf.zero()? }
+                dc.tok, dc.pos, dc.slots, dc.lens, dc.full, dc.out] { buf.zero_best_effort(mut first_error) }
 }
 
 /// Call between runs, after the last GPU wait. The decoder aliases the encoder's
 /// cross-attention caches. Encoder slot IDs, masks, ranges and prompt constants are fixed inputs.
 pub fn WhisperMetalEngine.purge_privacy(e: WhisperMetalEngine) needs { MetalSystem } fails { MetalError } {
     if e.closed { return }
-    e.encoder.purge_scratch()?
-    e.decoder.purge_scratch()?
+    let first_error: Option<str> = .None
+    e.encoder.purge_scratch(mut first_error)
+    e.decoder.purge_scratch(mut first_error)
+    if first_error is .Some(message) { fail MetalError { message } }
 }
 
 /// Suspend only between runs, after the last GPU wait.
@@ -867,9 +869,8 @@ pub fn WhisperMetalEngine.residency_active(e: WhisperMetalEngine) -> bool {
 
 pub fn WhisperMetalEngine.close(mut e: WhisperMetalEngine) needs { MetalSystem } {
     if e.closed { return }
+    e.purge_privacy() ?? ()
     e.closed = true
-    e.encoder.kc.zero() ?? ()
-    e.encoder.vc.zero() ?? ()
     e.resources.close()
 }
 
@@ -879,21 +880,6 @@ priv struct WhisperRow { tokens: Vec<u32>, sum: f64, no_speech: f32, done: bool 
 
 priv fn WhisperRow.hallucinated(row: WhisperRow) -> bool {
     fall.core.whisper_is_hallucination(row.no_speech, fall.core.whisper_avg_logprob(row.sum, row.tokens.len()))
-}
-
-priv fn whisper_retry_short(row: WhisperRow) -> bool {
-    if !row.done || row.hallucinated() { return true }
-    // Three identical trailing blocks (at least 12 tokens) suggest a loop.
-    // This only requests a stock-context comparison, never drops text itself.
-    let n = row.tokens.len()
-    if n < 12 { return false }
-    for width in 4u64..(n / 3 + 1) {
-        let repeated = for i in (n - 2 * width)..n {
-            if row.tokens[i] != row.tokens[i - width] { break false }
-        } else { true }
-        if repeated { return true }
-    }
-    false
 }
 
 priv fn whisper_decode_batch(e: WhisperMetalEngine, mel: WhisperMel, chunks: [fall.core.WhisperChunk]) -> Result<Vec<WhisperRow>, i32> needs { MetalSystem, std.Unsafe } {
@@ -939,7 +925,7 @@ pub fn WhisperMetalEngine.run(mut e: WhisperMetalEngine, pcm: [f32]) -> Result<s
     if pcm.len() < 160 { return .Ok("") }
     let gpu = e.resources.gpu
     let mel = whisper_mel(gpu, e.model, pcm, e.audio, e.encoder.mm) ?? return .Err(1)
-    defer mel.buf.release()
+    defer { mel.buf.zero() ?? (); mel.buf.release() }
     let chunks = if e.trim { fall.core.whisper_plan_chunks(mel.energy, 1200, 2000, true) } else { fall.core.whisper_plan_chunks(mel.energy, 2000, 3000, false) }
     if chunks.len() > e.encoder.n_slots.to_u64() {
         if transcribe_is_aborted(whisper_abort_id(e)) { return .Err(TRANSCRIBE_ERR_ABORTED) }
@@ -947,8 +933,6 @@ pub fn WhisperMetalEngine.run(mut e: WhisperMetalEngine, pcm: [f32]) -> Result<s
         e.decoder.kc = e.encoder.kc
         e.decoder.vc = e.encoder.vc
     }
-    let stock_single = !e.trim && chunks.len() == 1
-    if stock_single { chunks[0].ctx = fall.core.whisper_stock_single_ctx(chunks[0].n.to_u64()).to_u32() }
     let text: str = ""
     let first: u64 = 0
     while first < chunks.len() {
@@ -956,12 +940,6 @@ pub fn WhisperMetalEngine.run(mut e: WhisperMetalEngine, pcm: [f32]) -> Result<s
         let rows = match whisper_decode_batch(e, mel, chunks[first..end]) {
             .Ok(batch) => batch,
             .Err(code) => return .Err(code),
-        }
-        // Retry before emitting text. CTX makes the second pass final, even if
-        // it also exhausts the token budget. The batch rechecks abort before submit.
-        if stock_single && chunks[0].ctx < CTX && whisper_retry_short(rows[0]) {
-            chunks[0].ctx = CTX
-            continue
         }
         for row in rows {
             if row.hallucinated() { continue }
