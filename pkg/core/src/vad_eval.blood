@@ -1,0 +1,249 @@
+namespace fall.core
+
+priv const EVAL_TAU: f64 = 6.283185307179586
+
+@derive(Copy)
+priv struct EvalRng {
+    state: u64
+}
+
+priv fn EvalRng.uniform(mut r: EvalRng) -> f64 {
+    // Zero is the only absorbing state of xorshift64.
+    if r.state == 0 { r.state = 0x2545f4914f6cdd1d }
+    r.state = r.state ^ (r.state << 13)
+    r.state = r.state ^ (r.state >> 7)
+    r.state = r.state ^ (r.state << 17)
+    (r.state >> 11).to_f64() / 4503599627370496.0 - 1.0
+}
+
+priv fn EvalRng.gaussian(mut r: EvalRng) -> f64 {
+    // Twelve independent uniforms, centered and scaled to unit variance.
+    let sum = 0.0
+    for _ in 0..12 { sum += r.uniform() }
+    0.5 * sum
+}
+
+priv fn eval_amplitude(dbfs: f64) -> f64 {
+    if !dbfs.is_finite() { return 0.0 }
+    (dbfs.min(0.0) * 0.11512925464970229).exp()
+}
+
+priv fn eval_sample(x: f64) -> f32 {
+    if !x.is_finite() { return 0.0f32 }
+    x.max(-1.0).min(1.0).to_f32()
+}
+
+/// Normalize before clipping, using the measured energy of this exact clip.
+priv fn eval_level(mut pcm: [f32], dbfs: f64) {
+    let (rms, _) = window_rms_milli(pcm)
+    if rms <= 0.0 { return }
+    let gain = eval_amplitude(dbfs) / rms
+    for i in 0..pcm.len() { pcm[i] = eval_sample(pcm[i].to_f64() * gain) }
+}
+
+pub fn vad_eval_silence(ms: u64) -> Vec<f32> {
+    [0.0f32 for _ in 0..(ms * 16)]
+}
+
+priv fn eval_noise(ms: u64, dbfs: f64, mut rng: EvalRng) -> Vec<f32> {
+    let pcm = [rng.gaussian().to_f32() for _ in 0..(ms * 16)]
+    eval_level(mut pcm, dbfs)
+    pcm
+}
+
+pub fn vad_eval_white_noise(ms: u64, dbfs: f64, seed: u64) -> Vec<f32> {
+    let rng = EvalRng { state: seed }
+    eval_noise(ms, dbfs, mut rng)
+}
+
+pub fn vad_eval_noise_step(pre_ms: u64, post_ms: u64, pre_dbfs: f64, step_db: f64, seed: u64) -> Vec<f32> {
+    let rng = EvalRng { state: seed }
+    let pre = eval_noise(pre_ms, pre_dbfs, mut rng)
+    let post = eval_noise(post_ms, pre_dbfs + step_db, mut rng)
+    vad_eval_concat([pre, post])
+}
+
+pub fn vad_eval_concat(parts: Vec<Vec<f32>>) -> Vec<f32> {
+    let pcm: Vec<f32> = []
+    for part in parts {
+        for sample in part { pcm.push(eval_sample(sample.to_f64())) }
+    }
+    pcm
+}
+
+/// Impulse level is peak dBFS. Leave at least one silent sample on either side.
+pub fn vad_eval_clicks(ms: u64, count: u64, dbfs: f64) -> Vec<f32> {
+    let pcm = vad_eval_silence(ms)
+    let capacity = pcm.len() / 4
+    let pairs = if count < capacity { count } else { capacity }
+    let amplitude = eval_amplitude(dbfs).to_f32()
+    for i in 0..pairs {
+        let center = (2 * i + 1) * pcm.len() / (2 * pairs)
+        pcm[center - 1] = amplitude
+        pcm[center] = -amplitude
+    }
+    pcm
+}
+
+@derive(Copy)
+priv struct EvalFormant {
+    last: f64 = 0.0
+    prior: f64 = 0.0
+}
+
+/// All-pole resonator with a pole radius of 0.98 (about 103 Hz bandwidth).
+priv fn EvalFormant.filter(mut f: EvalFormant, input: f64, hz: f64) -> f64 {
+    let angle = EVAL_TAU * hz / CODE_VAD_SAMPLE_RATE.to_f64()
+    let y = 0.04 * angle.sin() * input + 1.96 * angle.cos() * f.last - 0.9604 * f.prior
+    f.prior = f.last
+    f.last = y
+    y
+}
+
+priv fn eval_voice(ms: u64, dbfs: f64, f0: f64, seed: u64, whisper: bool) -> Vec<f32> {
+    let rng = EvalRng { state: seed }
+    let low = EvalFormant {}
+    let mid = EvalFormant {}
+    let high = EvalFormant {}
+    let phase = 0.0
+    let prev = 0.0
+    let pcm: Vec<f32> = []
+    for i in 0..(ms * 16) {
+        let t = i.to_f64() / CODE_VAD_SAMPLE_RATE.to_f64()
+        let cycle = 3.5 * t
+        let u = cycle - cycle.floor()
+        let noise = rng.gaussian()
+        let hiss = noise - prev
+        prev = noise
+        // A moving sawtooth source excites a changing vowel tract. Replace it
+        // completely with turbulence for whisper, not a quiet pitched voice.
+        let glide = 1.0 + 0.12 * (EVAL_TAU * cycle).sin() + 0.04 * (EVAL_TAU * t).sin()
+        phase += f0 * glide / CODE_VAD_SAMPLE_RATE.to_f64()
+        phase -= phase.floor()
+        let source = if whisper { noise } else { 2.0 * phase - 1.0 }
+        let vowel = (0.5 * EVAL_TAU * cycle).sin()
+        let tract = low.filter(source, 550.0 + 210.0 * vowel)
+            + 0.8 * mid.filter(source, 1650.0 - 540.0 * vowel)
+            + 0.5 * high.filter(source, 2700.0 + 200.0 * vowel)
+        let x = if u < 0.18 {
+            0.07 * hiss * (0.5 * EVAL_TAU * u / 0.18).sin()
+        } else {
+            let envelope = (0.5 * EVAL_TAU * (u - 0.18) / 0.82).sin()
+            envelope * (tract + 0.012 * noise)
+        }
+        pcm.push(x.to_f32())
+    }
+    eval_level(mut pcm, dbfs)
+    pcm
+}
+
+pub fn vad_eval_speech_like(ms: u64, dbfs: f64, f0_base: f64, seed: u64) -> Vec<f32> {
+    let pitch = if f0_base.is_finite() { f0_base.max(1.0).min(7000.0) } else { 140.0 }
+    eval_voice(ms, dbfs, pitch, seed, false)
+}
+
+pub fn vad_eval_whisper_like(ms: u64, dbfs: f64, seed: u64) -> Vec<f32> {
+    eval_voice(ms, dbfs, 0.0, seed, true)
+}
+
+priv fn eval_note_envelope(i: u64, n: u64) -> f64 {
+    let edge = i.to_f64().min((n - i - 1).to_f64()) / 320.0
+    0.5 - 0.5 * (0.5 * EVAL_TAU * edge.min(1.0)).cos()
+}
+
+pub fn vad_eval_singing_like(ms: u64, dbfs: f64, f0_hz: f64) -> Vec<f32> {
+    let pitch = if f0_hz.is_finite() { f0_hz.max(1.0).min(7000.0) } else { 220.0 }
+    let phase = 0.0
+    let pcm: Vec<f32> = []
+    for i in 0..(ms * 16) {
+        let t = i.to_f64() / CODE_VAD_SAMPLE_RATE.to_f64()
+        phase += EVAL_TAU * pitch * (1.0 + 0.004 * (EVAL_TAU * 4.0 * t).sin()) / CODE_VAD_SAMPLE_RATE.to_f64()
+        let x = 0.0
+        for h in 1..9 { x += (phase * h.to_f64()).sin() / h.to_f64() }
+        pcm.push((x * eval_note_envelope(i, ms * 16)).to_f32())
+    }
+    eval_level(mut pcm, dbfs)
+    pcm
+}
+
+pub fn vad_eval_chord_music(ms: u64, dbfs: f64) -> Vec<f32> {
+    let notes: Vec<f64> = [220.0, 277.18, 329.63]
+    let pcm: Vec<f32> = []
+    for i in 0..(ms * 16) {
+        let angle = EVAL_TAU * i.to_f64() / CODE_VAD_SAMPLE_RATE.to_f64()
+        let x = 0.0
+        for hz in notes {
+            let phase = angle * hz
+            x += phase.sin() + 0.4 * (2.0 * phase).sin() + 0.2 * (3.0 * phase).sin()
+        }
+        pcm.push((x * eval_note_envelope(i, ms * 16)).to_f32())
+    }
+    eval_level(mut pcm, dbfs)
+    pcm
+}
+
+@derive(Copy)
+pub struct VadEvalStats {
+    pub tp: u64 = 0
+    pub fn_count: u64 = 0
+    pub fp: u64 = 0
+    pub tn: u64 = 0
+    pub onset_lag_frames: i64 = -1
+    pub offset_lag_frames: i64 = -1
+}
+
+pub fn VadEvalStats.recall(s: VadEvalStats) -> f64 {
+    let total = s.tp + s.fn_count
+    if total == 0 { return 0.0 }
+    s.tp.to_f64() / total.to_f64()
+}
+
+pub fn VadEvalStats.false_alarm(s: VadEvalStats) -> f64 {
+    let total = s.fp + s.tn
+    if total == 0 { return 0.0 }
+    s.fp.to_f64() / total.to_f64()
+}
+
+/// Match the first labeled run to the first detection overlapping it. A leading
+/// false alarm counts against precision but cannot hide a missed utterance.
+/// Frame zero starts in silence. Missing predictions count as negative.
+pub fn vad_eval_score(preds: Vec<bool>, labels: Vec<bool>) -> VadEvalStats {
+    let s = VadEvalStats {}
+    let onset = labels.len()
+    let offset = labels.len()
+    let hit = labels.len()
+    for i in 0..labels.len() {
+        let detected = i < preds.len() && preds[i]
+        if labels[i] {
+            if detected { s.tp += 1 } else { s.fn_count += 1 }
+            if onset == labels.len() { onset = i }
+            if detected && offset == labels.len() && hit == labels.len() { hit = i }
+        } else {
+            if detected { s.fp += 1 } else { s.tn += 1 }
+            if onset < i && offset == labels.len() { offset = i }
+        }
+    }
+    if hit == labels.len() { return s }
+    let start = hit
+    while start > 0 && preds[start - 1] { start -= 1 }
+    s.onset_lag_frames = start.to_i64() - onset.to_i64()
+    let end = hit
+    while end < preds.len() && preds[end] { end += 1 }
+    if offset < labels.len() && end < preds.len() {
+        s.offset_lag_frames = end.to_i64() - offset.to_i64()
+    }
+    s
+}
+
+/// Legacy RMS gate, with no lookahead or padding of an incomplete final window.
+pub fn vad_eval_rms_fallback(pcm: [f32]) -> Vec<bool> {
+    let preds: Vec<bool> = []
+    let active = false
+    for frame in 0..(pcm.len() / CODE_VAD_WIN) {
+        let start = frame * CODE_VAD_WIN
+        let (rms, _) = window_rms_milli(pcm[start..start + CODE_VAD_WIN])
+        active = if active { rms >= 0.0035 } else { rms > 0.005 }
+        preds.push(active)
+    }
+    preds
+}

@@ -125,7 +125,14 @@ case $pref in
     auto) stt='(qwen3-asr|whisper-lite|tinyasr)' ;;
     *) stt=qwen3-asr ;;
 esac
-for backend in vad=silero "stt=$stt"; do
+vad_pref=$(printf '%s' "${BLOODFALL_VAD_BACKEND:-}" | tr '[:upper:]' '[:lower:]')
+vad_pref=${vad_pref#"${vad_pref%%[![:space:]]*}"}
+vad_pref=${vad_pref%"${vad_pref##*[![:space:]]}"}
+case $vad_pref in
+    code-vad|code_vad|codevad|code) vad=code-vad ;;
+    *) vad=silero ;;
+esac
+for backend in "vad=$vad" "stt=$stt"; do
     if ! grep -Exq "$backend" "$log"; then
         echo "Expected $backend" >&2
         exit 1

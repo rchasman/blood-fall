@@ -375,6 +375,7 @@ test "a disabled tap clears stale buttons and swallowed keys before the next Esc
         let disabled = ctx.now()
         assert ctx.handle(0xFFFFFFFE, 0) == 0
         assert std.ffi.MutPtr.read(ctx.mouse).human_mouse_ms >= disabled
+        assert std.ffi.MutPtr.read(ctx.prompt).last_human_text_ms >= disabled
         assert !input_human_state().buttons_down
         assert ctx.handle(10, ev) == ev
         assert std.ffi.MutPtr.read(ctx.prompt).swallow_tab == 0
@@ -416,14 +417,59 @@ test "Shift Tab requires standing eligibility and a fresh press after grace" {
     assert accepted && prompt.decided == 2350 && prompt.choice() == .Standing
 }
 
-test "physical motion preserves an active drive until double Escape and tracks human activity" {
+test "physical motion accumulates within the same millisecond and expires from the first sample" {
+    provide { std.Unsafe } { provide { InputSystem } {
+        let ctx = input_shared()
+        let ev = InputCgApi.mouse(sys_sym("CGEventCreateMouseEvent"), 0, 5, CgPoint { x: 0.0, y: 0.0 }, 0)
+        assert ev != 0
+        defer ctx.release(ev)
+        input_set_drive_active(true)
+        defer input_set_drive_active(false)
+        let state = ctx.lock()
+        defer ctx.unlock(state)
+        InputCgApi.set_field(ctx.api.set_field, ev, 4, 15)
+        InputCgApi.set_field(ctx.api.set_field, ev, 5, 0)
+        let seq = state.human_act_seq
+        assert !ctx.mouse_activity(mut state, 1000, 5, ev)
+        assert ctx.mouse_activity(mut state, 1000, 5, ev)
+        assert state.human_act_seq == seq + 1
+        InputCgApi.set_field(ctx.api.set_field, ev, 4, 10)
+        assert !ctx.mouse_activity(mut state, 1100, 5, ev)
+        assert !ctx.mouse_activity(mut state, 1300, 5, ev)
+        assert !ctx.mouse_activity(mut state, 1501, 5, ev)
+    } }
+}
+
+test "alternating pointer jitter never yields the drive" {
+    provide { std.Unsafe } { provide { InputSystem } {
+        let ctx = input_shared()
+        let ev = InputCgApi.mouse(sys_sym("CGEventCreateMouseEvent"), 0, 5, CgPoint { x: 0.0, y: 0.0 }, 0)
+        assert ev != 0
+        defer ctx.release(ev)
+        input_set_drive_active(true)
+        defer input_set_drive_active(false)
+        let state = ctx.lock()
+        defer ctx.unlock(state)
+        let seq = state.human_act_seq
+        InputCgApi.set_field(ctx.api.set_field, ev, 5, 0)
+        for i in 0..50 {
+            InputCgApi.set_field(ctx.api.set_field, ev, 4, 1)
+            assert !ctx.mouse_activity(mut state, 1000 + 2 * i, 5, ev)
+            InputCgApi.set_field(ctx.api.set_field, ev, 4, -1)
+            assert !ctx.mouse_activity(mut state, 1001 + 2 * i, 5, ev)
+        }
+        assert state.human_act_seq == seq
+    } }
+}
+
+test "physical motion ignores prompt movement and jitter, then yields and releases the held button" {
     provide { std.Unsafe } { provide { InputSystem } {
         let ctx = input_shared()
         let ev = InputCgApi.mouse(sys_sym("CGEventCreateMouseEvent"), 0, 5, CgPoint { x: 0.0, y: 0.0 }, 0)
         assert ev != 0
         defer ctx.release(ev)
         InputCgApi.set_field(ctx.api.set_field, ev, 41, 0)
-        InputCgApi.set_field(ctx.api.set_field, ev, 4, 20)
+        InputCgApi.set_field(ctx.api.set_field, ev, 4, 40)
         InputCgApi.set_field(ctx.api.set_field, ev, 5, 0)
         input_set_drive_active(true)
         defer input_set_drive_active(false)
@@ -431,16 +477,86 @@ test "physical motion preserves an active drive until double Escape and tracks h
         let prompt = std.ffi.MutPtr.read(ctx.prompt)
         prompt.waiting = 1
         std.ffi.MutPtr.write(ctx.prompt, prompt)
-        for _ in 0..3 { assert ctx.handle(5, ev) == ev }
+        assert ctx.handle(5, ev) == ev && input_epoch() == before.epoch
         prompt.waiting = 0
         std.ffi.MutPtr.write(ctx.prompt, prompt)
+        // Reserve a null release, not a real click on the desktop.
+        let create = sys_sym("CGEventCreate")
+        assert ctx.post(LibDl.call_ptr_ptr(create, 0), 256, LibDl.call_ptr_ptr(create, 0), before.epoch, 100) == 0
+        assert std.ffi.MutPtr.read_at(ctx.held_keys, 256) != 0 && !ctx.snapshot().skip_cursor_restore
+        InputCgApi.set_field(ctx.api.set_field, ev, 4, 20)
+        let state = ctx.lock()
         let moved = ctx.now()
-        for kind in [5u32, 6u32, 7u32, 27u32] {
-            assert ctx.handle(kind, ev) == ev && input_epoch() == before.epoch
-            assert ctx.snapshot().driving == 1 && ctx.snapshot().skip_cursor_restore == before.skip_cursor_restore
-        }
-        assert std.ffi.MutPtr.read(ctx.mouse).human_mouse_ms >= moved
+        let yielded = ctx.mouse_activity(mut state, moved, 5, ev)
+        ctx.unlock(state)
+        assert !yielded && input_epoch() == before.epoch
+        assert std.ffi.MutPtr.read(ctx.mouse).human_mouse_ms == moved
         assert input_human_state().act_seq == before.human_act_seq
+        InputCgApi.set_field(ctx.api.set_field, ev, 4, 8)
+        assert ctx.handle(6, ev) == ev && input_epoch() == before.epoch + 1
+        assert input_human_state().act_seq == before.human_act_seq + 1
+        assert ctx.snapshot().skip_cursor_restore && ctx.snapshot().driving == 1
+        assert input_stop_epoch() == before.stop_epoch
+        assert std.ffi.MutPtr.read_at(ctx.held_keys, 256) == 0 && std.ffi.MutPtr.read(ctx.mouse).held_deadline_ms == 0
+    } }
+}
+
+test "physical motion discards stale bumps but counts diagonal drags exactly 400 ms apart" {
+    provide { std.Unsafe } { provide { InputSystem } {
+        let ctx = input_shared()
+        let ev = InputCgApi.mouse(sys_sym("CGEventCreateMouseEvent"), 0, 5, CgPoint { x: 0.0, y: 0.0 }, 0)
+        assert ev != 0
+        defer ctx.release(ev)
+        input_set_drive_active(true)
+        defer input_set_drive_active(false)
+        let state = ctx.lock()
+        defer ctx.unlock(state)
+        InputCgApi.set_field(ctx.api.set_field, ev, 4, -12)
+        InputCgApi.set_field(ctx.api.set_field, ev, 5, 16)
+        assert !ctx.mouse_activity(mut state, 1000, 5, ev)
+        assert !ctx.mouse_activity(mut state, 1401, 7, ev)
+        InputCgApi.set_field(ctx.api.set_field, ev, 4, -6)
+        InputCgApi.set_field(ctx.api.set_field, ev, 5, 8)
+        assert ctx.mouse_activity(mut state, 1801, 27, ev)
+    } }
+}
+
+test "ordinary physical typing restarts resume quiet without yielding the drive" {
+    provide { std.Unsafe } { provide { InputSystem } {
+        let ctx = input_shared()
+        let key = InputCgApi.key(sys_sym("CGEventCreateKeyboardEvent"), 0, 17, 1)
+        assert key != 0
+        defer ctx.release(key)
+        InputCgApi.set_field(ctx.api.set_field, key, 41, 0)
+        input_set_drive_active(true)
+        defer input_set_drive_active(false)
+        let state = ctx.lock()
+        let mouse = std.ffi.MutPtr.read(ctx.mouse)
+        mouse.human_mouse_ms = 0
+        state.last_human_key_ms = 0
+        let pr = std.ffi.MutPtr.read(ctx.prompt)
+        pr.last_human_text_ms = 0
+        std.ffi.MutPtr.write(ctx.prompt, pr)
+        std.ffi.MutPtr.write(ctx.mouse, mouse)
+        ctx.unlock(state)
+        assert mouse.held_deadline_ms == 0 && input_human_state().idle_ms >= 1200
+        let started = ctx.now()
+        assert ctx.handle(10, key) == key && input_epoch() == state.epoch
+        assert input_last_human_key_ms() >= started && input_human_state().idle_ms < 1200
+        assert ctx.snapshot().driving == 1 && input_stop_epoch() == state.stop_epoch
+    } }
+}
+
+test "physical clicks and scroll yield but only double Escape stops the drive" {
+    provide { std.Unsafe } { provide { InputSystem } {
+        let ctx = input_shared()
+        let ev = InputCgApi.mouse(sys_sym("CGEventCreateMouseEvent"), 0, 1, CgPoint { x: 0.0, y: 0.0 }, 0)
+        assert ev != 0
+        defer ctx.release(ev)
+        InputCgApi.set_field(ctx.api.set_field, ev, 41, 0)
+        input_set_drive_active(true)
+        defer input_set_drive_active(false)
+        let before = ctx.snapshot()
         assert ctx.handle(1, ev) == ev && input_human_state().buttons_down
         assert ctx.handle(3, ev) == ev && ctx.handle(2, ev) == ev && input_human_state().buttons_down
         assert ctx.handle(4, ev) == ev && !input_human_state().buttons_down
@@ -770,4 +886,103 @@ test "drag posts twelve steps per leg and reserves one return at the first step"
     }
     assert status == 0 && seen.len() == 24
     assert seen[0].x == 10.0 && seen[11] == points[1] && seen[12].y == 5.0 && seen[23] == points[2]
+}
+
+test "Tab approval does not delay the approved keyboard action or resume" {
+    provide { std.Unsafe } { provide { InputSystem } {
+        let ctx = input_shared()
+        let tab = InputCgApi.key(sys_sym("CGEventCreateKeyboardEvent"), 0, 48, 1)
+        assert tab != 0
+        defer ctx.release(tab)
+        InputCgApi.set_field(ctx.api.set_field, tab, 41, 0)
+        LibDl.call_2ptr_void(ctx.events.set_flags, tab, 0)
+        input_set_hud_typing(false)
+        let state = ctx.lock()
+        let mouse = std.ffi.MutPtr.read(ctx.mouse)
+        mouse.human_mouse_ms = 0
+        std.ffi.MutPtr.write(ctx.mouse, mouse)
+        let saved = std.ffi.MutPtr.read(ctx.prompt)
+        let now = ctx.now()
+        std.ffi.MutPtr.write(ctx.prompt, InputPrompt { waiting: 1, armed: now - 400, duration: 2000,
+            decided: 0, approved: 0, allow_standing: false, swallow_tab: 0, swallow_escape: 0 })
+        ctx.unlock(state)
+        defer std.ffi.MutPtr.write(ctx.prompt, saved)
+        assert ctx.handle(10, tab) == 0 && std.ffi.MutPtr.read(ctx.prompt).choice() == .Once
+        assert input_last_human_key_ms() >= now
+        assert std.ffi.MutPtr.read(ctx.prompt).last_human_text_ms == 0
+        assert !ctx.yield_if_human_typing(input_epoch())
+        assert input_human_state().idle_ms >= HUMAN_TYPING_GUARD_MS
+    } }
+}
+
+test "HUD Enter clears recent typing and permits immediate keyboard actions" {
+    provide { std.Unsafe } { provide { InputSystem } {
+        let ctx = input_shared()
+        let enter = InputCgApi.key(sys_sym("CGEventCreateKeyboardEvent"), 0, 36, 1)
+        assert enter != 0
+        defer ctx.release(enter)
+        InputCgApi.set_field(ctx.api.set_field, enter, 41, 0)
+        assert ctx.handle(10, enter) == enter
+        let typed = std.ffi.MutPtr.read(ctx.prompt).last_human_text_ms
+        assert typed != 0
+        input_set_hud_typing(true)
+        assert ctx.handle(10, enter) == enter
+        assert std.ffi.MutPtr.read(ctx.prompt).last_human_text_ms == typed
+        input_set_hud_typing(false)
+        assert std.ffi.MutPtr.read(ctx.prompt).last_human_text_ms == 0
+        assert !ctx.yield_if_human_typing(input_epoch())
+    } }
+}
+
+test "keyboard post yields if typing starts after the initial check" {
+    provide { std.Unsafe } { provide { InputSystem } {
+        let ctx = input_shared()
+        input_set_hud_typing(false)
+        let epoch = input_epoch()
+        let stop = input_stop_epoch()
+        assert !ctx.yield_if_human_typing(epoch)
+        let create = sys_sym("CGEventCreate")
+        let down = LibDl.call_ptr_ptr(create, 0)
+        let up = LibDl.call_ptr_ptr(create, 0)
+        assert down != 0 && up != 0
+        input_set_hud_typing(true)
+        defer input_set_hud_typing(false)
+        assert ctx.post(down, 13, up, epoch, 0) == -3
+        assert input_epoch() == epoch + 1 && input_stop_epoch() == stop
+        assert std.ffi.MutPtr.read_at(ctx.held_keys, 13) == 0
+    } }
+}
+
+test "synthetic key injection yields while user is typing in HUD or another text box" {
+    provide { std.Unsafe } { provide { InputSystem } {
+        let ctx = input_shared()
+        let st = ctx.lock()
+        let pr = std.ffi.MutPtr.read(ctx.prompt)
+        pr.last_human_text_ms = 0
+        std.ffi.MutPtr.write(ctx.prompt, pr)
+        st.hud_typing = 0
+        ctx.unlock(st)
+        input_set_hud_typing(true)
+        defer input_set_hud_typing(false)
+        assert input_human_state().idle_ms == 0
+        let epoch1 = input_epoch()
+        let stop1 = input_stop_epoch()
+        assert input_key_report("a", epoch1).code == -3
+        assert input_epoch() == epoch1 + 1 && input_stop_epoch() == stop1
+        input_set_hud_typing(false)
+        let st2 = ctx.lock()
+        let pr2 = std.ffi.MutPtr.read(ctx.prompt)
+        pr2.last_human_text_ms = ctx.now()
+        std.ffi.MutPtr.write(ctx.prompt, pr2)
+        ctx.unlock(st2)
+        let epoch2 = input_epoch()
+        assert input_key_report("a", epoch2).code == -3
+        assert input_epoch() == epoch2 + 1 && input_stop_epoch() == stop1
+        let st3 = ctx.lock()
+        let pr3 = std.ffi.MutPtr.read(ctx.prompt)
+        pr3.last_human_text_ms = if ctx.now() > HUMAN_TYPING_GUARD_MS + 10 { ctx.now() - HUMAN_TYPING_GUARD_MS - 10 } else { 0 }
+        std.ffi.MutPtr.write(ctx.prompt, pr3)
+        ctx.unlock(st3)
+        assert !ctx.yield_if_human_typing(input_epoch())
+    } }
 }

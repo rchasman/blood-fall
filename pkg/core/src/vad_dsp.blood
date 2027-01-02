@@ -1,0 +1,313 @@
+namespace fall.core
+
+// Algorithmic inspiration only: arXiv:2612.49265. No third-party source code
+// or audio-fitted constants were copied.
+
+pub struct VadFrontend {
+    ring: Vec<f64>
+    next: u64 = 0
+    z1: f64 = 0.0
+    z2: f64 = 0.0
+    frames: u64 = 0
+    active: bool = false
+    window: Vec<f64>
+    reversed: Vec<u64>
+    cosine: Vec<f64>
+    sine: Vec<f64>
+    real: Vec<f64>
+    imag: Vec<f64>
+    power: Vec<f64>
+    whitened: Vec<f64>
+    phase: Vec<f64>
+    lag: f64 = 0.0
+    pitches: Vec<f64>
+    edges: Vec<u64>
+    bands: Vec<f64>
+    smooth: Vec<f64>
+    noise: Vec<f64>
+    minima: Vec<f64>
+    age: u64 = 0
+    rising: u64 = 0
+    clean: Vec<f64>
+    dct: Vec<f64>
+    logs: Vec<f64>
+    cepstra: Vec<f64>
+    levels: Vec<f64>
+    peak: f64 = -120.0
+}
+
+pub fn VadFrontend.new() -> VadFrontend {
+    VadFrontend {
+        ring: Vec.filled(512, 0.0), window: fft_hann_window(512),
+        reversed: fft_reversed_table(512), cosine: fft_cosine_table(512), sine: fft_sine_table(512),
+        real: Vec.filled(512, 0.0), imag: Vec.filled(512, 0.0), power: Vec.filled(257, 0.0),
+        whitened: Vec.filled(96, 0.0), phase: Vec.filled(256, 0.0), pitches: Vec.filled(8, 0.0),
+        edges: [3, 7, 11, 15, 20, 25, 31, 38, 46, 55, 65, 76, 88, 101, 116, 133, 151, 171, 193, 217, 243],
+        bands: Vec.filled(20, 0.0), smooth: Vec.filled(20, 0.0), noise: Vec.filled(20, 1e-9),
+        minima: Vec.filled(160, 1e30), clean: Vec.filled(20, 0.0),
+        dct: [0.31622776601683794 * (0.15707963267948966 * (i / 20 + 1).to_f64() * ((i % 20).to_f64() + 0.5)).cos() for i in 0..140],
+        logs: Vec.filled(20, 0.0), cepstra: Vec.filled(21, 0.0), levels: Vec.filled(25, 0.0)
+    }
+}
+
+pub fn VadFrontend.reset_utterance(mut fe: VadFrontend) {
+    // Frame count gates all reads of old phase, cepstra, power and level history.
+    fe.frames = 0
+    fe.active = false
+    fe.lag = 0.0
+    fe.rising = 0
+    fe.peak = -120.0
+    for b in 0..20 { fe.clean.items.set(b, 0.0) }
+}
+
+pub fn VadFrontend.reset_full(mut fe: VadFrontend) { fe = VadFrontend.new() }
+
+priv fn vad_flush(x: f64) -> f64 { if x.abs() < 1e-20 { 0.0 } else { x } }
+
+priv fn VadFrontend.filter(mut fe: VadFrontend, hop: [f32]) -> f64 {
+    // Transposed direct form II, bilinear Butterworth at 75 Hz / 16 kHz.
+    let energy = 0.0
+    for x in hop {
+        let a = 0.9793893273521401 * x.to_f64()
+        let y = vad_flush(a + fe.z1)
+        fe.z1 = vad_flush(fe.z2 - 2.0 * a + 1.958353809753975 * y)
+        fe.z2 = vad_flush(a - 0.9592034996545855 * y)
+        fe.ring.items.set(fe.next, y)
+        fe.next = (fe.next + 1) % 512
+        energy += y * y
+    }
+    energy / 128.0
+}
+
+priv fn VadFrontend.spectrum(mut fe: VadFrontend, mut f: VadFeatures) -> f64 {
+    for i in 0..512 {
+        fe.real.items.set(fe.reversed[i], fe.ring[(fe.next + i) % 512] * fe.window[i])
+        fe.imag.items.set(i, 0.0)
+    }
+    fft_radix2(mut fe.real, mut fe.imag, fe.cosine, fe.sine)
+    let sum = 0.0
+    let slot = (fe.frames % 2) * 128
+    for k in 0..257 {
+        let re = fe.real[k]
+        let im = fe.imag[k]
+        // Periodic Hann has sum(w^2) = 3N/8 = 192.
+        let p = (re * re + im * im) / 49152.0
+        fe.real.items.set(k, p)
+        sum += p
+        if k < 128 { fe.phase.items.set(slot + k, std.f64.atan2(im, re) / 6.283185307179586) }
+    }
+    let floor = sum * (1e-4 / 257.0)
+    for k in 0..257 {
+        let p = fe.real[k] + floor
+        if fe.frames > 2 && k >= 8 && k < 112 && p > fe.power[k] {
+            f.flux_db += (10.0 / 104.0) * ((p + 1e-20) / (fe.power[k] + 1e-20)).log10()
+        }
+        fe.power.items.set(k, p)
+    }
+    floor
+}
+
+priv fn VadFrontend.pitch(mut fe: VadFrontend, floor: f64) -> f64 {
+    for i in 0..512 {
+        fe.real.items.set(i, 0.0)
+        fe.imag.items.set(i, 0.0)
+    }
+    for k in 2..96 {
+        let lo = std.num.max(k, 8) - 8
+        let total = 0.0
+        for j in lo..(k + 9) { total += fe.power[j] }
+        // Keep the pedestal in the local mean, not as artificial ACF energy.
+        let x = (fe.power[k] - floor) * (k + 9 - lo).to_f64() / total.max(1e-30)
+        // Suppress isolated random peaks without averaging phase across hops.
+        if fe.frames > 2 && floor > 0.0 { x = 0.6 * x + 0.4 * fe.whitened[k] }
+        fe.whitened.items.set(k, x)
+        fe.real.items.set(fe.reversed[k], x)
+        fe.real.items.set(fe.reversed[512 - k], x)
+    }
+    fft_radix2(mut fe.real, mut fe.imag, fe.cosine, fe.sine)
+    fe.lag = 0.0
+    if fe.real[0] <= 0.0 { return 0.0 }
+    let best = 0.0
+    for m in 38..214 {
+        let r = fe.real[m]
+        if r > fe.real[m - 1] && r >= fe.real[m + 1] {
+            let score = 3.0 * r / (fe.real[0] * (2.0 + fe.cosine[m]))
+            if score > best {
+                best = score
+                fe.lag = m.to_f64()
+            }
+        }
+    }
+    best.min(1.0)
+}
+
+priv fn VadFrontend.harmonics(mut fe: VadFrontend, mut f: VadFeatures) {
+    let base = 16000.0 / fe.lag
+    f.f0_hz = base
+    if fe.frames <= 2 { return }
+    let slot = (fe.frames % 2) * 128
+    let count = 0u64
+    let strongest: f64 = 0.0
+    for k in 2..128 { strongest = strongest.max(fe.power[k]) }
+    let total = 0.0
+    for h in 1..9 {
+        let center = (base * h.to_f64() / 31.25 + 0.5).to_u64()
+        if center >= 127 { break }
+        let k = center
+        if fe.power[center - 1] > fe.power[k] { k = center - 1 }
+        if fe.power[center + 1] > fe.power[k] { k = center + 1 }
+        if fe.power[k] < strongest * 0.0001 { continue }
+        let cycles = fe.phase[slot + k] - fe.phase[128 - slot + k] - (k % 4).to_f64() * 0.25
+        while cycles < -0.5 { cycles += 1.0 }
+        while cycles > 0.5 { cycles -= 1.0 }
+        let hz = (31.25 * k.to_f64() + 125.0 * cycles) / h.to_f64()
+        if hz <= 0.0 { continue }
+        fe.pitches.items.set(count, hz)
+        total += hz
+        count += 1
+    }
+    if count == 0 { return }
+    let mean = total / count.to_f64()
+    let hits: f64 = 0.0
+    let fitted = 0.0
+    for i in 0..count {
+        let cents = 1731.234049066756 * (fe.pitches[i] / mean).ln()
+        f.harm_misfit += cents * cents
+        if cents.abs() <= 35.0 {
+            hits += 1.0
+            fitted += fe.pitches[i]
+            f.harm_misfit_in += cents * cents
+        }
+    }
+    f.harm_fit = hits / count.to_f64()
+    f.harm_misfit = (f.harm_misfit / count.to_f64()).sqrt()
+    f.harm_misfit_in = (f.harm_misfit_in / hits.max(1.0)).sqrt()
+    f.f0_hz = if hits > 0.0 { fitted / hits } else { mean }
+}
+
+priv fn VadFrontend.dynamics(mut fe: VadFrontend, mut f: VadFeatures) {
+    let frame = fe.frames - 2
+    let speech = 0.0
+    for k in 9..106 { speech += fe.power[k] }
+    let level = 10.0 * (speech + 1e-12).log10()
+    fe.levels.items.set(frame % 25, level)
+    let low = level
+    for i in 0..std.num.min(frame + 1, 25) { low = low.min(fe.levels[i]) }
+    fe.peak = level.max(fe.peak - 0.12)
+    f.env_mod = level - low
+    f.peak_drop_db = (level - fe.peak).max(-40.0)
+
+    let sum = 0.0
+    for b in 0..20 {
+        let band = 0.0
+        for k in fe.edges[b]..fe.edges[b + 1] { band += fe.power[k] }
+        fe.bands.items.set(b, band)
+        sum += band
+    }
+    for b in 0..20 {
+        fe.logs.items.set(b, (fe.bands[b] + 0.00005 * sum).max(1e-30).ln())
+    }
+    // Low-pass the coefficients before differencing to reject periodogram jitter.
+    let slot = (frame % 3) * 7
+    let last = ((frame + 2) % 3) * 7
+    let delta = 0.0
+    for c in 0..7 {
+        let value = 0.0
+        for b in 0..20 { value += fe.dct[c * 20 + b] * fe.logs[b] }
+        if frame > 0 { value = 0.65 * fe.cepstra[last + c] + 0.35 * value }
+        if frame >= 3 {
+            let d = value - fe.cepstra[slot + c]
+            delta += d * d
+        }
+        fe.cepstra.items.set(slot + c, value)
+    }
+    f.cepstral_speed = (delta / 7.0).sqrt().min(4.0)
+}
+
+priv fn vad_phi(g: f64) -> f64 {
+    if g > 1.0 { g - 1.0 - g.ln() } else { 0.0 }
+}
+
+priv fn VadFrontend.statistics(mut fe: VadFrontend, mut f: VadFeatures) {
+    let slot = ((fe.age / 16) % 8) * 20
+    let promote = fe.age >= 127 && fe.age % 16 == 15
+    let mean = 0.0
+    let rise = 0.0
+    for b in 0..20 {
+        let band = fe.bands[b]
+        let smooth = if fe.age == 0 { band } else { 0.85 * fe.smooth[b] + 0.15 * band }
+        fe.smooth.items.set(b, smooth)
+        let low = if fe.age % 16 == 0 { smooth } else { smooth.min(fe.minima[slot + b]) }
+        fe.minima.items.set(slot + b, low)
+        let width = (fe.edges[b + 1] - fe.edges[b]).to_f64()
+        let n = fe.noise[b]
+        let gamma = band / n
+        let xi = (0.85 * fe.clean[b] + 0.15 * (gamma - 1.0).max(0.0)).max(0.03)
+        let gain = xi / (1.0 + xi)
+        fe.clean.items.set(b, gain * gain * gamma)
+        if b > 0 { f.llr += (gamma * gain - (1.0 + xi).ln()).min(20.0) / 19.0 }
+
+        // Weight by bandwidth: one vote per FFT bin rather than per band.
+        let weight = width / 240.0
+        let g = (smooth / n).max(1e-12)
+        mean += weight * g
+        rise += weight * g.ln()
+        f.jensen_gap += weight * vad_phi(g)
+
+        let next = n
+        if band < n || (!f.glide && gamma < 2.0) { next += 0.025 * (band - n) }
+        // Only promote a persistent minimum, never the opening speech frame.
+        if promote {
+            let minimum = low
+            for j in 0..8 { minimum = minimum.min(fe.minima[j * 20 + b]) }
+            // Narrower bands have larger minimum bias (fewer independent bins).
+            next = minimum * (1.0 + 2.5 / width.sqrt())
+        }
+        fe.noise.items.set(b, next.max(1e-11))
+    }
+    fe.age += 1
+    f.jensen_gap = (f.jensen_gap - vad_phi(mean)).max(0.0)
+    if f.jensen_gap < 0.25 && rise > 0.6931471805599453 && f.voicing < 0.35 && f.cepstral_speed < 0.6 {
+        fe.rising += 1
+    } else { fe.rising = 0 }
+    // Never apply a pre-promotion rise to a freshly promoted floor.
+    if fe.rising >= 32 && !promote {
+        let scale = rise.min(2.302585092994046).exp()
+        for b in 0..20 {
+            fe.noise.items.set(b, fe.noise[b] * scale)
+            fe.clean.items.set(b, 0.0)
+        }
+        // Refill all eight minimum slots before the next promotion.
+        fe.age = 0
+        fe.rising = 0
+        f.step_rebased = true
+    }
+}
+
+pub fn VadFrontend.step_128(mut fe: VadFrontend, hop: [f32]) -> VadFeatures {
+    if hop.len() != 128 { return VadFeatures {} }
+    let input = 0.0
+    for x in hop {
+        if !x.is_finite() || x < -16.0f32 || x > 16.0f32 { return VadFeatures {} }
+        input += x.to_f64() * x.to_f64()
+    }
+    let energy = fe.filter(hop)
+    // A click at the block boundary rings through the HPF into silent input.
+    let active = input > 128.0 * 1e-8 && energy > 1e-8
+    let f = VadFeatures { rms_dbfs: (10.0 * (energy + 1e-12).log10()).max(-120.0), energy_active: fe.active && active }
+    fe.active = active
+    fe.frames += 1
+    if fe.frames < 2 { return f }
+    f.valid = true
+    let floor = fe.spectrum(mut f)
+    let prev = fe.lag
+    f.voicing = fe.pitch(floor)
+    let diff = (fe.lag - prev).abs()
+    f.glide = f.voicing > 0.35 && prev > 0.0 && diff >= 1.0 && diff <= 0.08 * fe.lag
+    f.held = f.voicing > 0.50 && prev > 0.0 && diff <= 1.0
+    if f.voicing <= 0.35 { fe.lag = 0.0 }
+    if f.voicing > 0.40 { fe.harmonics(mut f) }
+    fe.dynamics(mut f)
+    fe.statistics(mut f)
+    f
+}
