@@ -22,7 +22,7 @@ test "qwen_metal_privacy_purge_through_asr_wrapper_works_while_aborted_and_allow
         defer asr.close()
         let id = asr.abort_box_id()
         transcribe_set_abort(id, true)
-        qd_drain_pending(mut asr.engine.decoder)
+        asr.engine.decoder.drain_pending()
         asr.engine.decoder.cache_k.write(0, [165u8])?
         asr.engine.encoder.cols.write(0, [165u8])?
         asr.purge_privacy()?
@@ -102,20 +102,111 @@ test "qwen_metal_abort_and_recovery" {
     } }
 }
 
-test "qwen_metal_warm_release_latency" {
+priv fn qwen_metal_draft_cases() -> Vec<(str, str)> {
+    [
+        ("Click Supabase.", "Supabase"),
+        ("Please open the calendar and check my meetings for tomorrow morning. Then send a message to the team and tell them that I will be working from home.", "")
+    ]
+}
+
+test "qwen_metal suspends after lookahead and resumes explicitly or on demand" {
     provide { std.Unsafe, std.sys.Host } { provide { MetalSystem, SpeakerApi } {
-        let pcm = qwen_metal_fixture("Click Supabase.")
         let .Some(engine) = QwenMetalEngine.open(qwen_metal_path(), 0) else { fail NotFound {} }
         defer engine.close()
-        assert engine.run(pcm, "en", "Supabase") == .Ok("Click Supabase.")
-        let times: Vec<u64> = []
-        for _i in 0u64..5u64 {
-            let start = std.perf.now_ns()
-            let text = engine.run(pcm, "en", "Supabase")
-            times.push(std.perf.now_ns() - start)
-            assert text == .Ok("Click Supabase.")
+        for pair in qwen_metal_draft_cases() {
+            let pcm = qwen_metal_fixture(pair.0)
+            assert engine.residency_active()
+            let .Ok(first) = engine.run(pcm, "en", pair.1) else { fail NotFound {} }
+            assert !first.is_empty()
+            engine.suspend_residency()
+            assert !engine.residency_active() && engine.decoder.pending is .None
+            engine.resume_residency()
+            assert engine.residency_active()
+            assert engine.run(pcm, "en", pair.1) == .Ok(first.clone())
+            engine.suspend_residency()
+            assert !engine.residency_active()
+            assert engine.run(pcm, "en", pair.1) == .Ok(first)
+            assert engine.residency_active()
         }
-        times.sort()
-        std.sys.Stdio.eprintln("QwenMetalEngine warm median: ${times[2].to_f64() / 1000000.0} ms (5 runs, ${pcm.len()} samples)")
+        engine.close()
+        engine.resume_residency()
+        assert !engine.residency_active()
+    } }
+}
+
+test "qwen_metal real GGUF draft verification preserves greedy tokens and text" {
+    provide { std.Unsafe, std.sys.Host } { provide { MetalSystem, SpeakerApi } {
+        let .Some(engine) = QwenMetalEngine.open(qwen_metal_path(), 0) else { fail NotFound {} }
+        defer engine.close()
+        for pair in qwen_metal_draft_cases() {
+            let pcm = qwen_metal_fixture(pair.0)
+            let prompt = pair.1
+            let .Ok((text, ids)) = engine.run_with_draft(pcm, "en", prompt, []) else { fail NotFound {} }
+            assert engine.run(pcm, "en", prompt) == .Ok(text.clone())
+            if prompt == "Supabase" {
+                assert text == "Click Supabase." && ids.len() >= 3
+            } else {
+                assert !text.is_empty() && ids.len() >= 20
+            }
+            let baseline: Result<(str, Vec<u32>), i32> = .Ok((text.clone(), ids.clone()))
+            assert engine.run_with_draft(pcm, "en", prompt, ids) == baseline
+            let mid = ids.len() / 2
+            let last = ids.len() - 1
+            for i in [0u64, mid, last] {
+                // Leave the rest intact so a rejected guess can realign.
+                let wrong = ids.clone()
+                wrong[i] = if ids[i] == 0 { 1u32 } else { 0u32 }
+                assert engine.run_with_draft(pcm, "en", prompt, wrong) == baseline
+            }
+            // Two inserted tokens force a jump to a later matching pair.
+            let shifted: Vec<u32> = []
+            for i in 0u64..ids.len() {
+                if i == mid {
+                    let extra = if ids[i] == 0 { 1u32 } else { 0u32 }
+                    shifted.push(extra)
+                    shifted.push(extra)
+                }
+                shifted.push(ids[i])
+            }
+            assert engine.run_with_draft(pcm, "en", prompt, shifted) == baseline
+            for invalid in [engine.model.config.eos_id, engine.decoder.config.endoftext_id, engine.model.config.vocab_size] {
+                let draft = ids.clone()
+                draft[mid] = invalid
+                assert engine.run_with_draft(pcm, "en", prompt, draft) == baseline
+            }
+            assert engine.run_with_draft(pcm, "en", prompt, ids[0..1]) == baseline
+            assert engine.run_with_draft(pcm, "en", prompt, ids[0..last]) == baseline
+            let extended = ids.clone()
+            extended.push(ids[0])
+            assert engine.run_with_draft(pcm, "en", prompt, extended) == baseline
+        }
+    } }
+}
+
+test "qwen_metal_warm_release_latency" {
+    provide { std.Unsafe, std.sys.Host } { provide { MetalSystem, SpeakerApi } {
+        let .Some(engine) = QwenMetalEngine.open(qwen_metal_path(), 0) else { fail NotFound {} }
+        defer engine.close()
+        for pair in qwen_metal_draft_cases() {
+            let pcm = qwen_metal_fixture(pair.0)
+            let .Ok((text, ids)) = engine.run_with_draft(pcm, "en", pair.1, []) else { fail NotFound {} }
+            let expected: Result<(str, Vec<u32>), i32> = .Ok((text, ids.clone()))
+            assert engine.run_with_draft(pcm, "en", pair.1, ids) == expected
+            let baseline: Vec<u64> = []
+            let exact: Vec<u64> = []
+            for _i in 0u64..5u64 {
+                let start = std.perf.now_ns()
+                let greedy = engine.run_with_draft(pcm, "en", pair.1, [])
+                baseline.push(std.perf.now_ns() - start)
+                assert greedy == expected
+                let next = std.perf.now_ns()
+                let verified = engine.run_with_draft(pcm, "en", pair.1, ids)
+                exact.push(std.perf.now_ns() - next)
+                assert verified == expected
+            }
+            baseline.sort()
+            exact.sort()
+            std.sys.Stdio.eprintln("QwenMetalEngine warm median: baseline ${baseline[2].to_f64() / 1000000.0} ms, exact draft ${exact[2].to_f64() / 1000000.0} ms (5 runs, ${pcm.len()} samples, ${ids.len()} tokens)")
+        }
     } }
 }

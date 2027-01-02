@@ -160,6 +160,77 @@ priv fn qd_real_offsets(weights: MetalBuf) -> QwenDecoderOffsets needs { MetalSy
     QwenDecoderOffsets { token_embd: qd_tensor(file, "dec.token_embd")?, output_norm: qd_tensor(file, "dec.output_norm")?, layers: move layers }
 }
 
+test "qwen_decoder_metal_real_gguf_verifier_preserves_every_hidden_and_head_bit" {
+    provide { std.Unsafe, std.sys.Host } { provide { MetalSystem } {
+        let gpu = MetalGpu.open(qwen_msl_source())?
+        defer gpu.close()
+        let (weights, _length) = gpu.map_file(transcribe_model_file("Qwen3-ASR-1.7B-Q8_0.gguf"))?
+        defer weights.release()
+        let config = QwenDecoderConfig { n_layers: 28, hidden: 2048, inter: 6144, n_heads: 16, n_kv_heads: 8, head_dim: 128, vocab: 151936, max_seq: 16 }
+        let offsets = qd_real_offsets(weights)?
+        let d = QwenDecoderMetal.new(gpu, weights, config, move offsets, 0)?
+        defer d.close()
+        let prompt = [151644u32, 872u32, 198u32, 9707u32, 151645u32, 198u32, 151644u32, 77091u32, 198u32]
+        let pos = prompt.len()
+        let first = d.prefill_and_first_token(prompt, 0, weights, 0, 3, 0)?
+        let batch = [first, 9707u32, 198u32, 872u32]
+        let h = config.hidden.to_u64() * 4
+        let a = (config.vocab.to_u64() + 31) / 32 * 8
+        let hidden = Vec.filled(4 * h, 0u8)
+        let partial = Vec.filled(4 * a, 0u8)
+        let predictions: Vec<u32> = []
+        for i in 0..batch.len() {
+            predictions.push(d.step(batch[i], pos + i, 0)?)
+            d.normed.read(0, mut hidden[i*h..(i+1)*h])?
+            d.argmax_partial.read(0, mut partial[i*a..(i+1)*a])?
+        }
+        for k in 2u64..=4u64 {
+            // Old KV must not mask a missing store or an incorrect causal bound.
+            for layer in 0u64..config.n_layers.to_u64() {
+                let stride = config.n_kv_heads.to_u64() * config.head_dim.to_u64() * 2
+                let off = (layer * config.max_seq.to_u64() + pos) * stride
+                for cache in [d.cache_k, d.cache_v] { cache.write(off, Vec.filled(k * stride, 255u8))? }
+            }
+            qd_verify_batch(mut d, pos, batch[0..k])?
+            let actual = Vec.filled(k * h, 0u8)
+            let pairs = Vec.filled(k * a, 0u8)
+            let tokens = Vec.filled(k * 4, 0u8)
+            d.normed.read(0, mut actual)?
+            d.argmax_partial.read(0, mut pairs)?
+            d.token_buf.read((pos + 1) * 4, mut tokens)?
+            assert actual == hidden[0..k*h]
+            assert pairs == partial[0..k*a]
+            for i in 0..k { assert std.bytes.load_u32_le(tokens, i * 4) == predictions[i] }
+        }
+        // Stop at the first prediction, even though all four forced inputs
+        // reached the GPU. The rejected suffix must not become usable KV.
+        let stop = predictions[0]
+        for id in batch { assert id != stop }
+        assert d.decode_greedy_with_draft(prompt, 0, weights, 0, 3, 8, stop, 0, batch) == .Ok([first])
+        assert d.pending is .None && d.valid_len == pos + 1
+        let rejected = try {
+            let _ = d.step(first, pos + 2, 0)?
+            false
+        } catch {
+            MetalError { message } => message == "Invalid Qwen KV position",
+            QwenDecodeAborted {} => false
+        }
+        assert rejected
+        assert d.decode_greedy_with_draft(prompt, 0, weights, 0, 3, 2, config.vocab, 0, batch) == .Err(18)
+        assert d.valid_len == pos + 1
+    } }
+}
+
+test "qwen_decoder_metal draft realignment requires two verified tokens for distant matches" {
+    let draft = [10u32, 11u32, 12u32, 13u32, 14u32, 15u32]
+    assert qd_align(draft, 1, [11u32]) == .Some(1)
+    assert qd_align(draft, 1, [12u32]) == .Some(2)
+    assert qd_align(draft, 1, [14u32]) is .None
+    assert qd_align(draft, 1, [10u32, 14u32]) is .None
+    assert qd_align(draft, 1, [13u32, 14u32]) == .Some(4)
+    assert qd_align(draft, 4, [11u32, 12u32]) is .None
+}
+
 test "qwen_decoder_metal_real_gguf_decode_speed" {
     provide { std.Unsafe, std.sys.Host } { provide { MetalSystem } {
         let gpu = MetalGpu.open(qwen_msl_source())?
@@ -336,8 +407,11 @@ test "qwen_decoder_metal incomplete commands fail closed" {
         assert d.decode_greedy(long, 0, weights, 0, 3, 2, last, 0) == .Ok([])
         assert d.valid_len == 95 && d.cached_prefix_ids.len() == 3
         assert d.pending is .Some(_)
-        qd_drain_pending(mut d)
-        assert d.pending is .None && d.valid_len == 95
+        assert d.residency_active()
+        d.suspend_residency()
+        assert !d.residency_active() && d.pending is .None && d.valid_len == 95
+        d.resume_residency()
+        assert d.residency_active()
         let tail = Vec.filled(8, 0u8)
         d.token_buf.read(95 * 4, mut tail)?
         assert std.bytes.load_u32_le(tail, 0) == last
@@ -359,6 +433,9 @@ test "qwen_decoder_metal rejects repetition before the token budget" {
         // A zero output scale makes every logit tie. Greedy always picks ID 0.
         weights.write(d.offsets.output_norm, Vec.filled(512, 0u8))?
         assert d.decode_greedy([3u32], 0, weights, 0, 0, 90, 63, 0) == .Err(18)
+        assert d.valid_len == 64
+        // A matching draft must still use the 32-dimensional reference path.
+        assert d.decode_greedy_with_draft([3u32], 0, weights, 0, 0, 90, 63, 0, Vec.filled(90, 0u32)) == .Err(18)
         assert d.valid_len == 64
     } }
 }
