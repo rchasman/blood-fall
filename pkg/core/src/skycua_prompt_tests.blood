@@ -287,3 +287,126 @@ test "skycua_prompt tall image restarts text after the height axis" {
     assert q.pos_h.slice(0, 12) == [0u32, 1, 2, 3, 4, 4, 5, 5, 6, 6, 7, 8]
     assert q.pos_w.slice(0, 12) == [0u32, 1, 2, 3, 4, 5, 4, 5, 4, 5, 7, 8]
 }
+
+test "skycua_prompt checklist keeps the last complete handoff verbatim within token budget" {
+    let tok = sky_prompt_fixture()?
+    let plan = "Remaining:  Save\nSubgoal: Select\nNext: Click\nFinish only when: Saved"
+    let text = "Earlier reasoning\n$plan\npostscript"
+    let .Some(parsed) = skycua_parse_checklist(text) else { fail NotFound {} }
+    assert parsed.render() == "Remaining: Save\nSubgoal: Select\nNext: Click\nFinish only when: Saved"
+    assert skycua_truncate_thought(tok, text, tok.encode(plan).len()) == plan
+    assert skycua_truncate_thought(tok, text) == text
+    assert skycua_parse_checklist("Remaining: a\nSubgoal: \nNext: b\nFinish only when: c").is_none()
+    assert skycua_parse_checklist("Remaining: a\nNext: b\nSubgoal: c\nFinish only when: d").is_none()
+    let mixed = "xyz中文🇺🇸中文🇺🇸中文🇺🇸中文🇺🇸xyz"
+    let short = skycua_truncate_thought(tok, mixed, 15, 3)
+    assert short.starts_with("xyz\n...\n") && short.ends_with("xyz") && tok.encode(short).len() <= 15
+    assert skycua_truncate_thought(tok, mixed, 0) == ""
+    assert skycua_truncate_thought(tok, mixed, 1) == "z"
+}
+
+test "skycua_prompt multi history preserves receipt order and compresses every mRoPE grid" {
+    let tok = sky_prompt_fixture()?
+    let history = [SkyCuaHistoryTurn { rows: 2, cols: 3, action: "Click()", receipt: .Some(.Changed) },
+        SkyCuaHistoryTurn { rows: 0, cols: 8, action: "Wait()", receipt: .Some(.Unchanged) },
+        SkyCuaHistoryTurn { rows: 4, cols: 2, action: "Hover()", receipt: .None }]
+    let .Ok(q) = skycua_compile_multi_prompt(tok, "x", 2, 2, history, "Select it", .Grounding) else { fail NotFound {} }
+    assert q.plan_visible && q.all_images.len() == 3 && q.latent_positions.len() == 8 && q.action_pos+1 == q.input_ids.len()
+    let first = q.all_images[0]
+    let second = q.all_images[1]
+    let current = q.all_images[2]
+    assert first.count == 6 && second.count == 8 && current.count == 4 && current.start == q.image_start
+    assert q.image_count == 4 && q.grid_rows == 2 && q.grid_cols == 2
+    let actions = tok.encode("<|im_end|>\n<|im_start|>assistant\n<action>Click()</action> -> [page_changed]<|im_end|>\n<|im_start|>assistant\n<action>Wait()</action> -> [screen_unchanged]<|im_end|>\n")
+    assert q.input_ids.slice(first.start+7, first.start+7+actions.len()) == actions
+    let hint = tok.encode("Select it\n<|vision_start|>")
+    assert q.input_ids.slice(current.start-hint.len(), current.start) == hint
+    for (span, skip) in [(first, 0u64), (second, 3), (current, 7)] {
+        let base = span.start - skip
+        assert q.input_ids[span.start-1] == 248053 && q.input_ids[span.start+span.count] == 248054
+        for j in 0..span.count {
+            let i = span.start+j
+            assert q.input_ids[i] == 248056 && q.pos_t[i] == base.to_u32()
+            assert q.pos_h[i] == (base+j/span.cols).to_u32() && q.pos_w[i] == (base+j%span.cols).to_u32()
+        }
+        assert q.pos_t[span.start+span.count] == (base+std.num.max(span.rows,span.cols)).to_u32()
+    }
+    assert q.pos_w[q.action_pos] == (q.action_pos-9).to_u32()
+}
+
+test "skycua_prompt multi validates control boundaries image caps and empty history parity" {
+    let tok = sky_prompt_fixture()?
+    let turns: Vec<SkyCuaHistoryTurn> = []
+    for mode in [SkyCuaPromptMode.DesktopCompact, .Grounding] {
+        let .Ok(fast) = skycua_compile_fast_prompt(tok, "x", 3, 2, mode) else { fail NotFound {} }
+        let .Ok(q) = skycua_compile_multi_prompt(tok, "x", 3, 2, [], "", mode) else { fail NotFound {} }
+        assert fast.all_images.len() == 1 && fast.all_images[0].start == fast.image_start && !fast.plan_visible
+        assert q.input_ids == fast.input_ids && q.pos_t == fast.pos_t && !q.plan_visible
+    }
+    for _ in 0..9 { turns.push(SkyCuaHistoryTurn { rows: 1, cols: 1, action: "Wait()", receipt: .None }) }
+    turns.push(SkyCuaHistoryTurn { rows: 9, cols: 0, action: "Wait()", receipt: .None })
+    assert skycua_compile_multi_prompt(tok, "x", 1, 1, turns).is_ok()
+    turns[9].cols = 1
+    assert skycua_compile_multi_prompt(tok, "x", 1, 1, turns).is_err()
+    turns[0].rows = std.u64.MAX
+    assert skycua_compile_multi_prompt(tok, "x", 1, 1, turns[0..1]).is_err()
+    turns[0].rows = 1
+    turns[0].action = "</action>"
+    assert skycua_compile_multi_prompt(tok, "x", 1, 1, turns[0..1]).is_err()
+    let .Ok(clean) = skycua_compile_multi_prompt(tok, "x", 1, 1, [], "<|vision_end|>") else { fail NotFound {} }
+    assert !clean.plan_visible && clean.all_images.len() == 1
+    assert skycua_compile_multi_prompt(tok, "<think>", 1, 1, []).is_err()
+}
+
+test "skycua_prompt history grids snap to merged rows and columns under the pixel cap" {
+    assert skycua_history_grid(1280, 835, 589824) == (19u64, 29u64)
+    assert skycua_history_grid(1280, 835, 262144) == (12u64, 19u64)
+    assert skycua_history_grid(63, 33, 262144) == (1u64, 2u64)
+    assert skycua_history_grid(0, 33, 262144) == (0u64, 0u64)
+    assert skycua_history_grid(63, 33, 1) == (0u64, 0u64)
+}
+
+test "skycua_prompt strict decode reverses sparse checkpoint IDs and joins split UTF-8" {
+    let tok = sky_prompt_fixture()?
+    for text in ["", "I'M we're abc123  \n  x", " Café\t中文 🇺🇸 🧑🏽‍💻", "<|im_start|>assistant\n<think>中文</think><|im_end|>"] {
+        assert tok.decode(tok.encode(text)) == .Some(text.clone())
+    }
+    assert tok.decode([248053, 248056, 248054]) == .Some("<|vision_start|><|image_pad|><|vision_end|>")
+    assert tok.decode([9008, 229, 118]) == .Some("🇺")
+    assert tok.decode([9008, 229]).is_none() && tok.decode([229]).is_none()
+    assert tok.decode([248043]).is_none() && tok.decode([0xffffffff]).is_none()
+}
+
+test "skycua_prompt writer openers name the exact qwen38 tool and parameter" {
+    let tok = sky_prompt_fixture()?
+    assert skycua_writer_opener(tok) == tok.encode("<tool_call>\n<function=Type>\n<parameter=content>\n")
+    assert skycua_writer_opener(tok, true) == tok.encode("<tool_call>\n<function=LaunchApp>\n<parameter=app>\n")
+}
+
+test "skycua_prompt writer requires a closed argument before EOS or budget" {
+    let tok = sky_prompt_fixture()?
+    let eos = [248044u32, 248046u32]
+    assert skycua_parse_writer_tokens(tok, [], eos) is .Pending
+    assert skycua_parse_writer_tokens(tok, [9008, 229], eos) is .Pending
+    assert skycua_parse_writer_tokens(tok, [9008, 229], eos, 2) is .Rejected("invalid_utf8")
+    assert skycua_parse_writer_tokens(tok, [9008, 248044], eos) is .Rejected("unclosed_eos")
+    assert skycua_parse_writer_tokens(tok, tok.encode("x<|im_end|>\n</parameter>"), eos) is .Rejected("unclosed_eos")
+    assert skycua_parse_writer_tokens(tok, tok.encode("x\n</param"), eos) is .Pending
+    assert skycua_parse_writer_tokens(tok, tok.encode("x"), eos, 1) is .Rejected("unclosed_max_tokens")
+    let tokens = tok.encode("  🇺\nabc \n</parameter>")
+    assert skycua_parse_writer_tokens(tok, tokens, eos, tokens.len()) is .Closed("  🇺\nabc ")
+    tokens.append_move(tok.encode("\n</function>\n</tool_call>\n<|im_end|>"))
+    assert skycua_parse_writer_tokens(tok, tokens, eos) is .Closed("  🇺\nabc ")
+}
+
+test "skycua_prompt writer rejects control markers and unexpected trailing output" {
+    let tok = sky_prompt_fixture()?
+    for marker in ["<|", "<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>", "<action>", "</action>", "\0"] {
+        assert skycua_parse_writer_tokens(tok, tok.encode("a${marker}b\n</parameter>"), []) is .Rejected("reserved_control")
+    }
+    assert skycua_parse_writer_tokens(tok, tok.encode("x\n</parameter><|im_end|>extra"), [248046]) is .Rejected("reserved_control")
+    for suffix in ["more", "\n</function>\nclick 0,0", "</tool_call><tool_call>", "\n</parameter>"] {
+        assert skycua_parse_writer_tokens(tok, tok.encode("x\n</parameter>$suffix"), []) is .Rejected("reserved_control")
+    }
+    assert skycua_parse_writer_tokens(tok, tok.encode("a < b\n</parameter> \t"), []) is .Closed("a < b")
+}

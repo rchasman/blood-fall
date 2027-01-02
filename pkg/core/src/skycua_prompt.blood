@@ -5,7 +5,9 @@ namespace fall.core
 pub struct SkyCuaTok {
     priv bpe: QwenBpe
     priv ids: Vec<u32>
+    priv dense: Vec<u32>
     priv added: Map<str, u32>
+    priv special: Map<u32, str>
 }
 
 priv fn sky_prompt_load(vocab_json: str, merges_txt: str, config: str) -> Result<SkyCuaTok, str> fails { std.json.Bad } {
@@ -15,16 +17,17 @@ priv fn sky_prompt_load(vocab_json: str, merges_txt: str, config: str) -> Result
         return .Err("Unsupported tokenizer configuration")
     }
     let added = Map.new<str, u32>()
-    let seen = Set.new<u32>()
+    let special = Map.new<u32, str>()
     let entries = root.field("added_tokens_decoder")?
     while entries.next_field()? is .Some(entry) {
         let id = std.num.parse_u64(entry.key_str()?) ?? return .Err("Invalid added token ID")
         let value = entry.value
         let piece = value.field("content")?.as_str()?
-        if id < 248044 || id > 0xffffffff || !seen.insert(id.to_u32()) || added.contains(piece) || !piece.starts_with("<") ||
+        if id < 248044 || id > 0xffffffff || special.contains(id.to_u32()) || added.contains(piece) || !piece.starts_with("<") ||
             value.bool_or("lstrip", false)? || value.bool_or("rstrip", false)? || value.bool_or("single_word", false)? || value.bool_or("normalized", false)? {
             return .Err("Invalid Qwen added token")
         }
+        special.insert(id.to_u32(), piece.clone())
         added.insert(move piece, id.to_u32())
     }
     for (name, id) in [("<|endoftext|>", 248044u32), ("<|im_start|>", 248045), ("<|im_end|>", 248046),
@@ -35,6 +38,7 @@ priv fn sky_prompt_load(vocab_json: str, merges_txt: str, config: str) -> Result
     let .Some(vocab) = source.next_doc()? else { return .Err("Empty vocabulary") }
     if !source.at_end() { return .Err("Trailing vocabulary data") }
     let ids: Vec<u32> = []
+    let dense = Vec.filled(248044, 0xffffffffu32)
     let bytes = std.bytes.Bytes.with_capacity(vocab_json.len())
     let starts: Vec<u64> = []
     let lens: Vec<u32> = []
@@ -42,10 +46,11 @@ priv fn sky_prompt_load(vocab_json: str, merges_txt: str, config: str) -> Result
     while vocab.next_field()? is .Some(item) {
         let id = item.value.as_u64()?
         let piece = item.key_str()?
-        if id >= 248044 || !seen.insert(id.to_u32()) || piece.is_empty() || piece.len() > 0xffffffff || added.contains(piece) {
+        if id >= 248044 || dense[id] != 0xffffffff || piece.is_empty() || piece.len() > 0xffffffff || added.contains(piece) {
             return .Err("Invalid Qwen vocabulary entry")
         }
         if (piece == "Ċ" && id == 198) || (piece == "ĊĊ" && id == 271) || (piece == "assistant" && id == 74455) { fixed += 1 }
+        dense[id] = ids.len().to_u32()
         ids.push(id.to_u32())
         starts.push(bytes.len())
         lens.push(piece.len().to_u32())
@@ -69,7 +74,7 @@ priv fn sky_prompt_load(vocab_json: str, merges_txt: str, config: str) -> Result
     let result = QwenBpe.new(bytes, starts, lens, merges_txt, offsets, lengths, 248046)
     match result {
         .Err(error) => .Err(move error),
-        .Ok(bpe) => .Ok(SkyCuaTok { bpe, ids, added }),
+        .Ok(bpe) => .Ok(SkyCuaTok { bpe, ids, dense, added, special }),
     }
 }
 
@@ -155,10 +160,46 @@ pub fn SkyCuaTok.encode(tok: SkyCuaTok, text: str) -> Vec<u32> {
     out
 }
 
+// QwenBpe.decode_tokens is lossy and skips controls. Writer arguments need
+// literal special tokens and strict UTF-8 across piece boundaries.
+pub fn SkyCuaTok.decode(tok: SkyCuaTok, ids: [u32]) -> Option<str> {
+    let bytes: Vec<u8> = []
+    let pieces = tok.bpe.pieces.keys_view()
+    for id in ids {
+        if id.to_u64() >= tok.dense.len() {
+            let special = tok.special.get(id) ?? return .None
+            bytes.append_move(std.bytes.of_str(special))
+            continue
+        }
+        let index = tok.dense[id.to_u64()].to_u64()
+        if index >= pieces.len() { return .None }
+        let piece: view str = pieces[index]
+        for c in piece.chars() {
+            if c <= 323 && qwen_byte_scalar(qwen_raw_byte(c)) == c { bytes.push(qwen_raw_byte(c)) }
+            else { bytes.append_move(std.bytes.of_str(std.text.from_scalar(c))) }
+        }
+    }
+    .Some(std.text.from_utf8_slice(bytes) ?? return .None)
+}
+
 @derive(Copy, Eq)
 pub enum SkyCuaPromptMode { DesktopCompact, Grounding }
 
+@derive(Copy, Eq)
+pub enum SkyCuaReceipt { Unchanged, Changed }
+
+pub fn SkyCuaReceipt.render(receipt: SkyCuaReceipt) -> str {
+    match receipt { .Unchanged => "[screen_unchanged]", .Changed => "[page_changed]" }
+}
+
+pub struct SkyCuaHistoryTurn { pub rows: u64, pub cols: u64, pub action: str, pub receipt: Option<SkyCuaReceipt> }
+
+@derive(Copy, Eq)
+pub struct SkyCuaImageSpan { pub start: u64, pub count: u64, pub rows: u64, pub cols: u64 }
+
 pub struct SkyCuaCompiledPrompt {
+    pub all_images: Vec<SkyCuaImageSpan>
+    pub plan_visible: bool
     pub input_ids: Vec<u32>
     pub pos_t: Vec<u32>
     pub pos_h: Vec<u32>
@@ -180,7 +221,7 @@ priv fn sky_prompt_desktop(task: str) -> str {
     system.push("Drag(end=(x2, y2), start=(x1, y1))\nSwipe(amount=-5, axis='vertical')\nType(content='')\nHotkey(keys=['ctrl', 'c'], repeat=1)\n")
     system.push("KeyDown(keys=['shift'])\nKeyUp(keys=['shift'])\nMouseDown(box=(x1, y1)), or MouseDown()\nMouseUp(box=(x1, y1)), or MouseUp()\n")
     system.push("Sequence(actions=[Click(box=(x1, y1)), Hotkey(keys=['ctrl', 's'])])\nWait()\nCallUser(content='')\nFinished(content='')\nTask: $task")
-    "<|im_start|>system\n${system.trim()}<|im_end|>\n<|im_start|>user\nCurrent Screenshot:\n<|vision_start|>"
+    "<|im_start|>system\n${system.trim()}<|im_end|>\n"
 }
 
 // prompt_compiler.compile_prompt's default UI-Venus-2 grounding template.
@@ -212,12 +253,67 @@ priv fn sky_prompt_safe(task: str) -> bool {
 pub fn skycua_compile_fast_prompt(tok: SkyCuaTok, task: str, rows: u64, cols: u64, mode: SkyCuaPromptMode = .DesktopCompact) -> Result<SkyCuaCompiledPrompt, str> {
     if rows == 0 || cols == 0 || rows > 262144 / cols { return .Err("Invalid merged visual grid") }
     if !sky_prompt_safe(task) { return .Err("Empty instruction or reserved control token") }
-    let prefix = if mode == .DesktopCompact { sky_prompt_desktop(task) } else { "<|im_start|>user\n<|vision_start|>" }
-    let input_ids = tok.encode(prefix)
-    let image_start = input_ids.len()
-    let image_count = rows * cols
-    for _ in 0..image_count { input_ids.push(248056) }
-    input_ids.push(248054)
+    let prefix = if mode == .DesktopCompact { sky_prompt_desktop(task) } else { "" }
+    sky_compile_current(tok, task, rows, cols, mode, tok.encode(prefix), [], "")
+}
+
+// Same snapping as the screenshot resizer, in merged (rows, cols), not pixels.
+pub fn skycua_history_grid(w: u64, h: u64, max_pixels: u64) -> (u64, u64) {
+    let cap = max_pixels / 1024
+    if w == 0 || h == 0 || cap == 0 { return (0, 0) }
+    let cols = std.num.max(1u64, w / 32 + (w % 32 + 16) / 32)
+    let rows = std.num.max(1u64, h / 32 + (h % 32 + 16) / 32)
+    if rows <= cap / cols { return (rows, cols) }
+    let scale = (cap.to_f64() / (w.to_f64() * h.to_f64())).sqrt()
+    cols = std.num.min(cap, std.num.max(1u64, (w.to_f64() * scale).to_u64()))
+    rows = std.num.min(cap / cols, std.num.max(1u64, (h.to_f64() * scale).to_u64()))
+    (rows, cols)
+}
+
+priv fn sky_image(mut ids: Vec<u32>, mut spans: Vec<SkyCuaImageSpan>, rows: u64, cols: u64) -> bool {
+    if rows == 0 || cols == 0 || rows > 262144 / cols || spans.len() >= 10 { return false }
+    let count = rows * cols
+    if ids.len() + count + 2 > 262144 { return false }
+    ids.push(248053)
+    spans.push(SkyCuaImageSpan { start: ids.len(), count, rows, cols })
+    for _ in 0..count { ids.push(248056) }
+    ids.push(248054)
+    true
+}
+
+pub fn skycua_compile_multi_prompt(tok: SkyCuaTok, task: str, rows: u64, cols: u64, history: [SkyCuaHistoryTurn],
+        plan_hint: str = "", mode: SkyCuaPromptMode = .DesktopCompact) -> Result<SkyCuaCompiledPrompt, str> {
+    let plan_visible = sky_prompt_safe(plan_hint)
+    if history.is_empty() && !plan_visible { return skycua_compile_fast_prompt(tok, task, rows, cols, mode) }
+    if !sky_prompt_safe(task) { return .Err("Empty instruction or reserved control token") }
+    let input_ids = if mode == .DesktopCompact { tok.encode(sky_prompt_desktop(task)) } else { [] }
+    let all_images: Vec<SkyCuaImageSpan> = []
+    for turn in history {
+        if !sky_prompt_safe(turn.action) { return .Err("Invalid history action") }
+        if turn.rows != 0 && turn.cols != 0 {
+            input_ids.append_move(tok.encode("<|im_start|>user\n"))
+            if !sky_image(mut input_ids, mut all_images, turn.rows, turn.cols) { return .Err("Invalid history grid or image limit") }
+            input_ids.append_move([248046, 198])
+        }
+        let suffix = match turn.receipt { .Some(r) => " -> ${r.render()}", .None => "" }
+        input_ids.append_move(tok.encode("<|im_start|>assistant\n<action>${turn.action}</action>$suffix<|im_end|>\n"))
+        if input_ids.len() > 262144 { return .Err("Prompt exceeds Qwen context") }
+    }
+    let plan = if plan_visible { skycua_truncate_thought(tok, plan_hint) } else { "" }
+    sky_compile_current(tok, task, rows, cols, mode, move input_ids, move all_images, plan)
+}
+
+priv fn sky_compile_current(tok: SkyCuaTok, task: str, rows: u64, cols: u64, mode: SkyCuaPromptMode,
+        move input_ids: Vec<u32>, move all_images: Vec<SkyCuaImageSpan>, plan: str) -> Result<SkyCuaCompiledPrompt, str> {
+    let plan_visible = !plan.is_empty()
+    let user = "<|im_start|>user\n"
+    if plan_visible { user.push("$plan\n") }
+    if mode == .DesktopCompact { user.push("Current Screenshot:\n") }
+    input_ids.append_move(tok.encode(user))
+    if !sky_image(mut input_ids, mut all_images, rows, cols) { return .Err("Invalid merged visual grid") }
+    let current = all_images[all_images.len()-1]
+    let image_start = current.start
+    let image_count = current.count
     if mode == .Grounding { input_ids.append_move(tok.encode(sky_prompt_grounding(task))) }
     // _compile_messages replaces the final [271, </think>, 271] with a
     // single LF, eight LF slots, LF, </think>, double LF, and the action LF.
@@ -234,19 +330,139 @@ pub fn skycua_compile_fast_prompt(tok: SkyCuaTok, task: str, rows: u64, cols: u6
     let pos_t = Vec.with_capacity<u32>(input_ids.len())
     let pos_h = Vec.with_capacity<u32>(input_ids.len())
     let pos_w = Vec.with_capacity<u32>(input_ids.len())
-    let image_end = image_start + image_count
+    // The next text position is one beyond the longest axis of each image.
+    let skipped = 0u64
+    let next = 0u64
     for i in 0..input_ids.len() {
-        if i >= image_start && i < image_end {
-            let patch = i - image_start
-            pos_t.push(image_start.to_u32())
-            pos_h.push((image_start + patch / cols).to_u32())
-            pos_w.push((image_start + patch % cols).to_u32())
+        if next < all_images.len() && i >= all_images[next].start {
+            let span = all_images[next]
+            let base = span.start - skipped
+            let patch = i - span.start
+            pos_t.push(base.to_u32())
+            pos_h.push((base + patch / span.cols).to_u32())
+            pos_w.push((base + patch % span.cols).to_u32())
+            if patch + 1 == span.count {
+                skipped += span.count - std.num.max(span.rows, span.cols)
+                next += 1
+            }
         } else {
-            let p = if i < image_start { i } else { i - image_count + std.num.max(rows, cols) }
-            pos_t.push(p.to_u32())
-            pos_h.push(p.to_u32())
-            pos_w.push(p.to_u32())
+            let p = (i - skipped).to_u32()
+            pos_t.push(p)
+            pos_h.push(p)
+            pos_w.push(p)
         }
     }
-    .Ok(SkyCuaCompiledPrompt { input_ids, pos_t, pos_h, pos_w, image_start, image_count, grid_rows: rows, grid_cols: cols, latent_positions, action_pos })
+    .Ok(SkyCuaCompiledPrompt { all_images, plan_visible, input_ids, pos_t, pos_h, pos_w, image_start, image_count, grid_rows: rows, grid_cols: cols, latent_positions, action_pos })
+}
+
+pub struct SkyCuaPlanChecklist { pub remaining: str, pub subgoal: str, pub next: str, pub finish_when: str }
+
+pub fn SkyCuaPlanChecklist.render(plan: SkyCuaPlanChecklist) -> str {
+    "Remaining: ${plan.remaining}\nSubgoal: ${plan.subgoal}\nNext: ${plan.next}\nFinish only when: ${plan.finish_when}"
+}
+
+// Retain the original lines separately: rendering normalizes label spacing.
+priv fn sky_checklist(text: str) -> Option<(SkyCuaPlanChecklist, str)> {
+    let lines = text.split("\n")
+    let labels = ["Remaining:", "Subgoal:", "Next:", "Finish only when:"]
+    let end = lines.len()
+    while end >= 4 {
+        let start = end - 4
+        end -= 1
+        if !lines[start].trim().starts_with(labels[0]) { continue }
+        let fields: Vec<str> = []
+        for j in 0..4 {
+            let line = lines[start+j].trim()
+            if !line.starts_with(labels[j]) { break }
+            let value = line[labels[j].len()..line.len()].trim()
+            if value.is_empty() { break }
+            fields.push(value.clone())
+        }
+        if fields.len() == 4 {
+            let plan = SkyCuaPlanChecklist { remaining: fields[0].clone(), subgoal: fields[1].clone(), next: fields[2].clone(), finish_when: fields[3].clone() }
+            return .Some((move plan, std.text.join(lines.slice(start, start+4), "\n")))
+        }
+    }
+    .None
+}
+
+pub fn skycua_parse_checklist(text: str) -> Option<SkyCuaPlanChecklist> {
+    let (plan, _) = sky_checklist(text)?
+    .Some(move plan)
+}
+
+// Search byte lengths but only encode complete scalar sequences. For tails,
+// measure the joined text too: BPE merges can change at either seam.
+priv fn sky_fit_text(tok: SkyCuaTok, text: str, limit: u64, tail: bool, prefix: str) -> str {
+    let lo = 0u64
+    let hi = text.len()
+    let result = prefix.clone()
+    while lo < hi {
+        let size = lo + (hi - lo + 1) / 2
+        let cut = if tail { text.len() - size } else { size }
+        while !text.is_char_boundary(cut) {
+            if tail { cut += 1 } else { cut -= 1 }
+        }
+        let sample = if tail { "$prefix${text[cut..text.len()]}" } else { text[0..cut].clone() }
+        if tok.encode(sample).len() <= limit { lo = size; result = move sample } else { hi = size - 1 }
+    }
+    result
+}
+
+pub fn skycua_truncate_thought(tok: SkyCuaTok, text: str, max_tokens: u64 = 384, head_tokens: u64 = 96) -> str {
+    if max_tokens == 0 { return "" }
+    if tok.encode(text).len() <= max_tokens { return text.clone() }
+    if sky_checklist(text) is .Some((_, raw)) && tok.encode(raw).len() <= max_tokens { return raw.clone() }
+    let marker = "\n...\n"
+    let cost = tok.encode(marker).len()
+    if cost >= max_tokens { return sky_fit_text(tok, text, max_tokens, true, "") }
+    let head = sky_fit_text(tok, text, std.num.min(head_tokens, (max_tokens - cost) / 2), false, "")
+    let prefix = "$head$marker"
+    if tok.encode(prefix).len() > max_tokens { return sky_fit_text(tok, text, max_tokens, true, "") }
+    sky_fit_text(tok, text[head.len()..text.len()], max_tokens, true, prefix)
+}
+
+pub fn skycua_writer_opener(tok: SkyCuaTok, is_open_app: bool = false) -> Vec<u32> {
+    tok.encode(if is_open_app { "<tool_call>\n<function=LaunchApp>\n<parameter=app>\n" }
+        else { "<tool_call>\n<function=Type>\n<parameter=content>\n" })
+}
+
+@derive(Eq)
+pub enum SkyCuaWriterParse { Pending, Closed(str), Rejected(str) }
+
+priv fn sky_writer_suffix(text: str) -> bool {
+    let suffix = text.trim()
+    let function_end = "</function>"
+    if suffix.starts_with(function_end) { suffix = suffix[function_end.len()..suffix.len()].trim() }
+    suffix.is_empty() || suffix == "</tool_call>"
+}
+
+pub fn skycua_parse_writer_tokens(tok: SkyCuaTok, tokens: [u32], eos_ids: [u32], max_tokens: u64 = 96) -> SkyCuaWriterParse {
+    let end = tokens.len()
+    for i in 0..tokens.len() {
+        for eos in eos_ids { if eos == tokens[i] { end = i; break } }
+        if end == i { break }
+    }
+    let stopped = end < tokens.len()
+    let .Some(text) = tok.decode(tokens[0..end]) else {
+        if stopped { return .Rejected("unclosed_eos") }
+        return if end >= max_tokens { .Rejected("invalid_utf8") } else { .Pending }
+    }
+    let close = "\n</parameter>"
+    let at = text.find(close) ?? text.len()
+    if at == text.len() {
+        if stopped { return .Rejected("unclosed_eos") }
+        return if end >= max_tokens { .Rejected("unclosed_max_tokens") } else { .Pending }
+    }
+    // A final EOS is allowed, but it cannot hide a second command.
+    if stopped && end + 1 < tokens.len() {
+        let .Some(rest) = tok.decode(tokens[end+1..tokens.len()]) else { return .Rejected("reserved_control") }
+        if !rest.trim().is_empty() { return .Rejected("reserved_control") }
+    }
+    if !sky_writer_suffix(text[at+close.len()..text.len()]) { return .Rejected("reserved_control") }
+    let arg = text[0..at]
+    for marker in ["<|", "<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>", "<action>", "</action>", "\0"] {
+        if arg.contains(marker) { return .Rejected("reserved_control") }
+    }
+    .Closed(arg.clone())
 }
