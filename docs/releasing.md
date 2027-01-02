@@ -78,3 +78,17 @@ The website's `/download` link uses [the latest disk image](https://github.com/r
 2. Check the DMG against `SHA256SUMS.txt`. Open it and drag BloodFall to Applications. Eject the disk image.
 3. Open BloodFall from Applications. Confirm that Gatekeeper allows the app without a security override. Check that `Contents/Resources` contains `LICENSE` and `THIRD_PARTY_NOTICES.md`.
 4. Start voice input and use an action that sends an Apple Event to another app. Confirm that macOS asks for Microphone and Automation access. Grant access and verify both actions work.
+
+## Automated Website Transcreation
+
+`.github/workflows/i18n.yml` runs `./scripts/sync-site-locales.sh sync` whenever `site/index.html` changes on `main` (or when started manually via `workflow_dispatch`) and opens an `i18n/sync` pull request with updated `site/.translator/` catalogs and all 29 localized `site/<lang>/index.html` pages.
+
+It authenticates to your hosted `translator-agent` service (`https://translate.translator-agent.com`) using `TRANSLATOR_API_KEY` on `rchasman/blood-fall` (already configured with a random `ta_owner_...` key stored in your macOS login keychain under `translator-agent-owner-key`).
+
+To make the hosted `translator-agent/api` deployment run on Vercel AI Gateway and grant free comp access to your own projects while charging everyone else (`402 payment_required`), set these two environment variables on your `translator-agent` API Vercel project:
+
+| Vercel env var (`translator-agent/api`) | Value |
+| --- | --- |
+| `AI_GATEWAY_API_KEY` | Your Vercel AI Gateway key (defaults to `openai/gpt-6.2-sol`; override with `AI_GATEWAY_MODEL`). |
+| `TRANSLATOR_FREE_API_KEYS` | The `ta_owner_...` key from `security find-generic-password -a "$USER" -s translator-agent-owner-key -w`. |
+
