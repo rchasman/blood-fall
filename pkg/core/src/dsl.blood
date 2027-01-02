@@ -462,7 +462,16 @@ priv const APP_HTML_LIMIT: u64 = 49_152
 @derive(Copy, Eq)
 priv enum DslBlock { Plain, Policy, Program, App }
 
+@derive(Copy, Eq)
+priv enum DslTurnState { Plain, Sniff, Key, NoteColon, LinesColon, Note, NullU, NullL, NullEnd, Array, Line, AfterLine, AfterValue, Fault }
+
 pub struct DslStreamParser {
+    priv turn: DslTurnState = .Plain
+    priv token: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv escaped: bool = false
+    priv whitespace: u64 = 0
+    priv seen_note: bool = false
+    priv line_count: u64 = 0
     priv buf: std.bytes.Bytes
     priv block: DslBlock = .Plain
     priv app_title: str = ""
@@ -490,12 +499,15 @@ pub fn DslStreamParser.new() -> DslStreamParser {
 }
 
 pub fn DslStreamParser.new_typed() -> DslStreamParser {
-    DslStreamParser { buf: std.bytes.Bytes.new() }
+    DslStreamParser { buf: std.bytes.Bytes.new(), turn: .Sniff }
 }
 
 pub fn DslStreamParser.decode_mode(p: DslStreamParser) -> str {
-    let _ = p.buf.len()
-    "plain"
+    match p.turn {
+        .Plain | .Sniff => "plain",
+        .Fault => "fault",
+        _ => "json",
+    }
 }
 
 pub fn DslStreamParser.runaway(p: DslStreamParser) -> Option<str> {
@@ -711,29 +723,124 @@ priv fn dsl_buffer_byte(mut p: DslStreamParser, mut actions: Vec<Action>, byte: 
     p.skip_line = true
 }
 
+priv fn dsl_plain_byte(mut p: DslStreamParser, mut actions: Vec<Action>, byte: u8) {
+    let crlf = p.after_cr && byte == '\n'
+    if p.after_cr && !crlf { dsl_buffer_byte(mut p, mut actions, '\r') }
+    p.after_cr = byte == '\r'
+    if byte == ' ' || (byte >= 9 && byte <= 13) {
+        if !crlf { p.consec_ws += 1 }
+        if p.consec_ws > 4000 {
+            p.runaway_reason = .Some("consecutive whitespace")
+            p.buf.clear()
+            return
+        }
+    } else { p.consec_ws = 0 }
+    if byte == '\n' { dsl_flush(mut p, mut actions) }
+    else if !p.after_cr { dsl_buffer_byte(mut p, mut actions, byte) }
+}
+
+priv fn dsl_turn_fault(mut p: DslStreamParser, mut actions: Vec<Action>, move reason: str) {
+    p.turn = .Fault
+    actions.push(.Rejected(move reason))
+}
+
+priv fn dsl_turn_line(mut p: DslStreamParser, mut actions: Vec<Action>, line: str) {
+    if line.contains("\n") && line.contains("\"") {
+        dsl_turn_fault(mut p, mut actions, "embedded newline in quoted typed line")
+        return
+    }
+    let outside = p.block == .Plain
+    let before = actions.len()
+    for i in 0..line.len() {
+        dsl_plain_byte(mut p, mut actions, line.byte(i))
+        if p.runaway_reason.is_some() || p.clean_stop_reason.is_some() { return }
+    }
+    dsl_plain_byte(mut p, mut actions, '\n')
+    if outside && p.block == .Plain && actions.len() == before && p.runaway_reason.is_none() && p.clean_stop_reason.is_none() {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() && !trimmed.starts_with("//") { dsl_turn_fault(mut p, mut actions, "malformed typed line") }
+    }
+}
+
+// The token buffer includes both quotes. Decode only after the final unescaped
+// quote, so chunk boundaries cannot split a scalar or expose a partial command.
+priv fn dsl_turn_string(mut p: DslStreamParser, mut actions: Vec<Action>, byte: u8) {
+    if p.token.len() >= 4096 { dsl_turn_fault(mut p, mut actions, "typed string exceeds limit"); return }
+    p.token.push_byte(byte)
+    if p.escaped { p.escaped = false; return }
+    if byte == '\\' { p.escaped = true; return }
+    if byte != '"' { return }
+    let raw = p.token.to_str() ?? ""
+    p.token.clear()
+    let .Ok(value) = try std.json.decode<str>(raw) else { dsl_turn_fault(mut p, mut actions, "invalid typed string"); return }
+    if p.turn == .Key {
+        if value == "note" && !p.seen_note { p.seen_note = true; p.turn = .NoteColon }
+        else if value == "lines" && p.line_count == 0 { p.turn = .LinesColon }
+        else { dsl_turn_fault(mut p, mut actions, "unknown or duplicate typed key") }
+    } else if p.turn == .Note {
+        p.turn = .AfterValue
+        if !value.trim().is_empty() { actions.push(.Note(move value)) }
+    } else {
+        p.line_count += 1
+        p.turn = .AfterLine
+        dsl_turn_line(mut p, mut actions, value)
+    }
+}
+
+priv fn dsl_turn_byte(mut p: DslStreamParser, mut actions: Vec<Action>, byte: u8) {
+    if !p.token.is_empty() { dsl_turn_string(mut p, mut actions, byte); return }
+    if byte == ' ' || byte == '\t' || byte == '\r' || byte == '\n' {
+        if p.turn == .NullU || p.turn == .NullL || p.turn == .NullEnd { dsl_turn_fault(mut p, mut actions, "invalid typed null"); return }
+        p.whitespace += 1
+        if p.whitespace > 1024 { dsl_turn_fault(mut p, mut actions, "typed whitespace exceeds limit") }
+        return
+    }
+    p.whitespace = 0
+    match p.turn {
+        .Sniff => {
+            if byte == '{' { p.turn = .Key }
+            else { p.turn = .Plain; dsl_plain_byte(mut p, mut actions, byte) }
+            return
+        },
+        .Key | .Note | .Line => {
+            if byte == '"' && (p.turn != .Line || p.line_count < 16) { p.token.push_byte(byte); return }
+            if p.turn == .Note && byte == 'n' { p.turn = .NullU; return }
+        },
+        .NoteColon => { if byte == ':' { p.turn = .Note; return } },
+        .LinesColon => { if byte == ':' { p.turn = .Array; return } },
+        .NullU => { if byte == 'u' { p.turn = .NullL; return } },
+        .NullL => { if byte == 'l' { p.turn = .NullEnd; return } },
+        .NullEnd => { if byte == 'l' { p.turn = .AfterValue; return } },
+        .Array => { if byte == '[' { p.turn = .Line; return } },
+        .AfterLine => {
+            if byte == ',' { p.turn = .Line; return }
+            if byte == ']' { p.turn = .AfterValue; return }
+        },
+        .AfterValue => {
+            if byte == ',' { p.turn = .Key; return }
+            if byte == '}' && p.line_count > 0 {
+                if p.block != .Plain { actions.push(.Rejected("unterminated do block")) }
+                p.clean_stop_reason = .Some("json turn complete")
+                return
+            }
+        },
+        .Plain | .Fault => return,
+    }
+    dsl_turn_fault(mut p, mut actions, "invalid typed json turn")
+}
+
 pub fn DslStreamParser.feed(mut p: DslStreamParser, chunk: [u8]) -> Vec<Action> {
     let actions: Vec<Action> = []
     for byte in chunk {
-        if p.runaway_reason.is_some() || p.clean_stop_reason.is_some() { break }
-        let crlf = p.after_cr && byte == '\n'
-        if p.after_cr && !crlf { dsl_buffer_byte(mut p, mut actions, '\r') }
-        p.after_cr = byte == '\r'
-        if byte == ' ' || (byte >= 9 && byte <= 13) {
-            if !crlf { p.consec_ws += 1 }
-            if p.consec_ws > 4000 {
-                p.runaway_reason = .Some("consecutive whitespace")
-                p.buf.clear()
-                break
-            }
-        } else { p.consec_ws = 0 }
-        if byte == '\n' { dsl_flush(mut p, mut actions) }
-        else if !p.after_cr { dsl_buffer_byte(mut p, mut actions, byte) }
+        if p.runaway_reason.is_some() || p.clean_stop_reason.is_some() || p.turn == .Fault { break }
+        if p.turn == .Plain { dsl_plain_byte(mut p, mut actions, byte) }
+        else { dsl_turn_byte(mut p, mut actions, byte) }
     }
     actions
 }
 
 pub fn DslStreamParser.partial_say(p: DslStreamParser) -> Option<str> {
-    if p.block != .Plain { return .None }
+    if p.turn != .Plain || p.block != .Plain { return .None }
     let bytes = p.buf.view_of()
     let end = bytes.len()
     while end > 0 && bytes[end - 1] >= 128 && bytes[end - 1] < 192 { end -= 1 }
@@ -817,7 +924,7 @@ priv fn dsl_has_type_command(p: DslStreamParser) -> bool needs {} {
 }
 
 pub fn DslStreamParser.partial_type(p: DslStreamParser) -> Option<str> needs {} {
-    if p.block != .Plain || p.skip_line || p.runaway_reason.is_some() || p.repeat_count >= 11 || p.buf.len() < 31 { return .None }
+    if p.turn != .Plain || p.block != .Plain || p.skip_line || p.runaway_reason.is_some() || p.repeat_count >= 11 || p.buf.len() < 31 { return .None }
     let line = dsl_type_line(p.buf.view_of())?
     let start = 0u64
     while start < line.len() && (line.byte(start) == ' ' || line.byte(start) == '\t') { start += 1 }
@@ -849,7 +956,11 @@ pub fn DslStreamParser.partial_type(p: DslStreamParser) -> Option<str> needs {} 
 
 pub fn DslStreamParser.finish(mut p: DslStreamParser, normal_stop: bool) -> Vec<Action> {
     let actions: Vec<Action> = []
-    if p.clean_stop_reason.is_some() { return actions }
+    if p.clean_stop_reason.is_some() || p.turn == .Fault { return actions }
+    if p.turn != .Plain && p.turn != .Sniff {
+        dsl_turn_fault(mut p, mut actions, "incomplete typed json turn")
+        return actions
+    }
     if normal_stop && p.runaway_reason.is_none() && p.buf.len() > 0 {
         dsl_flush(mut p, mut actions)
     } else { p.buf.clear() }
