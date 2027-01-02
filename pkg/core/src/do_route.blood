@@ -27,6 +27,16 @@ priv struct DoPlanTick {
     priv straight: DoStraight
 }
 
+priv struct DoRouteCalibration {
+    priv window_id: u64
+    priv view: Rect
+    priv cols: u32
+    priv rows: u32
+    priv lead_bias_ms: f64
+    priv pitch: f64
+    priv step_ms: f64
+}
+
 priv struct DoRoute {
     priv plans: Vec<DoPlanTick> = []
     priv next_plan: u64 = 0
@@ -37,6 +47,8 @@ priv struct DoRoute {
     priv small_steps: Vec<f64> = []
     priv step_slack_ms: f64 = 0.0
     priv lead_bias_ms: f64 = 0.0
+    priv calibrated: bool = false
+    priv turns_confirmed: u64 = 0
     priv planned_pivot: Option<Point> = .None
     priv planned_old_heading: u64 = DO_IDLE
     priv first_sent_dir: u64 = DO_IDLE
@@ -78,6 +90,22 @@ priv struct DoRoute {
     priv completed: u64 = 0
     priv step_ms: f64 = 67.0
     priv delivery_ms: u64 = 10
+}
+
+// Timing is reusable, but neither actor identity nor heading survives a bind.
+priv fn do_apply_calibration(mut s: DoRoute, cal: Option<DoRouteCalibration>, window_id: u64, t: ObjectTracker) needs {} {
+    let .Some(c) = cal else { return }
+    if c.window_id == window_id && c.view == t.view && c.cols == t.cols && c.rows == t.rows && c.pitch >= 2.0 && c.step_ms >= 20.0 {
+        s.lead_bias_ms = c.lead_bias_ms
+        s.calibrated = true
+        s.step_ms = c.step_ms
+    }
+}
+
+priv fn do_export_calibration(s: DoRoute, window_id: u64, t: ObjectTracker) -> Option<DoRouteCalibration> needs {} {
+    if !s.calibrated || !s.armed || s.turns_confirmed == 0 || s.pitch < 2.0 { return .None }
+    .Some(DoRouteCalibration { window_id, view: t.view, cols: t.cols, rows: t.rows,
+        lead_bias_ms: s.lead_bias_ms, pitch: s.pitch, step_ms: s.step_ms })
 }
 
 priv enum DoDecision { Idle, Turn(u64), Done(str), Stop(str) }
@@ -574,24 +602,29 @@ priv fn do_along(dx: f64, dy: f64, dir: u64) -> f64 needs {} {
     if dir == 0 { -dy } else if dir == 1 { dy } else if dir == 2 { -dx } else if dir == 3 { dx } else { 0.0 }
 }
 
-priv fn do_learn_turn_bias(mut s: DoRoute, tip: Point, capture_ms: u64) needs {} {
-    if s.planned_pivot is .Some(pivot) {
-        let error = do_along(tip.x - pivot.x, tip.y - pivot.y, s.planned_old_heading) / s.pitch
-        s.lead_bias_ms = std.num.clamp(s.lead_bias_ms + 0.25 * error * s.step_ms, 0.0, 260.0)
-        s.planned_pivot = .None
-    } else if s.first_sent_dir == s.pending && s.first_sent_ms > 0 && capture_ms > s.first_sent_ms {
-        let elapsed = (capture_ms - s.first_sent_ms).to_f64() - s.delivery_ms.to_f64() - s.step_slack_ms * 0.5
-        if elapsed > 0.0 {
-            let target = std.num.clamp(elapsed, 0.0, 260.0)
-            s.lead_bias_ms = std.num.clamp(s.lead_bias_ms * 0.5 + target * 0.5, 0.0, 260.0)
-        }
-    }
-    s.first_sent_dir = DO_IDLE
-    s.first_sent_ms = 0
+priv fn do_pending_timeout(s: DoRoute) -> f64 needs {} {
+    if s.delivery_ms < 20 { return (s.delivery_ms * 5).to_f64() }
+    let raw_timeout = s.delivery_ms.to_f64() + s.lead_bias_ms + s.step_slack_ms + 2.0 * s.step_ms
+    std.num.clamp(raw_timeout, if s.calibrated { 200.0 } else { 300.0 }, 400.0)
 }
 
-priv fn do_ack_turn(mut s: DoRoute) needs {} {
+priv fn do_learn_turn_bias(mut s: DoRoute, tip: Point, capture_ms: u64) needs {} {
+    s.turns_confirmed += 1
+    let timed = s.first_sent_dir != DO_IDLE && s.first_sent_ms > 0 && capture_ms > s.first_sent_ms
+    if (!s.calibrated || s.planned_pivot.is_none()) && timed {
+        let measured = (capture_ms - s.first_sent_ms).to_f64() - s.delivery_ms.to_f64() - 0.5 * s.step_ms
+        let target = std.num.clamp(measured, 0.0, 260.0)
+        s.lead_bias_ms = if s.calibrated { 0.5 * (s.lead_bias_ms + target) } else { target }
+        s.calibrated = true
+    } else if s.planned_pivot is .Some(pivot) {
+        let error = do_along(tip.x - pivot.x, tip.y - pivot.y, s.planned_old_heading) / s.pitch
+        s.lead_bias_ms = std.num.clamp(s.lead_bias_ms + 0.25 * error * s.step_ms, 0.0, 260.0)
+    }
     s.ineffective = 0
+    do_clear_turn(mut s)
+}
+
+priv fn do_clear_turn(mut s: DoRoute) needs {} {
     s.pending = DO_IDLE
     s.planned_pivot = .None
     s.first_sent_dir = DO_IDLE
@@ -605,15 +638,16 @@ priv fn do_observe_step(mut s: DoRoute, tip: Point, capture_ms: u64, slack: f64)
     let dy = tip.y - s.tip.y
     let distance = obj_distance(dx, dy).sqrt()
     if capture_ms <= s.last_step_capture_ms || capture_ms <= s.last_sent_ms { return false }
-    let confirmed = s.pending != DO_IDLE && do_along(dx, dy, s.pending) >= 0.5 * s.pitch
+    // A timeout releases the planner, but a late turn still belongs to the first send.
+    let expected = if s.pending != DO_IDLE { s.pending } else { s.first_sent_dir }
+    let confirmed = expected != DO_IDLE && do_along(dx, dy, expected) >= 0.5 * s.pitch
     if std.num.min(dx.abs(), dy.abs()) > 0.25 * s.pitch {
         s.tip = tip
         s.last_step_capture_ms = capture_ms
         s.seg_steps = 0
         if confirmed {
             do_learn_turn_bias(mut s, tip, capture_ms)
-            s.heading = s.pending
-            do_ack_turn(mut s)
+            s.heading = expected
         }
         return true
     }
@@ -621,7 +655,7 @@ priv fn do_observe_step(mut s: DoRoute, tip: Point, capture_ms: u64, slack: f64)
     let periods = std.num.max(1u64, (distance / s.pitch + 0.5).to_u64())
     let clean_step = distance >= 0.7 * s.pitch && distance <= 1.3 * s.pitch
     let prev_heading = s.heading
-    s.heading = if confirmed { s.pending } else { do_dir(dx, dy) }
+    s.heading = if confirmed { expected } else { do_dir(dx, dy) }
     if !clean_step {
         s.seg_start = tip
         s.seg_steps = 0
@@ -629,7 +663,7 @@ priv fn do_observe_step(mut s: DoRoute, tip: Point, capture_ms: u64, slack: f64)
         if s.heading != prev_heading || s.seg_steps == 0 { s.seg_start = s.tip; s.seg_steps = 0 }
         s.seg_steps += 1
     }
-    if s.pending != DO_IDLE && s.heading == s.pending {
+    if expected != DO_IDLE && s.heading == expected {
         do_learn_turn_bias(mut s, tip, capture_ms)
     }
     if clean_step {
@@ -670,14 +704,12 @@ priv fn do_observe_step(mut s: DoRoute, tip: Point, capture_ms: u64, slack: f64)
     s.last_step_capture_ms = capture_ms
     if s.heading != prev_heading && prev_heading != DO_IDLE { s.ineffective = 0 }
     if s.pending != DO_IDLE {
-        if s.heading == s.pending { do_ack_turn(mut s) } else {
-            s.pending_steps += 1
-            if s.pending_steps >= 2 && capture_ms >= s.last_sent_ms + s.delivery_ms * 5 {
-                s.ineffective += 1
-                s.pending = DO_IDLE
-                s.planned_pivot = .None
-                s.pending_steps = 0
-            }
+        s.pending_steps += 1
+        if s.pending_steps >= 2 && (capture_ms - s.last_sent_ms).to_f64() >= do_pending_timeout(s) {
+            s.ineffective += 1
+            s.pending = DO_IDLE
+            s.planned_pivot = .None
+            s.pending_steps = 0
         }
     }
     false
@@ -833,9 +865,7 @@ priv fn do_missing_actor(mut s: DoRoute, t: ObjectTracker, now: u64) -> DoDecisi
     s.me_id = o.id
     s.rebinds_used += 1
     s.seg_steps = 0
-    s.planned_pivot = .None
-    s.pending = DO_IDLE
-    s.pending_steps = 0
+    do_clear_turn(mut s)
     s.heading = DO_IDLE
     s.tip = if o.has_head { Point { x: o.head_x, y: o.head_y } } else { Point { x: o.x, y: o.y } }
     s.last_capture = .Some(t.prev_ms)
@@ -849,8 +879,7 @@ priv fn do_tick(mut s: DoRoute, spec: DoRouteSpec, t: ObjectTracker, now: u64, s
     if do_capture_gap(s, t) {
         s.rebase = true
         if s.missing_since.is_some() { s.missing_since = .Some(now) }
-        s.pending = DO_IDLE
-        s.pending_steps = 0
+        do_clear_turn(mut s)
         s.pending_spawns.clear()
         s.last_capture = .Some(t.prev_ms)
     }
