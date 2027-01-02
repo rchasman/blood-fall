@@ -29,7 +29,74 @@ priv fn skycua_resolution() -> Result<(u64,bool),str> needs { std.sys.Env } {
     .Ok((cap,cascade == "1"))
 }
 
+priv fn skycua_click(dsl: str) -> Option<(u64,u64)> {
+    if !dsl.starts_with("click ") { return .None }
+    let parts = dsl.replace("click ", "").split(",")
+    if parts.len() != 2 { return .None }
+    .Some((std.num.parse_u64(parts[0]) ?? return .None,std.num.parse_u64(parts[1]) ?? return .None))
+}
+
+// Only the child owns these buffers. Transfer the forward output into the
+// retained field rather than leaving another copy in turn scratch.
+priv struct SkyCuaLastField {
+    policy: fall.core.SkyCuaPolicy, vision_epoch: u64, last_x: u64, last_y: u64
+    h_action: Vec<f32>, visual: Vec<f32>, pointer_keys: Vec<f32>, maps: Vec<f32>, pre_merger: Vec<f32>
+}
+
+priv fn skycua_wipe_attention(mut field: Option<fall.core.SkyCuaAttention>) {
+    if std.mem.take(mut field) is .Some(old) {
+        std.mem.volatile_zero_slice(mut old.offset_probs)
+        std.mem.volatile_zero_slice(mut old.patch_probs)
+        std.mem.volatile_zero_slice(mut old.distractor_probs)
+    }
+}
+
+priv fn skycua_clear_last(mut field: Option<SkyCuaLastField>) {
+    if std.mem.take(mut field) is .Some(last) {
+        std.mem.volatile_zero_slice(mut last.h_action)
+        std.mem.volatile_zero_slice(mut last.visual)
+        std.mem.volatile_zero_slice(mut last.pointer_keys)
+        std.mem.volatile_zero_slice(mut last.maps)
+        std.mem.volatile_zero_slice(mut last.pre_merger)
+    }
+}
+
+priv struct SkyCuaActionRing {
+    last_task: str = ""
+    rows: Vec<Vec<f32>> = [[],[],[],[]], count: u64 = 0, next: u64 = 0
+}
+
+priv fn skycua_wipe_ring(mut ring: SkyCuaActionRing) {
+    for i in 0u64..4 { std.mem.volatile_zero_slice(mut ring.rows[i]) }
+    local_model_wipe_text(std.mem.take(mut ring.last_task))
+    ring.count = 0
+    ring.next = 0
+}
+
+priv fn skycua_record(mut ring: SkyCuaActionRing, task: str, action: [f32]) -> fall.core.SkyCuaLatentTelemetry {
+    if task != ring.last_task {
+        skycua_wipe_ring(mut ring)
+        ring.last_task = task.clone()
+    }
+    let semantic_loop_cos = if ring.count == 0 { 0.0f32 } else { -1.0f32 }
+    let semantic_progress = 1.0f32
+    for i in 0u64..std.num.min(ring.count,3u64) {
+        let cosine = fall.core.skycua_cosine(action,ring.rows[(ring.next+3-i)%4]) ?? 0.0f32
+        semantic_loop_cos = semantic_loop_cos.max(cosine)
+        if i == 0 { semantic_progress = (1.0f32-cosine).max(0.0).min(2.0) }
+    }
+    let at = ring.next
+    if ring.count == 4 { std.mem.volatile_zero_slice(mut ring.rows[at]) }
+    ring.rows[at] = action.to_vec()
+    ring.next = (at+1)%4
+    ring.count = std.num.min(ring.count+1,4u64)
+    fall.core.SkyCuaLatentTelemetry { burst: [], semantic_loop_cos, semantic_progress }
+}
+
 pub struct SkyCuaEngine {
+    priv last_field: Option<SkyCuaLastField> = .None
+    priv ring: SkyCuaActionRing = SkyCuaActionRing {}
+    priv telemetry: Option<fall.core.SkyCuaLatentTelemetry> = .None
     priv cap: u64, priv cascade: bool
     priv last_vision_epoch: u64 = 0
     priv dir: str, priv tok: fall.core.SkyCuaTok, priv policy: fall.core.SkyCuaPolicyWeights
@@ -56,8 +123,9 @@ pub fn skycua_engine_open(dir: str, int8: bool = true) -> Result<SkyCuaEngine,st
 
 pub fn SkyCuaEngine.close(mut engine: SkyCuaEngine) -> Result<(),str> needs { MetalSystem, std.Unsafe } {
     if engine.closed { return .Ok(()) }
+    // Each Metal close purges its own buffers before releasing them.
+    skycua_clear_latents(mut engine)
     engine.closed = true
-    engine.last_vision_epoch = 0
     let error: Option<str> = .None
     engine.vision.close() catch { MetalError { message } => { error = .Some(move message) } }
     engine.backbone.close() catch { MetalError { message } => { error = .Some(move message) } }
@@ -287,8 +355,46 @@ priv fn skycua_turn_multi(mut engine: SkyCuaEngine, jpeg: [u8], task: str, domai
             MetalError { message } => { if message == "cancelled" { return .Err("cancelled") }; .None },
         }
         if written is .Some(dsl) {
-            return .Ok(.Act { dsl, op: "type", h_op, h_spatial, uncertainty })
+            decision = .Act { dsl, op: "type", h_op, h_spatial, uncertainty }
         }
+    }
+    if engine.last_vision_epoch != 0 && decision is .Act { dsl, .. } {
+        let telemetry = skycua_record(mut engine.ring,task,engine.backbone.output.h_action)
+        // A retry mask constrains the entire turn. Never keep an unmasked
+        // field or derive additional targets from that turn.
+        if suppressed.is_empty() && skycua_click(dsl) is .Some((x,y)) && fall.core.skycua_valid_command(dsl,w,h) {
+            let last = SkyCuaLastField { policy: settings, vision_epoch: engine.last_vision_epoch, last_x: x, last_y: y,
+                h_action: std.mem.take(mut engine.backbone.output.h_action), visual: std.mem.take(mut engine.backbone.output.visual),
+                pointer_keys: std.mem.take(mut engine.backbone.output.pointer_keys), maps: std.mem.take(mut engine.backbone.output.maps),
+                pre_merger: std.mem.take(mut vision.pre_merger) }
+            telemetry.burst = engine.policy.heads.extract_burst(last.policy,last.h_action,last.visual,last.pointer_keys,last.maps,last.pre_merger,x,y)
+            engine.last_field = .Some(move last)
+        }
+        engine.telemetry = .Some(move telemetry)
+    }
+    .Ok(move decision)
+}
+
+pub fn SkyCuaEngine.purge_privacy(mut engine: SkyCuaEngine) -> bool needs { MetalSystem, std.Unsafe } {
+    !engine.closed && skycua_scrub(mut engine,true)
+}
+
+pub fn SkyCuaEngine.repoint(mut engine: SkyCuaEngine, dir: fall.core.SkyCuaRepointDir, vision_epoch: u64,
+        mut field: Option<fall.core.SkyCuaAttention>) -> Result<fall.core.SkyCuaDecision,str> needs { MetalSystem, std.Unsafe } {
+    field = .None
+    if engine.closed { return .Err("repoint_unavailable") }
+    if vision_epoch == 0 || engine.last_vision_epoch != vision_epoch {
+        let _ = engine.purge_privacy()
+        return .Err("repoint_unavailable")
+    }
+    let .Some(last) = std.mem.take(mut engine.last_field) else { return .Err("repoint_unavailable") }
+    defer engine.last_field = .Some(move last)
+    if last.vision_epoch != vision_epoch { return .Err("repoint_unavailable") }
+    let decision = engine.policy.heads.repoint_click(last.policy,last.h_action,last.visual,last.pointer_keys,last.maps,last.pre_merger,
+        last.last_x,last.last_y,dir,mut field)
+    if decision is .Act { dsl, .. } && fall.core.skycua_valid_command(dsl,last.policy.grid.width,last.policy.grid.height) && skycua_click(dsl) is .Some((x,y)) {
+        last.last_x = x
+        last.last_y = y
     }
     .Ok(move decision)
 }
@@ -304,10 +410,17 @@ pub fn SkyCuaEngine.decide_field(mut engine: SkyCuaEngine, jpeg: [u8], task: str
     engine.decide_multi(jpeg,task,domain,max_pixels,mut field,0,[],"",suppressed,max_op_entropy,max_spatial_entropy,coarse)
 }
 
+priv fn skycua_clear_latents(mut engine: SkyCuaEngine) {
+    skycua_clear_last(mut engine.last_field)
+    skycua_wipe_ring(mut engine.ring)
+    engine.telemetry = .None
+    engine.last_vision_epoch = 0
+}
+
 priv fn skycua_scrub(mut engine: SkyCuaEngine, privacy: bool) -> bool needs { MetalSystem, std.Unsafe } {
     let clean = true
     if privacy {
-        engine.last_vision_epoch = 0
+        skycua_clear_latents(mut engine)
         engine.vision.purge_privacy() catch { MetalError { .. } => { clean = false } }
         engine.backbone.purge_privacy() catch { MetalError { .. } => { clean = false } }
     } else {
@@ -350,6 +463,9 @@ priv fn SkyCuaEngine.decide_checked(mut engine: SkyCuaEngine, jpeg: [u8], task: 
     field = .None
     if engine.closed { return .Err("closed") }
     if engine.last_vision_epoch != vision_epoch && !skycua_scrub(mut engine,true) { return .Err("privacy_purge") }
+    engine.last_vision_epoch = vision_epoch
+    skycua_clear_last(mut engine.last_field)
+    engine.telemetry = .None
     // Preserve request validation: an invalid caller cap must not be made
     // valid by either the environment override or the fast pass.
     let cap = if max_pixels > SKYCUA_PIXELS { max_pixels } else { std.num.min(engine.cap,max_pixels) }
@@ -357,11 +473,7 @@ priv fn SkyCuaEngine.decide_checked(mut engine: SkyCuaEngine, jpeg: [u8], task: 
     let result = skycua_turn_multi(mut engine,jpeg,task,domain,first,history,plan_hint,max_op_entropy,max_spatial_entropy,suppressed,mut field,coarse,abort)
     if skycua_retry_full(result,first,cap,jpeg) {
         if move result is .Ok(.Escalate { fallback_dsl, .. }) { local_model_wipe_text(move fallback_dsl) }
-        if move field is .Some(old) {
-            std.mem.volatile_zero_slice(mut old.patch_probs)
-            std.mem.volatile_zero_slice(mut old.offset_probs)
-        }
-        field = .None
+        skycua_wipe_attention(mut field)
         if !skycua_scrub(mut engine,false) { return .Err("privacy_purge") }
         result = skycua_turn_multi(mut engine,jpeg,task,domain,cap,history,plan_hint,max_op_entropy,max_spatial_entropy,suppressed,mut field,false,abort)
     }
@@ -372,7 +484,6 @@ priv fn SkyCuaEngine.decide_checked(mut engine: SkyCuaEngine, jpeg: [u8], task: 
     }
     let cache = vision_epoch != 0 && result is .Ok(.Act { .. })
     if !skycua_scrub(mut engine,!cache) { field = .None; return .Err("privacy_purge") }
-    if cache { engine.last_vision_epoch = vision_epoch }
     move result
 }
 
@@ -385,27 +496,41 @@ pub struct SkyCuaHandle { priv inner: view LocalModelHandle, priv slots: Option<
 priv struct SkyCuaScope { id: u64 = 0, vision: u64 = 0, stop: u64 = 0, generation: u64 = 0 }
 priv struct SkyCuaFieldSlot { scope: SkyCuaScope = SkyCuaScope {}, field: Option<fall.core.SkyCuaAttention> = .None }
 priv struct SkyCuaFallbackSlot { scope: SkyCuaScope = SkyCuaScope {}, dsl: str = "" }
+priv struct SkyCuaTelemetrySlot {
+    scope: SkyCuaScope = SkyCuaScope {}, value: Option<fall.core.SkyCuaLatentTelemetry> = .None
+    width: u64 = 0, height: u64 = 0
+}
 priv struct SkyCuaSlots {
+    telemetry: std.sync.Shared<std.sync.Mutex<SkyCuaTelemetrySlot>>
     attention: std.sync.Shared<std.sync.Mutex<SkyCuaFieldSlot>>
     fallback: std.sync.Shared<std.sync.Mutex<SkyCuaFallbackSlot>>
 }
 
 priv fn skycua_slots() -> SkyCuaSlots {
-    SkyCuaSlots { attention: std.sync.Shared.new_mutex(SkyCuaFieldSlot {}), fallback: std.sync.Shared.new_mutex(SkyCuaFallbackSlot {}) }
+    SkyCuaSlots { telemetry: std.sync.Shared.new_mutex(SkyCuaTelemetrySlot {}), attention: std.sync.Shared.new_mutex(SkyCuaFieldSlot {}), fallback: std.sync.Shared.new_mutex(SkyCuaFallbackSlot {}) }
 }
 
 priv fn skycua_release_slots(move slots: SkyCuaSlots) {
     skycua_store_slots(slots,SkyCuaScope {},.None,"")
+    std.sync.Shared.release_mutex(move slots.telemetry)
     std.sync.Shared.release_mutex(move slots.attention)
     std.sync.Shared.release_mutex(move slots.fallback)
 }
 
-priv fn skycua_store_slots(slots: SkyCuaSlots, scope: SkyCuaScope, move field: Option<fall.core.SkyCuaAttention>, move fallback: str) {
-    std.sync.Shared.with_mutex(slots.attention) { mut slot =>
-        if std.mem.take(mut slot.field) is .Some(old) {
-            std.mem.volatile_zero_slice(mut old.offset_probs)
-            std.mem.volatile_zero_slice(mut old.patch_probs)
+priv fn skycua_store_slots(slots: SkyCuaSlots, scope: SkyCuaScope, move field: Option<fall.core.SkyCuaAttention>, move fallback: str,
+        move telemetry: Option<fall.core.SkyCuaLatentTelemetry> = .None) {
+    std.sync.Shared.with_mutex(slots.telemetry) { mut slot =>
+        slot.scope = scope
+        slot.width = 0
+        slot.height = 0
+        if field is .Some(a) && telemetry is .Some(t) && !t.burst.is_empty() {
+            slot.width = a.grid.width
+            slot.height = a.grid.height
         }
+        slot.value = move telemetry
+    }
+    std.sync.Shared.with_mutex(slots.attention) { mut slot =>
+        skycua_wipe_attention(mut slot.field)
         slot.scope = scope
         slot.field = move field
     }
@@ -433,6 +558,21 @@ priv fn SkyCuaHandle.take_attention(h: SkyCuaHandle, id: u64) -> Option<fall.cor
         if state.dead || state.stopped { return .None }
         std.sync.Shared.with_mutex(slots.inner.attention) { mut slot =>
             if slot.scope == scope { std.mem.take(mut slot.field) } else { .None }
+        }
+    }
+}
+
+priv fn SkyCuaHandle.take_telemetry(h: SkyCuaHandle, id: u64) -> Option<fall.core.SkyCuaLatentTelemetry> needs { fall.core.Desktop, fall.core.Input } {
+    let .Some(slots) = h.slots else { return .None }
+    if id & LOCAL_MODEL_BIT == 0 { return .None }
+    let vision = fall.core.Desktop.vision_epoch()
+    let stop = fall.core.Input.stop_epoch()
+    std.sync.Shared.with_mutex(h.inner.box) { mut state =>
+        skycua_observe(mut state,vision,stop)
+        let scope = skycua_scope(state,id)
+        if vision == 0 || state.dead || state.stopped { return .None }
+        std.sync.Shared.with_mutex(slots.inner.telemetry) { mut slot =>
+            if slot.scope == scope { std.mem.take(mut slot.value) } else { .None }
         }
     }
 }
@@ -583,6 +723,58 @@ priv fn skycua_submit(h: LocalModelHandle, messages: Vec<fall.core.ModelMessage>
     }
 }
 
+priv const OP_REPOINT: u32 = 4
+priv const SKYCUA_REPOINT_MS: u64 = 1000
+priv const SKYCUA_REPOINT_IO_NS: u64 = SKYCUA_REPOINT_MS*1000000+SKYCUA_ABORT_NS
+
+priv fn skycua_direction(code: u8) -> Option<fall.core.SkyCuaRepointDir> {
+    match code { 1 => .Some(.Left), 2 => .Some(.Right), 3 => .Some(.Up), 4 => .Some(.Down), 5 => .Some(.Other), _ => .None }
+}
+
+// A control job has no messages and carries only a direction in the unused
+// token budget. The pump remains the sole owner of socket ordering.
+priv fn skycua_repoint_request(h: SkyCuaHandle, dir: fall.core.SkyCuaRepointDir) -> Option<str> needs { fall.core.Desktop, fall.core.Input, fall.core.Clock } {
+    let .Some(slots) = h.slots else { return .None }
+    let vision = fall.core.Desktop.vision_epoch()
+    let stop = fall.core.Input.stop_epoch()
+    let budget: u64 = match dir { .Left => 1, .Right => 2, .Up => 3, .Down => 4, .Other => 5 }
+    let (id,scope) = std.sync.Shared.try_with_mutex(h.inner.box) { mut state =>
+        skycua_observe(mut state,vision,stop)
+        let (source,ready) = std.sync.Shared.with_mutex(slots.inner.telemetry) { mut slot => (slot.scope,slot.width != 0) }
+        if state.dead || state.stopped || vision == 0 || state.pending.is_some() || !state.streams.is_empty() || state.counter == LOCAL_MODEL_BIT-1 ||
+           !ready || source.id == 0 || source != skycua_scope(state,source.id) { return (0u64,source) }
+        state.counter += 1
+        let next = LOCAL_MODEL_BIT | state.counter
+        state.pending = .Some(LocalModelJob { id: next, messages: [], budget })
+        state.streams.insert(next,[])
+        let _ = state.wake.try_send(true)
+        (next,source)
+    } ?? return .None
+    if id == 0 { return .None }
+    let end = fall.core.Clock.now_ms()+SKYCUA_REPOINT_MS
+    while fall.core.Clock.now_ms() < end {
+        match skycua_poll(h.inner,id) {
+            .Delta("") => fall.core.Clock.sleep_ms(1),
+            .Delta(_) => continue,
+            .Failed(_) => return .None,
+            .Done(result) => {
+                let live = std.sync.Shared.with_mutex(h.inner.box) { mut state => !state.dead && !state.stopped && skycua_scope(state,scope.id) == scope }
+                if live && fall.core.Desktop.vision_epoch() == vision && fall.core.Input.stop_epoch() == stop { return .Some(result.full_text.clone()) }
+                return .None
+            },
+        }
+    }
+    std.sync.Shared.with_mutex(h.inner.box) { mut state =>
+        if state.pending is .Some(job) && job.id == id { skycua_wipe_pending(mut state) }
+        let _ = state.invalidated.remove(id)
+        if state.streams.remove(id).is_some() {
+            state.purge_requested_epoch += 1
+            let _ = state.wake.try_send(true)
+        }
+    }
+    .None
+}
+
 pub layer Model.SkyCua(handle: view SkyCuaHandle, strict_local: bool): fall.core.Model needs { fall.core.Model, fall.core.Clock, fall.core.Input, fall.core.Desktop } {
     fn purge_skycua_caches() {
         std.sync.Shared.with_mutex(handle.inner.box) { mut state =>
@@ -593,6 +785,8 @@ pub layer Model.SkyCua(handle: view SkyCuaHandle, strict_local: bool): fall.core
             local_model_invalidate(mut state,"skycua:cancelled")
         }
     }
+    fn repoint_skycua(dir: fall.core.SkyCuaRepointDir) -> Option<str> { skycua_repoint_request(handle,dir) }
+    fn take_skycua_telemetry(stream_id: u64) -> Option<fall.core.SkyCuaLatentTelemetry> { handle.take_telemetry(stream_id) }
     fn take_skycua_attention(stream_id: u64) -> Option<fall.core.SkyCuaAttention> { handle.take_attention(stream_id) }
     fn take_skycua_fallback(stream_id: u64) -> str { handle.take_fallback(stream_id) }
     fn start_stream(config: fall.core.AgentConfig, messages: Vec<fall.core.ModelMessage>, use_planner: bool) -> u64 fails { fall.core.ModelError } {
@@ -648,8 +842,8 @@ pub layer Model.SkyCua(handle: view SkyCuaHandle, strict_local: bool): fall.core
 
 // One private socket, one outstanding request. The child owns all Metal and
 // ImageIO capabilities. The parent thread only needs bounded socket I/O.
-pub const SKYCUA_BUILD_INT8: str = "skycua-v4-int8"
-pub const SKYCUA_BUILD_FP16: str = "skycua-v4-fp16"
+pub const SKYCUA_BUILD_INT8: str = "skycua-v5-int8"
+pub const SKYCUA_BUILD_FP16: str = "skycua-v5-fp16"
 pub const SKYCUA_BUILD: str = SKYCUA_BUILD_INT8
 
 pub fn skycua_is_build(build: str) -> bool { build == SKYCUA_BUILD_INT8 || build == SKYCUA_BUILD_FP16 }
@@ -669,17 +863,65 @@ priv fn skycua_configured_precision() -> Result<bool,str> needs { std.sys.Env } 
 priv fn skycua_worker_build(int8: bool) -> str { if int8 { SKYCUA_BUILD_INT8 } else { SKYCUA_BUILD_FP16 } }
 priv const SKYCUA_MAX_JPEG: u64 = 16777216
 
-priv const SKYCUA_FIELD_MAX: u64 = 12 + 4*(64+2048)
+priv const SKYCUA_FIELD_MAX: u64 = 12 + 4*(64+2*2048)
+priv const SKYCUA_TELEMETRY_MAX: u64 = 8+4*16
+
+priv fn skycua_metrics_ok(cosine: f32, progress: f32) -> bool {
+    cosine >= -1.0 && cosine <= 1.0 && progress >= 0.0 && progress <= 2.0
+}
+
+priv fn skycua_point_ok(mass: f32, entropy: f32) -> bool {
+    mass >= 0.0 && mass <= 1.0 && entropy >= 0.0 && entropy <= 1.0
+}
+
+// Length determines the point count. JPEG coordinates fit in a u32.
+priv fn skycua_encode_telemetry(t: fall.core.SkyCuaLatentTelemetry) -> Option<Vec<u8>> {
+    if t.burst.len() > 4 || !skycua_metrics_ok(t.semantic_loop_cos,t.semantic_progress) { return .None }
+    let data = Vec.with_capacity<u8>(8+16*t.burst.len())
+    data.push_u32_le(t.semantic_loop_cos.to_bits())
+    data.push_u32_le(t.semantic_progress.to_bits())
+    for point in t.burst {
+        if point.x >= 65536 || point.y >= 65536 || !skycua_point_ok(point.mass,point.spatial_entropy) { return .None }
+        data.push_u32_le(point.x.to_u32())
+        data.push_u32_le(point.y.to_u32())
+        data.push_u32_le(point.mass.to_bits())
+        data.push_u32_le(point.spatial_entropy.to_bits())
+    }
+    .Some(move data)
+}
+
+priv fn skycua_read_telemetry(data: [u8], width: u64, height: u64) -> Option<fall.core.SkyCuaLatentTelemetry> {
+    if data.len() < 8 || data.len() > SKYCUA_TELEMETRY_MAX || (data.len()-8)%16 != 0 { return .None }
+    let semantic_loop_cos = std.f32.from_bits(std.bytes.load_u32_le(data,0))
+    let semantic_progress = std.f32.from_bits(std.bytes.load_u32_le(data,4))
+    if !skycua_metrics_ok(semantic_loop_cos,semantic_progress) { return .None }
+    let burst: Vec<fall.core.SkyCuaBurstPoint> = []
+    for i in 0u64..((data.len()-8)/16) {
+        let at = 8+16*i
+        let x = std.bytes.load_u32_le(data,at).to_u64()
+        let y = std.bytes.load_u32_le(data,at+4).to_u64()
+        let mass = std.f32.from_bits(std.bytes.load_u32_le(data,at+8))
+        let spatial_entropy = std.f32.from_bits(std.bytes.load_u32_le(data,at+12))
+        if x >= width || y >= height || !skycua_point_ok(mass,spatial_entropy) { return .None }
+        burst.push(fall.core.SkyCuaBurstPoint { x, y, mass, spatial_entropy })
+    }
+    .Some(fall.core.SkyCuaLatentTelemetry { burst, semantic_loop_cos, semantic_progress })
+}
 
 // Independent little-endian binary section. Dimensions in source pixels are
 // supplied by the parent SOF parser, never by the untrusted worker.
 priv fn skycua_encode_attention(field: fall.core.SkyCuaAttention) -> Vec<u8> {
+    if field.grid.rows > 2048 || field.grid.cols > 2048 { return [] }
+    let n = field.grid.rows*field.grid.cols
+    if n > 2048 || field.top_patch >= n || field.offset_probs.len() != 64 || field.patch_probs.len() != n ||
+       (!field.distractor_probs.is_empty() && (field.distractor_probs.len() != n || !skycua_finite(field.distractor_probs))) { return [] }
     let data: Vec<u8> = []
     data.push_u32_le(field.grid.rows.to_u32())
     data.push_u32_le(field.grid.cols.to_u32())
     data.push_u32_le(field.top_patch.to_u32())
     for p in field.offset_probs { data.push_u32_le(p.to_bits()) }
     for p in field.patch_probs { data.push_u32_le(p.to_bits()) }
+    for p in field.distractor_probs { data.push_u32_le(p.to_bits()) }
     move data
 }
 
@@ -702,15 +944,18 @@ priv fn skycua_read_attention(data: [u8], width: u64, height: u64) -> Option<fal
     let cols = std.bytes.load_u32_le(data,4).to_u64()
     let top_patch = std.bytes.load_u32_le(data,8).to_u64()
     let n = rows*cols
-    if n > 2048 || top_patch >= n || data.len() != 12+4*(64+n) { return .None }
+    if n > 2048 || top_patch >= n { return .None }
+    let base = 12+4*(64+n)
+    if data.len() != base && data.len() != base+4*n { return .None }
+    let distractor_probs = if data.len() == base { [] } else { skycua_read_probs(data,base,n)? }
     let offset_probs = skycua_read_probs(data,12,64)?
     let patch_probs = skycua_read_probs(data,12+4*64,n)?
     for p in patch_probs { if p > patch_probs[top_patch] { return .None } }
     let grid = fall.core.SkyCuaGrid { rows, cols, width, height }
-    .Some(fall.core.SkyCuaAttention { grid, top_patch, offset_probs, patch_probs })
+    .Some(fall.core.SkyCuaAttention { grid, top_patch, offset_probs, patch_probs, distractor_probs })
 }
 
-// v4 keeps the common 12-byte (size, flags, cap) control envelope. The
+// v5 keeps the common 12-byte (size, flags, cap) control envelope. The
 // bounded body contains epoch, domain, counts and length-prefixed byte fields.
 priv const SKYCUA_BODY_MAX: u64 = 3*SKYCUA_MAX_JPEG+65536
 
@@ -842,6 +1087,22 @@ priv fn skycua_child_loop(fd: i32, mut engine: SkyCuaEngine, build: str) -> bool
             if flags != 1 || !skycua_scrub(mut engine,true) || !duplex_worker_write(fd,[1],sys_now_ms()+500) { return false }
             continue
         }
+        if flags == OP_REPOINT && size == 9 && cap == 0 {
+            let body = Vec.filled(9,0u8)
+            let deadline = std.sys.Clock.now()+SKYCUA_REPOINT_IO_NS
+            if !local_model_ipc_transfer(fd,mut body,false,deadline) { return false }
+            let dir = skycua_direction(body[0]) ?? return false
+            let field: Option<fall.core.SkyCuaAttention> = .None
+            defer skycua_wipe_attention(mut field)
+            let response = engine.repoint(dir,std.bytes.load_u64_le(body,1),mut field)
+            let reply: Vec<u8> = [0]
+            if response is .Ok(.Act { dsl, .. }) && dsl.len() <= 32 && skycua_click(dsl).is_some() {
+                reply[0] = dsl.len().to_u8()
+                reply.push_bytes(dsl)
+            } else if response is .Err(_) && !engine.purge_privacy() { return false }
+            if !local_model_ipc_transfer(fd,mut reply,true,deadline) { return false }
+            continue
+        }
         if (flags != 0 && flags != SKYCUA_CASCADE_FLAG) || size < 32 || size > SKYCUA_BODY_MAX || cap < 1024 || cap > SKYCUA_PIXELS { return false }
         let frame = Vec.filled(size,0u8)
         defer std.mem.volatile_zero_slice(mut frame)
@@ -849,6 +1110,7 @@ priv fn skycua_child_loop(fd: i32, mut engine: SkyCuaEngine, build: str) -> bool
         let (msg,epoch) = skycua_unpack(frame) ?? return false
         defer skycua_wipe_request(mut msg)
         let field: Option<fall.core.SkyCuaAttention> = .None
+        defer skycua_wipe_attention(mut field)
         // Leave any control bytes unread: the next loop iteration must
         // acknowledge the purge only after the interrupted reply is drained.
         let limit = std.sys.Clock.now()+50000000000
@@ -865,16 +1127,25 @@ priv fn skycua_child_loop(fd: i32, mut engine: SkyCuaEngine, build: str) -> bool
         }
         defer local_model_wipe_text(move text)
         if text.is_empty() || text.len() > 4096 || fallback.len() > 4096 { return false }
-        let reply = Vec.with_capacity<u8>(13+text.len()+fallback.len()+SKYCUA_FIELD_MAX)
+        // The auxiliary section is mutually exclusive: telemetry on success,
+        // validated fallback text on escalation. Neither contains latent rows.
+        let metrics: Vec<u8> = []
+        if ok == 1 && engine.telemetry is .Some(t) { metrics = skycua_encode_telemetry(t) ?? return false }
+        defer std.mem.volatile_zero_slice(mut metrics)
+        let reply = Vec.with_capacity<u8>(13+text.len()+fallback.len()+metrics.len()+SKYCUA_FIELD_MAX)
         defer std.mem.volatile_zero_slice(mut reply)
         reply.push_u32_le(text.len().to_u32())
         reply.push(ok)
         let payload: Vec<u8> = []
-        if ok == 1 && field is .Some(attention) { payload = skycua_encode_attention(attention) }
+        if ok == 1 && field is .Some(attention) {
+            payload = skycua_encode_attention(attention)
+            if payload.is_empty() { return false }
+        }
         reply.push_u32_le(payload.len().to_u32())
-        reply.push_u32_le(fallback.len().to_u32())
+        reply.push_u32_le((fallback.len()+metrics.len()).to_u32())
         reply.push_bytes(text)
         reply.push_bytes(fallback)
+        reply.push_bytes(metrics)
         reply.append_move(move payload)
         if !local_model_ipc_transfer(fd,mut reply,true,std.sys.Clock.now()+5000000000) { return false }
     }
@@ -918,9 +1189,49 @@ priv fn skycua_abort_expired(input: SkyAttentionPump, deadline: u64) needs { Dup
     }
 }
 
+priv fn skycua_exchange_repoint(input: SkyAttentionPump, job: LocalModelJob, scope: SkyCuaScope, mut purged: u64) -> bool needs { std.os.Libc, std.sys.Clock, DuplexWorkerApi } {
+    let p = input.pump
+    let (source,width,height) = std.sync.Shared.with_mutex(input.slots.telemetry) { mut slot => (slot.scope,slot.width,slot.height) }
+    if width == 0 || height == 0 || source.vision != scope.vision || source.stop != scope.stop || source.generation != scope.generation {
+        local_model_publish(p.handle,job.id,.Failed("repoint_unavailable"))
+        return true
+    }
+    let deadline = std.sys.Clock.now()+SKYCUA_REPOINT_IO_NS
+    // A caller timeout retires the stream and advances the purge generation.
+    // Drain even a partial reply before sending purge, sharing a single
+    // recovery deadline with its acknowledgement.
+    let complete = false
+    defer { if !complete { skycua_abort_expired(input,deadline) } }
+    let frame = Vec.with_capacity<u8>(21)
+    frame.push_u32_le(9)
+    frame.push_u32_le(OP_REPOINT)
+    frame.push_u32_le(0)
+    frame.push(job.budget.to_u8())
+    frame.push_u64_le(scope.vision)
+    let header = Vec.filled(1,0u8)
+    if !local_model_ipc_transfer(p.fd,mut frame,true,deadline) || !local_model_ipc_transfer(p.fd,mut header,false,deadline) || header[0] > 32 { return false }
+    let body = Vec.filled(header[0].to_u64(),0u8)
+    defer std.mem.volatile_zero_slice(mut body)
+    if !local_model_ipc_transfer(p.fd,mut body,false,deadline) { return false }
+    let dsl = std.text.from_utf8_slice(body) ?? return false
+    if !dsl.is_empty() && (!dsl.starts_with("click ") || !fall.core.skycua_valid_command(dsl,width,height)) { return false }
+    let generation = std.sync.Shared.with_mutex(p.handle.box) { mut state => state.purge_requested_epoch }
+    if generation != scope.generation {
+        skycua_store_slots(input.slots,SkyCuaScope {},.None,"")
+        if !local_venus_send_purge(p.fd,deadline) || !local_venus_ack(p.fd,deadline) { return false }
+        purged = generation
+        local_model_publish(p.handle,job.id,.Failed("repoint_unavailable"))
+    } else if dsl.is_empty() {
+        local_model_publish(p.handle,job.id,.Failed("repoint_unavailable"))
+    } else { skycua_publish(p.handle,job.id,.Ok(move dsl),0.0,width,height) }
+    complete = true
+    true
+}
+
 priv fn skycua_exchange(input: SkyAttentionPump, job: LocalModelJob, scope: SkyCuaScope, mut purged: u64) -> bool needs { std.os.Libc, std.sys.Clock, DuplexWorkerApi } {
     let p = input.pump
     let slots = input.slots
+    if job.messages.is_empty() { return skycua_exchange_repoint(input,job,scope,mut purged) }
     if job.messages.len() != 1 { return false }
     let msg = job.messages[0]
     let (width,height) = skycua_jpeg_dimensions(msg.jpeg) ?? (0u64,0u64)
@@ -957,7 +1268,7 @@ priv fn skycua_exchange(input: SkyAttentionPump, job: LocalModelJob, scope: SkyC
     let binary = std.bytes.load_u32_le(reply,5).to_u64()
     let extra = std.bytes.load_u32_le(reply,9).to_u64()
     if len == 0 || len > 4096 || reply[4] > 1 || binary > SKYCUA_FIELD_MAX || extra > 4096 ||
-       (reply[4] == 0 && binary != 0) || (reply[4] == 1 && extra != 0) { return false }
+       (reply[4] == 0 && binary != 0) || (reply[4] == 1 && extra > SKYCUA_TELEMETRY_MAX) { return false }
     let body = Vec.filled(len+extra+binary,0u8)
     defer std.mem.volatile_zero_slice(mut body)
     if !local_model_ipc_transfer(p.fd,mut body,false,end) { return false }
@@ -968,7 +1279,17 @@ priv fn skycua_exchange(input: SkyAttentionPump, job: LocalModelJob, scope: SkyC
         return acked
     }
     let text = std.text.from_utf8_slice(body[0..len]) ?? return false
-    let fallback = std.text.from_utf8_slice(body[len..len+extra]) ?? return false
+    let fallback = if reply[4] == 0 { std.text.from_utf8_slice(body[len..len+extra]) ?? return false } else { "" }
+    let telemetry: Option<fall.core.SkyCuaLatentTelemetry> = .None
+    if reply[4] == 1 && extra != 0 {
+        if msg.skycua_vision_epoch == 0 || msg.skycua_vision_epoch != scope.vision { return false }
+        let sample = skycua_read_telemetry(body[len..len+extra],width,height) ?? return false
+        if !sample.burst.is_empty() {
+            let first = sample.burst[0]
+            if text != "click ${first.x},${first.y}" { return false }
+        }
+        telemetry = .Some(move sample)
+    }
     if !skycua_fallback_ok(text,fallback,width,height) { return false }
     let field: Option<fall.core.SkyCuaAttention> = .None
     if binary != 0 { field = .Some(skycua_read_attention(body[len+extra..body.len()],width,height) ?? return false) }
@@ -978,7 +1299,7 @@ priv fn skycua_exchange(input: SkyAttentionPump, job: LocalModelJob, scope: SkyC
     } else { .Err(move text) }
     std.sync.Shared.with_mutex(p.handle.box) { mut state =>
         if state.streams.contains(job.id) && skycua_scope(state,job.id) == scope && !state.dead && !state.stopped {
-            skycua_store_slots(slots,scope,move field,move fallback)
+            skycua_store_slots(slots,scope,move field,move fallback,move telemetry)
         }
     }
     skycua_publish(p.handle,job.id,move result,(std.sys.Clock.now()-start).to_f64()/1e6,width,height)
@@ -1069,7 +1390,7 @@ priv fn skycua_attach(move worker: DuplexWorker, cap: u64, cascade: bool = false
 priv fn skycua_start_pump(move worker: DuplexWorker, cap: u64, cascade: bool = false) -> Result<SkyCuaHost,str> needs { DuplexWorkerSystem, std.sys.Threads, std.sys.Clock } {
     let (h, finished, pump) = local_model_pump(worker.fd, cap)
     let slots = skycua_slots()
-    let input = SkyAttentionPump { cascade, pid: worker.pid, kill_fn: sys_sym("kill"), pump, slots: SkyCuaSlots { attention: slots.attention.share(), fallback: slots.fallback.share() } }
+    let input = SkyAttentionPump { cascade, pid: worker.pid, kill_fn: sys_sym("kill"), pump, slots: SkyCuaSlots { telemetry: slots.telemetry.share(), attention: slots.attention.share(), fallback: slots.fallback.share() } }
     match std.sys.Thread.spawn(move input,{ move arg => skycua_pump(move arg) }) {
         .Ok(thread) => .Ok(SkyCuaHost { slots: move slots, owner: LocalModelChildHost { handle: move h, worker, pump: move thread, finished } }),
         .Err(err) => {

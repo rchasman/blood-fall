@@ -270,6 +270,12 @@ priv fn agent_tiles_moved_outside(before: [u8], after: [u8], mask: [bool], strid
 }
 
 priv struct SkyMotionMemory {
+    priv skycua_semantic_loop_streak: u64 = 0
+    priv last_skycua_click_point: Option<Point> = .None
+    priv last_skycua_click_focus: str = ""
+    priv last_skycua_click_vision_epoch: u64 = 0
+    priv last_skycua_click_tiles: Vec<u8> = []
+    priv last_skycua_click_chroma: Vec<u8> = []
     priv focus: str = ""
     priv history_epoch: u64 = 0
     priv vision_epoch: u64 = 0
@@ -306,10 +312,30 @@ priv fn sky_wipe_pending(mut memory: SkyMotionMemory) {
     if std.mem.take(mut memory.pending) is .Some(turn) { sky_wipe_turn(mut turn) }
 }
 
-priv fn sky_wipe_memory(mut memory: SkyMotionMemory) {
+priv fn sky_clear_anchor(mut memory: SkyMotionMemory) {
+    std.mem.volatile_zero_slice(mut memory.last_skycua_click_tiles)
+    std.mem.volatile_zero_slice(mut memory.last_skycua_click_chroma)
+    memory.last_skycua_click_tiles = []
+    memory.last_skycua_click_chroma = []
+    memory.last_skycua_click_point = .None
+    memory.last_skycua_click_focus = ""
+    memory.last_skycua_click_vision_epoch = 0
+}
+
+priv fn sky_wipe_memory(mut memory: SkyMotionMemory, steering: bool = false) {
     sky_wipe_history(mut memory.history)
     sky_wipe_pending(mut memory)
     sky_wipe_keys(mut memory)
+    if steering {
+        // A spoken correction may reuse the spatial anchor, never the old task,
+        // action history, failed regions or semantic evidence.
+        memory.ior = []
+        memory.click = .None
+        memory.receipt_ms = 0
+        memory.skycua_semantic_loop_streak = 0
+        return
+    }
+    sky_clear_anchor(mut memory)
     memory = SkyMotionMemory {}
 }
 
@@ -327,6 +353,7 @@ priv fn sky_motion_scope(mut memory: SkyMotionMemory, step: Step) -> bool needs 
             memory.vision_epoch = step.vision_epoch
         }
         if memory.mapper != .Some(frame.mapper()) {
+            sky_clear_anchor(mut memory)
             memory.ior = []
             sky_wipe_keys(mut memory)
             memory.click = .None
@@ -343,6 +370,15 @@ priv fn sky_motion_record(mut memory: SkyMotionMemory, step: Step, action: Actio
     if !sky_motion_scope(mut memory, step) { return }
     sky_wipe_pending(mut memory)
     let .Some(f) = step.frame else { return }
+    sky_clear_anchor(mut memory)
+    if step.event.model == "skycua" && step.sky_click_confirmed && !step.sky_fallback && !step.sky_burst_followup &&
+        action is .Click(.Point(p)) && step.sky_raw_click == .Some(p) && sky_complete_tiles(f) {
+        memory.last_skycua_click_point = .Some(p)
+        memory.last_skycua_click_focus = memory.focus.clone()
+        memory.last_skycua_click_vision_epoch = step.vision_epoch
+        memory.last_skycua_click_tiles = f.tiles.clone()
+        memory.last_skycua_click_chroma = f.chroma_tiles.clone()
+    }
     let command = sky_action_key(action)
     if !sky_prompt_safe(command) { sky_wipe_text(move command); return }
     memory.pending = .Some(SkyCuaMessageTurn { jpeg: f.jpeg.clone(), action: move command, receipt: .None })
@@ -1045,6 +1081,10 @@ priv fn sky_handle_box(id: u64, rect: Rect, frame: Frame) -> Option<SkyCuaHandle
     .Some(SkyCuaHandleBox { id, x0: rect.x.to_f32(), y0: rect.y.to_f32(), x1: x1.to_f32(), y1: y1.to_f32() })
 }
 
+priv fn SkyCuaHandleBox.contains_pixel(b: SkyCuaHandleBox, p: Point) -> bool {
+    p.x >= b.x0.to_f64() && p.x < b.x1.to_f64() && p.y >= b.y0.to_f64() && p.y < b.y1.to_f64()
+}
+
 priv enum SkyCuaRefine { Bound(Action), Unbound, Stale }
 
 priv fn sky_atomic_control(el: Element) -> bool {
@@ -1083,16 +1123,132 @@ priv fn sky_refine_click(run: RunState, mut step: Step, attention: Option<SkyCua
         }
     }
     if boxes.is_empty() { return .Unbound }
-    let .Some(binding) = skycua_bind_handle(field.patch_probs, field.top_patch, field.offset_probs, p.x.to_f32(), p.y.to_f32(),
-        grid.rows, grid.cols, grid.width, grid.height, boxes) else { return .Unbound }
-    let .Some(shown) = step.objects_snap else { return .Bound(.Click(.Element(binding.handle_id))) }
-    let .Some(delay) = latency_expected(run.scene.latency) else { return .Unbound }
-    let scale = obj_scale(shown, mapper)
+    // AX controls still require containment at the proposed point. Only tracked
+    // sprites may move the aim to a different box using signed attention.
+    let aim = p
+    let handle_id = if step.objects_snap.is_some() && !field.distractor_probs.is_empty() {
+        let sprites = [SkyCuaBox { id: b.id, x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1 } for b in boxes]
+        let .Some(id) = skycua_bind_handle_contrast(field, sprites) else {
+            for b in boxes {
+                if b.contains_pixel(p) && (sky_distractor_mass(field, b) ?? 1.0f32) >= 0.25 { return .Stale }
+            }
+            return .Unbound
+        }
+        for b in boxes {
+            if b.id == id && !b.contains_pixel(p) {
+                aim = Point { x: (b.x0+b.x1).to_f64()/2.0, y: (b.y0+b.y1).to_f64()/2.0 }
+            }
+        }
+        id
+    } else {
+        let .Some(binding) = skycua_bind_handle(field.patch_probs, field.top_patch, field.offset_probs, p.x.to_f32(), p.y.to_f32(),
+            grid.rows, grid.cols, grid.width, grid.height, boxes) else { return .Unbound }
+        binding.handle_id
+    }
+    let .Some(shown) = step.objects_snap else { return .Bound(.Click(.Element(handle_id))) }
+    let redirected = aim != p
     for o in shown.objects {
-        if o.id != binding.handle_id || o.kind != .Moving || (o.vx == 0.0 && o.vy == 0.0) { continue }
-        let (x, y) = skycua_lead_point(p.x.to_u64(), p.y.to_u64(), o.vx * scale.x, o.vy * scale.y, delay, grid.width, grid.height)
+        if o.id != handle_id { continue }
+        if o.kind == .Still && redirected {
+            step.sky_binding = .Some((o.id, now))
+            return .Bound(.Click(.Point(aim)))
+        }
+        if o.kind != .Moving || !o.vx.is_finite() || !o.vy.is_finite() || (o.vx == 0.0 && o.vy == 0.0) { break }
+        let .Some(delay) = latency_expected(run.scene.latency) else { break }
+        let scale = obj_scale(shown, mapper)
+        let (x, y) = skycua_lead_point(aim.x.to_u64(), aim.y.to_u64(), o.vx * scale.x, o.vy * scale.y, delay, grid.width, grid.height)
         step.sky_binding = .Some((o.id, now))
         return .Bound(.Click(.Point(Point { x: x.to_f64(), y: y.to_f64() })))
     }
-    .Unbound
+    if redirected { .Stale } else { .Unbound }
+}
+
+priv fn sky_repoint_route(route: TurnRoute, canvas: bool, turn: TurnState, config: AgentConfig) -> bool {
+    if route == .Planner || local_model_parse(config.fast_model) == .Some(.Omni) { return false }
+    let selected = if route_is_motion(route) && !bypass_local_motion(turn, config) { config.motion_model }
+        else if route == .Fast && canvas && !config.canvas_model.is_empty() { config.canvas_model } else { config.fast_model }
+    local_model_parse(selected) == .Some(.SkyCua)
+}
+
+priv fn sky_live_scope(run: RunState, step: Step) -> bool needs { Desktop, AgentExecutor, Ui, Clock } {
+    let .Some(live) = Desktop.focused_context() else { return false }
+    agent_target_surface(step.snap, live) && prompt_focus_key(live) == prompt_focus_key(step.snap) &&
+        sky_epochs_match(step) && !agent_cancelled(run.auth.epochs) && !agent_expired(run) && !run.auth.safety_stop &&
+        !run.delegate.active && run.standing.is_none()
+}
+
+priv fn sky_repoint_action(run: RunState, step: Step, dir: SkyCuaRepointDir) -> Option<Action> needs { Desktop, AgentExecutor, Ui, Clock, Model } {
+    let memory = run.scene.sky
+    let frame = step.frame?
+    let original = memory.last_skycua_click_point?
+    if memory.last_skycua_click_focus != prompt_focus_key(step.snap) || memory.last_skycua_click_vision_epoch != step.vision_epoch ||
+        memory.history_epoch != step.history_epoch || memory.mapper != .Some(frame.mapper()) || !agent_canvas_frame_ok(frame) ||
+        frame.captured_ms < step.observation_start_ms || !sky_complete_tiles(frame) || Desktop.ax_change_count() != step.sky_ax ||
+        has_frame_change(memory.last_skycua_click_tiles, frame.tiles, 0, TILE_CHANGE_LEVEL, 1) ||
+        has_frame_change(memory.last_skycua_click_chroma, frame.chroma_tiles, 0, TILE_CHANGE_LEVEL, 1) || !sky_live_scope(run, step) { return .None }
+    let dsl = Model.repoint_skycua(dir)?
+    if !skycua_valid_command(dsl, frame.width.to_u64(), frame.height.to_u64()) { return .None }
+    let action = parse_dsl_line(dsl)?
+    let .Click(.Point(next)) = action else { return .None }
+    let mapper = frame.mapper()
+    if Desktop.hit_test(mapper.picture_to_screen(original)) is .Some(old) &&
+        Desktop.hit_test(mapper.picture_to_screen(next)) is .Some(hit) && old.id == hit.id { return .None }
+    .Some(move action)
+}
+
+priv fn sky_auto_point(snap: Snapshot, frame: Frame, action: Action) -> bool needs { Desktop } {
+    let .Click(.Point(pic)) = action else { return false }
+    let .Some(target) = gate_point(frame.mapper().picture_to_screen(pic), snap, true) else { return false }
+    if target.snapped { return false }
+    classify_action(action, .Some(snap.clone()), .None, target.el, .None, .Agent) == .Auto
+}
+
+// Compare each target against the original image, not the prior recapture. A
+// sequence of small changes must not accumulate into a different target.
+priv fn sky_burst_frame(step: Step, config: AgentConfig, baseline: [u8], chroma: [u8], pt: SkyCuaBurstPoint, started: u64) -> Option<(Snapshot, Frame, u64)> needs { Desktop } {
+    let .Some(source) = step.frame else { return .None }
+    if started <= step.last_act_ms || pt.x >= source.width.to_u64() || pt.y >= source.height.to_u64() ||
+        !pt.mass.is_finite() || pt.mass <= 0.0 || pt.mass > 1.0 || !pt.spatial_entropy.is_finite() || pt.spatial_entropy < 0.0 || pt.spatial_entropy > 1.0 { return .None }
+    let revision = Desktop.ax_change_count()
+    let snap = Desktop.capture_snapshot(config.ax_max_elements, 100) ?? return .None
+    if !agent_target_surface(step.snap, snap) || prompt_focus_key(snap) != prompt_focus_key(step.snap) || !sky_epochs_match(step) { return .None }
+    let fresh = agent_capture_frame(step.route, config, false) ?? return .None
+    if !agent_canvas_frame_ok(fresh) || fresh.captured_ms < started || fresh.mapper() != source.mapper() ||
+        !sky_complete_tiles(fresh) || Desktop.ax_change_count() != revision { return .None }
+    let col = pt.x*16/fresh.width.to_u64()
+    let row = pt.y*16/fresh.height.to_u64()
+    for r in (row-std.num.min(row,1))..=std.num.min(row+1,15) {
+        let start = r*16 + col-std.num.min(col,1)
+        let end = r*16 + std.num.min(col+2,16)
+        if agent_tiles_moved(baseline[start..end], fresh.tiles[start..end]) ||
+            agent_tiles_moved(chroma[2*start..2*end], fresh.chroma_tiles[2*start..2*end]) { return .None }
+    }
+    fresh.motion_luma = .None
+    .Some((move snap, move fresh, revision))
+}
+
+priv fn sky_complete_tiles(f: Frame) -> bool {
+    f.tiles.len() == 256 && f.chroma_tiles.len() == 512
+}
+
+// Evaluate the shown field and tracker before follow-up captures replace them.
+priv fn sky_burst_clear(step: Step, frame: Frame, attention: Option<SkyCuaAttention>, pt: SkyCuaBurstPoint) -> bool {
+    if pt.x >= frame.width.to_u64() || pt.y >= frame.height.to_u64() { return false }
+    if attention is .Some(field) && !field.distractor_probs.is_empty() {
+        let g = field.grid
+        let n = field.distractor_probs.len()
+        if g.cols == 0 || g.rows == 0 || g.width != frame.width.to_u64() || g.height != frame.height.to_u64() ||
+            n%g.cols != 0 || n/g.cols != g.rows { return false }
+        let j = (pt.y*g.rows/g.height)*g.cols + pt.x*g.cols/g.width
+        let mass = field.distractor_probs[j]
+        if !mass.is_finite() || mass < 0.0 || mass >= 0.15f32 { return false }
+    }
+    if step.objects_snap is .Some(shown) {
+        for (id, rect) in objects_overlay_boxes(shown, frame.mapper()) {
+            if pt.x.to_f64() < rect.x-24.0 || pt.x.to_f64() > rect.x+rect.width+24.0 ||
+                pt.y.to_f64() < rect.y-24.0 || pt.y.to_f64() > rect.y+rect.height+24.0 { continue }
+            for o in shown.objects { if o.id == id && o.kind == .Moving { return false } }
+        }
+    }
+    true
 }
