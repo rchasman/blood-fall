@@ -87,3 +87,122 @@ priv fn eval_run(args: Vec<str>, opts: EvalOptions, cases: Vec<fall.sim.Case>, p
     std.sys.Stdio.write_out("$table\nReceipt: $path\n")?
     code
 }
+
+// Schedule rows use stable string arm identifiers.
+@derive(std.Json)
+priv struct AbScheduleJson {
+    priv block_index: u64
+    priv order_index: u64
+    priv position_in_block: u64
+    priv task: str
+    priv seed: u64
+    priv arm: str
+    priv warmup: bool
+}
+
+priv fn ab_options(args: Vec<str>) -> Result<Map<str, str>, str> {
+    if args.len() < 2 || (args[1] != "plan" && args[1] != "report") { return .Err("expected ab plan or ab report") }
+    let plan = args[1] == "plan"
+    let allowed: Vec<str> = if plan {
+        ["--tasks", "--seeds", "--warmup", "--commit", "--binary-hash", "--tasks-hash", "--config-hash", "--time-cap-ms",
+            "--expected-models", "--bootstrap", "--rng-seed", "--allow-shadow", "--out"]
+    } else { ["--manifest", "--records", "--allow-partial", "--out"] }
+    let options = Map.new<str, str>()
+    let i = 2u64
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        if !allowed.contains(flag) || options.contains(flag) { return .Err("unknown or duplicate option: $flag") }
+        if flag == "--allow-shadow" || flag == "--allow-partial" { options.insert(flag.clone(), "true"); continue }
+        if i == args.len() || args[i].trim().is_empty() || args[i].starts_with("--") { return .Err("missing value for $flag") }
+        options.insert(flag.clone(), args[i].clone())
+        i += 1
+    }
+    .Ok(move options)
+}
+
+priv fn ab_plan(options: Map<str, str>) -> Result<str, str> needs { std.sys.Fs } {
+    let out = options.get("--out") ?? return .Err("ab plan requires --out DIR")
+    let tasks = options.get("--tasks") ?? return .Err("ab plan requires --tasks")
+    let commit = options.get("--commit") ?? return .Err("ab plan requires --commit")
+    let seeds = options.get("--seeds") ?? "1,2,3"
+    let warmup = options.get("--warmup") ?? "warmup"
+    let cap = std.num.parse_u64(options.get("--time-cap-ms") ?? "60000") ?? return .Err("invalid --time-cap-ms")
+    let headline = !options.contains("--allow-shadow")
+    let m = fall.sim.AbManifest { commit: commit.clone(), binary_hash: options.get("--binary-hash") ?? "unhashed",
+        tasks_hash: options.get("--tasks-hash") ?? "unhashed", config_hash: options.get("--config-hash") ?? "unhashed",
+        time_cap_ms: cap, glancer_off: headline, fence_shadow_off: headline, tasks: [], seeds: [] }
+    for task in tasks.split(",") { m.tasks.push(task.trim()) }
+    for seed in seeds.split(",") { m.seeds.push(std.num.parse_u64(seed.trim()) ?? return .Err("invalid --seeds")) }
+    if (try options.get("--expected-models")) is .Ok(models) {
+        for model in models.split(",") {
+            if model.trim().is_empty() { return .Err("--expected-models requires three nonempty model IDs") }
+            m.expected_models.push(model.trim())
+        }
+    }
+    if (try options.get("--bootstrap")) is .Ok(iters) {
+        m.bootstrap_iters = std.num.parse_u64(iters) ?? return .Err("invalid --bootstrap")
+    }
+    if (try options.get("--rng-seed")) is .Ok(seed) {
+        m.rng_seed = std.num.parse_u64(seed) ?? return .Err("invalid --rng-seed")
+    }
+    if fall.sim.ab_validate_manifest(m, headline) is .Err(reason) { return .Err(reason.clone()) }
+    m.manifest_hash = fall.sim.ab_compute_manifest_hash(m)
+    let schedule = fall.sim.ab_build_schedule(m.tasks, m.seeds, warmup.trim())
+    if schedule.is_empty() { return .Err("--warmup must be outside --tasks") }
+    let lines = ""
+    for e in schedule {
+        let row = AbScheduleJson { block_index: e.block_index, order_index: e.order_index, position_in_block: e.position_in_block,
+            task: e.task.clone(), seed: e.seed, arm: fall.sim.ab_arm_name(e.arm), warmup: e.warmup }
+        lines.push("${std.json.encode(row)}\n")
+    }
+    std.sys.Fs.make_dir_all(out) ?? return .Err("cannot create $out")
+    write_eval_receipt("$out/manifest.json", "${std.json.encode(m)}\n") ?? return .Err("cannot create $out/manifest.json")
+    if (try write_eval_receipt("$out/schedule.jsonl", lines)) is .Err(_) {
+        std.sys.Fs.remove("$out/manifest.json") ?? return .Err("cannot create schedule or remove incomplete $out/manifest.json")
+        return .Err("cannot create $out/schedule.jsonl")
+    }
+    let kind = if headline { "headline" } else { "shadow" }
+    .Ok("A/B $kind plan: 3 warmups, ${schedule.len() - 3} scored episodes in $out\n")
+}
+
+priv fn ab_report(options: Map<str, str>) -> Result<str, str> needs { std.sys.Fs } {
+    let manifest_path = options.get("--manifest") ?? return .Err("ab report requires --manifest")
+    let records_path = options.get("--records") ?? return .Err("ab report requires --records")
+    let source = std.sys.Fs.read_text(manifest_path) ?? return .Err("cannot read $manifest_path")
+    let m = std.json.decode<fall.sim.AbManifest>(source) ?? return .Err("invalid manifest JSON")
+    let partial = options.contains("--allow-partial")
+    let headline = m.glancer_off && m.fence_shadow_off && !partial
+    let jsonl = std.sys.Fs.read_text(records_path) ?? return .Err("cannot read $records_path")
+    let rows: Vec<fall.sim.AbEpisodeRecord> = []
+    let number = 0u64
+    for line in jsonl.lines() {
+        number += 1
+        if line.trim().is_empty() { continue }
+        let .Ok(r) = fall.sim.ab_record_from_json(line) else { return .Err("invalid episode at $records_path:$number") }
+        rows.push(move r)
+    }
+    // Checked analysis recomputes the frozen hash before scoring any row.
+    let report = match fall.sim.ab_analyze_checked(m, rows, headline, partial) {
+        .Ok(r) => move r,
+        .Err(reason) => return .Err(reason.clone()),
+    }
+    let text = if m.glancer_off && m.fence_shadow_off { "" } else { "**Shadow instrumentation enabled. Not a headline A/B.**\n\n" }
+    text.push(fall.sim.ab_render_markdown(report))
+    if (try options.get("--out")) is .Ok(path) {
+        write_eval_receipt(path, text) ?? return .Err("cannot create $path")
+    }
+    .Ok(move text)
+}
+
+fn ab_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let options = match ab_options(args) {
+        .Ok(o) => move o,
+        .Err(reason) => { std.sys.Stdio.eprintln("[error] $reason"); return 2 },
+    }
+    let result = if args[1] == "plan" { ab_plan(options) } else { ab_report(options) }
+    match result {
+        .Ok(text) => { std.sys.Stdio.write_out(text) ?? return 1; 0 },
+        .Err(reason) => { std.sys.Stdio.eprintln("[error] $reason"); 2 },
+    }
+}
