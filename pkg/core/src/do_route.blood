@@ -19,7 +19,12 @@ priv struct DoRoute {
     priv pending_spawns: Vec<DoSpawn> = []
     priv epoch: u64
     priv background: u32
-    priv actor_rgb: u32
+    priv actor_proto: VisualObject
+    priv known_next_id: u64 = 0
+    priv provisional: bool = false
+    priv rebinds_used: u64 = 0
+    priv missing_actor_since: Option<u64> = .None
+    priv loss_summary: str = ""
     priv pitch: f64 = 0.0
     priv steps: Vec<f64> = []
     priv tip: Point
@@ -112,7 +117,7 @@ priv fn do_floor_component(t: ObjectTracker, s: DoRoute) -> Vec<bool> needs {} {
             let j = if d == 0 { i - cols } else if d == 1 { i + cols } else if d == 2 { i - 1 } else { i + 1 }
             if seen[j] { continue }
             let c = t.last_rgb[j]
-            if obj_delta(c, s.background) > 24 && (obj_delta(c, s.actor_rgb) > 24 ||
+            if obj_delta(c, s.background) > 24 && (obj_delta(c, s.actor_proto.rgb) > 24 ||
                 obj_distance((j % cols).to_f64() - s.tip.x, (j / cols).to_f64() - s.tip.y) > radius * radius) { continue }
             seen[j] = true
             q.push(j)
@@ -147,7 +152,7 @@ priv fn do_baseline(mut s: DoRoute, t: ObjectTracker) {
 }
 
 priv fn do_new_appearance(s: DoRoute, o: VisualObject) -> bool {
-    if o.area < 4 || obj_connected(o.rgb, s.actor_rgb) || o.w > 3.0 * s.pitch ||
+    if o.area < 4 || obj_connected(o.rgb, s.actor_proto.rgb) || o.w > 3.0 * s.pitch ||
         o.h > 3.0 * s.pitch || obj_delta(o.rgb, s.background) <= 24 { return false }
     for prior in s.prior_objects {
         if prior.id == o.id { return false }
@@ -233,9 +238,62 @@ priv fn do_rebind(t: ObjectTracker, proto: VisualObject, now: u64, exclude: u64,
     .Ok(move live)
 }
 
+priv fn do_strict_actor(o: VisualObject, proto: VisualObject) -> bool needs {} {
+    obj_delta(o.rgb, proto.rgb) <= 24 && o.area.to_f64() >= proto.area.to_f64() * 0.25 && o.area.to_f64() <= proto.area.to_f64() * 4.0
+}
+
+priv fn do_recent_mover(o: VisualObject, now: u64) -> bool needs {} {
+    o.kind == .Moving && o.moved_ms > 0 && now >= o.moved_ms && now - o.moved_ms <= 450
+}
+
+priv fn do_known(prior: Vec<VisualObject>, id: u64) -> bool needs {} {
+    for o in prior { if o.id == id { return true } }
+    false
+}
+
+// Count loose rivals before applying motion, distance or size constraints.
+priv fn do_actor_candidates(t: ObjectTracker, proto: VisualObject, prior: Vec<VisualObject>, tip: Point, now: u64) -> (u64, Option<VisualObject>, f64) needs {} {
+    let count = 0u64
+    let nearest: Option<VisualObject> = .None
+    let distance = 1.0e30
+    for tr in t.tracks {
+        let o = tr.obj
+        if o.last_seen_ms != t.prev_ms || now < o.verified_ms || now - o.verified_ms > 150 || obj_delta(o.rgb, proto.rgb) > 45 { continue }
+        if o.kind != .Moving && do_known(prior, o.id) { continue }
+        count += 1
+        let d = obj_distance(o.x - tip.x, o.y - tip.y)
+        if d < distance { distance = d; nearest = .Some(o.clone()) }
+    }
+    (count, move nearest, distance)
+}
+
+priv fn do_actor_rival(prior: Vec<VisualObject>, proto: VisualObject) -> bool needs {} {
+    for o in prior {
+        if o.id != proto.id && o.kind == .Moving && obj_delta(o.rgb, proto.rgb) <= 45 { return true }
+    }
+    false
+}
+
+priv fn do_long_actor(t: ObjectTracker, shown: ObjectSnapshot, proto: VisualObject, now: u64, gap: u64) -> Result<VisualObject, str> needs {} {
+    if do_actor_rival(shown.objects, proto) { return .Err("me_lost:rival:gap=${gap}ms") }
+    let (count, candidate, _) = do_actor_candidates(t, proto, shown.objects, Point { x: proto.x, y: proto.y }, now)
+    if count > 1 { return .Err("me_lost:ambiguous:gap=${gap}ms") }
+    let .Some(o) = move candidate else { return .Err("me_lost:pending:gap=${gap}ms") }
+    let fresh = if shown.next_id > 0 { o.id >= shown.next_id } else { !do_known(shown.objects, o.id) }
+    if !fresh { return .Err("me_lost:mismatch:gap=${gap}ms") }
+    if !do_recent_mover(o, now) { return .Err("me_lost:pending:gap=${gap}ms") }
+    if !do_strict_actor(o, proto) { return .Err("me_lost:mismatch:gap=${gap}ms") }
+    .Ok(move o)
+}
+
 priv fn do_bind_actor(t: ObjectTracker, shown: ObjectSnapshot, id: u64, now: u64) -> Result<VisualObject, str> needs {} {
+    if t.epoch != shown.epoch || t.cut_recovering || t.view != shown.view { return .Err("scene_cut") }
     let proto = do_shown(shown, id) ?? return .Err("me_lost:no_shown")
+    let gap = now - std.num.min(now, shown.captured_ms)
+    if gap > 2500 && proto.kind != .Moving { return .Err("me_lost:mismatch:gap=${gap}ms") }
     if do_current(t, id, now) is .Some(me) { return .Ok(me.clone()) }
+    if gap > 10000 { return .Err("me_lost:far:gap=${gap}ms") }
+    if gap > 2500 { return do_long_actor(t, shown, proto, now, gap) }
     let reason = match move do_rebind(t, proto, now, id, true, shown) {
         .Ok(me) => return .Ok(move me),
         .Err(detail) => detail,
@@ -243,9 +301,7 @@ priv fn do_bind_actor(t: ObjectTracker, shown: ObjectSnapshot, id: u64, now: u64
     let stale = false
     let count = 0u64
     let candidate: Option<VisualObject> = .None
-    let gap = now - std.num.min(now, shown.captured_ms)
-    let wide = proto.kind == .Moving && t.epoch == shown.epoch && t.view == shown.view && !t.cut_recovering &&
-        now >= shown.captured_ms && (shown.captured_ms == 0 || gap <= 2500)
+    let wide = proto.kind == .Moving && now >= shown.captured_ms
     for tr in t.tracks {
         let o = tr.obj
         if o.id == id { stale = true; continue }
@@ -266,17 +322,21 @@ priv fn do_bind_actor(t: ObjectTracker, shown: ObjectSnapshot, id: u64, now: u64
     .Err("me_lost:$prefix$reason:gap=${gap}ms")
 }
 
-priv fn do_bind(spec: DoRouteSpec, t: ObjectTracker, shown: ObjectSnapshot, mapper: CoordinateMapper, now: u64, detailed: bool = false) -> Result<DoRoute, str> needs {} {
-    if t.epoch != shown.epoch || t.cut_recovering || t.view != shown.view { return .Err("scene_cut") }
-    let me = match move do_bind_actor(t, shown, spec.me, now) {
-        .Ok(o) => o,
-        .Err(reason) => return .Err(if detailed { move reason } else { "me_lost" }),
+priv fn do_bind(spec: DoRouteSpec, t: ObjectTracker, shown: ObjectSnapshot, mapper: CoordinateMapper, now: u64) -> Result<DoRoute, str> needs {} {
+    match move do_bind_detailed(spec, t, shown, mapper, now) {
+        .Ok(s) => .Ok(move s),
+        .Err(reason) => .Err(if reason.starts_with("me_lost:") { "me_lost" } else { move reason }),
     }
+}
+
+priv fn do_bind_detailed(spec: DoRouteSpec, t: ObjectTracker, shown: ObjectSnapshot, mapper: CoordinateMapper, now: u64) -> Result<DoRoute, str> needs {} {
+    let me = do_bind_actor(t, shown, spec.me, now)?
+    let provisional = me.id != spec.me && now - std.num.min(now, shown.captured_ms) > 2500
     let background = do_ring(t, me) ?? return .Err("no_surface")
     let tip = if me.has_head { Point { x: me.head_x, y: me.head_y } } else { Point { x: me.x, y: me.y } }
     // The binding capture may combine many moves from model inference. It
     // establishes identity only, never heading, cell size, or a turn.
-    let s = DoRoute { epoch: t.epoch, background, actor_rgb: me.rgb, me_id: me.id, tip, goal: tip, me_seen: now,
+    let s = DoRoute { epoch: t.epoch, background, actor_proto: me.clone(), known_next_id: t.next_id, provisional, me_id: me.id, tip, goal: tip, me_seen: now,
         goal_progress_ms: now, last_capture: .Some(t.prev_ms) }
     match spec.target {
         .Picture(p) => s.goal = do_grid_point(t, mapper, p)?,
@@ -348,7 +408,7 @@ priv fn do_board(t: ObjectTracker, s: DoRoute, origin: Point) -> DoBoard needs {
     let goal_rgb = if s.prototype is .Some(p) { p.rgb } else { 0u32 }
     let goal_rx = if s.prototype is .Some(p) { std.num.max(0.5 * s.pitch, p.w * 0.5) } else { 0.5 * s.pitch }
     let goal_ry = if s.prototype is .Some(p) { std.num.max(0.5 * s.pitch, p.h * 0.5) } else { 0.5 * s.pitch }
-    DoBoard { origin, pitch: s.pitch, bg: s.background, me_rgb: s.actor_rgb, goal_rgb, goal_pt: s.goal, goal_rx, goal_ry, cols, start, goal, mask }
+    DoBoard { origin, pitch: s.pitch, bg: s.background, me_rgb: s.actor_proto.rgb, goal_rgb, goal_pt: s.goal, goal_rx, goal_ry, cols, start, goal, mask }
 }
 
 priv fn do_is_goal(b: DoBoard, j: u64, dest: Point) -> bool needs {} {
@@ -548,7 +608,7 @@ priv fn do_lead(t: ObjectTracker, s: DoRoute, now: u64) -> Point needs {} {
     let origin = s.tip
     for _ in 0..n {
         let next = Point { x: origin.x + dx, y: origin.y + dy }
-        if !do_open(t, next, s.pitch, s.background) || !do_edge(t, origin, next, s.background, s.actor_rgb, 0, origin == s.tip, false) { break }
+        if !do_open(t, next, s.pitch, s.background) || !do_edge(t, origin, next, s.background, s.actor_proto.rgb, 0, origin == s.tip, false) { break }
         origin = next
     }
     origin
@@ -558,11 +618,59 @@ priv fn do_capture_gap(s: DoRoute, t: ObjectTracker) -> bool {
     s.last_capture is .Some(c) && t.prev_ms > c && t.prev_ms - c > 250
 }
 
+priv fn do_actor_seen(mut s: DoRoute, t: ObjectTracker, me: VisualObject, now: u64) needs {} {
+    s.actor_proto = me.clone()
+    s.known_next_id = t.next_id
+    s.me_seen = now
+    s.missing_actor_since = .None
+}
+
+// Freeze the last live ID watermark while missing. A newborn may need several
+// captures to establish motion before it is safe to accept a distant respawn.
+priv fn do_missing_actor(mut s: DoRoute, t: ObjectTracker, now: u64) -> DoDecision needs {} {
+    let since = s.missing_actor_since ?? s.me_seen
+    s.missing_actor_since = .Some(since)
+    let elapsed = now - std.num.min(now, since)
+    let (count, candidate, distance) = do_actor_candidates(t, s.actor_proto, s.prior_objects, s.tip, now)
+    let pitch = std.num.max(s.pitch, 3.0)
+    if elapsed > 1200 {
+        let nearest = if candidate.is_some() { distance.sqrt() / pitch } else { -1.0 }
+        let ratio = if candidate is .Some(o) { o.area.to_f64() / std.num.max(1.0, s.actor_proto.area.to_f64()) } else { -1.0 }
+        s.loss_summary = "same_color_count=$count nearest_pitches=$nearest area_ratio=$ratio tip=${s.tip.x},${s.tip.y}"
+        return .Stop("me_lost")
+    }
+    if s.rebinds_used >= 2 || count != 1 { return .Idle }
+    let .Some(o) = move candidate else { return .Idle }
+    if !do_strict_actor(o, s.actor_proto) || o.id == s.goal_id { return .Idle }
+    let radius = pitch * (2.0 + elapsed.to_f64() / std.num.max(s.step_ms, 80.0))
+    if distance <= radius * radius {
+        s.rebase = true
+    } else {
+        if elapsed < 150 || o.id < s.known_next_id || do_known(s.prior_objects, o.id) || !do_recent_mover(o, now) { return .Idle }
+        if do_actor_rival(s.prior_objects, s.actor_proto) { return .Idle }
+        s.rebase = false
+        s.armed = false
+        s.head_capture = .None
+        s.steps.clear()
+        s.best = 1.0e30
+        s.goal_progress_ms = now
+        s.provisional = true
+    }
+    s.me_id = o.id
+    s.rebinds_used += 1
+    s.pending = DO_IDLE
+    s.pending_steps = 0
+    s.heading = DO_IDLE
+    s.tip = if o.has_head { Point { x: o.head_x, y: o.head_y } } else { Point { x: o.x, y: o.y } }
+    s.last_capture = .Some(t.prev_ms)
+    do_actor_seen(mut s, t, o, now)
+    .Idle
+}
+
 priv fn do_tick(mut s: DoRoute, spec: DoRouteSpec, t: ObjectTracker, now: u64, standing: bool = false, seeking: bool = false) -> DoDecision needs {} {
     if t.epoch != s.epoch || t.cut_recovering { return .Stop("scene_cut") }
     if standing && do_capture_gap(s, t) {
         s.rebase = true
-        s.me_seen = now
         if s.missing_since.is_some() { s.missing_since = .Some(now) }
         s.pending = DO_IDLE
         s.pending_steps = 0
@@ -571,11 +679,8 @@ priv fn do_tick(mut s: DoRoute, spec: DoRouteSpec, t: ObjectTracker, now: u64, s
     }
     if !standing && now - s.goal_progress_ms > 5000 { return .Stop("no_progress") }
     if !seeking && s.missing_since is .Some(since) && now - since > 400 { return .Stop("target_lost") }
-    let .Some(me) = do_current(t, s.me_id, now) else {
-        if now - s.me_seen > 300 { return .Stop("me_lost") }
-        return .Idle
-    }
-    s.me_seen = now
+    let .Some(me) = do_current(t, s.me_id, now) else { return do_missing_actor(mut s, t, now) }
+    do_actor_seen(mut s, t, me, now)
     if s.rebase {
         s.tip = if me.has_head { Point { x: me.head_x, y: me.head_y } } else { Point { x: me.x, y: me.y } }
         s.heading = DO_IDLE
@@ -616,7 +721,7 @@ priv fn do_tick(mut s: DoRoute, spec: DoRouteSpec, t: ObjectTracker, now: u64, s
         if s.missing_since.is_none() && (s.completed == before || s.goal_id != 0) { do_baseline(mut s, t) }
     }
     if !s.armed { return .Idle }
-    if s.ineffective >= 4 { return .Stop("keys_no_effect") }
+    if s.ineffective >= (if s.provisional { 2u64 } else { 4u64 }) { return .Stop("keys_no_effect") }
     if !standing && s.completed >= spec.times { return .Done("reached ${s.completed}/${spec.times}") }
     if standing && s.completed > before { s.missing_since = .Some(now) }
     let distance = obj_distance(s.goal.x - s.tip.x, s.goal.y - s.tip.y)
@@ -634,7 +739,7 @@ priv fn do_tick(mut s: DoRoute, spec: DoRouteSpec, t: ObjectTracker, now: u64, s
         let turn_now = Point { x: s.tip.x + step_dx, y: s.tip.y + step_dy }
         let goal_rgb = if s.prototype is .Some(p) { p.rgb } else { 0u32 }
         let turn_open = do_open(t, turn_now, s.pitch, s.background) &&
-            do_edge(t, s.tip, turn_now, s.background, s.actor_rgb, goal_rgb, true, false)
+            do_edge(t, s.tip, turn_now, s.background, s.actor_proto.rgb, goal_rgb, true, false)
         if !turn_open { return .Idle }
     }
     .Turn(dir)
