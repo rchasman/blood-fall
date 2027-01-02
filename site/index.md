@@ -10,6 +10,26 @@ Use local speech recognition and an on-device planner for offline work after set
 
 ## Install & MCP
 
+### Download the macOS app
+
+1. [Download the signed macOS app](https://blood-fall.vercel.app/download) for Apple Silicon Macs running macOS 15 or later. You can also get `BloodFall-arm64.dmg` from [GitHub Releases](https://github.com/rchasman/blood-fall/releases/latest).
+2. Open the disk image, drag `BloodFall.app` to **Applications**, then open it from there.
+3. In **System Settings > Privacy & Security**, grant **Accessibility** and **Screen Recording**. For voice, allow **Microphone** and, if prompted, **Speech Recognition**.
+4. Click the BloodFall menu bar icon and choose **Voice Models…** to download a local voice model (Standard, Lite or Tiny).
+5. Choose **Brain > Configure Brain…** to set up a provider. Press **⌘⇧Space** to speak or type.
+
+### Install with Homebrew
+
+The Homebrew cask installs both `BloodFall.app` and the `blood-fall` CLI.
+
+```sh
+brew install --cask rchasman/tap/bloodfall
+```
+
+Open `BloodFall.app` and follow steps 3 to 5 above.
+
+### Build from source
+
 On an Apple Silicon Mac running macOS 15 or later, install Xcode Command Line Tools and Blood first.
 
 ```sh
@@ -21,6 +41,8 @@ open ~/Applications/BloodFall.app
 ```
 
 Grant Accessibility and Screen Recording in System Settings. Voice also needs Microphone and may require Speech Recognition. Press **⌘⇧Space** to speak or type.
+
+### MCP
 
 Run `blood-fall connect all --dry-run` to preview client changes. Run `blood-fall connect all` to register Bloodfall with detected MCP clients, then restart those clients. For manual setup, configure the client to launch `blood-fall mcp` over local stdio. There is no public MCP endpoint.
 

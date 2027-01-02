@@ -623,6 +623,7 @@ function initPage(messages = {}) {
     [/\b(?:code ?mode|race|sandbox)\b/, '#race', 'Running CodeMode race', '24 files. Zero clicks.'],
     [/\b(?:pure ?blood)\b/, '#pure .pure-stats', 'Showing 100% PureBlood proof', 'Zero C, Obj-C, Swift, or Python.', null],
     [/\b(?:splash|explode|splatter|poke|triple click|(?:click|hit|tap|smack|smash|press|pop|burst|slap|shoot) (?:the )?(?:blood|logo|drop(?:let)?|emblem|orb|blob|it))\b/, '#poke', 'Splattering the hero', 'Mind the spray.', () => window.bloodfallFluid?.splash(3)],
+    [/\bdownload\b/, '.actions .clone-btn', get('.actions .clone-btn').textContent, 'macOS 15+ · Apple Silicon'],
     [/\b(?:clone|copy|install)\b/, '#close .copy', 'Copying clone command', 'One fresh clone.'],
     [/\bfavou?rite colou?r\b/, '#mic', 'Picking a color', 'Sanguine. Blood type O-.', null],
     [/\b(?:fast|benchmarks?|speed|local)\b/, '#fast .chart:not([hidden])', 'Checking benchmarks', 'Blink and you’ll miss it.', command => {
@@ -646,8 +647,8 @@ function initPage(messages = {}) {
     '#draws': 'Draw a diagram or run an offline mini-app.',
     '#voice': 'Pure-Blood Accelerate voiceprint. Blocks calls, videos, and coworkers.',
     '#codemode': 'Sandboxed JXA and shell. Zero network, zero API keys, 142 ms.',
-    '#pure': 'Zero C, Obj-C, Swift, Python, or vendored dylibs. 100% Blood 0.0.28.',
-    '.clone-btn': '100% open source MIT. Clone and run on Apple Silicon.',
+    '#pure': 'Zero C, Obj-C, Swift, Python, or vendored dylibs. 100% Blood 0.0.30.',
+    '.clone-btn': 'Download the signed 9.4 MB macOS app for Apple Silicon or clone the open-source MIT repo.',
     '.install': 'Copy the setup prompt for your agent or the git command for Terminal.',
   };
   const replies = [
@@ -656,7 +657,7 @@ function initPage(messages = {}) {
     [/\b(?:garlic|daylight|vampire)\b/, 'Keep garlic and daylight away. Strictly O-negative.'],
     [/\bblood type\b/, 'O-negative. Universal giver, runs every Mac app.'],
     [/\b(?:how big|size)\b/, '9.4 MB signed app, zero vendored dylibs. Models download separately.'],
-    [/\bwho made\b/, 'Built by Roey in 100% pure Blood 0.0.28.'],
+    [/\bwho made\b/, 'Built by Roey in 100% pure Blood 0.0.30.'],
     [/\b(?:hello|hi|hey)\b/, 'Listening. Point at anything and ask, or smash the blood.'],
   ];
   function pointAndAsk(command, asking) {

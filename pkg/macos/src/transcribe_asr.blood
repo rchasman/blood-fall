@@ -11,6 +11,7 @@ priv struct AsrRuntime {
     abort_id: u64 = 0
     wake: Option<std.sync.Sink<bool>> = .None
     worker: Option<std.sys.Thread<()>> = .None
+    startup: u64 = 0
 }
 
 priv fn asr_release(move unused: AsrRuntime) {
@@ -131,7 +132,10 @@ priv enum LocalAsrEngine { Qwen3(TranscribeAsrEngine), WhisperLite(WhisperMetalE
 
 // Both the worker and the offline probe select and open the same local implementation.
 priv fn local_asr_model() -> Option<(fall.core.AsrBackendKind, str)> needs { std.sys.Env, std.sys.Fs } {
-    let pref = fall.core.parse_asr_backend_pref(std.sys.Env.var("BLOODFALL_ASR_BACKEND") ?? "")
+    // A fresh app install can have only a Lite or Tiny pack. An explicit
+    // backend or Qwen path must still fail closed instead of switching tiers.
+    let default_backend = if std.sys.Env.var_non_empty("BLOOD_FALL_ASR_MODEL").is_some() { "qwen3" } else { "auto" }
+    let pref = fall.core.parse_asr_backend_pref(std.sys.Env.var_non_empty("BLOODFALL_ASR_BACKEND") ?? default_backend)
     let qwen_path = transcribe_asr_model_path()
     let whisper_path = whisper_lite_model_path()
     let tiny_path = tinyasr_model_path()
@@ -242,6 +246,14 @@ priv fn asr_decode(mut engine: LocalAsrEngine, mut job: fall.core.AsrJob) -> fal
     }
 }
 
+fn AsrRuntime.purge_failed(mut r: AsrRuntime) {
+    // Shutdown or a replacement may have closed the queue while Metal drained.
+    let replacing = r.q.closed
+    let _ = r.q.close()
+    if !replacing { r.state = .Failed }
+    r.abort_id = 0
+}
+
 priv fn asr_loop(wake: std.sync.Channel<bool>) needs { LocalAsrSystem, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let rt = ObjcRt.open()
     let opened = rt.with_pool() {
@@ -282,12 +294,7 @@ priv fn asr_loop(wake: std.sync.Channel<bool>) needs { LocalAsrSystem, std.Unsaf
             // Drain outside the queue lock. The claimed epoch still blocks dispatch.
             let ok = rt.with_pool() { local_asr_purge(mut engine) }
             with_asr() { mut r =>
-                if !ok {
-                    let _ = r.q.close()
-                    r.state = .Failed
-                    r.abort_id = 0
-                    return
-                }
+                if !ok { r.purge_failed(); return }
                 r.q.ack_privacy_purge(epoch)
                 if !r.q.closed && r.q.privacy_epoch == epoch { transcribe_set_abort(r.abort_id, false) }
             }
@@ -320,12 +327,33 @@ shareable extern service AsrWorker {
 fn asr_worker(id: u64) needs { LocalAsrSystem, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let wake = std.hot.box_into_inner<std.sync.Channel<bool>>(id)
     defer std.sync.Channel.release(move wake)
-    asr_loop(wake)
+    // The predecessor has joined, so no old Metal resources or decodes remain.
+    // A concurrent shutdown leaves the slot unloaded and must not be undone.
+    let start = false
+    with_asr() { mut r =>
+        if r.state != .Loading || r.startup != id { return }
+        if r.q.closed {
+            r.q = fall.core.AsrQueue { next: r.q.next, stamp: r.q.stamp + 1, privacy_epoch: r.q.privacy_epoch,
+                purge_requested_epoch: r.q.purge_requested_epoch, purge_acked_epoch: r.q.purge_requested_epoch }
+            r.abort_id = 0
+        }
+        start = true
+    }
+    if start { asr_loop(wake) }
 }
 
-pub fn transcribe_asr_warm() needs { AsrAccess, std.sys.Threads, AsrWorker } {
+pub fn transcribe_asr_warm() needs { AsrAccess, std.sys.Threads, AsrWorker } { asr_start(false) }
+
+pub fn asr_reload_async() needs { AsrAccess, std.sys.Threads, AsrWorker } { asr_start(true) }
+
+priv fn asr_start(reload: bool) needs { AsrAccess, std.sys.Threads, AsrWorker } {
     with_asr() { mut r =>
-        if r.state != .Unloaded || r.q.closed { return }
+        if !reload && (r.state != .Unloaded || r.q.closed) { return }
+        if reload {
+            let _ = r.q.close()
+            if r.abort_id != 0 { transcribe_set_abort(r.abort_id, true) }
+            r.signal()
+        }
         r.state = .Loading
         let wake = std.sync.Channel.new<bool>(1)
         let sink = wake.sink()
@@ -338,15 +366,23 @@ pub fn transcribe_asr_warm() needs { AsrAccess, std.sys.Threads, AsrWorker } {
                 return
             },
         }
-        match std.sys.Thread.spawn(slot, { move id => AsrWorker.run(std.ffi.CFn.raw(AsrWorker.warm()), id) }) {
+        // Never join a live predecessor on AppKit or while holding the runtime box.
+        let input = (slot, std.mem.replace(mut r.worker, .None))
+        match std.sys.Thread.spawn(move input, { move args =>
+            let (id, old) = move args
+            if move old is .Some(previous) { std.sys.Thread.join(move previous) }
+            AsrWorker.run(std.ffi.CFn.raw(AsrWorker.warm()), id)
+        }) {
             .Ok(thread) => {
-                let old = std.mem.replace(mut r.worker, .Some(move thread))
-                if move old is .Some(previous) { std.sys.Thread.join(move previous) }
+                r.startup = slot
+                if move std.mem.replace(mut r.worker, .Some(move thread)) is .Some(unused) { std.sys.Thread.join(move unused) }
                 let prior = std.mem.replace(mut r.wake, .Some(move sink))
                 if move prior is .Some(previous) { std.sync.Sink.release(move previous) }
             },
             .Err(err) => {
-                std.sync.Channel.release(std.hot.box_into_inner<std.sync.Channel<bool>>(err.arg))
+                let (id, old) = move err.arg
+                if move std.mem.replace(mut r.worker, move old) is .Some(unused) { std.sys.Thread.join(move unused) }
+                std.sync.Channel.release(std.hot.box_into_inner<std.sync.Channel<bool>>(id))
                 std.sync.Sink.release(move sink)
                 r.state = .Failed
             },

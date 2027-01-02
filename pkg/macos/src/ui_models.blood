@@ -1,0 +1,193 @@
+namespace fall.macos
+
+const MODELS_ACTIONS: [str; 7] = ["bfModels:", "bfModelsInstallStd:", "bfModelsInstallLite:", "bfModelsInstallTiny:", "bfModelsCancel:", "bfModelsOpenFolder:", "bfModelsClose:"]
+
+struct ModelsUi {
+    panel: u64 = 0, rows: Vec<u64> = [], buttons: Vec<u64> = [], cancel: u64 = 0,
+    result: u64 = 0, status: str = "", job: u64 = 0,
+    loading: bool = false, install_error: str = ""
+}
+
+priv struct ModelsJob {
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>
+    progress: std.sync.Channel<str>
+    thread: std.sys.Thread<Result<(), str>>
+}
+
+fn models_title(ready: bool, active: bool) -> str {
+    if active { return "Voice Models: Downloading…" }
+    if ready { "Voice Models: Ready…" } else { "Voice Models: Setup Needed…" }
+}
+
+fn models_pack_for_action(action: str) -> str {
+    match action {
+        "bfModelsInstallStd:" => "standard",
+        "bfModelsInstallLite:" => "lite",
+        "bfModelsInstallTiny:" => "tiny",
+        _ => "",
+    }
+}
+
+priv fn ModelsJob.cancel_download(job: ModelsJob) {
+    std.sync.Shared.with(job.cancel) { flag => flag.store(true, .Release) }
+}
+
+priv fn ModelsJob.finish(move job: ModelsJob) -> Result<(), str> {
+    let result = std.sys.Thread.join(move job.thread)
+    std.sync.Shared.release_atomic(move job.cancel)
+    std.sync.Channel.release(move job.progress)
+    result
+}
+
+fn ModelsUi.stop(mut m: ModelsUi) {
+    if m.job == 0 { return }
+    let job = std.hot.box_into_inner<ModelsJob>(m.job)
+    m.job = 0
+    job.cancel_download()
+    let _ = ModelsJob.finish(move job)
+}
+
+priv fn start_models_job(dir: str, pack: str) -> u64 needs { std.sys.Threads, std.sys.Fs, std.sys.Process } {
+    let cancel = std.sync.Shared.new_atomic<bool>(false)
+    let progress = std.sync.Channel.new<str>(3)
+    let input = (dir.clone(), pack.clone(), cancel.share(), progress.sink())
+    let thread = match std.sys.Thread.spawn(move input, { move args =>
+        let (folder, name, stop, send) = move args
+        defer std.sync.Shared.release_atomic(move stop)
+        defer std.sync.Sink.release(move send)
+        voice_models_fetch_at(folder, name, { => std.sync.Shared.with(stop, { flag => flag.load(.Acquire) }) },
+            { key => let _ = send.try_send(key.clone()) })
+    }) {
+        .Ok(worker) => move worker,
+        .Err(error) => {
+            let (_, _, stop, send) = move error.arg
+            std.sync.Shared.release_atomic(move stop)
+            std.sync.Sink.release(move send)
+            std.sync.Shared.release_atomic(move cancel)
+            std.sync.Channel.release(move progress)
+            return 0
+        },
+    }
+    match std.hot.try_box_new_shared(ModelsJob { cancel, progress, thread }) {
+        .Ok(id) => id,
+        .Err(job) => { job.cancel_download(); let _ = ModelsJob.finish(move job); 0 },
+    }
+}
+
+fn ModelsUi.finish_install(mut m: ModelsUi, result: Result<(), str>, installed: bool, ready: bool) -> bool needs { std.sys.Env } {
+    m.install_error = match result { .Ok(_) => "", .Err(reason) => reason.clone() }
+    m.loading = local_stt_config().is_none() && (result.is_ok() || (installed && !ready))
+    m.status = if m.loading { "Loading speech recognition…" } else if result.is_ok() { "Installed and verified" } else { m.install_error.clone() }
+    m.loading
+}
+
+fn ModelsUi.update_loading(mut m: ModelsUi, state: LocalAsrState) {
+    if !m.loading || state == .Loading { return }
+    m.loading = false
+    let message = match state {
+        .Ready => "Voice models ready",
+        .MissingModel => "No speech recognition model found",
+        _ => "Could not load speech recognition",
+    }
+    m.status = if m.install_error.is_empty() { message.clone() } else { "$message. Pack incomplete: ${m.install_error}" }
+}
+
+fn UiState.ui_models_tick(mut s: UiState) needs { UiBase, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Threads, AsrWorker } {
+    let id = s.models.job
+    if id == 0 {
+        s.models.update_loading(transcribe_asr_state())
+        if !s.models.loading { s.sync_models() }
+        return
+    }
+    let .Claimed(pair) = std.hot.try_box_lease<ModelsJob>(id, std.hot.box_key<ModelsJob>()) else { return }
+    let (lease, job) = move pair
+    while job.progress.try_recv() is .Ok(key) {
+        s.models.status = "Downloading and verifying $key…"
+        s.rt.msg1_void(s.models.result, s.rt.sel("setStringValue:"), s.rt.ns_string(s.models.status))
+    }
+    if !job.thread.is_finished() { std.hot.box_restore(move lease, move job); return }
+    std.hot.box_retire(move lease)
+    s.models.job = 0
+    let result = ModelsJob.finish(move job)
+    let snapshot = voice_models_snapshot()
+    if s.models.finish_install(result, snapshot.has_any_asr, transcribe_asr_ready()) { asr_reload_async() }
+    s.apply_models(snapshot, false)
+}
+
+priv fn UiState.build_models(mut s: UiState) needs { UiBase, std.Unsafe } {
+    let rt = s.rt
+    let (panel, root) = panel_card(rt, draw_rect(0.0, 0.0, 520.0, 368.0), "BloodFall Voice Models")
+    s.models.panel = panel
+    let labels = ["Silero VAD · 1.2 MB", "Qwen3-ASR 1.7B · 2.2 GB", "Voiceprint (WeSpeaker) · 27 MB", "Whisper Lite · 148 MB", "TinyASR · 37 MB"]
+    for i in 0..labels.len() {
+        let y = 329.0 - i.to_f64() * 26.0
+        let label = panel_label(rt, root, draw_rect(20.0, y, 290.0, 20.0), "systemFontOfSize:", 13.0)
+        rt.msg1_void(label, rt.sel("setStringValue:"), rt.ns_string(labels[i]))
+        s.models.rows.push(panel_label(rt, root, draw_rect(340.0, y, 160.0, 20.0), "systemFontOfSize:", 13.0))
+    }
+    let packs = [("Install Standard (2.2 GB)", "Best accuracy and screen vocabulary"), ("Install Lite (176 MB)", "English, low memory"), ("Install Tiny (65 MB)", "English, Spanish, Italian, Portuguese")]
+    for i in 0..packs.len() {
+        let y = 178.0 - i.to_f64() * 38.0
+        let button = s.panel_button(root, draw_rect(14.0, y, 210.0, 32.0), packs[i].0, MODELS_ACTIONS[i + 1])
+        s.models.buttons.push(button)
+        let hint = panel_label(rt, root, draw_rect(232.0, y + 5.0, 276.0, 20.0), "systemFontOfSize:", 12.0)
+        rt.msg1_void(hint, rt.sel("setStringValue:"), rt.ns_string(packs[i].1))
+    }
+    s.models.result = panel_label(rt, root, draw_rect(20.0, 55.0, 480.0, 38.0), "systemFontOfSize:", 12.0)
+    let _ = s.panel_button(root, draw_rect(14.0, 12.0, 136.0, 32.0), "Open Folder", "bfModelsOpenFolder:")
+    s.models.cancel = s.panel_button(root, draw_rect(304.0, 12.0, 98.0, 32.0), "Cancel", "bfModelsCancel:")
+    let _ = s.panel_button(root, draw_rect(406.0, 12.0, 98.0, 32.0), "Close", "bfModelsClose:")
+}
+
+fn UiState.sync_models(mut s: UiState, initial: bool = false) needs { LibDl, ObjcApi, std.Unsafe, std.sys.Env, std.sys.Fs } {
+    s.apply_models(voice_models_snapshot(), initial)
+}
+
+priv fn UiState.apply_models(mut s: UiState, snapshot: VoiceModelsSnapshot, initial: bool) needs { ObjcApi } {
+    let active = s.models.job != 0
+    let rt = s.rt
+    rt.msg1_void(s.rows.models, rt.sel("setTitle:"), rt.ns_string(models_title(snapshot.has_any_asr, active)))
+    if initial || snapshot.has_speaker != s.model_available { s.model_available = snapshot.has_speaker; s.sync_voice_menu() }
+    if s.models.panel == 0 { return }
+    let manifest = voice_models_manifest()
+    for i in 0..s.models.rows.len() {
+        let state = if snapshot.installed(manifest[i].key) { "Installed" } else { "Not installed" }
+        rt.msg1_void(s.models.rows[i], rt.sel("setStringValue:"), rt.ns_string(state))
+    }
+    for button in s.models.buttons { rt.msg1_u8_void(button, rt.sel("setEnabled:"), if active { 0 } else { 1 }) }
+    rt.msg1_u8_void(s.models.cancel, rt.sel("setEnabled:"), if active { 1 } else { 0 })
+    rt.msg1_void(s.models.result, rt.sel("setStringValue:"), rt.ns_string(s.models.status))
+}
+
+fn UiState.dispatch_models(mut s: UiState, cmd: u64) -> bool needs { UiBase, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Threads } {
+    let rt = s.rt
+    for action in MODELS_ACTIONS {
+        if cmd != rt.sel(action) { continue }
+        if action == "bfModels:" {
+            if s.models.panel == 0 { s.build_models() }
+            rt.msg1_u8_void(rt.msg0(rt.cls("NSApplication"), rt.sel("sharedApplication")), rt.sel("activateIgnoringOtherApps:"), 1)
+            rt.msg1_void(s.models.panel, rt.sel("makeKeyAndOrderFront:"), 0)
+        } else if action == "bfModelsClose:" {
+            rt.msg1_void(s.models.panel, rt.sel("orderOut:"), 0)
+            return true
+        } else if action == "bfModelsOpenFolder:" {
+            let dir = voice_models_dir()
+            let open = std.sys.command("/usr/bin/open")
+            open.args = ["--", dir.clone()]
+            if dir.is_empty() || (try std.sys.Fs.make_dir_all(dir)).is_err() || !((try std.sys.Process.run_status(open)) is .Ok(out) && out.status is .Code { code: 0 }) { s.models.status = "Cannot open models folder" }
+        } else if action == "bfModelsCancel:" {
+            if s.models.job != 0 && std.hot.try_box_claim<ModelsJob>(s.models.job) is .Claimed(job) {
+                job.cancel_download()
+                std.hot.box_put(s.models.job, move job)
+                s.models.status = "Cancelling…"
+            }
+        } else if s.models.job == 0 {
+            s.models.loading = false
+            s.models.job = start_models_job(voice_models_dir(), models_pack_for_action(action))
+            s.models.status = if s.models.job == 0 { "Cannot start download" } else { "Starting download…" }
+        }
+        s.sync_models()
+        return true
+    }
+    false
+}
