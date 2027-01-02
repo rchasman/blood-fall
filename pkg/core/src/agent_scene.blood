@@ -78,6 +78,9 @@ priv struct Scene {
     priv had_ui_change: bool = false
     priv closeup: Option<CloseupView> = .None
     priv shown_closeup: Option<CoordinateMapper> = .None
+    priv prewarmed_frame: Option<u64> = .None
+    priv prewarm_attempted_focus: str = ""
+    priv prewarm_attempted_epoch: u64 = 0
 }
 
 priv fn scene_policy_focus(mut scene: Scene, snap: Snapshot) needs {} {
@@ -606,7 +609,19 @@ priv fn agent_wants_motion(run: RunState, lean: bool, snap: Snapshot, config: Ag
         (run.scene.motion.active && motion_route_eligible(snap))
 }
 
+priv fn agent_prepare_model_live(mut run: RunState, mut step: Step, config: AgentConfig) needs { Desktop, Ui, Clock, AgentExecutor } {
+    let recovered = agent_prepare_scene(mut run, mut step, config)
+    agent_prewarm_canvas(mut run, mut step, config)
+    agent_finish_scene(mut run, mut step, config, recovered)
+}
+
 priv fn agent_prepare_model(mut run: RunState, mut step: Step, config: AgentConfig) needs { Desktop, Ui, Clock } {
+    let recovered = agent_prepare_scene(mut run, mut step, config)
+    agent_canvas_warm(mut run, mut step, config)
+    agent_finish_scene(mut run, mut step, config, recovered)
+}
+
+priv fn agent_prepare_scene(mut run: RunState, mut step: Step, config: AgentConfig) -> bool needs { Desktop, Clock } {
     step.ui = step.snap.compact_prompt(config.ax_max_elements)
     let clean = step.route == .Fast && sky_fast_selected(run, step.snap, config)
     let inline_luma = agent_capture(mut step, config, run.transcript.priors_after_ms, clean)
@@ -691,7 +706,10 @@ priv fn agent_prepare_model(mut run: RunState, mut step: Step, config: AgentConf
         let _ = agent_capture(mut step, config, run.transcript.priors_after_ms, need_clean)
     }
     if route_is_motion(step.route) { run.scene.windows = [] } else { agent_ambient(mut run, mut step) }
-    agent_canvas_warm(mut run, mut step, config)
+    recovered
+}
+
+priv fn agent_finish_scene(mut run: RunState, mut step: Step, config: AgentConfig, recovered: bool) needs { Ui } {
     if step.frame is .Some(f) {
         if !f.jpeg.is_empty() { step.event.source = "vision" }
         step.event.capture_ms = f.capture_ms
@@ -1015,6 +1033,81 @@ priv fn agent_canvas_frame_ok(frame: Frame) -> bool {
     frame.privacy_complete && frame.redacted_count == 0 && !frame.jpeg.is_empty() && frame.width != 0 && frame.height != 0
 }
 
+// Do not let the normal prompt publication recover pixels from an invalidated slice.
+priv fn agent_prewarm_scope(mut run: RunState, mut step: Step, vision: u64, history: u64) -> bool needs { Desktop, Ui, Clock, AgentExecutor } {
+    if step.vision_epoch == vision && step.history_epoch == history && sky_live_scope(run, step) { return true }
+    step.frame = .None
+    step.objects_snap = .None
+    step.shown_objects = .None
+    step.trace.objects_published = 0
+    step.trace.epoch = 0
+    run.objects_snap = .None
+    run.objects = ObjectTracker { epoch: run.objects.epoch, next_id: run.objects.next_id }
+    false
+}
+
+// Keep the prior JPEG only on a transient capture failure within the same scope.
+priv fn agent_prewarm_refresh(mut run: RunState, mut step: Step, config: AgentConfig, vision: u64, history: u64) -> bool needs { Desktop, Ui, Clock, AgentExecutor } {
+    let .Some(current) = step.frame else { return false }
+    if run.objects.prev_ms <= current.captured_ms { return true }
+    let clean = step.route == .Fast && sky_fast_selected(run, step.snap, config)
+    let prior = std.mem.take(mut step.frame)
+    let _ = agent_capture(mut step, config, run.transcript.priors_after_ms, clean)
+    if !agent_prewarm_scope(mut run, mut step, vision, history) { return false }
+    if step.frame.is_none() {
+        step.frame = move prior
+        step.capture_error = ""
+        return false
+    }
+    true
+}
+
+// A live sample is only a readiness hint. Publish against the JPEG the model will see.
+priv fn agent_prewarm_canvas(mut run: RunState, mut step: Step, config: AgentConfig) needs { Desktop, Ui, Clock, AgentExecutor } {
+    if step.objects_snap.is_some() || (!run.policy.unattended && !run.live_canvas_sensor) || !scene_is_live_canvas(run, step.snap) ||
+        run.delegate.active || run.standing.is_some() { return }
+    let .Some(frame) = step.frame else { return }
+    if !agent_canvas_frame_ok(frame) { return }
+    let focus = prompt_focus_key(step.snap)
+    if run.object_focus == focus && !run.objects.published_ids.is_empty() { return }
+    if run.scene.prewarm_attempted_focus == focus && run.scene.prewarm_attempted_epoch == run.objects.epoch { return }
+    let start = Clock.now_ms()
+    let budget = agent_remaining(run, if route_is_motion(step.route) || run.trigger_canvas { 120 } else { 500 })
+    let vision = step.vision_epoch
+    let history = step.history_epoch
+    let view = agent_canvas_bounds(run, step, frame)
+    if budget == 0 || view.is_empty() || !agent_prewarm_scope(mut run, mut step, vision, history) { return }
+    let _ = agent_canvas_sync(mut run, step)
+    run.scene.prewarm_attempted_focus = move focus
+    // The first grid and scene cuts can advance the epoch during this attempt.
+    defer { run.scene.prewarm_attempted_epoch = run.objects.epoch }
+    while agent_prewarm_scope(mut run, mut step, vision, history) {
+        let now = Clock.now_ms()
+        if now - start >= budget { break }
+        let sensed = agent_canvas_tick(mut run, view, now)
+        if !agent_prewarm_scope(mut run, mut step, vision, history) { return }
+        if Clock.now_ms() - start >= budget { break }
+        if sensed && !run.objects.cut_recovering && !objects_snapshot(run.objects).objects.is_empty() {
+            if !agent_prewarm_refresh(mut run, mut step, config, vision, history) || Clock.now_ms() - start >= budget { return }
+            let .Some(fresh) = step.frame else { return }
+            if !agent_canvas_frame_ok(fresh) { return }
+            let frame_id = fresh.id
+            let status = agent_canvas_publish(mut run, mut step, config.jpeg_quality)
+            if !agent_prewarm_scope(mut run, mut step, vision, history) { return }
+            if status.is_empty() && !run.objects.published_ids.is_empty() {
+                run.scene.prewarmed_frame = .Some(frame_id)
+                return
+            }
+        }
+        let elapsed = Clock.now_ms() - start
+        if elapsed >= budget { break }
+        Clock.sleep_ms(std.num.min(25u64, budget - elapsed))
+    }
+    if step.frame.is_some() && agent_prewarm_scope(mut run, mut step, vision, history) {
+        let _ = agent_prewarm_refresh(mut run, mut step, config, vision, history)
+    }
+}
+
 // Seed velocity before the first overlay. Never pair a newer grid with the old JPEG.
 priv fn agent_canvas_warm(mut run: RunState, mut step: Step, config: AgentConfig) needs { Desktop, Clock } {
     if !run.policy.unattended || (run.live_canvas_sensor && run.object_focus == prompt_focus_key(step.snap)) { return }
@@ -1040,11 +1133,20 @@ priv fn agent_canvas_warm(mut run: RunState, mut step: Step, config: AgentConfig
 }
 
 priv fn agent_canvas_publish(mut run: RunState, mut step: Step, quality: f64) -> str needs { Desktop, Clock } {
+    // Consume the prepared publication once, only for the exact frame and live tracker.
+    let prepared = std.mem.take(mut run.scene.prewarmed_frame)
+    let invalidated = prepared.is_some() && !sky_epochs_match(step)
+    if !invalidated && prepared is .Some(id) && step.frame is .Some(f) && f.id == id &&
+        step.objects_snap is .Some(shown) && shown.captured_ms == f.captured_ms && shown.captured_ms == run.objects.prev_ms &&
+        shown.epoch == run.objects.epoch && !run.objects.cut_recovering && agent_canvas_frame_ok(f) &&
+        scene_is_live_canvas(run, step.snap) && run.object_focus == prompt_focus_key(step.snap) &&
+        shown.view == agent_canvas_bounds(run, step, f) { return "" }
     step.objects_snap = .None
     step.shown_objects = .None
     step.trace.objects_published = 0
     step.trace.epoch = 0
     run.objects_snap = .None
+    if invalidated { return "privacy_changed" }
     if !agent_canvas_sync(mut run, step) { return "" }
     let .Some(frame) = step.frame else { return "no_frame" }
     if !agent_canvas_frame_ok(frame) {
