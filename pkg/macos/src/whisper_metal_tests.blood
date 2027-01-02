@@ -35,6 +35,9 @@ test "test_whisper_metal_transcribes_speech_and_silence" {
         assert !pcm.is_empty()
         let engine = WhisperMetalEngine.open(whisper_lite_model_path(), 0) ?? fail NotFound {}
         defer engine.close()
+        assert engine.encoder.n_slots == 1
+        let slot_bytes = engine.model.dec.len() * engine.model.config.n_audio_state.to_u64() * 1500 * 4
+        assert engine.encoder.kc.length + engine.encoder.vc.length == slot_bytes
         let .Ok(first) = engine.run(pcm) else { fail NotFound {} }
         let text = std.text.lower(first)
         assert text.contains("open") && text.contains("safari")
@@ -42,7 +45,7 @@ test "test_whisper_metal_transcribes_speech_and_silence" {
         let warm = engine.run(pcm)
         let elapsed = std.perf.now_ns() - start
         std.sys.Stdio.eprintln("Whisper warm run: ${elapsed.to_f64() / 1000000.0} ms")
-        assert warm == .Ok(first)
+        assert warm == .Ok(first.clone())
         assert engine.run(Vec.filled(16000, 0.0f32)) == .Ok("")
 
         // The second command starts after even the stock model's 30 s window.
@@ -51,6 +54,15 @@ test "test_whisper_metal_transcribes_speech_and_silence" {
         for sample in pcm { dictation.push(sample) }
         let .Ok(batched) = engine.run(dictation) else { fail NotFound {} }
         assert std.text.count(std.text.lower(batched), "safari") == 2
+        assert engine.encoder.n_slots >= 2
+        for buf in [engine.encoder.kc, engine.encoder.vc] {
+            assert buf.length == slot_bytes / 2 * engine.encoder.n_slots.to_u64()
+            asr_test_mark_scratch(buf)?
+        }
+        engine.purge_privacy()?
+        assert asr_test_scratch_cleared(engine.encoder.kc)?
+        assert asr_test_scratch_cleared(engine.encoder.vc)?
+        assert engine.run(pcm) == .Ok(first)
     } }
 }
 
@@ -90,6 +102,77 @@ test "whisper_metal privacy purge clears scratch across all slots and keeps the 
         engine.encoder.slots.read(0, mut ids)?
         for i in 0u32..engine.encoder.n_slots { assert std.bytes.load_u32_le(ids, i.to_u64() * 4) == i }
         assert engine.run(pcm) == .Ok(first)
+    } }
+}
+
+priv fn whisper_test_context(engine: WhisperMetalEngine) -> u32 needs { MetalSystem } fails { MetalError } {
+    let lengths = [0u8, 0u8, 0u8, 0u8]
+    engine.decoder.full.read(0, mut lengths)?
+    std.bytes.load_u32_le(lengths, 0)
+}
+
+test "whisper_metal short context retries filtered speech and repeated phrases even with EOT" {
+    let row = WhisperRow { tokens: [12, 34, 56, 78], sum: -0.2, no_speech: 0.0, done: true }
+    assert !whisper_retry_short(row)
+    row.done = false
+    assert whisper_retry_short(row)
+    row.done = true
+    row.no_speech = 0.9
+    row.sum = -4.0
+    assert whisper_retry_short(row)
+    row.no_speech = 0.0
+    row.tokens = [9, 12, 34, 56, 78, 12, 34, 56, 78, 12, 34, 56, 78]
+    assert whisper_retry_short(row)
+    row.tokens[12] = 79
+    assert !whisper_retry_short(row)
+}
+
+test "whisper_metal stock short context matches full context and retries exhaustion" {
+    provide { std.Unsafe, std.sys.Host } { provide { MetalSystem } {
+        let pcm = whisper_test_speech()
+        let engine = WhisperMetalEngine.open(transcribe_model_file("ggml-base.en.bin"), 0) ?? fail NotFound {}
+        defer engine.close()
+        let .Ok(short) = engine.run(pcm) else { fail NotFound {} }
+        assert whisper_test_context(engine)? == 512
+        assert std.text.lower(short) == "open safari now."
+
+        let mel = whisper_mel(engine.resources.gpu, engine.model, pcm, engine.audio, engine.encoder.mm)?
+        defer mel.buf.release()
+        let chunks = fall.core.whisper_plan_chunks(mel.energy, 2000, 3000, false)
+        let .Ok(full) = whisper_decode_batch(engine, mel, chunks) else { fail NotFound {} }
+        assert whisper_test_context(engine)? == 1500
+        assert full[0].done
+        assert fall.core.whisper_decode_tokens(engine.model.vocab, full[0].tokens) == short
+
+        // Suppress all but token zero, including EOT. Both attempts must exhaust
+        // their budget, but only the full-context transcript may be returned.
+        let mask = Vec.filled(engine.decoder.text_mask.length, 255u8)
+        mask[0] = 254u8
+        engine.decoder.text_mask.write(0, mask)?
+        let .Ok(forced) = engine.run(pcm) else { fail NotFound {} }
+        assert whisper_test_context(engine)? == 1500
+        assert forced == fall.core.whisper_decode_tokens(engine.model.vocab, Vec.filled(fall.core.WHISPER_SAMPLE_LEN.to_u64(), 0u32))
+    } }
+}
+
+test "whisper_metal suspends weights and resumes explicitly or on demand" {
+    provide { std.Unsafe, std.sys.Host } { provide { MetalSystem } {
+        let pcm = whisper_test_speech()
+        let engine = WhisperMetalEngine.open(whisper_lite_model_path(), 0) ?? fail NotFound {}
+        defer engine.close()
+        let available = engine.resources.residency.is_open()
+        assert engine.residency_active() == available
+        let .Ok(first) = engine.run(pcm) else { fail NotFound {} }
+        assert std.text.lower(first).contains("safari")
+        engine.suspend_residency()
+        assert !engine.residency_active()
+        engine.resume_residency()
+        assert engine.residency_active() == available
+        assert engine.run(pcm) == .Ok(first.clone())
+        engine.suspend_residency()
+        assert !engine.residency_active()
+        assert engine.run(pcm) == .Ok(first)
+        assert engine.residency_active() == available
     } }
 }
 

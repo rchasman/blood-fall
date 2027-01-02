@@ -1,0 +1,157 @@
+namespace fall.core
+
+priv const PREP_HOP: u64 = 320
+priv const PREP_STEP: u64 = 8_000
+
+priv fn prep_sample(x: f32) -> f32 { if x.is_finite() { x } else { 0.0f32 } }
+
+/// Short commands do not have enough context to distinguish a vowel from a hum.
+pub fn audio_is_audible(pcm: [f32]) -> bool {
+    if pcm.len() < PREP_STEP {
+        for x in pcm { if prep_sample(x).abs() > 4.0f32 / 32768.0f32 { return true } }
+        return false
+    }
+    // Compare equal-duration windows, overlapping the last one for a partial tail.
+    let low = 0.0
+    let high = 0.0f64
+    let low_diff = 0.0
+    let high_diff = 0.0f64
+    let hops = (pcm.len() + PREP_HOP - 1) / PREP_HOP
+    for hop in 0..hops {
+        let start = std.num.min(hop * PREP_HOP, pcm.len() - PREP_HOP)
+        let prev = prep_sample(pcm[if start == 0 { 0 } else { start - 1 }]).to_f64()
+        let energy = 0.0
+        let diff = 0.0
+        for i in start..(start + PREP_HOP) {
+            let x = prep_sample(pcm[i]).to_f64()
+            energy += x * x
+            diff += (x - prev) * (x - prev)
+            prev = x
+        }
+        if hop == 0 || energy < low { low = energy }
+        if hop == 0 || diff < low_diff { low_diff = diff }
+        high = high.max(energy)
+        high_diff = high_diff.max(diff)
+        if high > 2.25 * low || high_diff > 2.25 * low_diff { return true }
+    }
+    false
+}
+
+priv const PREP_TARGET: f32 = 0.0625f32
+
+priv fn prep_scale(x: f32, gain: f32) -> f32 {
+    std.num.clamp(prep_sample(x) * gain, -1.0f32, 1.0f32)
+}
+
+// A lone click limits headroom, but only the second largest magnitude counts
+// towards sustained level. Stop scanning as soon as lift is ruled out.
+priv fn prep_levels(block: [f32]) -> (f32, f32) {
+    let peak = 0.0f32
+    let level = 0.0f32
+    for sample in block {
+        let x = prep_sample(sample).abs()
+        level = level.max(peak.min(x))
+        peak = peak.max(x)
+        if peak >= 0.125f32 || level >= PREP_TARGET { break }
+    }
+    (level, peak)
+}
+
+priv fn prep_gain(level: f32, peak: f32) -> f32 {
+    if level == 0.0f32 { return 1.0f32 }
+    let gain = 1.0f32
+    while gain < 32.0f32 && level * gain * 2.0f32 <= PREP_TARGET && peak * gain * 2.0f32 <= 0.5f32 {
+        gain *= 2.0f32
+    }
+    gain
+}
+
+/// Empty means use the original PCM, including when only one block is loud.
+pub fn audio_lift_quiet(pcm: [f32]) -> Vec<f32> {
+    let blocks = (pcm.len() + PREP_STEP - 1) / PREP_STEP
+    let levels: Vec<f32> = []
+    let peak = 0.0f32
+    for b in 0..blocks {
+        let end = std.num.min((b + 1) * PREP_STEP, pcm.len())
+        let (level, top) = prep_levels(pcm[b * PREP_STEP..end])
+        if top >= 0.125f32 || level >= PREP_TARGET { return [] }
+        peak = peak.max(top)
+        levels.push(level)
+    }
+    // A common headroom ceiling also protects clicks within a crossfade.
+    let gains = [prep_gain(level, peak) for level in levels]
+    let floor = 1.0f32 / 1024.0f32
+    let opening = 0u64
+    while opening + 1 < blocks && levels[opening] <= floor { opening += 1 }
+    while opening > 0 {
+        opening -= 1
+        gains[opening] = gains[opening].min(gains[opening + 1])
+    }
+    let lift = false
+    for b in 0..blocks {
+        if b > 0 && b + 1 < blocks && levels[b - 1] > floor && levels[b + 1] > floor {
+            if levels[b] <= floor || (gains[b - 1] == 1.0f32 && gains[b + 1] == 1.0f32) { gains[b] = 1.0f32 }
+        }
+        if gains[b] > 1.0f32 { lift = true }
+    }
+    if !lift { return [] }
+
+    // Linear ramps between block centers, constant before the first and after the last.
+    let out = Vec.filled(pcm.len(), 0.0f32)
+    for i in 0..pcm.len() {
+        let pos = if i < PREP_STEP / 2 { 0u64 } else { i - PREP_STEP / 2 }
+        let b = pos / PREP_STEP
+        let gain = gains[b]
+        if b + 1 < blocks {
+            let t = (pos % PREP_STEP).to_f32() / PREP_STEP.to_f32()
+            gain += t * (gains[b + 1] - gain)
+        }
+        out[i] = prep_scale(pcm[i], gain)
+    }
+    out
+}
+
+@derive(Copy)
+pub struct VadBoostState {
+    priv peak_env: f32 = 0.0f32
+    priv noise_rms: f32 = 0.00001f32
+}
+
+pub fn VadBoostState.new() -> VadBoostState { VadBoostState {} }
+
+pub fn VadBoostState.reset(mut s: VadBoostState) { s = VadBoostState.new() }
+
+/// Detector scratch only. A false result means the caller must use the raw frame.
+pub fn VadBoostState.boost_frame(mut s: VadBoostState, frame: [f32], mut out: Vec<f32>) -> bool {
+    if frame.len() != SILERO_FRAME_SAMPLES { return false }
+    let peak = 0.0f32
+    let energy = 0.0f64
+    let diff = 0.0f64
+    let prev = 0.0f64
+    for sample in frame {
+        let x = prep_sample(sample)
+        peak = peak.max(x.abs())
+        let y = x.to_f64()
+        energy += y * y
+        diff += (y - prev) * (y - prev)
+        prev = y
+    }
+    // Half-life ~4.4 seconds at 32 ms per frame. A pause must not turn
+    // the room up to speech level immediately after a loud syllable.
+    s.peak_env = peak.max(s.peak_env * 0.995f32)
+    let rms = (energy / SILERO_FRAME_SAMPLES.to_f64()).sqrt().to_f32()
+    let broadband = diff > energy
+    if rms <= 0.008f32 || broadband {
+        // Seed from broadband noise, not from a correlated voiced onset.
+        // Thereafter follow quieter rooms faster than an increase in level.
+        let rate = if s.noise_rms <= 1e-5f32 && broadband { 1.0f32 }
+                   else if rms < s.noise_rms { 0.125f32 } else { 0.025f32 }
+        s.noise_rms = (s.noise_rms + rate * (rms - s.noise_rms)).max(1e-5f32)
+    }
+    let noise_cap = 0.004f32 / s.noise_rms
+    let gain = std.num.clamp((PREP_TARGET / s.peak_env.max(1e-5f32)).min(noise_cap), 1.0f32, 8.0f32)
+    if gain <= 1.01f32 { return false }
+    out.clear()
+    for x in frame { out.push(prep_scale(x, gain)) }
+    true
+}
