@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 022
 
 cd "$(dirname "$0")/.."
 VERSION=${BLOODFALL_VERSION:-1.0.0}

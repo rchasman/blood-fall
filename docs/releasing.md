@@ -21,13 +21,28 @@ Run `gh auth login` if necessary. Replace the example paths with your file paths
 | `APPLE_NOTARY_KEY_ID` | Key ID | `gh secret set APPLE_NOTARY_KEY_ID` |
 | `APPLE_NOTARY_ISSUER_ID` | Team issuer ID | `gh secret set APPLE_NOTARY_ISSUER_ID` |
 
+### Optional Homebrew tap
+
+Create a fine-grained personal access token restricted to `rchasman/homebrew-tap` with **Contents: Read and write**. Run `gh secret set HOMEBREW_TAP_TOKEN` in the BloodFall repository and paste the token at the prompt.
+
+After publishing a stable release, the workflow copies the generated cask to `Casks/bloodfall.rb` in the tap and pushes a commit only if the file changed. Prereleases skip the update. If the secret is unset, the workflow logs a notice and leaves the release published.
+
+Once the tap contains the cask, install it with:
+
+```sh
+brew install --cask rchasman/tap/bloodfall
+```
+
 ## Check the package locally
 
 ```sh
 ./scripts/package-release.sh --version 1.0.0 --skip-notarize --allow-dev-sign
 (cd dist/release && shasum -a 256 -c SHA256SUMS.txt)
 hdiutil verify dist/release/BloodFall-arm64.dmg
+ruby -c dist/homebrew/Casks/bloodfall.rb
 ```
+
+`scripts/package-release.sh` renders `dist/homebrew/Casks/bloodfall.rb` with the versioned DMG's SHA-256 from `SHA256SUMS.txt`. The cask stays outside `dist/release/` so it is not uploaded as a release asset.
 
 This dry run uses local signing or an ad-hoc signature. It does not require a Developer ID or contact the Apple notary service. Do not distribute these files. Each build replaces `dist/release/`.
 

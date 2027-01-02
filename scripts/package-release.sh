@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 022
 
 cd "$(dirname "$0")/.."
 die() { echo "$*" >&2; exit 2; }
@@ -39,7 +40,14 @@ out=dist/release
 rm -rf "$out"
 mkdir "$out"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/bloodfall-release.XXXXXXXX")
-trap 'rm -rf "$tmp"' EXIT
+cleanup() {
+    # A mounted image has a different device ID from the staging directory.
+    if [[ -d $tmp/mnt && $(stat -f %d "$tmp/mnt") != "$(stat -f %d "$tmp")" ]]; then
+        hdiutil detach "$tmp/mnt" -quiet || return 1
+    fi
+    rm -rf "$tmp"
+}
+trap cleanup EXIT
 submit() {
     local auth=(--key "$APPLE_NOTARY_KEY_PATH" --key-id "$APPLE_NOTARY_KEY_ID" --issuer "$APPLE_NOTARY_ISSUER_ID")
     local result="$tmp/result.json" id status rc=0
@@ -72,7 +80,20 @@ dmg_path="$out/$base.dmg"
 mkdir "$dmg_stage"
 ditto dist/BloodFall.app "$dmg_stage/BloodFall.app"
 ln -s /Applications "$dmg_stage/Applications"
-hdiutil create -volname BloodFall -srcfolder "$dmg_stage" -ov -format UDZO -imagekey zlib-level=9 "$dmg_path"
+icon=dist/BloodFall.app/Contents/Resources/AppIcon.icns
+if [[ -f $icon ]]; then
+    cp "$icon" "$dmg_stage/.VolumeIcon.icns"
+fi
+if command -v SetFile >/dev/null 2>&1 && [[ -f $dmg_stage/.VolumeIcon.icns ]]; then
+    hdiutil create -volname BloodFall -srcfolder "$dmg_stage" -ov -format UDRW "$tmp/rw.dmg"
+    hdiutil attach -readwrite -nobrowse -noverify -mountpoint "$tmp/mnt" "$tmp/rw.dmg"
+    SetFile -a C "$tmp/mnt"
+    SetFile -a V "$tmp/mnt/.VolumeIcon.icns"
+    hdiutil detach "$tmp/mnt" -quiet
+    hdiutil convert "$tmp/rw.dmg" -format UDZO -imagekey zlib-level=9 -ov -o "$dmg_path"
+else
+    hdiutil create -volname BloodFall -srcfolder "$dmg_stage" -ov -format UDZO -imagekey zlib-level=9 "$dmg_path"
+fi
 if ((release)); then
     codesign --force --timestamp --sign "$SIGN_ID" "$dmg_path"
 fi
@@ -88,4 +109,7 @@ COPYFILE_DISABLE=1 tar -czf "$out/blood-fall-${VERSION}-macos-arm64.tar.gz" LICE
     cd "$out"
     printf '%s\n' *.dmg *.zip *.tar.gz | LC_ALL=C sort | xargs shasum -a 256 > SHA256SUMS.txt
 )
-echo "Built release artifacts in $out/"
+dmg_sha=$(awk -v image="$base.dmg" '$2 == image { print $1 }' "$out/SHA256SUMS.txt")
+mkdir -p dist/homebrew/Casks
+scripts/render-homebrew-cask.sh "$VERSION" "$dmg_sha" > dist/homebrew/Casks/bloodfall.rb
+echo "Built release artifacts in $out/ and rendered dist/homebrew/Casks/bloodfall.rb."
