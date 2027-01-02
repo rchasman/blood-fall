@@ -35,6 +35,34 @@ test "tinyasr_metal deterministic speech, silence, long dictation and abort reco
     } }
 }
 
+@timeout(ms: 30000)
+test "tinyasr_metal tail padding preserves final words and subsecond commands" {
+    provide { std.Unsafe, std.sys.Host } { provide { MetalSystem } {
+        let engine = TinyAsrMetalEngine.open(tinyasr_model_path(), 0) ?? fail NotFound {}
+        defer engine.close()
+        for phrase in ["Open Safari now.", "Click Supabase.", "Close tabs.", "Stop, arcane shot!", "Left.", "Down."] {
+            // Remove the synthesizer's trailing pause. Keep up to 100 ms of
+            // pre-roll without pushing either short command over the boundary.
+            let pcm = qwen_metal_fixture(phrase)
+            let end = pcm.len()
+            while end > 0 && pcm[end - 1].abs() < 0.0005f32 { end -= 1 }
+            let short = phrase == "Left." || phrase == "Down."
+            assert end > 0 && (end < 8_000) == short
+            let lead = if short { std.num.min(1_600u64, 7_999 - end) } else { 1_600u64 }
+            let clip = Vec.filled(lead, 0.0f32)
+            for sample in pcm[0..end] { clip.push(sample) }
+            let .Ok(text) = engine.run(clip) else { fail NotFound {} }
+            std.sys.Stdio.eprintln("$phrase ${clip.len()} samples: $text")
+            assert fall.core.normalize_voice_words(text) == fall.core.normalize_voice_words(phrase)
+            // The first stack must actually see the requested lookahead, not
+            // merely produce the same words with the old unconditional pad.
+            let pad = if short { 12_800u64 } else { 5_120u64 }
+            let frames = fall.core.tinyasr_fbank_frames(clip.len() + pad)
+            assert engine.last_pe_n[0] == fall.core.tinyasr_conv_out(frames - 2, 2) - 2
+        }
+    } }
+}
+
 @timeout(ms: 60000)
 test "tinyasr_metal sanitizes nonfinite PCM and decodes 100 ms and 20 s clips" {
     provide { std.Unsafe, std.sys.Host } { provide { MetalSystem } {
@@ -59,12 +87,47 @@ test "tinyasr_metal sanitizes nonfinite PCM and decodes 100 ms and 20 s clips" {
     } }
 }
 
-@timeout(ms: 30000)
-test "tinyasr_metal privacy purge clears stack, encoder and beam scratch and rebuilds positions" {
+// Derive the expected set independently of the upload paths. A stack with no
+// downsampling has two unused placeholders in place of learned parameters.
+priv fn tinyasr_check_residency(engine: TinyAsrMetalEngine, scratch: [MetalBuf]) needs { MetalSystem, std.Unsafe } {
+    let excluded = [buf.raw for buf in scratch]
+    excluded.push(engine.dev.buffers[engine.decoder.ids].raw)
+    for stack in engine.encoder.stacks {
+        if stack.ds == 1 {
+            excluded.push(engine.dev.buffers[stack.down].raw)
+            excluded.push(engine.dev.buffers[stack.combine].raw)
+        }
+    }
+    let gpu = engine.dev.gpu
+    if !engine.dev.residency.is_open() {
+        // Distinguish a legitimate unsupported/over-budget fallback from a missing set.
+        let weights = [buf for buf in engine.dev.buffers if !excluded.contains(buf.raw)]
+        let probe = MetalResidency.try_open(gpu, weights)
+        defer probe.close(gpu)
+        assert !probe.is_open()
+        return
+    }
+    let rt = ObjcRt.open()
+    let contains = rt.sel("containsAllocation:")
+    for buf in engine.dev.buffers {
+        let present = rt.msg1_u8(engine.dev.residency.set, contains, buf.raw) != 0
+        assert present == !excluded.contains(buf.raw)
+    }
+}
+
+@timeout(ms: 60000)
+test "tinyasr_metal privacy purge clears scratch across weights-only residency cycles" {
     provide { std.Unsafe, std.sys.Host } { provide { MetalSystem } {
         let pcm = whisper_test_speech()
         let engine = TinyAsrMetalEngine.open(tinyasr_model_path(), 0) ?? fail NotFound {}
         defer engine.close()
+        let set = engine.dev.residency.set
+        let supported = engine.dev.residency.is_open()
+        assert engine.residency_active() == supported
+        engine.suspend_residency()
+        assert !engine.residency_active() && engine.dev.residency.set == set
+        engine.resume_residency()
+        assert engine.residency_active() == supported
         let .Ok(first) = engine.run(pcm) else { fail NotFound {} }
         assert std.text.lower(first).contains("safari")
         let scratch: Vec<MetalBuf> = []
@@ -75,12 +138,24 @@ test "tinyasr_metal privacy purge clears stack, encoder and beam scratch and reb
         // Each upload allocates its scratch contiguously after its own weights.
         for h in engine.encoder.feats..(engine.encoder.dec_enc + 1) { scratch.push(engine.dev.buffers[h]) }
         for h in engine.decoder.dec_ep..(engine.decoder.dec_state + 1) { scratch.push(engine.dev.buffers[h]) }
+        tinyasr_check_residency(engine, scratch)
         for n in engine.last_pe_n { assert n > 0 }
-        for buf in scratch { asr_test_mark_scratch(buf)? }
+        for buf in scratch { buf.write(0, Vec.filled(buf.length, 165u8))? }
         engine.purge_privacy()?
-        for buf in scratch { assert asr_test_scratch_cleared(buf)? }
+        for buf in scratch {
+            let bytes = Vec.filled(buf.length, 165u8)
+            buf.read(0, mut bytes)?
+            let cleared = bytes == Vec.filled(buf.length, 0u8)
+            assert cleared
+        }
         for n in engine.last_pe_n { assert n == 0 }
+        assert engine.run(pcm) == .Ok(first.clone())
+        engine.suspend_residency()
+        assert !engine.residency_active()
         assert engine.run(pcm) == .Ok(first)
+        assert engine.residency_active() == supported && engine.dev.residency.set == set
+        engine.close()
+        assert !engine.dev.residency.is_open()
     } }
 }
 
